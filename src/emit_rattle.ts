@@ -53,6 +53,7 @@ export interface Bend2RattleManifest {
     attached_laws: string[];
   }[];
   erased_type_defs: string[];
+  specialized_defs: readonly string[];
   runtime_primitives_used: string[];
   laws: {
     name: string;
@@ -1604,6 +1605,7 @@ export function emitRattleCrate(
       attached_laws: (plan.directByDef.get(d.shortName) ?? []).map((l) => l.law.shortName),
     })),
     erased_type_defs: [...ir.erasedTypeDefs],
+    specialized_defs: ir.specialized,
     runtime_primitives_used: runtimePrimitivesUsed,
     laws: plan.allPlans.map((p) =>
       p.kind === "direct"

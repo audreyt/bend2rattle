@@ -42,4 +42,5 @@ bash examples/press/compare.sh "$native"
 bash examples/press/negative.sh "$native"
 emit probe --kernel examples/probe.bend
 if [[ $mode == --rattle ]]; then bash scripts/prove.sh "$pkg/probe" probe; fi
+bash scripts/higher.sh "$mode"
 bash scripts/bootstrap.sh "$mode"

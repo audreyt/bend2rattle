@@ -1,15 +1,9 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
+import { prepareDefinitions } from "./specialize.ts";
+import { Bend2RattleUnsupportedError } from "./unsupported.ts";
+export { Bend2RattleUnsupportedError };
 
 export const MAX_SAFE_NAT = 9007199254740991n;
-
-export class Bend2RattleUnsupportedError extends Error {
-  readonly context: string;
-  constructor(context: string, message: string) {
-    super(`[Bend2Rattle unsupported] ${context}: ${message}`);
-    this.name = "Bend2RattleUnsupportedError";
-    this.context = context;
-  }
-}
 
 export type IrType =
   | { kind: "Bool" }
@@ -150,6 +144,7 @@ export interface IrModule {
   defs: IrDef[];
   defByName: Map<string, IrDef>;
   erasedTypeDefs: string[];
+  specialized: readonly string[];
   laws: IrLaw[];
   stringLiterals: Map<string, string>;
   usesListLastStr: boolean;
@@ -606,13 +601,13 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
     rawDefs.push([name, tld]);
   }
 
+  const prepared = prepareDefinitions(bundle, rawDefs);
   const sigByFullName = new Map<
     string,
     { shortName: string; rustName: string; anttName: string; params: IrParam[]; returnType: IrType }
   >();
-  for (const [fullName, raw] of rawDefs) {
+  for (const { name: fullName, type: loweredT } of prepared.definitions) {
     const shortName = stripPrefix(fullName, kernelNamespace);
-    const loweredT = bend.term_lower(raw.T, 0);
     const { binders, ret } = splitAll(loweredT);
     const params: IrParam[] = [];
     const seenParamNames = new Set<string>();
@@ -624,7 +619,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
         );
       }
       const pType = parseIrType(b.typeTerm, `${shortName}(${b.name})`, kernelNamespace, knownAdts);
-      let rustParam = toSnakeIdent(b.name);
+      let rustParam = b.name === "_" ? `arg${params.length}` : toSnakeIdent(b.name);
       if (seenParamNames.has(rustParam)) {
         let idx = 2;
         while (seenParamNames.has(`${rustParam}_${idx}`)) idx++;
@@ -1214,9 +1209,8 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
   const defs: IrDef[] = [];
   const defByName = new Map<string, IrDef>();
 
-  for (const [fullName, raw] of rawDefs) {
+  for (const { name: fullName, body: loweredV } of prepared.definitions) {
     const sig = sigByFullName.get(fullName)!;
-    const loweredV = bend.term_lower(raw.v!, 0);
     const calls = new Set<string>();
     const body = lowerDefBody(loweredV, sig.params, sig.shortName, calls, sig.returnType);
     const def: IrDef = {
@@ -1320,7 +1314,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       const tld = book.tlds[name];
       if (!tld || tld.$ !== "Def") continue;
       const shortName = stripPrefix(name, lawsNamespace);
-      const loweredT = bend.term_lower(tld.T, 0);
+      const loweredT = prepared.normalize(bend.term_lower(tld.T, 0));
       const env = new Map<number, string>();
       const binders: IrLawBinder[] = [];
       const hypotheses: IrProp[] = [];
@@ -1361,6 +1355,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
     defs,
     defByName,
     erasedTypeDefs,
+    specialized: prepared.finish(),
     laws,
     stringLiterals,
     usesListLastStr,

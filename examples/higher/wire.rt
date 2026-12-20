@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+#[unconfined]
+pub fn run() -> u8 {
+    for x in [false, true] {
+        for y in [false, true] {
+            println!("{} {} {} {} {}", kernel::nested(x, y), kernel::partial(x, y),
+                     kernel::select(x, y), kernel::shadow(x, y), kernel::choose(x, y));
+        }
+    }
+    for k in [0u64, 7, 10000] {
+        for x in [0u64, 1, 42] {
+            println!("{}", kernel::plus(k, x));
+        }
+    }
+    0
+}

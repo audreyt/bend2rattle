@@ -9,7 +9,7 @@ const kernel = source("kernel")
   .replace(/^use core::marker::Model;\n/m, "")
   .replace(/^impl Model for \w+ \{\n(?:    ghost .*\n)+\}\n/gm, "")
   .replace(/^#\[total\]\n/gm, "")
-  .replace(/^    ensures(?: \w+)? \{ .+ \}\n/gm, "");
+  .replace(/^    (?:requires|ensures)(?: \w+)? \{ .+ \}\n/gm, "");
 const wire = source("wire").replace(/^#!\[dialect\(Rust\)\]\n/, "").replace(/^#\[unconfined\]\n/m, "");
 writeFileSync(join(out, "kernel.rs"), kernel);
 writeFileSync(join(out, "wire.rs"), wire);
