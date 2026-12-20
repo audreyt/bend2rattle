@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+#[unconfined]
+pub fn run() -> u8 {
+    // A distinct failure code identifies the inclusive-bound mutant.
+    if kernel::lookup(2, &[5, 8], 2).is_some() { return 41; }
+    assert!(kernel::lookup(3, &[5, 8], 0).is_none());
+    assert!(kernel::lookup(1, &[5, 8], 0).is_none());
+    assert!(kernel::lookup(0, &[], 0).is_none());
+    assert!(kernel::implicit(&[5, 8], 2).is_none());
+    assert!(kernel::offset(7, 2, &[5, 8], 3).is_none());
+    assert!(kernel::offset(u64::MAX, 1, &[1], 0).is_none());
+    assert!(kernel::prepend(1, 9, &[]).is_none());
+    assert!(kernel::transport(1, 2, &[5]).is_none());
+    assert!(kernel::transport(2, 2, &[5]).is_none());
+    assert!(kernel::same(1, 2).is_none());
+    assert!(kernel::certify(0, 0).is_none());
+    assert!(kernel::certify(3, 3).is_none());
+    assert!(kernel::refined(2, 9).is_none());
+    assert!(kernel::witness(2, 2).is_none());
+    assert!(kernel::unpack(kernel::DepNatNat { v0: 1, v1: 2 }).is_none());
+    assert!(kernel::keep(3, u64::MAX).is_none());
+    assert!(kernel::bump(u64::MAX).is_none());
+    assert!(kernel::erase(u64::MAX).is_none());
+    assert_eq!(kernel::bump(u64::MAX - 1), Some(u64::MAX));
+    for flag in [false, true] {
+        let Some(value) = kernel::truth(flag) else { return 2; };
+        println!("{}", value);
+    }
+    for n in 0u64..=6 {
+        for mask in 0..(1u64 << n) {
+            let mut xs = Vec::new();
+            for j in 0..n {
+                xs.push(if (mask & (1 << j)) != 0 { 17 } else { 3 });
+            }
+            let Some(b) = kernel::bump(n) else { return 3; };
+            let Some(d) = kernel::erase(n) else { return 4; };
+            let Some(eq) = kernel::same(n, n) else { return 5; };
+            println!("{} {} {}", b, d, eq);
+            let Some(ys) = kernel::prepend(n, 9, &xs) else { return 6; };
+            let Some(zs) = kernel::transport(n, n, &xs) else { return 7; };
+            println!("{}", ys.iter().map(u64::to_string).collect::<Vec<_>>().join(" "));
+            print!("{}", n);
+            for value in zs { print!(" {}", value); }
+            println!();
+            for i in 0..n {
+                let Some(index) = kernel::certify(n, i) else { return 8; };
+                let Some(pair) = kernel::witness(n, index) else { return 9; };
+                let Some(a) = kernel::seek(&xs, i) else { return 10; };
+                let Some(b) = kernel::lookup(n, &xs, index) else { return 11; };
+                let Some(c) = kernel::implicit(&xs, index) else { return 12; };
+                let Some(d) = kernel::offset(7, n, &xs, index) else { return 13; };
+                let Some(e) = kernel::unpack(pair) else { return 14; };
+                let Some(f) = kernel::refined(n, i) else { return 15; };
+                let Some(g) = kernel::keep(n, index) else { return 16; };
+                println!("{} {} {} {} {} {} {} {} {} {}", a, b, c, d, index, pair.v0, pair.v1, e, f, g);
+            }
+        }
+    }
+    0
+}
