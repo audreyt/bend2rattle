@@ -1,14 +1,17 @@
 # bend2rattle
 
-Translate a first-order subset of [Bend 2](https://github.com/bendlang/bend)
+Translate a subset of [Bend 2](https://github.com/bendlang/bend), including
+closed higher-order programs,
 into [Rattle](https://github.com/anthropics/rattle) source and AnTT
 specifications. Give the translator a Bend module and, optionally, a set of
 laws and their proofs. Inspect the generated functions, their contracts and
 the manifest that maps each law to its target.
 
 The [Bend emission core](boot/backend.bend) can regenerate its own Rattle
-functions and AnTT definitions from a flat instruction stream. The TypeScript
-frontend still checks the source and prepares that stream. The
+functions, eight named contracts and AnTT definitions from flat instructions.
+The TypeScript frontend uses the Bend checker, specializes callbacks and
+prepares those instructions. During bootstrap, Bend checks that each of the
+seven runtime functions agrees with its first-order IR projection. The
 [bootstrap notes](docs/BOOTSTRAP.md) distinguish a byte-for-byte fixed point
 from a proof of semantic preservation.
 
@@ -28,9 +31,31 @@ bun run verify:local
 
 To run just the bootstrap after setup, use `bun run bootstrap`.
 Look for `FIXED_POINT stage0=stage1`, `FIXED_POINT stage0=stage2` and
-`REJECTED malformed=5 operator_mutation=1`. Inspect the files under the
+`CHALLENGE stages=2 contracts=2 answers=8`. Inspect the files under the
 printed `Artifacts:` directories. Local verification uses Rust projections;
 it does **not** check Rattle contracts.
+
+## Higher-order programs
+
+For example, the [higher-order fixture](examples/higher/kernel.bend)
+passes a function that itself accepts a function:
+
+```python
+def via(h: (Bool -> Bool) -> Bool -> Bool, f: Bool -> Bool, x: Bool) -> Bool:
+  h(f, x)
+
+def nested(x: Bool, y: Bool) -> Bool:
+  op = compose(Bool.not, conditioned(x))
+  via(apply_once, op, y)
+```
+
+Run `bash scripts/higher.sh`. In the printed directory, compare
+`higher/src/kernel.rt` with `higher/validation/equivalence.bend`.
+For `nested`, the compiler resolves the callback chain to `!(x && y)`.
+For a choice that depends on input, it keeps the choice at runtime.
+The fixture also exercises user templates and `List.map`, `filter`,
+`foldl`, `foldr`, `any` and `all`. See [verification](docs/verification.md)
+for the tests and the boundaries of the proof.
 
 ## Translate a module
 
@@ -62,9 +87,11 @@ For the separate Linux proof path, see [Rattle verification](docs/BOOTSTRAP.md#r
 
 * The frontend supports selected operations on `Bool`, `Nat`, strings,
   lists, options and nonrecursive data types, plus selected structural
-  recursion. See [the probe](examples/probe.bend) for examples. Higher-order
-  parameters, recursive user types and arbitrary template specializations
-  fall outside the supported subset.
+  recursion. See [the probe](examples/probe.bend) for examples. The target
+  ABI is first order. Close callback arguments inside the module; a caller
+  cannot pass an arbitrary external closure. Recursive user data types,
+  general dependent types and arbitrary template specializations remain
+  outside the supported subset.
 * Treat inputs as trusted source code. The compiler lock selects executable
   code. `--wire` adds handwritten target code. Use an isolated build directory.
 * `--allow-unproved-laws` permits open law headers for exploration. A manifest

@@ -1,0 +1,78 @@
+# Translation validation and test record
+
+## What `--validate-scalars` checks
+
+Pass this flag to the CLI to check a particular translation before writing
+it. [The validator](../src/validate.ts) takes the same IR as the Rattle
+emitter. It reconstructs each eligible definition in Bend, redirects calls
+to the other reconstructed definitions and asks the pinned checker to prove
+pointwise equality with the original. It checks the source digest before
+running the proof. Use a self-contained kernel that imports only Base.
+
+For example, the proof for `plus` compares two different programs for
+arbitrary naturals. The original uses a partially applied adder and a
+callback. The reconstructed body uses `Nat.add`:
+
+```python
+def ir8(+p0: Nat, +p1: Nat) -> Nat:
+  Nat.add(p0, p1)
+
+law check_ir8:
+  for p0: Nat
+  for p1: Nat
+  {K.plus(p0, p1) == ir8(p0, p1) : Nat}
+```
+
+Inspect `validation/kernel.bend` and `validation/equivalence.bend` in
+the output. The `VALIDATED` line lists the checked functions. `--check`
+with the same flag regenerates the proofs as well as the crate files.
+The bootstrap keeps its own certificate in `seed/validation/`.
+
+The check covers concrete entry points over `Nat`, `String`, `Bool`
+and enums without payloads. It splits on Boolean and enum arguments
+(up to 256 combinations) and keeps numbers and strings symbolic. Template
+instances can appear in the reconstructed bodies. They have no separate
+source entry point. The validator skips signatures with lists, options or
+payload types. It fails if no eligible function remains or if it cannot
+reconstruct or prove a selected definition. Recursive scalar definitions,
+general nested matches and local lets are outside this proof generator.
+
+The checker establishes equality in Bend, conditional on the IR
+reconstruction. It does not prove the Rust or AnTT pretty-printers, the
+machine representation of naturals, or a theorem about every possible
+input module. Inspect the generated proof to audit that boundary.
+
+## How callbacks disappear
+
+`src/specialize.ts` retains each argument with its lexical environment.
+It applies lambdas to known arguments and pushes calls through branches,
+so runtime data can select a callback without a target function pointer.
+Curried results acquire explicit parameters. The checker enforces Bend's
+use restrictions before this transformation. The pass has depth and
+expansion limits. An open helper without a concrete caller fails.
+
+`src/templates.ts` uses the concrete instances that the pinned Bend
+frontend already created. It removes the erased prefix at definitions
+and calls and orders dependencies before callers. List recursion remains
+explicit. Copying a remaining slice into an owned vector can be costly;
+the examples do not establish a complexity bound.
+
+## Reference results
+
+Run `bun run check` and `bun run verify:local` after setup. The following
+results use the local Rust projection, not a Linux Rattle verdict.
+
+| Scenario | Observed result |
+| --- | --- |
+| `bun run test` | 40 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
+| `bash scripts/higher.sh` | 13 pointwise proofs; 2,201 matching values from Bend, native code and independent JavaScript expectations |
+| `bun run bootstrap` | 7/7 backend definitions checked, 47 forms, 8 named contracts; identical Rattle and AnTT output at stages 0, 1 and 2 |
+| Independent brackets module | 3/3 definitions checked, 2 contracts, 8 correct UTF-8 results from the second output |
+| Bootstrap controls | 5 malformed streams rejected; changing a Boolean instruction or a contract equality changes the output |
+
+The higher-order oracle covers all Boolean lists through length six with
+both initial values. Implication distinguishes the two fold directions.
+Natural-number cases include repeated elements, an empty list, a filter
+and a fold that constructs a new list. These are differential tests of
+collection behavior, not an induction proof over all lists.

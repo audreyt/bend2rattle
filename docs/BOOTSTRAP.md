@@ -8,7 +8,10 @@ and [the proofs](../boot/PROOF.bend). For `Both`, `EitherBit` and `Invert`,
 The source uses Boolean primitives. The target uses conditional selection.
 The proof splits on the gate and the first input, leaving the second input
 arbitrary. The three text laws specify the operator spelling and grouping
-for arbitrary operand strings.
+for arbitrary operand strings. Four more laws cover the routing of the
+three Boolean instructions and the formatting of a named `ensures` clause.
+`compiled` and `gate` use the same polymorphic `translate` combinator with
+different callbacks.
 
 `tree_preservation` extends the value result to every finite tree in the
 proof model by structural induction:
@@ -22,27 +25,38 @@ The proof uses `preserves` at each internal node. The recursive `Expr` and
 types into Rattle. The theorem concerns this Boolean model, not the parsing
 of emitted strings, evaluation of arbitrary programs, or the full translator.
 
+`cps_preserves` also proves `cps(e, R, k) == k(eval(e))` for any result
+type `R` and continuation `k : Bool -> R`. The recursive case captures
+the first result in a closure before evaluating the other operand. The
+proof uses the induction hypotheses under different continuations. A
+separate [translation check](verification.md) covers the seven runtime
+definitions, including the actual text emitter.
+
 ## Reproducing the source fixed point
 
 After [setup](../README.md#run-locally), run `bun run bootstrap`.
 
-1. `scripts/seed.ts` checks the complete Bend proof graph and emits a
-   `contracts` crate with the four named laws. Separately, it lowers the
-   implementation without law attachments into two [FIR tapes](FIR.md).
-   The ordinary TypeScript emitter produces the law-free reference crate,
-   **stage 0**, directly from checked Bend. Both crates undergo `--check`.
-2. `scripts/bootstrap.sh` builds the contracts crate and stage 0. The stage 0
-   executable reads the tapes, producing **stage 1**. The driver copies
+1. `scripts/seed.ts` checks the Bend proof graph, validates all seven
+   runtime definitions against the IR and produces two [FIR tapes](FIR.md).
+   The ordinary TypeScript emitter produces the reference crate,
+   **stage 0**, with all eight named contracts. It runs `--check` to
+   compare fresh output against that crate.
+2. `scripts/bootstrap.sh` builds stage 0. The stage 0 executable reads
+   the tapes, producing **stage 1**. The driver copies
    the build file, manifest, proof scaffolding, entry point and wire. It
    does not copy `src/kernel.rt` or `specs/Lib.antt`.
 3. The driver compares the complete stage 1 tree against stage 0, compiles
    stage 1 and runs that executable on the same tapes to make **stage 2**.
    The second comparison also uses stage 0 as the reference. Both files
    under test must match byte for byte. No binary identity claim follows.
+   Both executables also compile a second [string formatting program](../examples/brackets),
+   including its two contracts. The driver copies the validation sidecar,
+   compares the trees, builds the second output and checks eight answers.
 4. The stage 1 executable must reject a missing terminator, stack underflow,
    an unknown opcode, a surplus stack value and a second terminator. Replacing
-   the first `LogicAnd` with `LogicOr` must produce different kernel bytes.
-   This last tape is valid: the comparator, not the decoder, detects the bug.
+   the first `LogicAnd` with `LogicOr` or `EqualTo` with `SArrow` must
+   change the kernel bytes. These tapes have valid framing: the comparator
+   detects the wrong operator and the altered contract.
 
 In local mode `scripts/rust-view.ts` removes model declarations, contracts
 and Rattle attributes before calling `rustc`. The files compared still
@@ -53,8 +67,8 @@ Reference run on macOS arm64, Bun 1.4.4, Rust 1.100.1 and Bend 2.0.16:
 
 | Stage 0, 1 and 2 artifact | SHA-256 |
 | --- | --- |
-| `src/kernel.rt` | `6989eaa501af722e26ed874b4f6bc8a3b370c41c8d32409514115216573ed972` |
-| `specs/Lib.antt` | `6042252c89ee2ee8dec04c17b1817f2d11641a6cabe6186ddd41746371d3a606` |
+| `src/kernel.rt` | `3783c46200813a831c8747a68fd792b75c80f5b6a0753d00b809dc564639f019` |
+| `specs/Lib.antt` | `155905947757a390ffa838a40d674f174498ffbedfdac42f60212ce7d0172fff` |
 
 These hashes identify this run. The check compares freshly generated files
 with each other, so a deliberate change need not preserve old hashes.
