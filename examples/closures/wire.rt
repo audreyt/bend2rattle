@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+
+use crate::{callbacks, kernel};
+
+#[unconfined]
+pub fn run() -> u8 {
+    for flag in [false, true] {
+        for left in [false, true] {
+            for right in [false, true] {
+                for x in [false, true] {
+                    // Store both before choosing the order of consumption.
+                    let first = kernel::choose(flag, left, right);
+                    let second = kernel::choose(!flag, right, left);
+                    let pair = if x { (first, second) } else { (second, first) };
+                    println!("{} {} {} {}", kernel::apply_bit(pair.0, x),
+                        kernel::apply_bit(pair.1, x), kernel::routed(flag, left, right, x),
+                        kernel::apply_bit(kernel::branch(flag), x));
+                }
+            }
+        }
+    }
+    for low in [0u64, 2, 7, 100] {
+        for high in [0u64, 1, 7, 99] {
+            let test = kernel::below(high);
+            let captured = kernel::freeze(test, low);
+            let bound = kernel::bind_low(kernel::guarded(high != 99), low);
+            println!("{} {} {} {}", kernel::compare(kernel::below(low), high),
+                kernel::apply_bit(kernel::ordered(low, high), true),
+                kernel::apply_bit(captured, true), kernel::compare(bound, high));
+        }
+    }
+    for x in [0u64, 6, 7, 8, 100] {
+        let good: fn(u64) -> bool = |n| n < 7;
+        let faulty: fn(u64) -> bool = |n| {
+            println!("{}", n);
+            n <= 7
+        };
+        let answer = callbacks::external_classify(good, x);
+        if answer != Some(x < 7) { return 1; }
+        let observed = callbacks::external_classify(faulty, x);
+        if observed != (if x == 7 { None } else { answer }) { return 2; }
+        println!("{} {}", answer == Some(true), observed.is_some());
+    }
+    // Both preconditions must reject without touching the pointer.
+    if callbacks::external_classify(|_| panic!("invoked outside domain"), 101).is_some() { return 3; }
+    if callbacks::external_clip(|_| panic!("invoked outside domain"), true).is_some() { return 4; }
+    if kernel::b2r_check_classify(101, false).is_some() { return 5; }
+    // The contract is relational. Two different valid returns must pass
+    // through unchanged for exactly the same request, not a canned model.
+    let choices: [fn(bool) -> u64; 3] = [|x| if x { 3 } else { 0 }, |_| 10, |_| 11];
+    for (callback, expected) in choices.into_iter().zip([Some(3), Some(10), None]) {
+        let actual = callbacks::external_clip(callback, false);
+        if actual != expected { return 6; }
+        println!("{} {}", actual.is_some(), actual.unwrap_or(0));
+    }
+    0
+}
