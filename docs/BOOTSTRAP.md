@@ -73,6 +73,46 @@ Reference run on macOS arm64, Bun 1.4.4, Rust 1.100.1 and Bend 2.0.16:
 These hashes identify this run. The check compares freshly generated files
 with each other, so a deliberate change need not preserve old hashes.
 
+## Source bootstrap and cross-check
+
+`bun run bootstrap` also runs `bash scripts/source-bootstrap.sh`. The latter
+can run alone. It starts from the [source compiler](../boot/source/compiler.bend)
+and a handwritten [I/O module](../boot/source/wire.rt).
+
+1. The TypeScript translator produces a seed from the compiler source.
+   In parallel conceptually, the pinned Bend JavaScript loader evaluates the same
+   source as a separate reference. Neither reference is an input to the
+   next generation's source reader.
+2. Each native executable reads the original `.bend` files for the source
+   compiler, the sample and `boot/backend.bend`. The wire handles lines,
+   dispatches signature rendering and supplies a final empty line. The
+   Bend code scans characters, tracks quotes and escapes, recognizes
+   definitions and matches, builds generic signatures and produces Rust
+   dialect source. It receives no FIR, prebuilt syntax tree or ready-made
+   function bodies. The driver supplies the same wire and build scaffolding
+   and invokes the host toolchain on the output. The three sets of source
+   bytes must agree with the pinned evaluator. Local Rust mode also compares
+   the second and third executables, built with the same relative paths.
+3. The last compiler compiles the real emission core from `boot/backend.bend`.
+   Only **after** that compiler exits does the driver give the newly built
+   emitter the two FIR tapes. Both outputs must equal the original checked
+   pair. The [separate checker](certificates.md) then reconstructs the
+   seven scalar proof obligations from that pair, using a pinned commitment.
+4. An unterminated quotation must fail without output. The sample and a
+   source variant with operands swapped must compile to different code and
+   return the two distinct expected strings when run.
+
+This is a self-hosting **source subset**, not the whole CLI. The source
+compiler accepts the line-oriented spelling used by the fixtures: Base
+imports, nullary enum variants, single-line signatures, explicit function
+calls, selected primitives, concatenation, and one-level matches with
+blank-line termination. It does not parse all Bend grammar, independently
+type-check source, or regenerate the TypeScript passes. It emits the Rust
+dialect, not proof obligations. Only feed it trusted checked programs.
+The larger translator, Bend checker, wire, FIR construction and host
+compiler remain separate. The identical binaries are a reproducibility
+observation in one environment, not a proof of semantic correctness.
+
 ## Rattle verification
 
 The separate `bun run verify` path requires a writable x86-64-v3 Linux

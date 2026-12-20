@@ -1,8 +1,7 @@
 # bend2rattle
 
-Translate a subset of [Bend 2](https://github.com/bendlang/bend), including
-closed higher-order programs,
-into [Rattle](https://github.com/anthropics/rattle) source and AnTT
+Translate a subset of [Bend 2](https://github.com/bendlang/bend) into
+[Rattle](https://github.com/anthropics/rattle) source and AnTT
 specifications. Give the translator a Bend module and, optionally, a set of
 laws and their proofs. Inspect the generated functions, their contracts and
 the manifest that maps each law to its target.
@@ -13,7 +12,9 @@ The TypeScript frontend uses the Bend checker, specializes callbacks and
 prepares those instructions. During bootstrap, Bend checks that each of the
 seven runtime functions agrees with its first-order IR projection. The
 [bootstrap notes](docs/BOOTSTRAP.md) distinguish a byte-for-byte fixed point
-from a proof of semantic preservation.
+from a proof of semantic preservation. A second [compiler written in Bend](boot/source/compiler.bend)
+reads its own `.bend` source, compiles the emission core and reproduces
+the same outputs through a separate path.
 
 ## Run locally
 
@@ -31,7 +32,7 @@ bun run verify:local
 
 To run just the bootstrap after setup, use `bun run bootstrap`.
 Look for `FIXED_POINT stage0=stage1`, `FIXED_POINT stage0=stage2` and
-`CHALLENGE stages=2 contracts=2 answers=8`. Inspect the files under the
+`SOURCE_CROSS_MATCH kernel.rt+Lib.antt` and `SOURCE_BOOTSTRAP PASS`. Inspect the files under the
 printed `Artifacts:` directories. Local verification uses Rust projections;
 it does **not** check Rattle contracts.
 
@@ -56,6 +57,33 @@ For a choice that depends on input, it keeps the choice at runtime.
 The fixture also exercises user templates and `List.map`, `filter`,
 `foldl`, `foldr`, `any` and `all`. See [verification](docs/verification.md)
 for the tests and the boundaries of the proof.
+
+## Choose the translation boundary
+
+The default compiler specializes closed higher-order calls. The following
+opt-in modes change the target ABI. Pick one per compilation. The commands
+below build and exercise complete examples after setup.
+
+| Mode | Example | What to inspect |
+| --- | --- | --- |
+| [Recursive trees](docs/recursive.md) `--recursive` | `bash scripts/recursive.sh` | Recursive enums, owned subtrees, node counts and structural descent |
+| [Runtime closures](docs/closures.md) `--closures` | `bash scripts/closures.sh` | Move-only environment tags, `apply` dispatch and external `fn` arguments with per-call checks |
+| [Dependent boundaries](docs/dependent.md) `--dependent` | `bash scripts/dependent.sh` | Length-indexed vectors, bounded indices, dependent pairs and checked alternatives to a reference function |
+| [Independent checker](docs/certificates.md) | `bash scripts/certificates.sh` | Reconstruct scalar obligations from the target and recheck them against the original source |
+
+For example, generate an interface for a foreign implementation of
+`lookup(n, Vector<n>, Fin<n>)`:
+
+```sh
+bun src/cli.ts --dependent --implementation lookup \
+  --compiler-lock bend-compiler.lock.json \
+  --kernel examples/dependent/kernel.bend --crate-name dependent \
+  --out out/dependent
+```
+
+The wrapper rejects invalid inputs before calling the pointer. It checks
+the answer against the translated reference on every call. This costs a
+reference evaluation and does not establish purity or termination.
 
 ## Translate a module
 
@@ -85,16 +113,16 @@ For the separate Linux proof path, see [Rattle verification](docs/BOOTSTRAP.md#r
 
 ## Limits
 
-* The frontend supports selected operations on `Bool`, `Nat`, strings,
+* The default frontend supports selected operations on `Bool`, `Nat`, strings,
   lists, options and nonrecursive data types, plus selected structural
   recursion. See [the probe](examples/probe.bend) for examples. The target
-  ABI is first order. Close callback arguments inside the module; a caller
-  cannot pass an arbitrary external closure. Recursive user data types,
-  general dependent types and arbitrary template specializations remain
-  outside the supported subset.
+  ABI in that mode is first order. The extensions above do not cover
+  mutually recursive types, unrestricted dynamic environments, arbitrary
+  indexed inductive families, or general universe polymorphism.
 * Treat inputs as trusted source code. The compiler lock selects executable
   code. `--wire` adds handwritten target code. Use an isolated build directory.
-* `--allow-unproved-laws` permits open law headers for exploration. A manifest
+* `--allow-unproved-laws` permits open law headers for exploration in
+  the default mode. A manifest
   with `bend_proof_verified: true` records a Bend check, not a Rattle verdict.
 * The target uses `u64` and UTF-8 bytes. The example wire accepts natural
   numbers up to `2^53 - 1`. That input bound alone does not establish that
