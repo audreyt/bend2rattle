@@ -1,10 +1,12 @@
 import { Bend2RattleUnsupportedError } from "./ir.ts";
 import type { IrExpr, IrModule, IrPattern, IrType } from "./ir.ts";
+import { exprEquals, planLaws } from "./laws.ts";
+import type { DirectLawAttachment } from "./laws.ts";
 
 const arity = {
   Prelude: 0, SPrelude: 0,
   Own: 1, Borrow: 1, LogicNot: 1, RefValue: 1, RefText: 1, Variant: 1, Ghost: 1,
-  SNot: 1, SLits: 1,
+  SNot: 1, SLits: 1, SpecName: 1, Current: 1, EqualTo: 2, Ensures: 2,
   AppendText: 2, LogicAnd: 2, LogicOr: 2, Qualified: 2, Args: 2, Invoke: 2,
   Arm: 2, Cases: 2, Inspect: 2, Param: 2, Space: 2, Contract: 2,
   EnumDecl: 2, ModelDecl: 2, Section: 2, SLit: 2, SType: 2, SVariant: 2,
@@ -59,11 +61,54 @@ function pattern(p: IrPattern, spec: boolean): string {
   return spec ? atom(p.ctor) : step("Qualified", [atom(p.adt), atom(p.ctor)]);
 }
 
+// Reconstruct references from the typed attachment, not printed AnTT.
+// The general law planner still chooses the function and any premises.
+function contract(plan: DirectLawAttachment, ir: IrModule): string {
+  const { law, targetCallExpr, targetDef } = plan;
+  if (law.conclusion.kind !== "Eq" || plan.extraQuantifiers.length || law.hypotheses.length) {
+    return unsupported(`non-equational law ${law.shortName}`);
+  }
+  function reference(name: string): string {
+    return step("SpecName", [atom(name)]);
+  }
+  function model(name: string): string {
+    const param = targetDef.params.find(p => p.rustName === name) ?? unsupported(name);
+    return param.type.kind === "String" ? step("Current", [atom(name)]) : atom(name);
+  }
+  function value(e: IrExpr): string {
+    if (exprEquals(e, targetCallExpr)) return atom("result");
+    switch (e.kind) {
+      case "Var": {
+        const at = targetCallExpr.args.findIndex(arg => arg.kind === "Var" && arg.name === e.name);
+        return model(targetDef.params[at]?.rustName ?? unsupported(e.name));
+      }
+      case "StrLit":
+        return e.value ? reference(ir.stringLiterals.get(e.value) ?? unsupported("literal")) : atom("[]");
+      case "Ctor":
+        if (e.args.length) unsupported("payload in contract");
+        return reference(e.ctor);
+      case "Call": {
+        const fn = ir.defByName.get(e.fn) ?? unsupported(e.fn);
+        const args = e.args.map(x => step("RefValue", [value(x)]));
+        return step("SApply", [reference(fn.anttName), fold("Space", args)]);
+      }
+      case "Prim":
+        if (e.op !== "String.append") unsupported(e.op);
+        return step("SAppend", e.args.map(value));
+      default: return unsupported(`contract expression ${e.kind}`);
+    }
+  }
+  const statements = plan.argEqualityPremises.map(p => step("EqualTo", [model(p.paramExpr), value(p.expectedExpr)]));
+  statements.push(step("EqualTo", [value(law.conclusion.lhs), value(law.conclusion.rhs)]));
+  return step("Ensures", [atom(law.shortName), fold("SArrow", statements)]);
+}
+
 // Evaluation order is the postorder of the checked tree. The tape carries
 // identifiers and literal tokens, never pre-rendered expressions or clauses.
 export function lowerFir(ir: IrModule, spec: boolean): string {
-  if (ir.laws.length || !ir.ownedMode || !ir.adts.length || !ir.defs.length) {
-    unsupported("expected a law-free module with enums and owned strings");
+  const plan = planLaws(ir);
+  if (plan.witnesses.length || !ir.ownedMode || !ir.adts.length || !ir.defs.length) {
+    unsupported("expected direct contracts, enums and owned strings");
   }
   const sections = [step(spec ? "SPrelude" : "Prelude", [])];
   if (spec) {
@@ -150,8 +195,10 @@ export function lowerFir(ir: IrModule, spec: boolean): string {
     } else {
       const params = fold("Args", d.params.map(p => step("Param", [atom(p.rustName), type(p.type, false)])));
       const refs = fold("Space", d.params.map(p => step(p.type.kind === "String" ? "RefText" : "RefValue", [atom(p.rustName)])));
+      const attached = plan.directByDef.get(d.shortName) ?? [];
+      const clauses = [step("Contract", [name, refs]), ...attached.map(p => contract(p, ir))];
       sections.push(step("Definition", [
-        step("Signature", [atom(d.rustName), params, result]), step("Contract", [name, refs]), body,
+        step("Signature", [atom(d.rustName), params, result]), fold("Cases", clauses), body,
       ]));
     }
   }

@@ -27,7 +27,6 @@ build() {
   fi
   test -x "$exe"
 }
-build contracts
 build stage0
 for next in stage1 stage2; do
   stage="$seed/$next"
@@ -44,7 +43,11 @@ for invalid in 'atom\tx\n' 'LogicAnd\t\nend\n' 'unknown\t\nend\n' 'atom\tx\natom
   if printf '%b' "$invalid" | "$exe" > "$work/invalid"; then exit 1; else status=$?; fi
   [[ $status == 3 || $status == 4 ]] && [[ ! -s $work/invalid ]] || exit 1
 done
-awk 'BEGIN{FS=OFS="\t"} $1=="LogicAnd" && !changed {$1="LogicOr"; changed=1} {print} END{if(!changed) exit 1}' \
-  "$seed/kernel.fir" | "$exe" > "$work/mutant.rt"
-if cmp -s "$work/mutant.rt" "$seed/stage0/src/kernel.rt"; then exit 1; else test "$?" -eq 1; fi
-echo 'REJECTED malformed=5 operator_mutation=1'
+mutate() {
+  awk -v old="$1" -v new="$2" 'BEGIN{FS=OFS="\t"} $1==old && !changed {$1=new; changed=1}
+    {print} END{if(!changed) exit 1}' "$seed/kernel.fir" | "$exe" > "$work/$1.rt"
+  if cmp -s "$work/$1.rt" "$seed/stage0/src/kernel.rt"; then exit 1; else test "$?" -eq 1; fi
+}
+mutate LogicAnd LogicOr
+mutate EqualTo SArrow
+echo 'REJECTED malformed=5 operator_mutation=1 contract_mutation=1'

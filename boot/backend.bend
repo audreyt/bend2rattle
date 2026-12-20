@@ -37,8 +37,13 @@ def target(i: Inst, x: Bool, y: Bool) -> Bool:
     case Conjoin{}:
       Bool.pick(Bool, x, y, False{})
 
+# The evaluator and the renderer share the same higher-order translation.
+# Both the input and output types disappear during specialization.
+def translate(-A: Type, -B: Type, select: Gate -> Inst, action: Inst -> A -> A -> B, g: Gate, x: A, y: A) -> B:
+  action(select(g), x, y)
+
 def compiled(g: Gate, x: Bool, y: Bool) -> Bool:
-  target(lower(g), x, y)
+  translate(Bool, Bool, lower, target, g, x, y)
 
 def render(i: Inst, x: String, y: String) -> String:
   match i:
@@ -50,7 +55,7 @@ def render(i: Inst, x: String, y: String) -> String:
       "(" ++ x ++ " && " ++ y ++ ")"
 
 def gate(g: Gate, x: String, y: String) -> String:
-  render(lower(g), x, y)
+  translate(String, String, lower, render, g, x, y)
 
 type Form is Data:
   Own{}
@@ -96,6 +101,10 @@ type Form is Data:
   SArm{}
   SArms{}
   SMatch{}
+  SpecName{}
+  Current{}
+  EqualTo{}
+  Ensures{}
 
 def emit(form: Form, +a: String, +b: String, +c: String, +pad: String) -> String:
   match form:
@@ -185,3 +194,11 @@ def emit(form: Form, +a: String, +b: String, +c: String, +pad: String) -> String
       a ++ " | " ++ b
     case SMatch{}:
       "(elim (" ++ a ++ ") [ " ++ b ++ " ])"
+    case SpecName{}:
+      "specs." ++ a
+    case Current{}:
+      a ++ ".now"
+    case EqualTo{}:
+      "(" ++ a ++ " ≡ " ++ b ++ ")"
+    case Ensures{}:
+      "    ensures " ++ a ++ " { " ++ b ++ " }"

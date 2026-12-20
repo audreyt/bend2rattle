@@ -12,25 +12,29 @@ const compilerLock = "bend-compiler.lock.json";
 const kernel = "boot/backend.bend";
 const laws = "boot/LAWS.bend";
 const proof = "boot/PROOF.bend";
-const bundle = await loadVerifiedBendBundle({ compilerLockPath: compilerLock, kernelPath: kernel });
+const bundle = await loadVerifiedBendBundle({
+  compilerLockPath: compilerLock, kernelPath: kernel, lawsPath: laws, proofPath: proof,
+});
 const ir = extractIrModule(bundle);
+if (!ir.specialized.includes("backend.translate")) throw new TypeError("expected polymorphic backend");
 const tags = ir.adtByName.get("Form")?.ctors.map(c => c.shortName) ?? [];
 const wire = join(dir, "wire.rt");
 writeFileSync(wire, readFileSync("boot/wire.rt", "utf8").replace("        // FIR_DISPATCH", dispatch(tags)));
 for (const [name, spec] of [["kernel", false], ["specs", true]] as const) {
   writeFileSync(join(dir, `${name}.fir`), lowerFir(ir, spec));
 }
-for (const checked of [true, false]) {
-  const args = {
-    compilerLock, kernel, wire, crateName: "backend", allowUnprovedLaws: false,
-    out: join(dir, checked ? "contracts" : "stage0"),
-    ...(checked ? { laws, proof } : {}),
-  };
-  const summary = await runBend2Rattle({ ...args, check: false });
-  await runBend2Rattle({ ...args, check: true });
-  if (checked && summary.lawCount !== 4) throw new RangeError("expected four discharged contracts");
+const args = {
+  compilerLock, kernel, laws, proof, wire, crateName: "backend", allowUnprovedLaws: false,
+  out: join(dir, "stage0"),
+};
+const summary = await runBend2Rattle({ ...args, check: false });
+await runBend2Rattle({ ...args, check: true });
+if (summary.lawCount !== 8 || ir.laws.length !== summary.lawCount) {
+  throw new RangeError("expected eight discharged contracts");
 }
-if (sha256Hex(readFileSync(kernel)) !== bundle.inputHashes["backend.bend"]) {
-  throw new RangeError("source changed during bootstrap");
+for (const [file, digest] of Object.entries(bundle.inputHashes)) {
+  if (sha256Hex(readFileSync(join("boot", file))) !== digest) {
+    throw new RangeError(`input changed during bootstrap: ${file}`);
+  }
 }
-console.log(`BEND_CHECKED defs=${ir.defs.length} forms=${tags.length} laws=4`);
+console.log(`BEND_CHECKED defs=${ir.defs.length} forms=${tags.length} laws=${summary.lawCount}`);
