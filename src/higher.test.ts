@@ -46,3 +46,13 @@ test("the Bend checker rejects reuse of an affine closure before inlining", asyn
 def bad(x: Bool) -> Bool:
   twice(Bool.not, x)`)).rejects.toThrow(/consumed more than once/);
 });
+
+test("a locally bound partial application does not require a global higher-order helper", async () => {
+  const ir = await compile(`def local(k: Nat, x: Nat) -> Bool:
+  test = Nat.is_lt(k)
+  test(x)`);
+  expect(ir.defByName.get("local")?.body).toEqual({
+    kind: "Prim", op: "Nat.is_lt",
+    args: [{ kind: "Var", name: "k" }, { kind: "Var", name: "x" }],
+  });
+});

@@ -1,6 +1,7 @@
 import type { BendDef, LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { filterPut, instances } from "./templates.ts";
+import { freshBinder, needsReduction } from "./applications.ts";
 
 export interface Definition {
   readonly name: string;
@@ -40,6 +41,8 @@ function suspend(term: LTerm): Suspension {
 class Specializer {
   private readonly used = new Set<string>();
   private readonly templates;
+  private readonly special;
+  private readonly reserved = new Set<string>();
   readonly pending = new Set<Definition>();
   private remaining = 100_000;
   private next = 0;
@@ -50,10 +53,13 @@ class Specializer {
     private readonly bundle: LoadedBendBundle,
   ) {
     this.templates = instances(bundle);
+    this.special = new Set([...helpers.keys(), ...curried.keys(), ...this.templates.keys()]);
   }
 
-  get active(): boolean {
-    return !!(this.helpers.size || this.curried.size || this.templates.size);
+  private fresh() {
+    const result = freshBinder(this.reserved, this.next);
+    this.next = result.next;
+    return result;
   }
 
   // Push applications of a runtime-selected callback into its alternatives,
@@ -74,8 +80,7 @@ class Specializer {
     if (!count) return this.reduce(node, tail, depth + 1);
     const { term, scope } = node;
     if (term.$ !== "Lam") throw new Bend2RattleUnsupportedError("match", "missing field");
-    const i = -1_000_000 - this.next++;
-    const k = `b2rLocal${this.next}`;
+    const { i, k } = this.fresh();
     const inner = new Map(scope);
     inner.set(term.i, suspend({ $: "Var", k, i }));
     const f = this.casesWithFields({ term: term.f, scope: inner }, count - 1, tail, depth);
@@ -154,8 +159,9 @@ class Specializer {
         }
         // Fresh levels and distinct printed pattern names avoid both kinds
         // of capture, even if a helper and its caller both bind `x`.
-        const i = -1_000_000 - this.next++;
-        const k = term.$ === "Lam" ? `b2rLocal${this.next}` : term.k;
+        const binder = this.fresh();
+        const i = binder.i;
+        const k = term.$ === "Lam" ? binder.k : term.k;
         inner.set(term.i, suspend({ $: "Var", k, i }));
         if (term.$ === "All") {
           return { ...term, k, i, A: visit(term.A), B: this.reduce({ term: term.B, scope: inner }, [], depth + 1) };
@@ -180,10 +186,15 @@ class Specializer {
   }
 
   normalize(term: LTerm): LTerm {
+    if (!needsReduction(term, this.special)) return term;
     return this.reduce(suspend(term), [], 0);
   }
 
   entry(def: Definition): LTerm {
+    this.reserved.clear();
+    for (let t = def.type; t.$ === "All"; t = t.B) {
+      this.reserved.add(t.k.replaceAll("_", "").toLowerCase());
+    }
     if (!this.curried.has(def.name)) return this.normalize(def.body);
     // Eta-expand a function-valued result even when a match or a partial
     // application, rather than a lambda, supplies the returned function.
@@ -229,8 +240,7 @@ export function prepareDefinitions(
     }
   }
   const pass = new Specializer(helpers, curried, bundle);
-  const normalize = (term: LTerm) => pass.active ? pass.normalize(term) : term;
-  const definitions = roots.map(d => ({ ...d, body: pass.active ? pass.entry(d) : d.body }));
+  const definitions = roots.map(d => ({ ...d, body: pass.entry(d) }));
   // Iterating the set visits newly discovered instances once, even when
   // an instance references itself or another instance.
   for (const instance of pass.pending) {
@@ -238,7 +248,7 @@ export function prepareDefinitions(
   }
   return {
     definitions,
-    normalize,
+    normalize: (term: LTerm) => pass.normalize(term),
     finish: () => pass.finish(),
   };
 }
