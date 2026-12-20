@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+#[unconfined]
+pub fn run() -> u8 {
+    for line in std::io::stdin().lines() {
+        let Ok(text) = line else { return 2 };
+        println!("{}", kernel::label(true, text.as_str()));
+        println!("{}", kernel::label(false, text.as_str()));
+    }
+    0
+}

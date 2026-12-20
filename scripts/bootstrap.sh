@@ -15,29 +15,34 @@ echo "Artifacts: $work"
 bun scripts/seed.ts "$work/seed"
 seed=$work/seed
 build() {
-  local label=$1
+  local label=$1 target=$2
   if [[ $mode == --rust ]]; then
     bun scripts/rust-view.ts "$seed/$label" "$work/$label"
-    rustc --edition=2021 "$work/$label/main.rs" -o "$work/$label/backend"
-    exe=$work/$label/backend
+    rustc --edition=2021 "$work/$label/main.rs" -o "$work/$label/$target"
+    exe=$work/$label/$target
   else
     local pkg="${work##*/}/seed/$label"
-    bash scripts/prove.sh "$pkg" backend
-    exe="$RATTLE_ROOT/bazel-bin/$pkg/backend"
+    bash scripts/prove.sh "$pkg" "$target"
+    exe="$RATTLE_ROOT/bazel-bin/$pkg/$target"
   fi
   test -x "$exe"
 }
-build stage0
+rebuild() {
+  local reference=$1 tapes=$2 out=$3
+  mkdir -p "$out/src" "$out/specs"
+  cp -R "$reference/proofs" "$reference/BUILD.bazel" "$reference/bend2rattle.manifest.json" "$out/"
+  cp "$reference/src/"{main,wire}.rt "$out/src/"
+  "$exe" < "$tapes/kernel.fir" > "$out/src/kernel.rt"
+  "$exe" < "$tapes/specs.fir" > "$out/specs/Lib.antt"
+  diff -ru "$reference" "$out"
+}
+build stage0 backend
+bun scripts/challenge.ts "$work/challenge"
 for next in stage1 stage2; do
-  stage="$seed/$next"
-  mkdir -p "$stage/src" "$stage/specs"
-  cp -R "$seed/stage0/proofs" "$seed/stage0/BUILD.bazel" "$seed/stage0/bend2rattle.manifest.json" "$stage/"
-  cp "$seed/stage0/src/"{main,wire}.rt "$stage/src/"
-  "$exe" < "$seed/kernel.fir" > "$stage/src/kernel.rt"
-  "$exe" < "$seed/specs.fir" > "$stage/specs/Lib.antt"
-  diff -ru "$seed/stage0" "$stage"
+  rebuild "$seed/stage0" "$seed" "$seed/$next"
+  rebuild "$work/challenge/reference" "$work/challenge" "$seed/check_$next"
   echo "FIXED_POINT stage0=$next mode=$mode"
-  if [[ $next == stage1 ]]; then build stage1; fi
+  if [[ $next == stage1 ]]; then build stage1 backend; fi
 done
 for invalid in 'atom\tx\n' 'LogicAnd\t\nend\n' 'unknown\t\nend\n' 'atom\tx\natom\ty\nend\n' 'atom\tx\nend\nend\n'; do
   if printf '%b' "$invalid" | "$exe" > "$work/invalid"; then exit 1; else status=$?; fi
@@ -51,3 +56,9 @@ mutate() {
 mutate LogicAnd LogicOr
 mutate EqualTo SArrow
 echo 'REJECTED malformed=5 operator_mutation=1 contract_mutation=1'
+build check_stage2 brackets
+printf '%s\n' '' 'Bend' '臺灣' 'x「y」' > "$work/input"
+printf '%s\n' '<[]>' '「『』」' '<[Bend]>' '「『Bend』」' '<[臺灣]>' '「『臺灣』」' '<[x「y」]>' '「『x「y」』」' > "$work/expected"
+"$exe" < "$work/input" > "$work/actual"
+diff -u "$work/expected" "$work/actual"
+echo 'CHALLENGE stages=2 contracts=2 answers=8'
