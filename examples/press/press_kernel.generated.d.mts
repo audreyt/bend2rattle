@@ -1,0 +1,43 @@
+type Tag<T extends string> = { readonly $: T };
+type Route = Tag<"RPass" | "RRewrite" | "RRepair" | "RStop" | "RRevise" | "RUnknown">;
+type Verdict = Tag<"VPass" | "VOther">;
+type FVerdict = Tag<"FVPass" | "FVFail" | "FVOther">;
+type Action = Tag<"QASanitize" | "QAOther">;
+type Decision = Tag<"RSAccept" | "RSAdvisory" | "RSRepair" | "RSFail">;
+type Repair = Tag<"RMDeterministic" | "RMModel" | "RMRefuse">;
+type Round = Tag<"QSPass" | "QSFail" | "QSSanitize" | "QSRepair">;
+type Check = Tag<"FCRun" | "FCPass" | "FCFail">;
+type Review = Tag<"FRFinish" | "FRFail">;
+export type LoopStatus = Tag<"LSProgress" | "LSNoProgress" | "LSOscillation">;
+export type BendList<T> = Tag<"Nil"> | (Tag<"Con"> & { readonly head: T; readonly tail: BendList<T> });
+export type BendStages = Tag<"Stages"> & Readonly<import("./press_kernel").PressStages>;
+
+declare const kernel: {
+  QA_ROUNDS(): bigint;
+  isKnownRoute(route: string): boolean;
+  attemptsExhausted(attempt: bigint, limit: bigint): boolean;
+  decideReviewStep(route: Route, failsafe: boolean, verdict: Verdict, blockers: bigint,
+    attempt: bigint, limit: bigint, hard: bigint): Decision;
+  hardBlockerCount(failed: boolean, blockers: bigint): bigint;
+  decideRepairMode(seen: bigint, fix: boolean, left: bigint): Repair;
+  repairPathUsable(present: boolean, revision: bigint, current: bigint): boolean;
+  repairLoopStatus(seen: BendList<string>, current: string): LoopStatus;
+  decideQaRound(pass: boolean, status: LoopStatus, changed: boolean, round: bigint, limit: bigint): Round;
+  decideFinalCheck(done: boolean, action: Action, calls: bigint, limit: bigint): Check;
+  decideFinalReview(verdict: FVerdict): Review;
+  qualityEvidenceComplete(expected: bigint, checked: bigint, unresolved: bigint): boolean;
+  visionEvidenceComplete(expected: bigint, checked: bigint, conformance: boolean): boolean;
+  identityMatches(expected: string, actual: string): boolean;
+  mayFinalize(stages: BendStages, expected: string, attested: string): boolean;
+  "Route.read"(s: string): Route;
+  "Verdict.read"(s: string): Verdict;
+  "FVerdict.read"(s: string): FVerdict;
+  "QaAction.read"(s: string): Action;
+  "ReviewStep.text"(arg: Decision): string;
+  "RepairMode.text"(arg: Repair): string;
+  "LoopStatus.text"(arg: LoopStatus): string;
+  "QaStep.text"(arg: Round): string;
+  "FinalCheck.text"(arg: Check): string;
+  "FReview.text"(arg: Review): string;
+};
+export default kernel;

@@ -1,0 +1,18 @@
+bend2rattle
+
+To the extent possible under law, Audrey Tang has waived all copyright and
+related or neighboring rights to bend2rattle under CC0 1.0 Universal.
+See LICENSE for the full legal text (CC0 1.0 Universal).
+
+This product includes software developed by Audrey Tang.
+
+External tools are not covered by this dedication:
+
+* Bend 2.0.16 (https://github.com/bendlang/bend), Apache-2.0.
+  Pinned by revision and per-file SHA-256 in bend-compiler.lock.json.
+* Rattle / AnTT (https://github.com/anthropics/rattle), Apache-2.0.
+  See docs/BOOTSTRAP.md for the reference revision.
+* Bun (https://bun.sh) and its type declarations retain their upstream licenses.
+
+The generated example runtime includes Bend runtime code and its license.
+It is generated locally and is not part of the source distribution.

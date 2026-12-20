@@ -1,0 +1,297 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { emitRattleCrate } from "./emit_rattle.ts";
+import { Bend2RattleUnsupportedError, extractIrModule } from "./ir.ts";
+import { loadVerifiedBendBundle } from "./loader.ts";
+import { runBend2Rattle } from "./cli.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "..");
+const EXAMPLE = join(REPO_ROOT, "examples", "press");
+const COMPILER_LOCK = join(REPO_ROOT, "bend-compiler.lock.json");
+const PRESS_KERNEL = join(EXAMPLE, "press_kernel.bend");
+const PRESS_LAWS = join(EXAMPLE, "LAWS.bend");
+const PRESS_PROOF = join(EXAMPLE, "PROOF.bend");
+const PRESS_WIRE = join(EXAMPLE, "wire.rt");
+
+function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "bend2rattle-test-"));
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+}
+
+describe("Bend2Rattle compiler", () => {
+  test("compiles press_kernel.bend + LAWS.bend + PROOF.bend deterministically with all 98 laws", async () => {
+    const bundle = await loadVerifiedBendBundle({
+      compilerLockPath: COMPILER_LOCK,
+      kernelPath: PRESS_KERNEL,
+      lawsPath: PRESS_LAWS,
+      proofPath: PRESS_PROOF,
+    });
+    const ir = extractIrModule(bundle);
+    expect(ir.adts.length).toBe(11);
+    expect(ir.defs.length).toBe(66);
+    expect(ir.erasedTypeDefs).toEqual(["Bool.disc", "Cmp.disc", "Nat.disc", "String.disc"]);
+    expect(ir.laws.length).toBe(98);
+    expect(ir.usesListLastStr).toBe(true);
+    expect(ir.usesListContainsStr).toBe(true);
+
+    const wireSource = readFileSync(PRESS_WIRE, "utf8");
+    const first = emitRattleCrate(bundle, ir, { crateName: "press_gen", wireSource });
+    const second = emitRattleCrate(bundle, ir, { crateName: "press_gen", wireSource });
+    expect(first.files).toEqual(second.files);
+
+    const expectedLawNames = [...readFileSync(PRESS_LAWS, "utf8").matchAll(/^law ([a-z0-9_]+):/gm)]
+      .map((m) => m[1]!)
+      .sort();
+    const manifestLawNames = first.manifest.laws.map((l) => l.name).sort();
+    expect(manifestLawNames).toEqual(expectedLawNames);
+    expect(first.manifest.bend_proof_verified).toBe(true);
+    expect(first.manifest.assumptions.nat_representation).toBe("u64");
+    expect(first.manifest.assumptions.nat_safe_upper_bound).toBe("9007199254740991");
+
+    const kernelRt = first.files.find((f) => f.relPath === "src/kernel.rt")!.content;
+    for (const lawName of expectedLawNames) {
+      expect(kernelRt).toContain(`ensures ${lawName} {`);
+    }
+    expect(kernelRt).not.toContain("unsafe ");
+    expect(kernelRt).not.toContain("extern ");
+    expect(kernelRt).not.toContain("axiom ");
+  });
+
+  test("CLI emits crate and passes --check byte-for-byte", async () => {
+    await withTempDir(async (dir) => {
+      const outDir = join(dir, "out_crate");
+      const emitted = await runBend2Rattle({
+        compilerLock: COMPILER_LOCK,
+        kernel: PRESS_KERNEL,
+        laws: PRESS_LAWS,
+        proof: PRESS_PROOF,
+        out: outDir,
+        crateName: "press_gen",
+        wire: PRESS_WIRE,
+        allowUnprovedLaws: false,
+        check: false,
+      });
+      expect(emitted.lawCount).toBe(98);
+      expect(emitted.adtCount).toBe(11);
+      expect(emitted.defCount).toBe(66);
+
+      const checked = await runBend2Rattle({
+        compilerLock: COMPILER_LOCK,
+        kernel: PRESS_KERNEL,
+        laws: PRESS_LAWS,
+        proof: PRESS_PROOF,
+        out: outDir,
+        crateName: "press_gen",
+        wire: PRESS_WIRE,
+        allowUnprovedLaws: false,
+        check: true,
+      });
+      expect(checked).toEqual(emitted);
+    });
+  });
+
+  test("compiles a standalone minimal Bend kernel + law without press_kernel names", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "gate.bend");
+      const lPath = join(dir, "laws.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "type Signal is Data:",
+          "  Go{}",
+          "  Hold{}",
+          "def choose(ok: Bool, limit: Nat) -> Signal:",
+          "  Bool.pick(Signal, Bool.and(ok, Nat.is_ge(limit, 1n)), Go{}, Hold{})",
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        lPath,
+        [
+          "import Base",
+          "import ./gate.bend as G",
+          "law zero_holds:",
+          "  for ok: Bool",
+          "  {G.choose(ok, 0n) == G.Hold{} : G.Signal}",
+        ].join("\n") + "\n",
+      );
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: COMPILER_LOCK,
+        kernelPath: kPath,
+        lawsPath: lPath,
+        allowUnprovedLaws: true,
+      });
+      const ir = extractIrModule(bundle);
+      const emitted = emitRattleCrate(bundle, ir, { crateName: "mini_gate" });
+      expect(emitted.manifest.adts.map((a) => a.name)).toEqual(["Signal"]);
+      expect(emitted.manifest.laws).toEqual([
+        {
+          name: "zero_holds",
+          placement: "direct_ensures",
+          rattle_fn: "choose",
+          clause_name: "zero_holds",
+        },
+      ]);
+      const kernelRt = emitted.files.find((f) => f.relPath === "src/kernel.rt")!.content;
+      expect(kernelRt).toContain("pub enum Signal");
+      expect(kernelRt).toContain("ensures zero_holds { (limit ≡ 0) → (result ≡ specs.Hold) }");
+      const specsAntt = emitted.files.find((f) => f.relPath === "specs/Lib.antt")!.content;
+      expect(specsAntt).not.toContain("list_last_str");
+      expect(specsAntt).not.toContain("list_contains_str");
+      const buildBazel = emitted.files.find((f) => f.relPath === "BUILD.bazel")!.content;
+      expect(buildBazel).toContain('rattle_library(');
+      expect(buildBazel).not.toContain("//library/core");
+    });
+  });
+
+  test("fails closed on @unsafe Bend definitions", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "bad_unsafe.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "@unsafe def spin(n: Nat) -> Nat:",
+          "  spin(n)",
+        ].join("\n") + "\n",
+      );
+      await expect(
+        loadVerifiedBendBundle({
+          compilerLockPath: COMPILER_LOCK,
+          kernelPath: kPath,
+        }),
+      ).rejects.toThrow(/unsafe/i);
+    });
+  });
+
+  test("fails closed on Bend holes", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "bad_hole.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "def unfinished(x: Bool) -> Bool:",
+          "  ?todo",
+        ].join("\n") + "\n",
+      );
+      await expect(
+        loadVerifiedBendBundle({
+          compilerLockPath: COMPILER_LOCK,
+          kernelPath: kPath,
+        }),
+      ).rejects.toThrow(/\?todo|hole/i);
+    });
+  });
+
+  test("fails closed on higher-order function parameters", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "bad_hof.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "def apply_once(f: Bool -> Bool, x: Bool) -> Bool:",
+          "  f(x)",
+        ].join("\n") + "\n",
+      );
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: COMPILER_LOCK,
+        kernelPath: kPath,
+      });
+      expect(() => extractIrModule(bundle)).toThrow(Bend2RattleUnsupportedError);
+    });
+  });
+
+  test("accepts structural recursion on Nat and marks the def recursive", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "rec.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "def is_even(n: Nat) -> Bool:",
+          "  match n:",
+          "    case 0n:",
+          "      True{}",
+          "    case 1n+p:",
+          "      Bool.not(is_even(p))",
+        ].join("\n") + "\n",
+      );
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: COMPILER_LOCK,
+        kernelPath: kPath,
+      });
+      const ir = extractIrModule(bundle);
+      expect(ir.defs.length).toBe(1);
+      expect(ir.defs[0]!.recursive).toBe(true);
+      expect(ir.recursiveGroups).toEqual([["is_even"]]);
+    });
+  });
+
+  test("fails closed on recursive user ADTs", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "bad_rec_adt.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "type Peano is Data:",
+          "  Z{}",
+          "  S{ p: Peano }",
+        ].join("\n") + "\n",
+      );
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: COMPILER_LOCK,
+        kernelPath: kPath,
+      });
+      expect(() => extractIrModule(bundle)).toThrow(Bend2RattleUnsupportedError);
+    });
+  });
+
+  test("fails closed on unsupported Nat.div in runtime functions", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "bad_div.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "def halve(n: Nat) -> Nat:",
+          "  Nat.div(n, 2n)",
+        ].join("\n") + "\n",
+      );
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: COMPILER_LOCK,
+        kernelPath: kPath,
+      });
+      expect(() => extractIrModule(bundle)).toThrow(Bend2RattleUnsupportedError);
+    });
+  });
+
+  test("fails closed on nonlocal/hub imports", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "bad_import.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "import 0xdeadbeef/foo.bend as F",
+          "def id(x: Bool) -> Bool:",
+          "  x",
+        ].join("\n") + "\n",
+      );
+      await expect(
+        loadVerifiedBendBundle({
+          compilerLockPath: COMPILER_LOCK,
+          kernelPath: kPath,
+        }),
+      ).rejects.toThrow(/Disallowed nonlocal\/hub\/foreign/i);
+    });
+  });
+});

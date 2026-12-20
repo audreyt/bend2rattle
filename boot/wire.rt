@@ -1,0 +1,39 @@
+#![dialect(Rust)]
+
+use crate::kernel::{emit, Form};
+
+fn apply(stack: &mut Vec<String>, tag: &str, pad: &str) -> Option<()> {
+    let (form, count) = match tag {
+        // FIR_DISPATCH
+        _ => return None,
+    };
+    let c = if count >= 3 { stack.pop()? } else { String::new() };
+    let b = if count >= 2 { stack.pop()? } else { String::new() };
+    let a = if count >= 1 { stack.pop()? } else { String::new() };
+    stack.push(emit(form, a.as_str(), b.as_str(), c.as_str(), pad));
+    Some(())
+}
+
+#[unconfined]
+pub fn run() -> u8 {
+    let mut stack = Vec::new();
+    let mut ended = false;
+    for line in std::io::stdin().lines() {
+        let Ok(text) = line else { return 2 };
+        if ended { return 3; }
+        if text == "end" {
+            ended = true;
+            continue;
+        }
+        let fields: Vec<&str> = text.as_str().split('\t').collect();
+        if fields.len() != 2 { return 3; }
+        if fields[0] == "atom" {
+            stack.push(String::from(fields[1]));
+        } else if apply(&mut stack, fields[0], fields[1]).is_none() {
+            return 3;
+        }
+    }
+    if !ended || stack.len() != 1 { return 4; }
+    print!("{}", stack[0]);
+    0
+}

@@ -1,0 +1,178 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+fn nat(s: &str) -> Option<u64> {
+    let n = s.parse::<u64>().ok()?;
+    if n <= 9007199254740991 { Some(n) } else { None }
+}
+
+fn flag(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn bit(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+fn route_tag(r: kernel::Route) -> u64 {
+    match r {
+        kernel::Route::RUnknown => 0,
+        kernel::Route::RPass => 1,
+        kernel::Route::RRewrite => 2,
+        kernel::Route::RRepair => 3,
+        kernel::Route::RStop => 4,
+        kernel::Route::RRevise => 5,
+    }
+}
+
+fn review_step_tag(s: kernel::ReviewStep) -> u64 {
+    match s {
+        kernel::ReviewStep::RSFail => 0,
+        kernel::ReviewStep::RSAccept => 1,
+        kernel::ReviewStep::RSAdvisory => 2,
+        kernel::ReviewStep::RSRepair => 3,
+    }
+}
+
+fn repair_mode_tag(m: kernel::RepairMode) -> u64 {
+    match m {
+        kernel::RepairMode::RMRefuse => 0,
+        kernel::RepairMode::RMDeterministic => 1,
+        kernel::RepairMode::RMModel => 2,
+    }
+}
+
+fn parse_loop_status(s: &str) -> kernel::LoopStatus {
+    match s {
+        "progress" => kernel::LoopStatus::LSProgress,
+        "oscillation" => kernel::LoopStatus::LSOscillation,
+        _ => kernel::LoopStatus::LSNoProgress,
+    }
+}
+
+fn loop_status_tag(s: kernel::LoopStatus) -> u64 {
+    match s {
+        kernel::LoopStatus::LSProgress => 0,
+        kernel::LoopStatus::LSNoProgress => 1,
+        kernel::LoopStatus::LSOscillation => 2,
+    }
+}
+
+fn qa_step_tag(s: kernel::QaStep) -> u64 {
+    match s {
+        kernel::QaStep::QSFail => 0,
+        kernel::QaStep::QSPass => 1,
+        kernel::QaStep::QSSanitize => 2,
+        kernel::QaStep::QSRepair => 3,
+    }
+}
+
+fn final_check_tag(c: kernel::FinalCheck) -> u64 {
+    match c {
+        kernel::FinalCheck::FCFail => 0,
+        kernel::FinalCheck::FCPass => 1,
+        kernel::FinalCheck::FCRun => 2,
+    }
+}
+
+fn freview_tag(r: kernel::FReview) -> u64 {
+    match r {
+        kernel::FReview::FRFail => 0,
+        kernel::FReview::FRFinish => 1,
+    }
+}
+
+fn decode_stages(mask: u8) -> kernel::PressStages {
+    kernel::PressStages {
+        opened: (mask & 1) != 0,
+        gathered: (mask & 2) != 0,
+        drafted: (mask & 4) != 0,
+        preflighted: (mask & 8) != 0,
+        reviewed: (mask & 16) != 0,
+        arted: (mask & 32) != 0,
+        qa_passed: (mask & 64) != 0,
+        final_reviewed: (mask & 128) != 0,
+    }
+}
+
+fn decide(x: &[&str]) -> Option<u64> {
+    Some(match (x[0], x.len()) {
+        ("known", 2) => bit(kernel::is_known_route(x[1])),
+        ("roundtrip", 2) => route_tag(kernel::law_route_text_read(kernel::route_read(x[1]))),
+        ("valid", 2) => bit(kernel::valid_budget(nat(x[1])?)),
+        ("exhausted", 3) => bit(kernel::attempts_exhausted(nat(x[1])?, nat(x[2])?)),
+        ("hard", 3) => kernel::hard_blocker_count(flag(x[1])?, nat(x[2])?),
+        ("review", 8) => review_step_tag(kernel::decide_review_step(
+            kernel::route_read(x[1]),
+            flag(x[2])?,
+            kernel::verdict_read(x[3]),
+            nat(x[4])?,
+            nat(x[5])?,
+            nat(x[6])?,
+            nat(x[7])?,
+        )),
+        ("mode", 4) => repair_mode_tag(kernel::decide_repair_mode(
+            nat(x[1])?,
+            flag(x[2])?,
+            nat(x[3])?,
+        )),
+        ("usable", 4) => bit(kernel::repair_path_usable(flag(x[1])?, nat(x[2])?, nat(x[3])?)),
+        ("history", n) if n >= 2 => loop_status_tag(kernel::repair_loop_status(&x[2..], x[1])),
+        ("round", 6) => qa_step_tag(kernel::decide_qa_round(
+            flag(x[1])?,
+            parse_loop_status(x[2]),
+            flag(x[3])?,
+            nat(x[4])?,
+            nat(x[5])?,
+        )),
+        ("check", 5) => final_check_tag(kernel::decide_final_check(
+            flag(x[1])?,
+            kernel::qa_action_read(x[2]),
+            nat(x[3])?,
+            nat(x[4])?,
+        )),
+        ("final", 2) => freview_tag(kernel::decide_final_review(kernel::fverdict_read(x[1]))),
+        ("quality", 4) => bit(kernel::quality_evidence_complete(
+            nat(x[1])?,
+            nat(x[2])?,
+            nat(x[3])?,
+        )),
+        ("vision", 4) => bit(kernel::vision_evidence_complete(
+            nat(x[1])?,
+            nat(x[2])?,
+            flag(x[3])?,
+        )),
+        ("identity", 3) => bit(kernel::identity_matches(x[1], x[2])),
+        ("finalize", 4) => bit(kernel::may_finalize(
+            decode_stages(x[1].parse::<u8>().ok()?),
+            x[2],
+            x[3],
+        )),
+        ("attested", 5) => {
+            let stages = decode_stages(x[1].parse::<u8>().ok()?);
+            let qa = x[2];
+            let reviewed = x[3];
+            let evidence = x[4];
+            bit(qa != "" && kernel::may_finalize(stages, qa, reviewed) && kernel::identity_matches(qa, evidence))
+        }
+        _ => return None,
+    })
+}
+
+#[unconfined]
+pub fn run() -> u8 {
+    let mut count = 0u64;
+    for line in std::io::stdin().lines() {
+        let Ok(text) = line else { return 2 };
+        let fields: Vec<&str> = text.as_str().split('\t').collect();
+        let Some(answer) = decide(&fields) else { return 3 };
+        count += 1;
+        println!("{}\t{}", count, answer);
+    }
+    if count == 0 { 4 } else { 0 }
+}

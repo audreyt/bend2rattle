@@ -1,0 +1,1634 @@
+import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, toSnakeIdent } from "./ir.ts";
+import type {
+  IrAdt,
+  IrDef,
+  IrExpr,
+  IrModule,
+  IrPattern,
+  IrProp,
+  IrType,
+} from "./ir.ts";
+import {
+  exprEquals,
+  paramModelRef,
+  planLaws,
+  returnModelRef,
+} from "./laws.ts";
+import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
+import type { LoadedBendBundle } from "./loader.ts";
+
+export interface EmitOptions {
+  crateName: string;
+  wireSource?: string;
+}
+
+export interface GeneratedFile {
+  relPath: string;
+  content: string;
+}
+
+export interface Bend2RattleManifest {
+  format: "bend2rattle-manifest-v1";
+  crate_name: string;
+  compiler: {
+    version: string;
+    revision: string;
+    lock_sha256: string;
+  };
+  inputs: Record<string, string>;
+  bend_proof_verified: boolean;
+  assumptions: {
+    nat_representation: "u64";
+    nat_safe_upper_bound: string;
+    string_representation: "utf8_bytes_list_nat";
+    list_representation: "borrowed_slice" | "borrowed_slice_owned_vec_results";
+    owned_mode: boolean;
+    total_functions_stack_caveat: string;
+  };
+  adts: { name: string; kind: "enum" | "struct"; constructors: string[] }[];
+  runtime_defs: {
+    bend_name: string;
+    rust_name: string;
+    antt_name: string;
+    attached_laws: string[];
+  }[];
+  erased_type_defs: string[];
+  runtime_primitives_used: string[];
+  laws: {
+    name: string;
+    placement: "direct_ensures" | "executable_witness" | "pure_lemma_witness";
+    rattle_fn: string;
+    clause_name: string;
+  }[];
+}
+
+export interface EmitOutput {
+  files: GeneratedFile[];
+  manifest: Bend2RattleManifest;
+}
+
+function anttType(t: IrType, prefixSpecs: boolean): string {
+  const sp = prefixSpecs ? "specs." : "";
+  switch (t.kind) {
+    case "Bool":
+      return "Bool";
+    case "Nat":
+      return "ℕ";
+    case "String":
+      return "List ℕ";
+    case "Maybe":
+      return `Option (${anttType(t.inner, prefixSpecs)})`;
+    case "List":
+      return `List (${anttType(t.inner, prefixSpecs)})`;
+    case "Adt":
+      return `${sp}${t.name}`;
+  }
+}
+
+/** Rust type for a parameter (always borrowed for String/List). */
+function rustParamType(t: IrType, owned: boolean): string {
+  switch (t.kind) {
+    case "Bool":
+      return "bool";
+    case "Nat":
+      return "u64";
+    case "String":
+      return "&str";
+    case "Maybe":
+      if (t.inner.kind === "String") return owned ? "Option<String>" : "Option<&str>";
+      return `Option<${rustValueType(t.inner, owned)}>`;
+    case "List":
+      if (t.inner.kind === "String" && !owned) return "&[&str]";
+      return `&[${rustValueType(t.inner, owned)}]`;
+    case "Adt":
+      return t.name;
+  }
+}
+
+/** Rust type for an owned value (return position, ADT field, vector element). */
+function rustValueType(t: IrType, owned: boolean): string {
+  switch (t.kind) {
+    case "Bool":
+      return "bool";
+    case "Nat":
+      return "u64";
+    case "String":
+      return owned ? "String" : "&'static str";
+    case "Maybe":
+      if (t.inner.kind === "String") return owned ? "Option<String>" : "Option<&'static str>";
+      return `Option<${rustValueType(t.inner, owned)}>`;
+    case "List":
+      if (t.inner.kind === "String" && !owned) return "Vec<&'static str>";
+      return `Vec<${rustValueType(t.inner, owned)}>`;
+    case "Adt":
+      return t.name;
+  }
+}
+
+/** Rust type for a function result. */
+function rustReturnType(t: IrType, owned: boolean, borrowedLifetime: string | null): string {
+  if (borrowedLifetime) {
+    const lt = `'${borrowedLifetime} `;
+    switch (t.kind) {
+      case "String":
+        return `&${lt}str`;
+      case "Maybe":
+        if (t.inner.kind === "String") return `Option<&${lt}str>`;
+        break;
+      case "List":
+        if (t.inner.kind === "String") return `&${lt}[&${lt}str]`;
+        break;
+      default:
+        break;
+    }
+  }
+  return rustValueType(t, owned);
+}
+
+function hasBorrowedType(t: IrType): boolean {
+  return t.kind === "String" || t.kind === "Maybe" || t.kind === "List";
+}
+
+function utf8ByteList(s: string): string {
+  const bytes = Buffer.from(s, "utf8");
+  if (bytes.length === 0) return "[]";
+  return `[ ${[...bytes].join(", ")} ]`;
+}
+
+function rustStringLiteral(s: string): string {
+  return JSON.stringify(s);
+}
+
+function emitAnttExpr(
+  expr: IrExpr,
+  ir: IrModule,
+  env: Map<string, string>,
+  inClause: boolean,
+  replaceTarget?: { call: Extract<IrExpr, { kind: "Call" }>; replacement: string },
+): string {
+  if (replaceTarget && exprEquals(expr, replaceTarget.call)) {
+    return replaceTarget.replacement;
+  }
+  const sp = inClause ? "specs." : "";
+  switch (expr.kind) {
+    case "Var":
+      return env.get(expr.name) ?? expr.name;
+    case "BoolLit":
+      return expr.value ? "true" : "false";
+    case "NatLit":
+      return expr.value.toString();
+    case "StrLit": {
+      if (expr.value === "") return "[]";
+      const litName = ir.stringLiterals.get(expr.value);
+      return litName ? `${sp}${litName}` : utf8ByteList(expr.value);
+    }
+    case "NoneLit":
+      return "None";
+    case "SomeLit":
+      return `(Some (${emitAnttExpr(expr.value, ir, env, inClause, replaceTarget)}))`;
+    case "ListLit": {
+      if (expr.items.length === 0) return "[]";
+      return `[ ${expr.items.map((x) => emitAnttExpr(x, ir, env, inClause, replaceTarget)).join(", ")} ]`;
+    }
+    case "ListNil":
+      return "[]";
+    case "ListCons": {
+      const h = emitAnttExpr(expr.head, ir, env, inClause, replaceTarget);
+      const t = emitAnttExpr(expr.tail, ir, env, inClause, replaceTarget);
+      return `((${h}) ∷ (${t}))`;
+    }
+    case "Ctor": {
+      if (expr.args.length === 0) return `${sp}${expr.ctor}`;
+      const args = expr.args.map((a) => `(${emitAnttExpr(a, ir, env, inClause, replaceTarget)})`).join(" ");
+      return `(${sp}${expr.ctor} ${args})`;
+    }
+    case "Prim": {
+      const a = expr.args.map((x) => emitAnttExpr(x, ir, env, inClause, replaceTarget));
+      switch (expr.op) {
+        case "Bool.and":
+          return `((${a[0]}) && (${a[1]}))`;
+        case "Bool.or":
+          return `((${a[0]}) || (${a[1]}))`;
+        case "Bool.not":
+          return `(not (${a[0]}))`;
+        case "Nat.is_eq":
+          return `(eqb (${a[0]}) (${a[1]}))`;
+        case "Nat.is_lt":
+          return `(ltb (${a[0]}) (${a[1]}))`;
+        case "Nat.is_le":
+          return `(leb (${a[0]}) (${a[1]}))`;
+        case "Nat.is_gt":
+          return `(ltb (${a[1]}) (${a[0]}))`;
+        case "Nat.is_ge":
+          return `(leb (${a[1]}) (${a[0]}))`;
+        case "Nat.max":
+          return `(max (${a[0]}) (${a[1]}))`;
+        case "Nat.min":
+          return `(min (${a[0]}) (${a[1]}))`;
+        case "Nat.add":
+          return `((${a[0]}) + (${a[1]}))`;
+        case "Nat.sub":
+          return `((${a[0]}) - (${a[1]}))`;
+        case "Nat.show":
+          return `(of_natural (${a[0]}))`;
+        case "String.eq":
+          return `(${sp}str_eq (${a[0]}) (${a[1]}))`;
+        case "String.is_empty":
+          return `(${sp}str_is_empty (${a[0]}))`;
+        case "String.append":
+          return `((${a[0]}) ++ (${a[1]}))`;
+        case "List.last_str":
+          return `(${sp}list_last_str (${a[0]}))`;
+        case "List.contains_str":
+          return `(${sp}list_contains_str (${a[0]}) (${a[1]}))`;
+        case "List.length":
+          return `(length (${a[0]}))`;
+        case "List.get":
+          return `(get_elem? (${a[0]}) (${a[1]}))`;
+        case "List.head":
+          return `(get_elem? (${a[0]}) 0)`;
+        case "List.append":
+          return `((${a[0]}) ++ (${a[1]}))`;
+        case "List.is_empty":
+          return `(eqb (length (${a[0]})) 0)`;
+        default:
+          throw new Error(`Unexpected primitive in AnTT emitter: ${expr.op}`);
+      }
+    }
+    case "Call": {
+      const def = ir.defByName.get(expr.fn);
+      if (!def) throw new Error(`Unknown def in AnTT emitter: ${expr.fn}`);
+      if (expr.args.length === 0) return `${sp}${def.anttName}`;
+      const args = expr.args.map((x) => `(${emitAnttExpr(x, ir, env, inClause, replaceTarget)})`).join(" ");
+      return `(${sp}${def.anttName} ${args})`;
+    }
+    case "If": {
+      const c = emitAnttExpr(expr.cond, ir, env, inClause, replaceTarget);
+      const t = emitAnttExpr(expr.thenBranch, ir, env, inClause, replaceTarget);
+      const e = emitAnttExpr(expr.elseBranch, ir, env, inClause, replaceTarget);
+      return `(cond (${c}) (${t}) (${e}))`;
+    }
+    case "Let": {
+      const nextEnv = new Map(env);
+      let out = "";
+      for (const b of expr.bindings) {
+        const val = emitAnttExpr(b.value, ir, nextEnv, inClause, replaceTarget);
+        out += `let ${b.name} = ${val} in `;
+        nextEnv.set(b.name, b.name);
+      }
+      return `(${out}${emitAnttExpr(expr.body, ir, nextEnv, inClause, replaceTarget)})`;
+    }
+    case "Match": {
+      const scrut = emitAnttExpr(expr.scrutinee, ir, env, inClause, replaceTarget);
+      const expandedArms = expandMatchArmsForAntt(expr.arms, ir, env, inClause, replaceTarget);
+      return `(elim (${scrut}) [ ${expandedArms.join(" | ")} ])`;
+    }
+  }
+}
+
+function expandMatchArmsForAntt(
+  arms: { pattern: IrPattern; body: IrExpr }[],
+  ir: IrModule,
+  env: Map<string, string>,
+  inClause: boolean,
+  replaceTarget?: { call: Extract<IrExpr, { kind: "Call" }>; replacement: string },
+): string[] {
+  const sp = inClause ? "specs." : "";
+  const explicit: { pattern: IrPattern; body: IrExpr }[] = [];
+  let wildcard: { bind?: string; body: IrExpr } | null = null;
+  for (const arm of arms) {
+    if (arm.pattern.kind === "Wildcard") {
+      wildcard = { bind: arm.pattern.bind, body: arm.body };
+    } else {
+      explicit.push(arm);
+    }
+  }
+
+  const out: string[] = [];
+  const firstPat = explicit[0]?.pattern;
+  if (!firstPat) {
+    throw new Error("Match with only wildcard arm is not supported in AnTT elim");
+  }
+
+  if (firstPat.kind === "Bool") {
+    const covered = new Set<boolean>();
+    for (const arm of explicit) {
+      const p = arm.pattern as Extract<IrPattern, { kind: "Bool" }>;
+      covered.add(p.value);
+      const bodyStr = emitAnttExpr(arm.body, ir, env, inClause, replaceTarget);
+      out.push(`${p.value ? "true" : "false"} ↦ ${bodyStr}`);
+    }
+    if (wildcard) {
+      for (const val of [true, false]) {
+        if (covered.has(val)) continue;
+        const armEnv = new Map(env);
+        if (wildcard.bind) armEnv.set(wildcard.bind, val ? "true" : "false");
+        const bodyStr = emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget);
+        out.push(`${val ? "true" : "false"} ↦ ${bodyStr}`);
+      }
+    }
+    return out;
+  }
+
+  if (firstPat.kind === "None" || firstPat.kind === "Some") {
+    let hasNone = false;
+    let hasSome = false;
+    for (const arm of explicit) {
+      if (arm.pattern.kind === "None") {
+        hasNone = true;
+        out.push(`None ↦ ${emitAnttExpr(arm.body, ir, env, inClause, replaceTarget)}`);
+      } else if (arm.pattern.kind === "Some") {
+        hasSome = true;
+        const armEnv = new Map(env);
+        armEnv.set(arm.pattern.bind, arm.pattern.bind);
+        out.push(
+          `Some ${arm.pattern.bind} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`,
+        );
+      }
+    }
+    if (wildcard) {
+      if (!hasNone) {
+        const armEnv = new Map(env);
+        if (wildcard.bind) armEnv.set(wildcard.bind, "None");
+        out.push(`None ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+      }
+      if (!hasSome) {
+        const armEnv = new Map(env);
+        const v = "opt_v";
+        if (wildcard.bind) armEnv.set(wildcard.bind, `(Some ${v})`);
+        out.push(`Some ${v} ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+      }
+    }
+    return out;
+  }
+
+  if (firstPat.kind === "ListNil" || firstPat.kind === "ListCons") {
+    let hasNil = false;
+    let hasCons = false;
+    for (const arm of explicit) {
+      if (arm.pattern.kind === "ListNil") {
+        hasNil = true;
+        out.push(`[] ↦ ${emitAnttExpr(arm.body, ir, env, inClause, replaceTarget)}`);
+      } else if (arm.pattern.kind === "ListCons") {
+        hasCons = true;
+        const armEnv = new Map(env);
+        armEnv.set(arm.pattern.head, arm.pattern.head);
+        armEnv.set(arm.pattern.tail, arm.pattern.tail);
+        out.push(
+          `${arm.pattern.head} ∷ ${arm.pattern.tail} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`,
+        );
+      }
+    }
+    if (wildcard) {
+      if (!hasNil) {
+        const armEnv = new Map(env);
+        if (wildcard.bind) armEnv.set(wildcard.bind, "[]");
+        out.push(`[] ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+      }
+      if (!hasCons) {
+        const armEnv = new Map(env);
+        if (wildcard.bind) armEnv.set(wildcard.bind, "(list_h ∷ list_t)");
+        out.push(
+          `list_h ∷ list_t ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`,
+        );
+      }
+    }
+    return out;
+  }
+
+  if (firstPat.kind === "NatZero" || firstPat.kind === "NatSucc") {
+    let hasZero = false;
+    let hasSucc = false;
+    for (const arm of explicit) {
+      if (arm.pattern.kind === "NatZero") {
+        hasZero = true;
+        out.push(`zero ↦ ${emitAnttExpr(arm.body, ir, env, inClause, replaceTarget)}`);
+      } else if (arm.pattern.kind === "NatSucc") {
+        hasSucc = true;
+        const armEnv = new Map(env);
+        armEnv.set(arm.pattern.bind, arm.pattern.bind);
+        out.push(
+          `suc ${arm.pattern.bind} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`,
+        );
+      }
+    }
+    if (wildcard) {
+      if (!hasZero) {
+        const armEnv = new Map(env);
+        if (wildcard.bind) armEnv.set(wildcard.bind, "zero");
+        out.push(`zero ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+      }
+      if (!hasSucc) {
+        const armEnv = new Map(env);
+        if (wildcard.bind) armEnv.set(wildcard.bind, "(suc nat_p)");
+        out.push(`suc nat_p ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+      }
+    }
+    return out;
+  }
+
+  if (firstPat.kind === "Ctor") {
+    const adt = ir.adtByName.get(firstPat.adt);
+    if (!adt) throw new Error(`Unknown ADT in AnTT match: ${firstPat.adt}`);
+    const covered = new Set<string>();
+    for (const arm of explicit) {
+      const p = arm.pattern as Extract<IrPattern, { kind: "Ctor" }>;
+      covered.add(p.ctor);
+      const armEnv = new Map(env);
+      for (const b of p.binds) armEnv.set(b, b);
+      const patStr =
+        p.binds.length === 0 ? `${sp}${p.ctor}` : `${sp}${p.ctor} ${p.binds.join(" ")}`;
+      out.push(`${patStr} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`);
+    }
+    if (wildcard) {
+      for (const ctor of adt.ctors) {
+        if (covered.has(ctor.shortName)) continue;
+        const armEnv = new Map(env);
+        const binds = ctor.fields.map((f, idx) => `${f.rustName}_${idx}`);
+        const ctorVal =
+          binds.length === 0
+            ? `${sp}${ctor.shortName}`
+            : `(${sp}${ctor.shortName} ${binds.join(" ")})`;
+        if (wildcard.bind) armEnv.set(wildcard.bind, ctorVal);
+        const patStr =
+          binds.length === 0 ? `${sp}${ctor.shortName}` : `${sp}${ctor.shortName} ${binds.join(" ")}`;
+        out.push(`${patStr} ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+      }
+    }
+    return out;
+  }
+
+  throw new Error(`Unsupported pattern in AnTT match: ${firstPat.kind}`);
+}
+
+function emitAnttProp(
+  prop: IrProp,
+  ir: IrModule,
+  env: Map<string, string>,
+  replaceTarget?: { call: Extract<IrExpr, { kind: "Call" }>; replacement: string },
+): string {
+  if (prop.kind === "Eq") {
+    const l = emitAnttExpr(prop.lhs, ir, env, true, replaceTarget);
+    const r = emitAnttExpr(prop.rhs, ir, env, true, replaceTarget);
+    return `(${l} ≡ ${r})`;
+  }
+  const l = emitAnttProp(prop.left, ir, env, replaceTarget);
+  const r = emitAnttProp(prop.right, ir, env, replaceTarget);
+  return `(${l} ⊎ ${r})`;
+}
+
+function collectUsedPrims(ir: IrModule): Set<string> {
+  const used = new Set<string>();
+  const visit = (e: IrExpr): void => {
+    switch (e.kind) {
+      case "Prim":
+        used.add(e.op);
+        e.args.forEach(visit);
+        return;
+      case "SomeLit":
+        visit(e.value);
+        return;
+      case "ListCons":
+        visit(e.head);
+        visit(e.tail);
+        return;
+      case "ListLit":
+        e.items.forEach(visit);
+        return;
+      case "Ctor":
+      case "Call":
+        e.args.forEach(visit);
+        return;
+      case "If":
+        visit(e.cond);
+        visit(e.thenBranch);
+        visit(e.elseBranch);
+        return;
+      case "Let":
+        e.bindings.forEach((b) => visit(b.value));
+        visit(e.body);
+        return;
+      case "Match":
+        visit(e.scrutinee);
+        e.arms.forEach((a) => visit(a.body));
+        return;
+      default:
+        return;
+    }
+  };
+  for (const d of ir.defs) visit(d.body);
+  const visitProp = (p: IrProp): void => {
+    if (p.kind === "Eq") {
+      visit(p.lhs);
+      visit(p.rhs);
+    } else {
+      visitProp(p.left);
+      visitProp(p.right);
+    }
+  };
+  for (const law of ir.laws) {
+    law.hypotheses.forEach(visitProp);
+    visitProp(law.conclusion);
+  }
+  return used;
+}
+
+function anttClausePattern(pat: IrPattern, ir: IrModule): { text: string; binds: string[] } {
+  switch (pat.kind) {
+    case "Wildcard":
+      return { text: pat.bind ?? "_", binds: pat.bind ? [pat.bind] : [] };
+    case "Bool":
+      return { text: pat.value ? "true" : "false", binds: [] };
+    case "None":
+      return { text: "None", binds: [] };
+    case "Some":
+      return { text: `(Some ${pat.bind})`, binds: [pat.bind] };
+    case "ListNil":
+      return { text: "[]", binds: [] };
+    case "ListCons":
+      return { text: `(${pat.head} ∷ ${pat.tail})`, binds: [pat.head, pat.tail] };
+    case "NatZero":
+      return { text: "zero", binds: [] };
+    case "NatSucc":
+      return { text: `(suc ${pat.bind})`, binds: [pat.bind] };
+    case "Ctor": {
+      const text =
+        pat.binds.length === 0 ? pat.ctor : `(${pat.ctor} ${pat.binds.join(" ")})`;
+      return { text, binds: [...pat.binds] };
+    }
+  }
+}
+
+function hasNatMatch(ir: IrModule): boolean {
+  const visit = (e: IrExpr): boolean => {
+    switch (e.kind) {
+      case "Match":
+        return (
+          e.arms.some((a) => a.pattern.kind === "NatZero" || a.pattern.kind === "NatSucc") ||
+          visit(e.scrutinee) ||
+          e.arms.some((a) => visit(a.body))
+        );
+      case "SomeLit":
+        return visit(e.value);
+      case "ListCons":
+        return visit(e.head) || visit(e.tail);
+      case "ListLit":
+        return e.items.some(visit);
+      case "Ctor":
+      case "Call":
+      case "Prim":
+        return e.args.some(visit);
+      case "If":
+        return visit(e.cond) || visit(e.thenBranch) || visit(e.elseBranch);
+      case "Let":
+        return e.bindings.some((b) => visit(b.value)) || visit(e.body);
+      default:
+        return false;
+    }
+  };
+  return ir.defs.some((d) => visit(d.body));
+}
+
+function emitSpecsLibAntt(ir: IrModule): string {
+  const lines: string[] = [];
+  lines.push(
+    "from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, leb, ltb, max, min, not, true, ℕ, [], ◌&&◌, ◌+◌, ◌∷◌, ◌||◌",
+  );
+  lines.push("from Rattle.core.specs.Traits.Cmp use text_eq");
+  if (ir.usesListLastStr || ir.usesListContainsStr) {
+    lines.push("from RattleOwnership.References use RefValue");
+  }
+  const usedPrims = collectUsedPrims(ir);
+  if (usedPrims.has("Nat.sub")) lines.push("from Prim.Native.Nat use ◌-◌");
+  if (usedPrims.has("Nat.show")) {
+    lines.push("from Rattle.core.specs.Numbers.Decimal use of_natural");
+  }
+  if (usedPrims.has("String.append") || usedPrims.has("List.append")) {
+    lines.push("from std.List use ◌++◌");
+  }
+  if (
+    usedPrims.has("List.length") ||
+    usedPrims.has("List.get") ||
+    usedPrims.has("List.head") ||
+    usedPrims.has("List.is_empty")
+  ) {
+    lines.push("from native.List use get_elem?, length");
+  }
+  if (hasNatMatch(ir) || ir.defs.some((d) => d.recursive && d.params[0]?.type.kind === "Nat")) {
+    lines.push("from Prim.Native.Nat use zero, suc");
+  }
+  lines.push("");
+  lines.push("abbrev pub str_eq : List ℕ → List ℕ → Bool");
+  lines.push("str_eq a b = text_eq a b");
+  lines.push("");
+  lines.push("abbrev pub str_is_empty : List ℕ → Bool");
+  lines.push("str_is_empty [] = true");
+  lines.push("str_is_empty (_ ∷ _) = false");
+  lines.push("");
+
+  if (ir.usesListLastStr || ir.usesListContainsStr) {
+    lines.push("abbrev pub deref_strs : List (RefValue (List ℕ)) → List (List ℕ)");
+    lines.push("deref_strs [] = []");
+    lines.push("deref_strs (x ∷ xs) = x.now ∷ deref_strs xs");
+    lines.push("");
+    lines.push("abbrev pub opt_str_now : Option (RefValue (List ℕ)) → Option (List ℕ)");
+    lines.push("opt_str_now None = None");
+    lines.push("opt_str_now (Some x) = Some x.now");
+    lines.push("");
+  }
+  if (ir.usesListLastStr) {
+    lines.push("abbrev pub list_last_str : List (List ℕ) → Option (List ℕ)");
+    lines.push("list_last_str [] = None");
+    lines.push("list_last_str (x ∷ []) = Some x");
+    lines.push("list_last_str (_ ∷ (y ∷ ys)) = list_last_str (y ∷ ys)");
+    lines.push("");
+  }
+  if (ir.usesListContainsStr) {
+    lines.push("abbrev pub list_contains_str : List (List ℕ) → List ℕ → Bool");
+    lines.push("list_contains_str [] _ = false");
+    lines.push("list_contains_str (h ∷ t) x = str_eq h x || list_contains_str t x");
+    lines.push("");
+  }
+
+  for (const [val, ident] of ir.stringLiterals.entries()) {
+    if (val === "") continue;
+    lines.push(`abbrev pub ${ident} : List ℕ`);
+    lines.push(`${ident} = ${utf8ByteList(val)}`);
+  }
+  if (ir.stringLiterals.size > 0) lines.push("");
+
+  for (const adt of ir.adts) {
+    lines.push(`pub data ${adt.shortName} : Type 0 where`);
+    for (const ctor of adt.ctors) {
+      if (ctor.fields.length === 0) {
+        lines.push(`  ${ctor.shortName} : ${adt.shortName}`);
+      } else {
+        const fieldTys = ctor.fields.map((f) => anttType(f.type, false)).join(" → ");
+        lines.push(`  ${ctor.shortName} : ${fieldTys} → ${adt.shortName}`);
+      }
+    }
+    lines.push("");
+  }
+
+  for (const def of ir.defs) {
+    const paramTys = def.params.map((p) => anttType(p.type, false));
+    const retTy = anttType(def.returnType, false);
+    const sig = paramTys.length === 0 ? retTy : `${paramTys.join(" → ")} → ${retTy}`;
+    lines.push(`abbrev pub ${def.anttName} : ${sig}`);
+    const env = new Map<string, string>();
+    for (const p of def.params) env.set(p.rustName, p.rustName);
+    if (def.recursive) {
+      const first = def.params[0]!;
+      if (
+        def.body.kind !== "Match" ||
+        def.body.scrutinee.kind !== "Var" ||
+        def.body.scrutinee.name !== first.rustName
+      ) {
+        throw new Bend2RattleUnsupportedError(
+          def.shortName,
+          "recursive definitions must be a top-level match on their first parameter in the boot subset",
+        );
+      }
+      const restParams = def.params.slice(1).map((p) => p.rustName);
+      for (const arm of def.body.arms) {
+        const pat = anttClausePattern(arm.pattern, ir);
+        const armEnv = new Map(env);
+        for (const b of pat.binds) armEnv.set(b, b);
+        const lhs = [def.anttName, pat.text, ...restParams].join(" ");
+        lines.push(`${lhs} = ${emitAnttExpr(arm.body, ir, armEnv, false)}`);
+      }
+    } else {
+      const bodyStr = emitAnttExpr(def.body, ir, env, false);
+      const lhs =
+        def.params.length === 0
+          ? def.anttName
+          : `${def.anttName} ${def.params.map((p) => p.rustName).join(" ")}`;
+      lines.push(`${lhs} = ${bodyStr}`);
+    }
+    lines.push("");
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function emitProofsLibAntt(ir: IrModule, crateName: string): string {
+  const lines: string[] = [];
+  lines.push("from RattleGenerated.Prelude use ThisTarget");
+  lines.push("mod proofs ⦃this_target : ThisTarget⦄ where");
+  lines.push("");
+  lines.push("pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic");
+  lines.push("");
+
+  if (ir.usesListLastStr || ir.usesListContainsStr || ir.listGetElems.size > 0) {
+    lines.push(`use Rattle.${crateName}.crate.needs as needs`);
+    lines.push(`use Rattle.${crateName}.specs as specs`);
+    lines.push("from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌");
+    lines.push("from RattleOwnership.References use RefValue");
+    lines.push("from native.List use get_elem?, get_or, length");
+    lines.push("from std.Bool use Bool, false, true, ◌||◌");
+    lines.push("from std.List use List, [], ◌∷◌");
+    lines.push("from std.Logic use inl, inr, ◌↔◌");
+    lines.push("from std.Option use Option, none as None, some as Some");
+    lines.push("from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌");
+    if (ir.usesListContainsStr) {
+      lines.push("from Rattle.core.specs.Sequences.Search use HasAny");
+      lines.push("from Rattle.core.specs.Sequences.Slice use HasAt");
+    }
+    lines.push("");
+  }
+
+  if (ir.usesListLastStr) {
+    lines.push(
+      "last_get_or : (xs : List (RefValue (List ℕ))) (d : RefValue (List ℕ)) → 0 < length xs → Some (get_or xs (length xs - 1) d).now ≡ specs.list_last_str (specs.deref_strs xs)",
+    );
+    lines.push("last_get_or [] _ pos = absurd (omega only pos)");
+    lines.push("last_get_or (x ∷ []) _ _ = refl");
+    lines.push(
+      "last_get_or (x ∷ (y ∷ ys)) d _ = ap (λ i. Some (get_or (x ∷ (y ∷ ys)) i d).now) (let step : length (x ∷ (y ∷ ys)) - 1 ≡ suc (length (y ∷ ys) - 1) = omega in step) ∙ last_get_or (y ∷ ys) d omega",
+    );
+    lines.push("");
+    lines.push("pub kernel-rt_list_last_str {𝓁} : needs.kernel-rt_list_last_str-needs {𝓁}");
+    lines.push("kernel-rt_list_last_str = record {");
+    lines.push("  overflow_sub-len = λ known. omega;");
+    lines.push("  in_bounds-xs = λ known. omega;");
+    lines.push("  returns = λ known. elim known.if-len-eq0.branch [");
+    lines.push("    | inl is_empty ↦");
+    lines.push(
+      "        grind (elim known.args.xs.now as (λ xs. length xs ≡ 0 → None ≡ specs.list_last_str (specs.deref_strs xs)) [ | [] ↦ λ _. refl | _ ∷ _ ↦ λ eq. absurd (omega only eq) ] omega)",
+    );
+    lines.push(
+      "    | inr non_empty ↦ grind (default_tactic, last_get_or known.args.xs.now (record { now = [] }) omega)",
+    );
+    lines.push("  ];");
+    lines.push("}");
+    lines.push("");
+  }
+
+  if (ir.usesListContainsStr) {
+    lines.push(
+      "has_at_to_contains : (xs : List (RefValue (List ℕ))) (i : ℕ) (x : RefValue (List ℕ)) (t : List ℕ) → HasAt xs i x → specs.str_eq x.now t ≡ true → specs.list_contains_str (specs.deref_strs xs) t ≡ true",
+    );
+    lines.push("has_at_to_contains [] _ _ _ at _ = absurd (grind only at)");
+    lines.push("has_at_to_contains (h ∷ xs) zero x t at eq = grind only (at, eq)");
+    lines.push(
+      "has_at_to_contains (h ∷ xs) (suc i) x t at eq = grind only (has_at_to_contains xs i x t at eq)",
+    );
+    lines.push("");
+    lines.push(
+      "contains_to_has_any : (xs : List (RefValue (List ℕ))) (t : List ℕ) → specs.list_contains_str (specs.deref_strs xs) t ≡ true → HasAny (λ y. specs.str_eq y.now t) xs",
+    );
+    lines.push("contains_to_has_any [] _ e = absurd (grind only e)");
+    lines.push(
+      "contains_to_has_any (h ∷ xs) t e = elim (specs.str_eq h.now t) as (λ b. specs.str_eq h.now t ≡ b → (b || specs.list_contains_str (specs.deref_strs xs) t) ≡ true → HasAny (λ y. specs.str_eq y.now t) (h ∷ xs)) [",
+    );
+    lines.push("  | true ↦ λ eq _. (0, h, refl, eq)");
+    lines.push(
+      "  | false ↦ λ _ rest. let (i, x, at, eq) = contains_to_has_any xs t rest in (suc i, x, at, eq)",
+    );
+    lines.push("] refl e");
+    lines.push("");
+    lines.push("pub kernel-rt_list_contains_str {𝓁} : needs.kernel-rt_list_contains_str-needs {𝓁}");
+    lines.push("kernel-rt_list_contains_str = record {");
+    lines.push("  returns = λ known.");
+    lines.push(
+      "    elim known.contains.result as (λ b. (b ≡ true ↔ HasAny (λ x. specs.str_eq x.now known.args.target.now) known.args.xs.now) → b ≡ specs.list_contains_str (specs.deref_strs known.args.xs.now) known.args.target.now) [",
+    );
+    lines.push(
+      "      | true ↦ λ iff. let (i, x, at, eq) = iff.0 refl in sym (has_at_to_contains known.args.xs.now i x known.args.target.now at eq)",
+    );
+    lines.push(
+      "      | false ↦ λ iff. elim (specs.list_contains_str (specs.deref_strs known.args.xs.now) known.args.target.now) as (λ c. specs.list_contains_str (specs.deref_strs known.args.xs.now) known.args.target.now ≡ c → false ≡ c) [",
+    );
+    lines.push(
+      "          | true ↦ λ eq. absurd (grind only (iff.1 (contains_to_has_any known.args.xs.now known.args.target.now eq)))",
+    );
+    lines.push("          | false ↦ λ _. refl");
+    lines.push("        ] refl");
+    lines.push("    ] known.contains.ensures.value;");
+    lines.push("}");
+    lines.push("");
+  }
+
+  if (ir.listGetElems.size > 0) {
+    lines.push(
+      "get_elem?_none : {A : Type 0} → (xs : List A) (i : ℕ) → length xs ≤ i → get_elem? xs i ≡ None",
+    );
+    lines.push("get_elem?_none [] _ _ = refl");
+    lines.push("get_elem?_none (x ∷ xs) zero le = absurd (omega only le)");
+    lines.push("get_elem?_none (x ∷ xs) (suc i) le = get_elem?_none xs i (omega only le)");
+    lines.push("");
+    for (const key of ir.listGetElems) {
+      const rustName = listGetRustName(key, ir.ownedMode);
+      lines.push(`pub kernel-${rustName} {𝓁} : needs.kernel-${rustName}-needs {𝓁}`);
+      lines.push(`kernel-${rustName} = record {`);
+      lines.push("  cast-len = λ known. omega;");
+      lines.push("  cast-i = λ known. omega;");
+      lines.push("  in_bounds-xs = λ known. omega;");
+      lines.push(
+        "  returns = λ known. grind (default_tactic, get_elem?_none known.args.xs.now known.args.i);",
+      );
+      lines.push("}");
+      lines.push("");
+    }
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+interface RustCtx {
+  ir: IrModule;
+  /** Variables whose String value is borrowed (&str); all other String vars are owned. */
+  borrowed: Set<string>;
+}
+
+function isOwnedStringExpr(expr: IrExpr, ctx: RustCtx): boolean {
+  if (!ctx.ir.ownedMode) return false;
+  switch (expr.kind) {
+    case "StrLit":
+      return false;
+    case "Var":
+      return !ctx.borrowed.has(expr.name);
+    case "Prim":
+      if (expr.op === "String.append" || expr.op === "Nat.show") return true;
+      if ((expr.op === "List.get" || expr.op === "List.head") && expr.elem?.kind === "String") {
+        return true;
+      }
+      return false;
+    case "SomeLit":
+      return isOwnedStringExpr(expr.value, ctx);
+    case "Call":
+      return true;
+    case "If":
+      return isOwnedStringExpr(expr.thenBranch, ctx) || isOwnedStringExpr(expr.elseBranch, ctx);
+    case "Let":
+      return isOwnedStringExpr(expr.body, ctx);
+    case "Match":
+      return expr.arms.some((a) => isOwnedStringExpr(a.body, ctx));
+    default:
+      return false;
+  }
+}
+
+function emitBorrowedString(expr: IrExpr, ctx: RustCtx, indent: number): string {
+  const emitted = emitRustExpr(expr, ctx, indent, false);
+  return isOwnedStringExpr(expr, ctx) ? `(${emitted}).as_str()` : emitted;
+}
+
+function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, wantOwnedString = false): string {
+  const { ir } = ctx;
+  const pad = " ".repeat(indent);
+  const ownedWanted = ir.ownedMode && wantOwnedString;
+  switch (expr.kind) {
+    case "Var":
+      if (ownedWanted) {
+        return ctx.borrowed.has(expr.name) ? `String::from(${expr.name})` : `${expr.name}.clone()`;
+      }
+      return expr.name;
+    case "BoolLit":
+      return expr.value ? "true" : "false";
+    case "NatLit":
+      return `${expr.value}u64`;
+    case "StrLit":
+      return ownedWanted ? `String::from(${rustStringLiteral(expr.value)})` : rustStringLiteral(expr.value);
+    case "NoneLit":
+      return "None";
+    case "SomeLit":
+      return `Some(${emitRustExpr(expr.value, ctx, indent, wantOwnedString)})`;
+    case "ListNil":
+      return "Vec::new()";
+    case "ListLit": {
+      const pushes = expr.items
+        .map((x) => `${pad}    v.push(${emitRustExpr(x, ctx, indent + 4, wantOwnedString)});`)
+        .join("\n");
+      return `{\n${pad}    let mut v = Vec::new();\n${pushes}\n${pad}    v\n${pad}}`;
+    }
+    case "ListCons": {
+      const head = emitRustExpr(expr.head, ctx, indent + 4, expr.elem.kind === "String");
+      const tail = emitRustExpr(expr.tail, ctx, indent + 4, false);
+      return `{\n${pad}    let mut v = Vec::new();\n${pad}    v.push(${head});\n${pad}    v.extend_from_slice(&(${tail}));\n${pad}    v\n${pad}}`;
+    }
+    case "Ctor": {
+      const adt = ir.adtByName.get(expr.adt)!;
+      if (adt.kind === "enum") {
+        if (expr.args.length === 0) return `${adt.shortName}::${expr.ctor}`;
+        const args = expr.args.map((a) => emitRustExpr(a, ctx, indent)).join(", ");
+        return `${adt.shortName}::${expr.ctor}(${args})`;
+      }
+      const ctor = adt.ctors[0]!;
+      const fields = ctor.fields
+        .map((f, i) => `${f.rustName}: ${emitRustExpr(expr.args[i]!, ctx, indent)}`)
+        .join(", ");
+      return `${adt.shortName} { ${fields} }`;
+    }
+    case "Prim": {
+      const a = expr.op === "String.append" ? [] : expr.args.map((x) => emitRustExpr(x, ctx, indent));
+      switch (expr.op) {
+        case "Bool.and":
+          return `(${a[0]} && ${a[1]})`;
+        case "Bool.or":
+          return `(${a[0]} || ${a[1]})`;
+        case "Bool.not":
+          return `(!${a[0]})`;
+        case "Nat.is_eq":
+          return `(${a[0]} == ${a[1]})`;
+        case "Nat.is_lt":
+          return `(${a[0]} < ${a[1]})`;
+        case "Nat.is_le":
+          return `(${a[0]} <= ${a[1]})`;
+        case "Nat.is_gt":
+          return `(${a[0]} > ${a[1]})`;
+        case "Nat.is_ge":
+          return `(${a[0]} >= ${a[1]})`;
+        case "Nat.max":
+          return `if ${a[0]} >= ${a[1]} { ${a[0]} } else { ${a[1]} }`;
+        case "Nat.min":
+          return `if ${a[0]} <= ${a[1]} { ${a[0]} } else { ${a[1]} }`;
+        case "Nat.add":
+          return `(${a[0]} + ${a[1]})`;
+        case "Nat.sub":
+          return `(${a[0]} - ${a[1]})`;
+        case "Nat.show":
+          return `(${a[0]}).to_string()`;
+        case "String.eq":
+          return `(${emitBorrowedString(expr.args[0]!, ctx, indent)} == ${emitBorrowedString(expr.args[1]!, ctx, indent)})`;
+        case "String.is_empty":
+          return `(${emitBorrowedString(expr.args[0]!, ctx, indent)}.is_empty())`;
+        case "String.append": {
+          const [left, right] = expr.args.map(x => emitRustExpr(x, ctx, indent + 4, true));
+          return `{\n${pad}    let mut s = ${left}.clone();\n${pad}    s.push_str(${right}.as_str());\n${pad}    s\n${pad}}`;
+        }
+        case "List.last_str":
+          return `rt_list_last_str(${a[0]})`;
+        case "List.contains_str":
+          return `rt_list_contains_str(${a[0]}, ${a[1]})`;
+        case "List.length":
+          return `(${a[0]}).len() as u64`;
+        case "List.get": {
+          const helper = listGetHelper(expr.elem, ir.ownedMode);
+          return `${helper}(${a[0]}, ${a[1]})`;
+        }
+        case "List.head": {
+          const helper = listGetHelper(expr.elem, ir.ownedMode);
+          return `${helper}(${a[0]}, 0)`;
+        }
+        case "List.append":
+          return `{\n${pad}    let mut v = Vec::new();\n${pad}    v.extend_from_slice(&(${a[0]}));\n${pad}    v.extend_from_slice(&(${a[1]}));\n${pad}    v\n${pad}}`;
+        case "List.is_empty":
+          return `(${a[0]}).len() == 0`;
+        default:
+          throw new Error(`Unsupported runtime primitive: ${expr.op}`);
+      }
+    }
+    case "Call": {
+      const def = ir.defByName.get(expr.fn)!;
+      const args = expr.args
+        .map((arg, i) => {
+          const pt = def.params[i]!.type;
+          if (pt.kind === "String") return emitBorrowedString(arg, ctx, indent);
+          if (pt.kind === "List") return `&(${emitRustExpr(arg, ctx, indent)})`;
+          if (pt.kind === "Maybe" && pt.inner.kind === "String" && ir.ownedMode) {
+            if (arg.kind === "Var" && !ctx.borrowed.has(arg.name)) return `${arg.name}.clone()`;
+            return emitRustExpr(arg, ctx, indent);
+          }
+          return emitRustExpr(arg, ctx, indent);
+        })
+        .join(", ");
+      return `${def.rustName}(${args})`;
+    }
+    case "If": {
+      const c = emitRustExpr(expr.cond, ctx, indent);
+      const t = emitRustExpr(expr.thenBranch, ctx, indent + 4, wantOwnedString);
+      const e = emitRustExpr(expr.elseBranch, ctx, indent + 4, wantOwnedString);
+      return `if ${c} {\n${pad}    ${t}\n${pad}} else {\n${pad}    ${e}\n${pad}}`;
+    }
+    case "Let": {
+      const nextCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
+      const stmts = expr.bindings
+        .map((b) => {
+          const val = emitRustExpr(b.value, nextCtx, indent + 4);
+          if (isOwnedStringExpr(b.value, nextCtx)) nextCtx.borrowed.delete(b.name);
+          else nextCtx.borrowed.add(b.name);
+          return `${pad}    let ${b.name} = ${val};`;
+        })
+        .join("\n");
+      const body = emitRustExpr(expr.body, nextCtx, indent + 4, wantOwnedString);
+      return `{\n${stmts}\n${pad}    ${body}\n${pad}}`;
+    }
+    case "Match": {
+      const scrut = emitRustExpr(expr.scrutinee, ctx, indent);
+      const first = expr.arms[0]?.pattern;
+      if (first && (first.kind === "ListNil" || first.kind === "ListCons")) {
+        return emitListMatch(expr, ctx, indent, scrut, wantOwnedString);
+      }
+      if (first && (first.kind === "NatZero" || first.kind === "NatSucc")) {
+        return emitNatMatch(expr, ctx, indent, scrut, wantOwnedString);
+      }
+      const armLines = expr.arms.map((arm) => {
+        const pat = emitRustPattern(arm.pattern, ir);
+        const armCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
+        if (arm.pattern.kind === "Some" && !ir.ownedMode) armCtx.borrowed.add(arm.pattern.bind);
+        const body = emitRustExpr(arm.body, armCtx, indent + 8, wantOwnedString);
+        return `${pad}    ${pat} => ${body},`;
+      });
+      return `match ${scrut} {\n${armLines.join("\n")}\n${pad}}`;
+    }
+  }
+}
+
+function emitListMatch(
+  expr: Extract<IrExpr, { kind: "Match" }>,
+  ctx: RustCtx,
+  indent: number,
+  scrut: string,
+  wantOwnedString: boolean,
+): string {
+  const { ir } = ctx;
+  const pad = " ".repeat(indent);
+  const nilArm = expr.arms.find((a) => a.pattern.kind === "ListNil");
+  const consArm = expr.arms.find((a) => a.pattern.kind === "ListCons");
+  const wildcard = expr.arms.find((a) => a.pattern.kind === "Wildcard");
+  const emitArm = (arm: (typeof expr.arms)[number] | undefined, binds: string[]): string => {
+    if (!arm) return "";
+    const armCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
+    for (const b of binds) armCtx.borrowed.add(b);
+    return emitRustExpr(arm.body, armCtx, indent + 8, wantOwnedString);
+  };
+  const nilBody = nilArm
+    ? emitArm(nilArm, [])
+    : wildcard
+      ? emitArm(wildcard, wildcard.pattern.kind === "Wildcard" && wildcard.pattern.bind ? [wildcard.pattern.bind] : [])
+      : "unreachable!()";
+  let consBody: string;
+  if (consArm && consArm.pattern.kind === "ListCons") {
+    const p = consArm.pattern;
+    consBody = `${pad}    let ${p.head} = ${scrut}[0];\n${pad}    let ${p.tail} = &${scrut}[1..];\n${pad}    ${emitArm(consArm, [p.head])}`;
+  } else if (wildcard) {
+    consBody = `${pad}    ${emitArm(wildcard, wildcard.pattern.kind === "Wildcard" && wildcard.pattern.bind ? [wildcard.pattern.bind] : [])}`;
+  } else {
+    consBody = `${pad}    unreachable!()`;
+  }
+  return `if ${scrut}.len() == 0 {\n${pad}    ${nilBody}\n${pad}} else {\n${consBody}\n${pad}}`;
+}
+
+function emitNatMatch(
+  expr: Extract<IrExpr, { kind: "Match" }>,
+  ctx: RustCtx,
+  indent: number,
+  scrut: string,
+  wantOwnedString: boolean,
+): string {
+  const { ir } = ctx;
+  const pad = " ".repeat(indent);
+  const zeroArm = expr.arms.find((a) => a.pattern.kind === "NatZero");
+  const succArm = expr.arms.find((a) => a.pattern.kind === "NatSucc");
+  const wildcard = expr.arms.find((a) => a.pattern.kind === "Wildcard");
+  const emitArm = (arm: (typeof expr.arms)[number] | undefined): string =>
+    arm ? emitRustExpr(arm.body, ctx, indent + 8, wantOwnedString) : "unreachable!()";
+  const zeroBody = zeroArm ? emitArm(zeroArm) : wildcard ? emitArm(wildcard) : "unreachable!()";
+  let succBody: string;
+  if (succArm && succArm.pattern.kind === "NatSucc") {
+    const p = succArm.pattern;
+    succBody = `${pad}    let ${p.bind} = ${scrut} - 1;\n${pad}    ${emitArm(succArm)}`;
+  } else if (wildcard) {
+    succBody = `${pad}    ${emitArm(wildcard)}`;
+  } else {
+    succBody = `${pad}    unreachable!()`;
+  }
+  return `if ${scrut} == 0 {\n${pad}    ${zeroBody}\n${pad}} else {\n${succBody}\n${pad}}`;
+}
+
+function emitRustPattern(pat: IrPattern, ir: IrModule): string {
+  switch (pat.kind) {
+    case "Wildcard":
+      return pat.bind ?? "_";
+    case "Bool":
+      return pat.value ? "true" : "false";
+    case "None":
+      return "None";
+    case "Some":
+      return `Some(${pat.bind})`;
+    case "Ctor": {
+      const adt = ir.adtByName.get(pat.adt)!;
+      if (adt.kind === "enum") {
+        if (pat.binds.length === 0) return `${adt.shortName}::${pat.ctor}`;
+        return `${adt.shortName}::${pat.ctor}(${pat.binds.join(", ")})`;
+      }
+      const ctor = adt.ctors[0]!;
+      const fieldPats = ctor.fields
+        .map((f, i) => `${f.rustName}: ${pat.binds[i]!}`)
+        .join(", ");
+      return `${adt.shortName} { ${fieldPats} }`;
+    }
+    default:
+      throw new Error(`Unsupported Rust pattern: ${pat.kind}`);
+  }
+}
+
+function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): string {
+  const env = new Map<string, string>();
+  for (const [lawVar, paramExpr] of plan.paramBindings.entries()) {
+    env.set(lawVar, paramExpr);
+  }
+  for (const q of plan.extraQuantifiers) {
+    env.set(q.name, q.name);
+  }
+
+  const quantPrefix = plan.extraQuantifiers
+    .map((q) => `(${q.name} : ${anttType(q.type, true)}) → `)
+    .join("");
+
+  const premises: string[] = [];
+  for (const eq of plan.argEqualityPremises) {
+    const rhs = emitAnttExpr(eq.expectedExpr, ir, env, true);
+    premises.push(`(${eq.paramExpr} ≡ ${rhs})`);
+  }
+  const replacement = returnModelRef(plan.targetDef.returnType, ir.ownedMode);
+  const replaceTarget = { call: plan.targetCallExpr, replacement };
+  for (const h of plan.law.hypotheses) {
+    premises.push(emitAnttProp(h, ir, env, replaceTarget));
+  }
+  const concl = emitAnttProp(plan.law.conclusion, ir, env, replaceTarget);
+  const body = premises.length === 0 ? concl : `${premises.join(" → ")} → ${concl}`;
+  return `    ensures ${plan.law.shortName} { ${quantPrefix}${body} }`;
+}
+
+function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
+  const lines: string[] = [];
+  lines.push("#[total]");
+  if (plan.mode === "executable" && plan.bodyExpr && plan.returnType) {
+    const needsLt =
+      !ir.ownedMode && hasBorrowedType(plan.returnType) && plan.params.some((p) => hasBorrowedType(p.type));
+    const lt = needsLt ? "a" : null;
+    const ltDecl = lt ? "<'a>" : "";
+    const retRust = rustReturnType(plan.returnType, ir.ownedMode, lt);
+    const paramList = plan.params
+      .map((p) => `${p.rustName}: ${rustParamType(p.type, ir.ownedMode)}`)
+      .join(", ");
+    const env = new Map<string, string>();
+    for (const p of plan.params) {
+      env.set(p.name, paramModelRef(p.rustName, p.type, ir.ownedMode));
+    }
+    const concl = plan.law.conclusion as Extract<IrProp, { kind: "Eq" }>;
+    const rhsStr = emitAnttExpr(concl.rhs, ir, env, true);
+    const resRef = returnModelRef(plan.returnType, ir.ownedMode);
+    lines.push(`pub fn ${plan.rustName}${ltDecl}(${paramList}) -> ${retRust}`);
+    lines.push(`    ensures ${plan.law.shortName} { (${resRef} ≡ ${rhsStr}) }`);
+    lines.push("{");
+    const bodyEnvRenames = new Map(plan.params.map((p) => [p.name, p.rustName]));
+    const renamedBody = renameExprVars(plan.bodyExpr, bodyEnvRenames);
+    const ctx: RustCtx = {
+      ir,
+      borrowed: new Set(
+        plan.params
+          .filter((p) => p.type.kind === "String")
+          .map((p) => p.rustName),
+      ),
+    };
+    lines.push(`    ${emitRustExpr(renamedBody, ctx, 4, plan.returnType.kind === "String")}`);
+    lines.push("}");
+    return lines.join("\n");
+  }
+
+  const env = new Map<string, string>();
+  for (const b of plan.law.binders) env.set(b.name, b.name);
+  const quantPrefix = plan.law.binders
+    .map((b) => `(${b.name} : ${anttType(b.type, true)}) → `)
+    .join("");
+  const hyps = plan.law.hypotheses.map((h) => emitAnttProp(h, ir, env));
+  const concl = emitAnttProp(plan.law.conclusion, ir, env);
+  const prop = hyps.length === 0 ? concl : `${hyps.join(" → ")} → ${concl}`;
+  lines.push(`pub fn ${plan.rustName}()`);
+  lines.push(`    ensures ${plan.law.shortName} { ${quantPrefix}${prop} }`);
+  lines.push("{}");
+  return lines.join("\n");
+}
+
+function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {
+  switch (e.kind) {
+    case "Var":
+      return { kind: "Var", name: map.get(e.name) ?? e.name };
+    case "SomeLit":
+      return { kind: "SomeLit", value: renameExprVars(e.value, map) };
+    case "ListNil":
+      return e;
+    case "ListCons":
+      return { ...e, head: renameExprVars(e.head, map), tail: renameExprVars(e.tail, map) };
+    case "ListLit":
+      return { kind: "ListLit", items: e.items.map((x) => renameExprVars(x, map)) };
+    case "Ctor":
+      return { ...e, args: e.args.map((x) => renameExprVars(x, map)) };
+    case "Prim":
+      return { ...e, args: e.args.map((x) => renameExprVars(x, map)) };
+    case "Call":
+      return { ...e, args: e.args.map((x) => renameExprVars(x, map)) };
+    case "If":
+      return {
+        kind: "If",
+        cond: renameExprVars(e.cond, map),
+        thenBranch: renameExprVars(e.thenBranch, map),
+        elseBranch: renameExprVars(e.elseBranch, map),
+      };
+    case "Let":
+      return {
+        kind: "Let",
+        bindings: e.bindings.map((b) => ({ name: b.name, value: renameExprVars(b.value, map) })),
+        body: renameExprVars(e.body, map),
+      };
+    case "Match":
+      return {
+        kind: "Match",
+        scrutinee: renameExprVars(e.scrutinee, map),
+        arms: e.arms.map((a) => ({ pattern: a.pattern, body: renameExprVars(a.body, map) })),
+      };
+    default:
+      return e;
+  }
+}
+
+function emitAdtRust(adt: IrAdt): string {
+  const lines: string[] = [];
+  if (adt.kind === "enum") {
+    lines.push("#[derive(Clone, Copy)]");
+    lines.push(`pub enum ${adt.shortName} {`);
+    for (const c of adt.ctors) {
+      if (c.fields.length === 0) {
+        lines.push(`    ${c.shortName},`);
+      } else {
+        const tys = c.fields.map((f) => rustValueType(f.type, false)).join(", ");
+        lines.push(`    ${c.shortName}(${tys}),`);
+      }
+    }
+    lines.push("}");
+    lines.push("");
+    lines.push(`impl Model for ${adt.shortName} {`);
+    lines.push(`    ghost Value = { specs.${adt.shortName} };`);
+    for (const c of adt.ctors) {
+      if (c.fields.length === 0) {
+        lines.push(`    ghost ${c.shortName} = { specs.${c.shortName} };`);
+      } else {
+        const params = c.fields.map((f) => f.rustName).join(" ");
+        lines.push(`    ghost ${c.shortName} = { λ ${params}. specs.${c.shortName} ${params} };`);
+      }
+    }
+    lines.push("}");
+    return lines.join("\n");
+  }
+
+  const ctor = adt.ctors[0]!;
+  lines.push("#[derive(Clone, Copy)]");
+  lines.push(`pub struct ${adt.shortName} {`);
+  for (const f of ctor.fields) {
+    lines.push(`    pub ${f.rustName}: ${rustValueType(f.type, false)},`);
+  }
+  lines.push("}");
+  lines.push("");
+  lines.push(`impl Model for ${adt.shortName} {`);
+  lines.push(`    ghost Value = { specs.${adt.shortName} };`);
+  const lambdaParams = ctor.fields.map((f) => f.rustName).join(" ");
+  lines.push(
+    `    ghost ${adt.shortName} = { λ ${lambdaParams}. specs.${ctor.shortName} ${lambdaParams} };`,
+  );
+  lines.push("}");
+  return lines.join("\n");
+}
+
+function usesNatAdd(e: IrExpr): boolean {
+  switch (e.kind) {
+    case "Prim":
+      return e.op === "Nat.add" || e.args.some(usesNatAdd);
+    case "SomeLit":
+      return usesNatAdd(e.value);
+    case "ListCons":
+      return usesNatAdd(e.head) || usesNatAdd(e.tail);
+    case "ListLit":
+      return e.items.some(usesNatAdd);
+    case "Ctor":
+    case "Call":
+      return e.args.some(usesNatAdd);
+    case "If":
+      return usesNatAdd(e.cond) || usesNatAdd(e.thenBranch) || usesNatAdd(e.elseBranch);
+    case "Let":
+      return e.bindings.some((b) => usesNatAdd(b.value)) || usesNatAdd(e.body);
+    case "Match":
+      return usesNatAdd(e.scrutinee) || e.arms.some((a) => usesNatAdd(a.body));
+    default:
+      return false;
+  }
+}
+
+function listGetHelper(elem: IrType | undefined, owned: boolean): string {
+  if (!elem) throw new Error("List.get without element type");
+  switch (elem.kind) {
+    case "Nat":
+      return "rt_list_get_nat";
+    case "Bool":
+      return "rt_list_get_bool";
+    case "String":
+      return owned ? "rt_list_get_string" : "rt_list_get_str";
+    case "Adt":
+      return `rt_list_get_${toSnakeIdent(elem.name)}`;
+    default:
+      throw new Error(`Unsupported List.get element type: ${elem.kind}`);
+  }
+}
+
+function listGetRustName(key: string, owned: boolean): string {
+  if (key === "Nat") return "rt_list_get_nat";
+  if (key === "Bool") return "rt_list_get_bool";
+  if (key === "String") return owned ? "rt_list_get_string" : "rt_list_get_str";
+  if (key.startsWith("Adt:")) return `rt_list_get_${toSnakeIdent(key.slice(4))}`;
+  throw new Error(`Unknown List.get element key: ${key}`);
+}
+
+function emitListGetHelpers(ir: IrModule): string[] {
+  const lines: string[] = [];
+  for (const key of ir.listGetElems) {
+    let rustName: string;
+    let paramType: string;
+    let returnType: string;
+    let someExpr: string;
+    if (key === "Nat") {
+      rustName = "rt_list_get_nat";
+      paramType = "&[u64]";
+      returnType = "Option<u64>";
+      someExpr = "Some(xs[i as usize])";
+    } else if (key === "Bool") {
+      rustName = "rt_list_get_bool";
+      paramType = "&[bool]";
+      returnType = "Option<bool>";
+      someExpr = "Some(xs[i as usize])";
+    } else if (key === "String" && ir.ownedMode) {
+      rustName = "rt_list_get_string";
+      paramType = "&[String]";
+      returnType = "Option<String>";
+      someExpr = "Some(xs[i as usize].clone())";
+    } else if (key === "String") {
+      rustName = "rt_list_get_str";
+      paramType = "&[&str]";
+      returnType = "Option<&str>";
+      someExpr = "Some(xs[i as usize])";
+    } else if (key.startsWith("Adt:")) {
+      const adtName = key.slice(4);
+      rustName = `rt_list_get_${toSnakeIdent(adtName)}`;
+      paramType = `&[${adtName}]`;
+      returnType = `Option<${adtName}>`;
+      someExpr = "Some(xs[i as usize])";
+    } else {
+      throw new Error(`Unknown List.get element key: ${key}`);
+    }
+    const lt = key === "String" && !ir.ownedMode ? "<'a>" : "";
+    const param = key === "String" && !ir.ownedMode ? "&'a [&'a str]" : paramType;
+    const ret = key === "String" && !ir.ownedMode ? "Option<&'a str>" : returnType;
+    lines.push("#[total]");
+    lines.push(`pub fn ${rustName}${lt}(xs: ${param}, i: u64) -> ${ret}`);
+    lines.push("    ensures { result ≡ get_elem? xs.now i }");
+    lines.push("{");
+    lines.push("    if i < xs.len() as u64 {");
+    lines.push(`        ${someExpr}`);
+    lines.push("    } else {");
+    lines.push("        None");
+    lines.push("    }");
+    lines.push("}");
+    lines.push("");
+  }
+  return lines;
+}
+
+function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
+  const lines: string[] = [];
+  if (ir.adts.length > 0) {
+    lines.push("use core::marker::Model;");
+    lines.push("");
+  }
+
+  if (ir.listGetElems.size > 0) {
+    lines.push("ghost { from native.List use get_elem? };");
+    lines.push("");
+  }
+
+  for (const adt of ir.adts) {
+    lines.push(emitAdtRust(adt));
+    lines.push("");
+  }
+
+  if (ir.usesListLastStr) {
+    lines.push("#[total]");
+    lines.push("pub fn rt_list_last_str<'a>(xs: &'a [&'a str]) -> Option<&'a str>");
+    lines.push(
+      "    ensures { specs.opt_str_now result ≡ specs.list_last_str (specs.deref_strs xs.now) }",
+    );
+    lines.push("{");
+    lines.push("    if xs.len() == 0 {");
+    lines.push("        None");
+    lines.push("    } else {");
+    lines.push("        Some(xs[xs.len() - 1])");
+    lines.push("    }");
+    lines.push("}");
+    lines.push("");
+  }
+
+  if (ir.usesListContainsStr) {
+    lines.push("#[total]");
+    lines.push("pub fn rt_list_contains_str(xs: &[&str], target: &str) -> bool");
+    lines.push(
+      "    ensures { result ≡ specs.list_contains_str (specs.deref_strs xs.now) target.now }",
+    );
+    lines.push("{");
+    lines.push("    xs.contains(&target)");
+    lines.push("}");
+    lines.push("");
+  }
+
+  lines.push(...emitListGetHelpers(ir));
+
+  for (const def of ir.defs) {
+    const owned = ir.ownedMode;
+    const needsLt =
+      !owned && hasBorrowedType(def.returnType) && def.params.some((p) => hasBorrowedType(p.type));
+    const lt = needsLt ? "a" : null;
+    const ltDecl = lt ? "<'a>" : "";
+    const retRust = rustReturnType(def.returnType, owned, lt);
+    const paramList = def.params
+      .map((p) => `${p.rustName}: ${rustParamType(p.type, owned)}`)
+      .join(", ");
+
+    lines.push("#[total]");
+    lines.push(`pub fn ${def.rustName}${ltDecl}(${paramList}) -> ${retRust}`);
+
+    const resRef = returnModelRef(def.returnType, owned);
+    const specCall =
+      def.params.length === 0
+        ? `specs.${def.anttName}`
+        : `specs.${def.anttName} ${def.params.map((p) => `(${paramModelRef(p.rustName, p.type, owned)})`).join(" ")}`;
+    if (def.returnType.kind === "Nat" && usesNatAdd(def.body)) {
+      lines.push(`    requires { ${specCall} < 2 ^ 64 }`);
+    }
+    lines.push(`    ensures def_eq { ${resRef} ≡ ${specCall} }`);
+
+    const attached = plan.directByDef.get(def.shortName) ?? [];
+    for (const att of attached) {
+      lines.push(emitDirectEnsuresClause(att, ir));
+    }
+
+    lines.push("{");
+    const ctx: RustCtx = {
+      ir,
+      borrowed: new Set(
+        def.params
+          .filter(
+            (p) =>
+              p.type.kind === "String" ||
+              (p.type.kind === "Maybe" && p.type.inner.kind === "String" && !owned),
+          )
+          .map((p) => p.rustName),
+      ),
+    };
+    const wantOwned =
+      def.returnType.kind === "String" ||
+      (def.returnType.kind === "Maybe" && def.returnType.inner.kind === "String");
+    lines.push(`    ${emitRustExpr(def.body, ctx, 4, wantOwned)}`);
+    lines.push("}");
+    lines.push("");
+  }
+
+  for (const witness of plan.witnesses) {
+    lines.push(emitWitnessFn(witness, ir));
+    lines.push("");
+  }
+
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function emitInvariantsAntt(ir: IrModule, crateName: string): string {
+  const lines: string[] = [];
+  lines.push("from RattleGenerated.Prelude use ThisTarget");
+  lines.push("mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where");
+  lines.push(`use Rattle.${crateName}.crate.given {𝓁} as given`);
+  lines.push("from native.List use length");
+  lines.push("");
+  for (const def of ir.defs) {
+    if (!def.recursive) continue;
+    const first = def.params[0]!;
+    let measure: string;
+    if (first.type.kind === "Nat") {
+      measure = first.rustName;
+    } else if (first.type.kind === "List") {
+      measure = `length ${first.rustName}.now`;
+    } else {
+      throw new Bend2RattleUnsupportedError(
+        def.shortName,
+        `recursion on ${first.type.kind} is outside the boot subset (recurse on Nat or List first parameters)`,
+      );
+    }
+    const params = def.params.map((p) => p.rustName).join(" ");
+    lines.push(`abbrev pub kernel-${def.rustName}-size : given.kernel-${def.rustName}-size-type`);
+    lines.push(`kernel-${def.rustName}-size ${params} = ${measure}`);
+    lines.push("");
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+export function emitRattleCrate(
+  bundle: LoadedBendBundle,
+  ir: IrModule,
+  opts: EmitOptions,
+): EmitOutput {
+  if (!/^[a-z][a-z0-9_]*$/.test(opts.crateName)) {
+    throw new Error(`Invalid Rattle crate name: ${opts.crateName}`);
+  }
+  const plan = planLaws(ir);
+  const files: GeneratedFile[] = [];
+
+  const isBinary = Boolean(opts.wireSource);
+  const needsStd = isBinary || ir.ownedMode;
+  const buildBazel = isBinary
+    ? `load("//bazel:rules.bzl", "rattle_binary")\n\nrattle_binary(\n    name = "${opts.crateName}",\n    deps = ["//library/std"],\n)\n`
+    : `load("//bazel:rules.bzl", "rattle_library")\n\nrattle_library(\n    name = "${opts.crateName}",${needsStd ? '\n    deps = ["//library/std"],' : ""}\n)\n`;
+
+  files.push({ relPath: "BUILD.bazel", content: buildBazel });
+  files.push({ relPath: "specs/Lib.antt", content: emitSpecsLibAntt(ir) });
+  files.push({ relPath: "proofs/Lib.antt", content: emitProofsLibAntt(ir, opts.crateName) });
+  if (ir.defs.some((d) => d.recursive)) {
+    files.push({
+      relPath: "proofs/Invariants.antt",
+      content: emitInvariantsAntt(ir, opts.crateName),
+    });
+  }
+  files.push({ relPath: "src/kernel.rt", content: emitKernelRt(ir, plan) });
+
+  if (isBinary && opts.wireSource) {
+    files.push({
+      relPath: "src/main.rt",
+      content: `#![targets("x86_64-linux")]\n\nmod kernel;\nmod wire;\n\n#[unconfined]\nfn main() -> u8 {\n    wire::run()\n}\n`,
+    });
+    files.push({ relPath: "src/wire.rt", content: opts.wireSource });
+  } else {
+    files.push({
+      relPath: "src/lib.rt",
+      content: "#![targets(\"x86_64-linux\")]\n\npub mod kernel;\n",
+    });
+  }
+
+  const runtimePrimitivesUsed = Array.from(ir.listGetElems, key => listGetRustName(key, ir.ownedMode));
+  if (ir.usesListLastStr) runtimePrimitivesUsed.push("rt_list_last_str");
+  if (ir.usesListContainsStr) runtimePrimitivesUsed.push("rt_list_contains_str");
+
+  const manifest: Bend2RattleManifest = {
+    format: "bend2rattle-manifest-v1",
+    crate_name: opts.crateName,
+    compiler: {
+      version: bundle.lock.version,
+      revision: bundle.lock.revision,
+      lock_sha256: bundle.lockSha256,
+    },
+    inputs: bundle.inputHashes,
+    bend_proof_verified: bundle.proofVerified,
+    assumptions: {
+      nat_representation: "u64",
+      nat_safe_upper_bound: MAX_SAFE_NAT.toString(),
+      string_representation: "utf8_bytes_list_nat",
+      list_representation: ir.ownedMode ? "borrowed_slice_owned_vec_results" : "borrowed_slice",
+      owned_mode: ir.ownedMode,
+      total_functions_stack_caveat:
+        "A Rattle verdict permits stack overflow at any call. Heap exhaustion can also abort execution. Emission alone proves no target contracts.",
+    },
+    adts: ir.adts.map((a) => ({
+      name: a.shortName,
+      kind: a.kind,
+      constructors: a.ctors.map((c) => c.shortName),
+    })),
+    runtime_defs: ir.defs.map((d) => ({
+      bend_name: d.shortName,
+      rust_name: d.rustName,
+      antt_name: d.anttName,
+      attached_laws: (plan.directByDef.get(d.shortName) ?? []).map((l) => l.law.shortName),
+    })),
+    erased_type_defs: [...ir.erasedTypeDefs],
+    runtime_primitives_used: runtimePrimitivesUsed,
+    laws: plan.allPlans.map((p) =>
+      p.kind === "direct"
+        ? {
+            name: p.law.shortName,
+            placement: "direct_ensures",
+            rattle_fn: p.targetDef.rustName,
+            clause_name: p.law.shortName,
+          }
+        : {
+            name: p.law.shortName,
+            placement: p.mode === "executable" ? "executable_witness" : "pure_lemma_witness",
+            rattle_fn: p.rustName,
+            clause_name: p.law.shortName,
+          },
+    ),
+  };
+
+  files.push({
+    relPath: "bend2rattle.manifest.json",
+    content: `${JSON.stringify(manifest, null, 2)}\n`,
+  });
+
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return { files, manifest };
+}
+
+export { toSnakeIdent };
