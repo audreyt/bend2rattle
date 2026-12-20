@@ -4,6 +4,7 @@ import { runBend2Rattle } from "../src/cli.ts";
 import { dispatch, lowerFir } from "../src/fir.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle, sha256Hex } from "../src/loader.ts";
+import { validateScalars } from "../src/validate.ts";
 
 const dir = process.argv[2];
 if (!dir) throw new TypeError("usage: bun scripts/seed.ts NEW_DIRECTORY");
@@ -17,6 +18,13 @@ const bundle = await loadVerifiedBendBundle({
 });
 const ir = extractIrModule(bundle);
 if (!ir.specialized.includes("backend.translate")) throw new TypeError("expected polymorphic backend");
+const digest = bundle.inputHashes["backend.bend"];
+if (!digest) throw new TypeError("missing backend digest");
+const certificate = await validateScalars(ir, { kernel, digest }, { compilerLockPath: compilerLock });
+if (certificate.checked.length !== ir.defs.length) throw new RangeError("incomplete backend coverage");
+mkdirSync(join(dir, "validation"));
+for (const file of certificate.files) writeFileSync(join(dir, file.relPath), file.content);
+console.log(`VALIDATED backend=${certificate.checked.length} ${certificate.checked.join(",")}`);
 const tags = ir.adtByName.get("Form")?.ctors.map(c => c.shortName) ?? [];
 const wire = join(dir, "wire.rt");
 writeFileSync(wire, readFileSync("boot/wire.rt", "utf8").replace("        // FIR_DISPATCH", dispatch(tags)));

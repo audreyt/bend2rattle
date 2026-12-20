@@ -89,7 +89,7 @@ export type IrExpr =
   | { kind: "Ctor"; adt: string; ctor: string; args: IrExpr[] }
   | { kind: "Prim"; op: IrPrimitiveOp; args: IrExpr[]; elem?: IrType }
   | { kind: "Call"; fn: string; args: IrExpr[] }
-  | { kind: "If"; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr }
+  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr }
   | { kind: "Let"; bindings: { name: string; value: IrExpr }[]; body: IrExpr }
   | {
       kind: "Match";
@@ -834,11 +834,13 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       if (head.$ === "Ref") {
         const fnName = head.k;
         if (fnName === "Bool.pick" && args.length === 4) {
+          const resultType = parseIrType(args[0]!, ctx, kernelNamespace, knownAdts);
           return {
             kind: "If",
+            resultType,
             cond: lowerExpr(args[1]!, env, ctx, mode, callsOut),
-            thenBranch: lowerExpr(args[2]!, env, ctx, mode, callsOut, expected),
-            elseBranch: lowerExpr(args[3]!, env, ctx, mode, callsOut, expected),
+            thenBranch: lowerExpr(args[2]!, env, ctx, mode, callsOut, resultType),
+            elseBranch: lowerExpr(args[3]!, env, ctx, mode, callsOut, resultType),
           };
         }
         const unaryPrim: Record<string, IrPrimitiveOp> = {

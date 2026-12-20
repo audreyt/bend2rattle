@@ -32,6 +32,7 @@ rebuild() {
   mkdir -p "$out/src" "$out/specs"
   cp -R "$reference/proofs" "$reference/BUILD.bazel" "$reference/bend2rattle.manifest.json" "$out/"
   cp "$reference/src/"{main,wire}.rt "$out/src/"
+  if [[ -d "$reference/validation" ]]; then cp -R "$reference/validation" "$out/"; fi
   "$exe" < "$tapes/kernel.fir" > "$out/src/kernel.rt"
   "$exe" < "$tapes/specs.fir" > "$out/specs/Lib.antt"
   diff -ru "$reference" "$out"

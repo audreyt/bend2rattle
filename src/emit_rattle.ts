@@ -1229,7 +1229,7 @@ function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {
       return { ...e, args: e.args.map((x) => renameExprVars(x, map)) };
     case "If":
       return {
-        kind: "If",
+        ...e,
         cond: renameExprVars(e.cond, map),
         thenBranch: renameExprVars(e.thenBranch, map),
         elseBranch: renameExprVars(e.elseBranch, map),

@@ -19,5 +19,6 @@ writeFileSync(join(out, "kernel.fir"), lowerFir(ir, false));
 writeFileSync(join(out, "specs.fir"), lowerFir(ir, true));
 await runBend2Rattle({
   compilerLock, kernel, laws, proof, wire: "examples/brackets/wire.rt",
-  crateName: "brackets", out: join(out, "reference"), allowUnprovedLaws: false, check: false,
+  crateName: "brackets", out: join(out, "reference"), allowUnprovedLaws: false,
+  validateScalars: true, check: false,
 });
