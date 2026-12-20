@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
+import { validateScalars } from "./validate.ts";
 
 const compilerLockPath = join(import.meta.dir, "../bend-compiler.lock.json");
 const example = join(import.meta.dir, "../examples/higher");
@@ -55,4 +56,18 @@ test("a locally bound partial application does not require a global higher-order
     kind: "Prim", op: "Nat.is_lt",
     args: [{ kind: "Var", name: "k" }, { kind: "Var", name: "x" }],
   });
+});
+
+test("translation validation rejects a captured comparison with operands swapped", async () => {
+  const kernel = join(example, "kernel.bend");
+  const bundle = await loadVerifiedBendBundle({ compilerLockPath, kernelPath: kernel });
+  const ir = extractIrModule(bundle);
+  const digest = bundle.inputHashes["kernel.bend"];
+  const entry = ir.defByName.get("poly_number");
+  if (!digest || entry?.body.kind !== "Prim") throw new TypeError("missing comparison");
+  const source = { kernel, digest };
+  const valid = await validateScalars(ir, source, { compilerLockPath });
+  expect(valid.checked).toContain("poly_number");
+  entry.body.args.reverse();
+  await expect(validateScalars(ir, source, { compilerLockPath })).rejects.toThrow(/Location: check_ir/);
 });

@@ -14,7 +14,7 @@ esac
 echo "Artifacts: $work"
 src=examples/higher
 args=(--compiler-lock bend-compiler.lock.json --kernel "$src/kernel.bend" --laws "$src/LAWS.bend"
-      --proof "$src/PROOF.bend" --wire "$src/wire.rt" --crate-name higher --out "$work/higher")
+      --proof "$src/PROOF.bend" --wire "$src/wire.rt" --validate-scalars --crate-name higher --out "$work/higher")
 bun src/cli.ts "${args[@]}"
 bun src/cli.ts "${args[@]}" --check
 compiler=$(bun -e 'import {resolveCompilerCache} from "./src/loader.ts";

@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
+import { validateScalars } from "./validate.ts";
 
 interface CliArgs {
   compilerLock: string;
@@ -16,6 +17,7 @@ interface CliArgs {
   wire?: string;
   allowUnprovedLaws: boolean;
   check: boolean;
+  validateScalars?: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -23,7 +25,7 @@ function parseArgs(argv: string[]): CliArgs {
   const flags = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === "--allow-unproved-laws" || arg === "--check") {
+    if (arg === "--allow-unproved-laws" || arg === "--check" || arg === "--validate-scalars") {
       flags.add(arg);
       continue;
     }
@@ -48,6 +50,7 @@ function parseArgs(argv: string[]): CliArgs {
     wire: map.get("--wire"),
     allowUnprovedLaws: flags.has("--allow-unproved-laws"),
     check: flags.has("--check"),
+    validateScalars: flags.has("--validate-scalars"),
   };
 }
 
@@ -71,6 +74,15 @@ export async function runBend2Rattle(args: CliArgs): Promise<{
     crateName: args.crateName,
     wireSource,
   });
+  if (args.validateScalars) {
+    const digest = bundle.inputHashes[basename(args.kernel)];
+    if (!digest) throw new TypeError("scalar validation requires a self-contained sibling kernel");
+    const validated = await validateScalars(ir, { kernel: args.kernel, digest }, {
+      compilerLockPath: args.compilerLock, compilerCacheDir: args.compilerCache,
+    });
+    emitted.files.push(...validated.files);
+    console.log(`VALIDATED scalar=${validated.checked.length} ${validated.checked.join(",")}`);
+  }
 
   const outDir = resolve(args.out);
   if (args.check) {
