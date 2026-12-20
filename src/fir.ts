@@ -26,7 +26,7 @@ export function dispatch(forms: readonly string[]): string {
     unsupported("Form constructors differ from the wire protocol");
   }
   return Object.entries(arity).map(([name, n]) =>
-    `        "${name}" => (Form::${name}, ${n}),`
+    `        "${name}" => (Form::${name} {}, ${n}),`
   ).join("\n");
 }
 

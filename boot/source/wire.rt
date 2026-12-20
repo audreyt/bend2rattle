@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+#[unconfined]
+pub fn run() -> u8 {
+    let mut state = String::from("start");
+    let mut output = String::new();
+    for input in std::io::stdin().lines().chain(std::iter::once(Ok(String::new()))) {
+        let Ok(text) = input else { return 2 };
+        if text.len() > 1024 { return 3; }
+        let mut chars = Vec::new();
+        for c in text.chars() { chars.push(c.to_string()); }
+        let next = kernel::line(&chars, state.as_str().into(), false);
+        let code = if next == "expr" {
+            kernel::signature(&chars)
+        } else {
+            kernel::line(&chars, state.as_str().into(), true)
+        };
+        state = next;
+        if state == "ERROR" { return 3; }
+        output.push_str(code.as_str());
+    }
+    if state != "start" || output.is_empty() { return 4; }
+    print!("{}", output);
+    0
+}

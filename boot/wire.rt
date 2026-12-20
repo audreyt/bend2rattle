@@ -10,7 +10,7 @@ fn apply(stack: &mut Vec<String>, tag: &str, pad: &str) -> Option<()> {
     let c = if count >= 3 { stack.pop()? } else { String::new() };
     let b = if count >= 2 { stack.pop()? } else { String::new() };
     let a = if count >= 1 { stack.pop()? } else { String::new() };
-    stack.push(emit(form, a.as_str(), b.as_str(), c.as_str(), pad));
+    stack.push(emit(form, a.as_str().into(), b.as_str().into(), c.as_str().into(), pad.into()));
     Some(())
 }
 

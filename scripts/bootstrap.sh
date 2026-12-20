@@ -63,3 +63,4 @@ printf '%s\n' '<[]>' '「『』」' '<[Bend]>' '「『Bend』」' '<[臺灣]>' '
 "$exe" < "$work/input" > "$work/actual"
 diff -u "$work/expected" "$work/actual"
 echo 'CHALLENGE stages=2 contracts=2 answers=8'
+bash scripts/source-bootstrap.sh "$mode" "$seed"

@@ -6,6 +6,7 @@ if (!stage || !out) throw new TypeError("usage: bun scripts/rust-view.ts STAGE O
 mkdirSync(out);
 const source = (name: string) => readFileSync(join(stage, `src/${name}.rt`), "utf8");
 const kernel = source("kernel")
+  .replace(/^#!\[dialect\(Rust\)\]\n/, "")
   .replace(/^use core::marker::Model;\n/m, "")
   .replace(/^impl Model for \w+ \{\n(?:    ghost .*\n)+\}\n/gm, "")
   .replace(/^#\[total\]\n/gm, "")
