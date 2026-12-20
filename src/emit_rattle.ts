@@ -871,16 +871,21 @@ function isOwnedStringExpr(expr: IrExpr, ctx: RustCtx): boolean {
 }
 
 function emitBorrowedString(expr: IrExpr, ctx: RustCtx, indent: number): string {
-  const emitted = emitRustExpr(expr, ctx, indent, false);
+  const emitted = emitRustExpr(expr, ctx, indent);
   return isOwnedStringExpr(expr, ctx) ? `(${emitted}).as_str()` : emitted;
 }
 
-function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, wantOwnedString = false): string {
+type ReturnOwnership = "string" | "list" | "borrow";
+
+function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: ReturnOwnership = "borrow"): string {
   const { ir } = ctx;
   const pad = " ".repeat(indent);
-  const ownedWanted = ir.ownedMode && wantOwnedString;
+  const ownedWanted = ir.ownedMode && ownership === "string";
   switch (expr.kind) {
     case "Var":
+      if (ownership === "list") {
+        return `{\n${pad}    let input_list = &(${expr.name});\n${pad}    let mut result_list = Vec::new();\n${pad}    result_list.extend_from_slice(input_list);\n${pad}    result_list\n${pad}}`;
+      }
       if (ownedWanted) {
         return ctx.borrowed.has(expr.name) ? `String::from(${expr.name})` : `${expr.name}.clone()`;
       }
@@ -894,18 +899,18 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, wantOwnedStrin
     case "NoneLit":
       return "None";
     case "SomeLit":
-      return `Some(${emitRustExpr(expr.value, ctx, indent, wantOwnedString)})`;
+      return `Some(${emitRustExpr(expr.value, ctx, indent, ownership)})`;
     case "ListNil":
       return "Vec::new()";
     case "ListLit": {
       const pushes = expr.items
-        .map((x) => `${pad}    v.push(${emitRustExpr(x, ctx, indent + 4, wantOwnedString)});`)
+        .map((x) => `${pad}    v.push(${emitRustExpr(x, ctx, indent + 4)});`)
         .join("\n");
       return `{\n${pad}    let mut v = Vec::new();\n${pushes}\n${pad}    v\n${pad}}`;
     }
     case "ListCons": {
-      const head = emitRustExpr(expr.head, ctx, indent + 4, expr.elem.kind === "String");
-      const tail = emitRustExpr(expr.tail, ctx, indent + 4, false);
+      const head = emitRustExpr(expr.head, ctx, indent + 4, expr.elem.kind === "String" ? "string" : "borrow");
+      const tail = emitRustExpr(expr.tail, ctx, indent + 4);
       return `{\n${pad}    let mut v = Vec::new();\n${pad}    v.push(${head});\n${pad}    v.extend_from_slice(&(${tail}));\n${pad}    v\n${pad}}`;
     }
     case "Ctor": {
@@ -955,7 +960,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, wantOwnedStrin
         case "String.is_empty":
           return `(${emitBorrowedString(expr.args[0]!, ctx, indent)}.is_empty())`;
         case "String.append": {
-          const [left, right] = expr.args.map(x => emitRustExpr(x, ctx, indent + 4, true));
+          const [left, right] = expr.args.map(x => emitRustExpr(x, ctx, indent + 4, "string"));
           return `{\n${pad}    let mut s = ${left}.clone();\n${pad}    s.push_str(${right}.as_str());\n${pad}    s\n${pad}}`;
         }
         case "List.last_str":
@@ -998,8 +1003,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, wantOwnedStrin
     }
     case "If": {
       const c = emitRustExpr(expr.cond, ctx, indent);
-      const t = emitRustExpr(expr.thenBranch, ctx, indent + 4, wantOwnedString);
-      const e = emitRustExpr(expr.elseBranch, ctx, indent + 4, wantOwnedString);
+      const t = emitRustExpr(expr.thenBranch, ctx, indent + 4, ownership);
+      const e = emitRustExpr(expr.elseBranch, ctx, indent + 4, ownership);
       return `if ${c} {\n${pad}    ${t}\n${pad}} else {\n${pad}    ${e}\n${pad}}`;
     }
     case "Let": {
@@ -1012,23 +1017,23 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, wantOwnedStrin
           return `${pad}    let ${b.name} = ${val};`;
         })
         .join("\n");
-      const body = emitRustExpr(expr.body, nextCtx, indent + 4, wantOwnedString);
+      const body = emitRustExpr(expr.body, nextCtx, indent + 4, ownership);
       return `{\n${stmts}\n${pad}    ${body}\n${pad}}`;
     }
     case "Match": {
       const scrut = emitRustExpr(expr.scrutinee, ctx, indent);
       const first = expr.arms[0]?.pattern;
       if (first && (first.kind === "ListNil" || first.kind === "ListCons")) {
-        return emitListMatch(expr, ctx, indent, scrut, wantOwnedString);
+        return emitListMatch(expr, ctx, indent, scrut, ownership);
       }
       if (first && (first.kind === "NatZero" || first.kind === "NatSucc")) {
-        return emitNatMatch(expr, ctx, indent, scrut, wantOwnedString);
+        return emitNatMatch(expr, ctx, indent, scrut, ownership);
       }
       const armLines = expr.arms.map((arm) => {
         const pat = emitRustPattern(arm.pattern, ir);
         const armCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
         if (arm.pattern.kind === "Some" && !ir.ownedMode) armCtx.borrowed.add(arm.pattern.bind);
-        const body = emitRustExpr(arm.body, armCtx, indent + 8, wantOwnedString);
+        const body = emitRustExpr(arm.body, armCtx, indent + 8, ownership);
         return `${pad}    ${pat} => ${body},`;
       });
       return `match ${scrut} {\n${armLines.join("\n")}\n${pad}}`;
@@ -1041,7 +1046,7 @@ function emitListMatch(
   ctx: RustCtx,
   indent: number,
   scrut: string,
-  wantOwnedString: boolean,
+  ownership: ReturnOwnership,
 ): string {
   const { ir } = ctx;
   const pad = " ".repeat(indent);
@@ -1052,7 +1057,7 @@ function emitListMatch(
     if (!arm) return "";
     const armCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
     for (const b of binds) armCtx.borrowed.add(b);
-    return emitRustExpr(arm.body, armCtx, indent + 8, wantOwnedString);
+    return emitRustExpr(arm.body, armCtx, indent + 8, ownership);
   };
   const nilBody = nilArm
     ? emitArm(nilArm, [])
@@ -1076,7 +1081,7 @@ function emitNatMatch(
   ctx: RustCtx,
   indent: number,
   scrut: string,
-  wantOwnedString: boolean,
+  ownership: ReturnOwnership,
 ): string {
   const { ir } = ctx;
   const pad = " ".repeat(indent);
@@ -1084,7 +1089,7 @@ function emitNatMatch(
   const succArm = expr.arms.find((a) => a.pattern.kind === "NatSucc");
   const wildcard = expr.arms.find((a) => a.pattern.kind === "Wildcard");
   const emitArm = (arm: (typeof expr.arms)[number] | undefined): string =>
-    arm ? emitRustExpr(arm.body, ctx, indent + 8, wantOwnedString) : "unreachable!()";
+    arm ? emitRustExpr(arm.body, ctx, indent + 8, ownership) : "unreachable!()";
   const zeroBody = zeroArm ? emitArm(zeroArm) : wildcard ? emitArm(wildcard) : "unreachable!()";
   let succBody: string;
   if (succArm && succArm.pattern.kind === "NatSucc") {
@@ -1185,7 +1190,7 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
           .map((p) => p.rustName),
       ),
     };
-    lines.push(`    ${emitRustExpr(renamedBody, ctx, 4, plan.returnType.kind === "String")}`);
+    lines.push(`    ${emitRustExpr(renamedBody, ctx, 4, plan.returnType.kind === "String" ? "string" : "borrow")}`);
     lines.push("}");
     return lines.join("\n");
   }
@@ -1487,7 +1492,8 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
     const wantOwned =
       def.returnType.kind === "String" ||
       (def.returnType.kind === "Maybe" && def.returnType.inner.kind === "String");
-    lines.push(`    ${emitRustExpr(def.body, ctx, 4, wantOwned)}`);
+    const ownership = def.returnType.kind === "List" ? "list" : wantOwned ? "string" : "borrow";
+    lines.push(`    ${emitRustExpr(def.body, ctx, 4, ownership)}`);
     lines.push("}");
     lines.push("");
   }

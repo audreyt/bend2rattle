@@ -15,5 +15,35 @@ pub fn run() -> u8 {
             println!("{}", kernel::plus(k, x));
         }
     }
+    for seed in [false, true] {
+        println!("{} {}", kernel::poly(seed), kernel::roundtrip(seed));
+        for len in 0..=6 {
+            for mask in 0..(1u64 << len) {
+                let mut xs = Vec::new();
+                for i in 0..len {
+                    xs.push((mask & (1u64 << i)) != 0);
+                }
+                println!("{} {}", kernel::left(&xs, seed), kernel::right(&xs, seed));
+                let ys = kernel::inverted(&xs);
+                println!("{}", ys.len());
+                for value in ys { println!("{}", value); }
+            }
+        }
+    }
+    for n in [0u64, 1, 2, 3, 4, 5, 9] {
+        println!("{}", kernel::poly_number(n));
+    }
+    let data = [1u64, 2, 3, 4, 0, 9, 3, 9];
+    for end in 0..=data.len() {
+        let xs = &data[..end];
+        println!("{} {}", kernel::any_zero(xs), kernel::all_small(xs));
+        let flags = kernel::flags(xs);
+        let kept = kernel::kept(xs);
+        let pipeline = kernel::pipeline(xs);
+        println!("{} {} {}", flags.len(), kept.len(), pipeline.len());
+        for flag in flags { println!("{}", flag); }
+        for value in kept { println!("{}", value); }
+        for flag in pipeline { println!("{}", flag); }
+    }
     0
 }

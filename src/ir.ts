@@ -1,5 +1,6 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { prepareDefinitions } from "./specialize.ts";
+import { dependencyOrder, isInstance } from "./templates.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
 
@@ -581,6 +582,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
 
   for (const name of orderedNames) {
     if (!isKernelSymbol(name)) continue;
+    if (isInstance(name) || name.startsWith("List.contains~")) continue;
     const tld = book.tlds[name];
     if (!tld || tld.$ !== "Def") continue;
     if (tld.u) {
@@ -1352,7 +1354,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
     adts,
     adtByName,
     ctorToAdt,
-    defs,
+    defs: dependencyOrder(defs),
     defByName,
     erasedTypeDefs,
     specialized: prepared.finish(),

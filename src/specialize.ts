@@ -1,5 +1,6 @@
 import type { BendDef, LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
+import { filterPut, instances } from "./templates.ts";
 
 export interface Definition {
   readonly name: string;
@@ -38,14 +39,22 @@ function suspend(term: LTerm): Suspension {
 // reduce at a concrete use site; a residual open argument is an error.
 class Specializer {
   private readonly used = new Set<string>();
+  private readonly templates;
+  readonly pending = new Set<Definition>();
   private remaining = 100_000;
   private next = 0;
 
   constructor(
     private readonly helpers: ReadonlyMap<string, Definition>,
     private readonly curried: ReadonlyMap<string, Definition>,
-    private readonly book: LoadedBendBundle["book"],
-  ) {}
+    private readonly bundle: LoadedBendBundle,
+  ) {
+    this.templates = instances(bundle);
+  }
+
+  get active(): boolean {
+    return !!(this.helpers.size || this.curried.size || this.templates.size);
+  }
 
   // Push applications of a runtime-selected callback into its alternatives,
   // but leave each constructor's payload binders outside the application.
@@ -56,7 +65,7 @@ class Specializer {
       this.casesWithFields({ term: handler, scope }, fields, tail, depth);
     if (term.$ === "Lam") return branch(term, 1);
     if (term.$ !== "Mat") throw new Bend2RattleUnsupportedError("match", term.$);
-    const ctor = this.book.ctrs[term.k];
+    const ctor = this.bundle.book.ctrs[term.k];
     if (!ctor) throw new Bend2RattleUnsupportedError("constructor", term.k);
     return { ...term, h: branch(term.h, ctor.n), m: this.cases({ term: term.m, scope }, tail, depth) };
   }
@@ -90,6 +99,20 @@ class Specializer {
         return bound ? this.reduce(bound, args, depth + 1) : proceed(term);
       }
       case "Ref": {
+        const instance = this.templates.get(term.k);
+        if (instance) {
+          if (args.length < instance.erased) {
+            throw new Bend2RattleUnsupportedError(term.k, "partial template prefix");
+          }
+          this.used.add(term.k);
+          this.pending.add(instance);
+          return args.slice(instance.erased).reduce<LTerm>(
+            (fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), term,
+          );
+        }
+        if (term.k === "List.filter.put") {
+          return this.reduce(suspend(filterPut(this.bundle)), args, depth + 1);
+        }
         const helper = this.helpers.get(term.k) ?? this.curried.get(term.k);
         if (helper) {
           this.used.add(term.k);
@@ -205,10 +228,16 @@ export function prepareDefinitions(
       roots.push(def);
     }
   }
-  const pass = new Specializer(helpers, curried, bundle.book);
-  const normalize = (term: LTerm) => helpers.size || curried.size ? pass.normalize(term) : term;
+  const pass = new Specializer(helpers, curried, bundle);
+  const normalize = (term: LTerm) => pass.active ? pass.normalize(term) : term;
+  const definitions = roots.map(d => ({ ...d, body: pass.active ? pass.entry(d) : d.body }));
+  // Iterating the set visits newly discovered instances once, even when
+  // an instance references itself or another instance.
+  for (const instance of pass.pending) {
+    definitions.push({ ...instance, body: pass.entry(instance) });
+  }
   return {
-    definitions: roots.map(d => ({ ...d, body: helpers.size || curried.size ? pass.entry(d) : d.body })),
+    definitions,
     normalize,
     finish: () => pass.finish(),
   };
