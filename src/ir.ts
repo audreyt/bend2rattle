@@ -2,6 +2,7 @@ import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.
 import { prepareDefinitions } from "./specialize.ts";
 import { layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, isInstance } from "./templates.ts";
+import { decodeStringLit } from "./string-literals.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
 
@@ -67,6 +68,7 @@ export type IrPrimitiveOp =
   | "Nat.sub"
   | "Nat.show"
   | "String.eq"
+  | "String.starts_with"
   | "String.is_empty"
   | "String.append"
   | "List.last_str"
@@ -300,48 +302,6 @@ function decodeNatLit(term: LTerm): bigint | null {
     if (cur.$ === "Ctr" && cur.k === "Succ" && cur.x.length === 1) {
       n += 1n;
       cur = cur.x[0]!;
-      continue;
-    }
-    return null;
-  }
-}
-
-function decodeU32Lit(term: LTerm): number | null {
-  if (term.$ !== "Ctr" || term.k !== "U32" || term.x.length !== 1) return null;
-  let cur = term.x[0]!;
-  let bits = 0;
-  let shift = 0;
-  while (true) {
-    if (cur.$ === "Ctr" && cur.k === "WNil" && cur.x.length === 0) return bits >>> 0;
-    if (cur.$ === "Ctr" && cur.k === "WCon" && cur.x.length === 2) {
-      const bit = cur.x[0]!;
-      if (bit.$ === "Ctr" && bit.k === "True") bits |= 1 << shift;
-      else if (!(bit.$ === "Ctr" && bit.k === "False")) return null;
-      shift++;
-      cur = cur.x[1]!;
-      continue;
-    }
-    return null;
-  }
-}
-
-function decodeCharLit(term: LTerm): string | null {
-  if (term.$ !== "Ctr" || term.k !== "Chr" || term.x.length !== 1) return null;
-  const cp = decodeU32Lit(term.x[0]!);
-  if (cp === null) return null;
-  return String.fromCodePoint(cp);
-}
-
-function decodeStringLit(term: LTerm): string | null {
-  const chars: string[] = [];
-  let cur = term;
-  while (true) {
-    if (cur.$ === "Ctr" && cur.k === "SNil" && cur.x.length === 0) return chars.join("");
-    if (cur.$ === "Ctr" && cur.k === "SCon" && cur.x.length === 2) {
-      const ch = decodeCharLit(cur.x[0]!);
-      if (ch === null) return null;
-      chars.push(ch);
-      cur = cur.x[1]!;
       continue;
     }
     return null;
@@ -730,7 +690,7 @@ export function extractIrModule(
         throw new Bend2RattleUnsupportedError(ctx, "non-literal Succ{...} expression is unsupported");
       }
       if (term.k === "SNil" || term.k === "SCon") {
-        const strVal = decodeStringLit(term);
+        const strVal = decodeStringLit(term, ctx);
         if (strVal !== null) {
           registerStringLit(strVal);
           return { kind: "StrLit", value: strVal };
@@ -873,6 +833,7 @@ export function extractIrModule(
           "Nat.max": "Nat.max",
           "Nat.min": "Nat.min",
           "String.eq": "String.eq",
+          "String.starts_with": "String.starts_with",
         };
         if (Object.hasOwn(binaryPrim, fnName) && args.length === 2) {
           return {

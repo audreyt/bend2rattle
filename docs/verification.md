@@ -42,6 +42,34 @@ reconstruction. It does not prove the Rust or AnTT pretty-printers, the
 machine representation of naturals, or a theorem about every possible
 input module. Inspect the generated proof to audit that boundary.
 
+## String prefixes
+
+`String.starts_with(s, p)` asks whether `s` begins with `p`, not whether
+`p` occurs anywhere in `s`. Empty and exact prefixes succeed. A longer
+prefix fails. Comparison is case-sensitive, with no Unicode normalization.
+For Unicode scalar strings, a complete prefix encodes to a UTF-8 byte
+prefix and conversely. The compiler rejects non-scalar character literals.
+NUL is a byte, not a terminator.
+
+The [example](../examples/prefix) uses two parameters, either literal
+position, two literals and a nested predicate. Rust compares the two
+`as_bytes()` slices. In `specs/Lib.antt`, `str-starts-with` uses Rattle's
+`Sequences.Search.starts_with` with `eqb`: compare the prefix with the
+first `length p` bytes of the input. The helper is emitted only when used.
+
+Run `bash scripts/prefix.sh --rust`. The CLI checks eight source laws
+(including the empty prefix for every string) and five pointwise IR
+equalities, then regenerates the files with `--check`. In the printed
+directory, compare `bend` with `native` for the same `texts` corpus.
+The script checks Bend's answers against JavaScript expectations and
+requires a compiled suffix mutant to disagree (`suffix.diff`). It also
+rejects a non-string argument, a surrogate and a source mutation that
+swaps the two arguments under the original proof.
+
+These checks do not prove the UTF-8 correspondence or the target code.
+`bash scripts/prefix.sh --rattle` requires a bootstrapped `RATTLE_ROOT`
+and runs the separate target proof gate before comparing the executable.
+
 ## How callbacks disappear
 
 `src/specialize.ts` retains each argument with its lexical environment.

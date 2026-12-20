@@ -97,6 +97,11 @@ expected file with the bytes on disk. That check does not remove or detect
 unrelated files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt`
 and `out/probe/bend2rattle.manifest.json` together.
 
+For `String.starts_with(s, p)`, either `String` operand can be a parameter
+or a literal. Run `bash scripts/prefix.sh --rust` to check the
+[prefix example](examples/prefix/kernel.bend) against pinned Bend, including
+Unicode, newlines and embedded NULs. See [proof scope](docs/verification.md#string-prefixes).
+
 For a binary with 98 source laws, run:
 
 ```sh

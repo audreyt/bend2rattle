@@ -1,7 +1,6 @@
 import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, toSnakeIdent } from "./ir.ts";
 import type {
   IrAdt,
-  IrDef,
   IrExpr,
   IrModule,
   IrPattern,
@@ -18,6 +17,7 @@ import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./l
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, selfField, sizeEquations } from "./recursive.ts";
 import { treeClones } from "./recursive_ownership.ts";
+import { quoteString, utf8ByteList } from "./string-literals.ts";
 
 export interface EmitOptions {
   crateName: string;
@@ -152,16 +152,6 @@ function hasBorrowedType(t: IrType): boolean {
   return t.kind === "String" || t.kind === "Maybe" || t.kind === "List";
 }
 
-function utf8ByteList(s: string): string {
-  const bytes = Buffer.from(s, "utf8");
-  if (bytes.length === 0) return "[]";
-  return `[ ${[...bytes].join(", ")} ]`;
-}
-
-function rustStringLiteral(s: string): string {
-  return JSON.stringify(s);
-}
-
 function emitAnttExpr(
   expr: IrExpr,
   ir: IrModule,
@@ -236,6 +226,8 @@ function emitAnttExpr(
           return `(of_natural (${a[0]}))`;
         case "String.eq":
           return `(${sp}str_eq (${a[0]}) (${a[1]}))`;
+        case "String.starts_with":
+          return `(${sp}str-starts-with (${a[0]}) (${a[1]}))`;
         case "String.is_empty":
           return `(${sp}str_is_empty (${a[0]}))`;
         case "String.append":
@@ -536,7 +528,7 @@ function collectUsedPrims(ir: IrModule): Set<string> {
   return used;
 }
 
-function anttClausePattern(pat: IrPattern, ir: IrModule): { text: string; binds: string[] } {
+function anttClausePattern(pat: IrPattern): { text: string; binds: string[] } {
   switch (pat.kind) {
     case "Wildcard":
       return { text: pat.bind ?? "_", binds: pat.bind ? [pat.bind] : [] };
@@ -602,6 +594,9 @@ function emitSpecsLibAntt(ir: IrModule): string {
     lines.push("from RattleOwnership.References use RefValue");
   }
   const usedPrims = collectUsedPrims(ir);
+  if (usedPrims.has("String.starts_with")) {
+    lines.push("from Rattle.core.specs.Sequences.Search use starts_with as bytes-starts-with");
+  }
   if (usedPrims.has("Nat.sub")) lines.push("from Prim.Native.Nat use ◌-◌");
   if (usedPrims.has("Nat.show")) {
     lines.push("from Rattle.core.specs.Numbers.Decimal use of_natural");
@@ -628,6 +623,12 @@ function emitSpecsLibAntt(ir: IrModule): string {
   lines.push("str_is_empty [] = true");
   lines.push("str_is_empty (_ ∷ _) = false");
   lines.push("");
+
+  if (usedPrims.has("String.starts_with")) {
+    lines.push("abbrev pub str-starts-with : List ℕ → List ℕ → Bool");
+    lines.push("str-starts-with s p = bytes-starts-with eqb s p");
+    lines.push("");
+  }
 
   if (ir.usesListLastStr || ir.usesListContainsStr) {
     lines.push("abbrev pub deref_strs : List (RefValue (List ℕ)) → List (List ℕ)");
@@ -699,7 +700,7 @@ function emitSpecsLibAntt(ir: IrModule): string {
       }
       const restParams = def.params.slice(1).map((p) => p.rustName);
       for (const arm of def.body.arms) {
-        const pat = anttClausePattern(arm.pattern, ir);
+        const pat = anttClausePattern(arm.pattern);
         const armEnv = new Map(env);
         if (ir.trees && first.type.kind === "Adt") armEnv.set(first.rustName, pat.text);
         for (const b of pat.binds) armEnv.set(b, b);
@@ -905,7 +906,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
     case "NatLit":
       return `${expr.value}u64`;
     case "StrLit":
-      return ownedWanted ? `String::from(${rustStringLiteral(expr.value)})` : rustStringLiteral(expr.value);
+      return ownedWanted ? `String::from(${quoteString(expr.value)})` : quoteString(expr.value);
     case "NoneLit":
       return "None";
     case "SomeLit":
@@ -974,6 +975,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           return `(${a[0]}).to_string()`;
         case "String.eq":
           return `(${emitBorrowedString(expr.args[0]!, ctx, indent)} == ${emitBorrowedString(expr.args[1]!, ctx, indent)})`;
+        case "String.starts_with":
+          return `(${a[0]}).as_bytes().starts_with((${a[1]}).as_bytes())`;
         case "String.is_empty":
           return `(${emitBorrowedString(expr.args[0]!, ctx, indent)}.is_empty())`;
         case "String.append": {
@@ -1074,7 +1077,6 @@ function emitListMatch(
   scrut: string,
   ownership: ReturnOwnership,
 ): string {
-  const { ir } = ctx;
   const pad = " ".repeat(indent);
   const nilArm = expr.arms.find((a) => a.pattern.kind === "ListNil");
   const consArm = expr.arms.find((a) => a.pattern.kind === "ListCons");
@@ -1115,7 +1117,6 @@ function emitNatMatch(
   scrut: string,
   ownership: ReturnOwnership,
 ): string {
-  const { ir } = ctx;
   const pad = " ".repeat(indent);
   const zeroArm = expr.arms.find((a) => a.pattern.kind === "NatZero");
   const succArm = expr.arms.find((a) => a.pattern.kind === "NatSucc");

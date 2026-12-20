@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { IrDef, IrExpr, IrModule, IrType } from "./ir.ts";
 import { loadVerifiedBendBundle, sha256Hex } from "./loader.ts";
+import { quoteString } from "./string-literals.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 function reject(reason: string): never {
@@ -30,7 +31,7 @@ function projection(d: IrDef, names: ReadonlyMap<string, string>): string {
       case "Var": return args[d.params.findIndex(p => p.rustName === e.name)] ?? reject(e.name);
       case "NatLit": return `${e.value}n`;
       case "BoolLit": return e.value ? "True{}" : "False{}";
-      case "StrLit": return JSON.stringify(e.value);
+      case "StrLit": return quoteString(e.value);
       case "Ctor":
         if (e.args.length) reject(`payload constructor ${e.ctor}`);
         return `K.${e.ctor}{}`;

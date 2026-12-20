@@ -1,0 +1,16 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+#[unconfined]
+pub fn run() -> u8 {
+    let Ok(text) = std::io::read_to_string(std::io::stdin()) else { return 2 };
+    println!("{}", kernel::literal());
+    for s in text.as_str().split('\x1f') {
+        println!("{} {}", kernel::marked(s), kernel::fits(s));
+        for p in text.as_str().split('\x1f') {
+            println!("{} {}", kernel::begins(s, p), kernel::proper(s, p));
+        }
+    }
+    0
+}
