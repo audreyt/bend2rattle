@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+
+use crate::kernel::{self, Code, Expr, Gate};
+
+#[unconfined]
+pub fn run() -> u8 {
+    fn encode(code: &Code) -> String {
+        match code {
+            Code::Push(bit) => u8::from(*bit).to_string(),
+            Code::Negate(arg) => format!("!{}", encode(arg)),
+            Code::Conjoin(l, r) => format!("&{}{}", encode(l), encode(r)),
+            Code::Disjoin(l, r) => format!("|{}{}", encode(l), encode(r)),
+        }
+    }
+    fn row(tree: Expr) {
+        let code = kernel::compile(tree.clone());
+        let twin = kernel::unwrap(kernel::duplicate(tree.clone()));
+        println!("{} {} {} {} {}", kernel::eval(tree), kernel::execute(code.clone()),
+                 encode(&code), kernel::depth(code), encode(&twin));
+    }
+    let bits = [Expr::Bit(false), Expr::Bit(true)];
+    let mut trees = bits.to_vec();
+    for _ in 0..2 {
+        let mut next = bits.to_vec();
+        for op in [Gate::Both, Gate::EitherBit, Gate::Invert] {
+            for l in &trees {
+                for r in &trees {
+                    next.push(Expr::Apply(op, Box::new(l.clone()), Box::new(r.clone())));
+                }
+            }
+        }
+        trees = next;
+    }
+    for tree in trees { row(tree); }
+    for x in [false, true] { row(kernel::sample(x)); }
+    let mut spine = Expr::Bit(true);
+    for _ in 0..64 {
+        spine = Expr::Apply(Gate::Invert, Box::new(spine), Box::new(Expr::Bit(false)));
+        row(spine.clone());
+    }
+    0
+}

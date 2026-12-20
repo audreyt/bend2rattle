@@ -1,5 +1,6 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { prepareDefinitions } from "./specialize.ts";
+import { layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, isInstance } from "./templates.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
@@ -14,7 +15,7 @@ export type IrType =
   | { kind: "List"; inner: IrType }
   | { kind: "Adt"; name: string };
 
-/** Scalar (Copy) element types allowed inside ADT fields and structural recursion. */
+/** Field types; a user ADT can own a tree in recursive mode. */
 export function isScalarType(t: IrType): boolean {
   return t.kind === "Bool" || t.kind === "Nat" || t.kind === "Adt";
 }
@@ -139,6 +140,7 @@ export interface IrLaw {
 }
 
 export interface IrModule {
+  readonly trees?: TreeLayout;
   adts: IrAdt[];
   adtByName: Map<string, IrAdt>;
   ctorToAdt: Map<string, { adt: IrAdt; ctor: IrAdtCtor }>;
@@ -472,7 +474,10 @@ function peelLambdas(
   return { binds, body: cur };
 }
 
-export function extractIrModule(bundle: LoadedBendBundle): IrModule {
+export function extractIrModule(
+  bundle: LoadedBendBundle,
+  options: { readonly recursive?: boolean } = {},
+): IrModule {
   const { book, bend, baseNames, kernelNamespace, lawsNamespace } = bundle;
   const kPrefix = qualifyPrefix(kernelNamespace);
   const lPrefix = lawsNamespace !== null ? qualifyPrefix(lawsNamespace) : null;
@@ -509,14 +514,11 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
     }
   }
 
-  const adts: IrAdt[] = [];
   const adtByName = new Map<string, IrAdt>();
   const ctorToAdt = new Map<string, { adt: IrAdt; ctor: IrAdtCtor }>();
-  const adtDeps = new Map<string, Set<string>>();
 
   for (const [fullName, raw] of rawAdts) {
     const shortName = stripPrefix(fullName, kernelNamespace);
-    const deps = new Set<string>();
     const ctors: IrAdtCtor[] = [];
     for (const c of raw.c) {
       const loweredC = bend.term_lower(c.T, 0);
@@ -536,7 +538,6 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
             `field type '${ft.kind}' inside user ADT is unsupported in the boot subset (only scalar Bool/Nat/Adt fields; keep strings and lists in top-level tables)`,
           );
         }
-        if (ft.kind === "Adt") deps.add(ft.name);
         fields.push({ name: b.name, rustName: toSnakeIdent(b.name), type: ft });
       }
       ctors.push({
@@ -555,26 +556,21 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       kind: isSingleRecord ? "struct" : "enum",
       ctors,
     };
-    adts.push(irAdt);
     adtByName.set(shortName, irAdt);
-    adtDeps.set(shortName, deps);
     for (const ctor of ctors) {
       ctorToAdt.set(ctor.fullName, { adt: irAdt, ctor });
     }
   }
 
-  const adtVisitState = new Map<string, number>();
-  const visitAdt = (name: string) => {
-    const st = adtVisitState.get(name) ?? 0;
-    if (st === 1) {
-      throw new Bend2RattleUnsupportedError(name, "recursive user ADT is unsupported");
+  const layout = layoutAdts(adtByName, options.recursive === true);
+  const parseType = (term: LTerm, ctx: string): IrType => {
+    const t = parseIrType(term, ctx, kernelNamespace, knownAdts);
+    if ((t.kind === "List" || t.kind === "Maybe") && t.inner.kind === "Adt" &&
+        layout.trees?.owned.has(t.inner.name)) {
+      throw new Bend2RattleUnsupportedError(ctx, `${t.kind} of tree values is unsupported`);
     }
-    if (st === 2) return;
-    adtVisitState.set(name, 1);
-    for (const dep of adtDeps.get(name) ?? []) visitAdt(dep);
-    adtVisitState.set(name, 2);
+    return t;
   };
-  for (const adt of adts) visitAdt(adt.shortName);
 
   const rawDefs: [string, BendDef][] = [];
   const erasedTypeDefs: string[] = [];
@@ -620,7 +616,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
           `erased/type parameter '${b.name}' in runtime kernel function is unsupported`,
         );
       }
-      const pType = parseIrType(b.typeTerm, `${shortName}(${b.name})`, kernelNamespace, knownAdts);
+      const pType = parseType(b.typeTerm, `${shortName}(${b.name})`);
       let rustParam = b.name === "_" ? `arg${params.length}` : toSnakeIdent(b.name);
       if (seenParamNames.has(rustParam)) {
         let idx = 2;
@@ -630,7 +626,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       seenParamNames.add(rustParam);
       params.push({ name: b.name, rustName: rustParam, quant: b.q, type: pType });
     }
-    const returnType = parseIrType(ret, `${shortName} return`, kernelNamespace, knownAdts);
+    const returnType = parseType(ret, `${shortName} return`);
     sigByFullName.set(fullName, {
       shortName,
       rustName: toSnakeIdent(shortName),
@@ -677,6 +673,18 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
   let usesListConstruction = false;
   const listGetElems = new Set<string>();
 
+  // Keep lexical identities distinct after snake-case conversion. In particular,
+  // shadowing a child must never give a different value its descent evidence.
+  const localName = (name: string, env: ReadonlyMap<number, string>): string => {
+    const base = toSnakeIdent(name);
+    if (!layout.trees) return base;
+    const taken = new Set([...env.values(), ...seenRust, ...seenAntt]);
+    let result = base;
+    let suffix = 0;
+    while (result === "_" || taken.has(result)) result = `${base}_${++suffix}`;
+    return result;
+  };
+
   const lowerExpr = (
     term: LTerm,
     env: Map<number, string>,
@@ -686,7 +694,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
     expected?: IrType,
   ): IrExpr => {
     if (term.$ === "Ann") {
-      const annType = parseIrType(term.T, ctx, kernelNamespace, knownAdts);
+      const annType = parseType(term.T, ctx);
       return lowerExpr(term.x, env, ctx, mode, callsOut, annType);
     }
     if (term.$ === "Var") {
@@ -795,7 +803,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       const bindings: { name: string; value: IrExpr }[] = [];
       for (let j = 0; j < term.k.length; j++) {
         const val = lowerExpr(term.v[j]!, nextEnv, ctx, mode, callsOut);
-        const nm = toSnakeIdent(term.k[j]!);
+        const nm = localName(term.k[j]!, nextEnv);
         bindings.push({ name: nm, value: val });
         nextEnv.set(term.i[j]!, nm);
       }
@@ -834,7 +842,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       if (head.$ === "Ref") {
         const fnName = head.k;
         if (fnName === "Bool.pick" && args.length === 4) {
-          const resultType = parseIrType(args[0]!, ctx, kernelNamespace, knownAdts);
+          const resultType = parseType(args[0]!, ctx);
           return {
             kind: "If",
             resultType,
@@ -916,7 +924,10 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
           };
         }
         const listElem = (typeTerm: LTerm): IrType => {
-          const t = parseIrType(typeTerm, ctx, kernelNamespace, knownAdts);
+          const t = parseType(typeTerm, ctx);
+          if (t.kind === "Adt" && layout.trees?.owned.has(t.name)) {
+            throw new Bend2RattleUnsupportedError(ctx, "List of tree values is unsupported");
+          }
           if (!isContainerElementType(t)) {
             throw new Bend2RattleUnsupportedError(ctx, `List element type '${t.kind}' unsupported`);
           }
@@ -1078,7 +1089,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       const armEnv = new Map(baseEnv);
       const bindNames: string[] = [];
       for (const b of binds) {
-        const rn = toSnakeIdent(b.name);
+        const rn = localName(b.name, armEnv);
         armEnv.set(b.i, rn);
         bindNames.push(rn);
       }
@@ -1141,7 +1152,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
 
     if (fallback.$ === "Lam") {
       const armEnv = new Map(env);
-      const bindName = toSnakeIdent(fallback.k);
+      const bindName = localName(fallback.k, armEnv);
       armEnv.set(fallback.i, bindName);
       let innerBody = fallback.f;
       if (extraArgs.length > 0) {
@@ -1334,7 +1345,7 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
         ) {
           hypotheses.push(lowerProp(cur.A, env, `law ${shortName} hyp ${cur.k}`, callsOut));
         } else {
-          const bType = parseIrType(cur.A, `law ${shortName} binder ${cur.k}`, kernelNamespace, knownAdts);
+          const bType = parseType(cur.A, `law ${shortName} binder ${cur.k}`);
           const safeName = toAnttIdent(cur.k);
           binders.push({ name: safeName, type: bType });
           env.set(cur.i, safeName);
@@ -1352,8 +1363,9 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
     }
   }
 
-  return {
-    adts,
+  const ir: IrModule = {
+    adts: layout.adts,
+    ...(layout.trees && { trees: layout.trees }),
     adtByName,
     ctorToAdt,
     defs: dependencyOrder(defs),
@@ -1372,4 +1384,6 @@ export function extractIrModule(bundle: LoadedBendBundle): IrModule {
       usesListConstruction ||
       defs.some((d) => d.returnType.kind === "List"),
   };
+  if (ir.trees) checkTreeRecursion(ir, ir.trees);
+  return ir;
 }

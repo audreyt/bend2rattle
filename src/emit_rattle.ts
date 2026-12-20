@@ -16,6 +16,8 @@ import {
 } from "./laws.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
+import { childBindings, selfField, sizeEquations } from "./recursive.ts";
+import { treeClones } from "./recursive_ownership.ts";
 
 export interface EmitOptions {
   crateName: string;
@@ -671,6 +673,11 @@ function emitSpecsLibAntt(ir: IrModule): string {
     lines.push("");
   }
 
+  for (const adt of ir.adts) {
+    const size = ir.trees?.sizes.get(adt.shortName);
+    if (size) lines.push(...sizeEquations(adt, size));
+  }
+
   for (const def of ir.defs) {
     const paramTys = def.params.map((p) => anttType(p.type, false));
     const retTy = anttType(def.returnType, false);
@@ -694,6 +701,7 @@ function emitSpecsLibAntt(ir: IrModule): string {
       for (const arm of def.body.arms) {
         const pat = anttClausePattern(arm.pattern, ir);
         const armEnv = new Map(env);
+        if (ir.trees && first.type.kind === "Adt") armEnv.set(first.rustName, pat.text);
         for (const b of pat.binds) armEnv.set(b, b);
         const lhs = [def.anttName, pat.text, ...restParams].join(" ");
         lines.push(`${lhs} = ${emitAnttExpr(arm.body, ir, armEnv, false)}`);
@@ -838,6 +846,8 @@ function emitProofsLibAntt(ir: IrModule, crateName: string): string {
 
 interface RustCtx {
   ir: IrModule;
+  readonly textSlices?: ReadonlySet<string>;
+  readonly clones?: ReadonlySet<IrExpr>;
   /** Variables whose String value is borrowed (&str); all other String vars are owned. */
   borrowed: Set<string>;
 }
@@ -889,7 +899,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       if (ownedWanted) {
         return ctx.borrowed.has(expr.name) ? `String::from(${expr.name})` : `${expr.name}.clone()`;
       }
-      return expr.name;
+      return ctx.clones?.has(expr) ? `${expr.name}.clone()` : expr.name;
     case "BoolLit":
       return expr.value ? "true" : "false";
     case "NatLit":
@@ -917,7 +927,12 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       const adt = ir.adtByName.get(expr.adt)!;
       if (adt.kind === "enum") {
         if (expr.args.length === 0) return `${adt.shortName}::${expr.ctor}`;
-        const args = expr.args.map((a) => emitRustExpr(a, ctx, indent)).join(", ");
+        const ctor = adt.ctors.find(c => c.shortName === expr.ctor);
+        const args = expr.args.map((a, i) => {
+          const value = emitRustExpr(a, ctx, indent);
+          const field = ctor?.fields[i];
+          return field && selfField(adt, field) ? `Box::new(${value})` : value;
+        }).join(", ");
         return `${adt.shortName}::${expr.ctor}(${args})`;
       }
       const ctor = adt.ctors[0]!;
@@ -946,8 +961,10 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         case "Nat.is_ge":
           return `(${a[0]} >= ${a[1]})`;
         case "Nat.max":
+          if (ir.trees) return `{ let (x, y) = (${a[0]}, ${a[1]}); if x >= y { x } else { y } }`;
           return `if ${a[0]} >= ${a[1]} { ${a[0]} } else { ${a[1]} }`;
         case "Nat.min":
+          if (ir.trees) return `{ let (x, y) = (${a[0]}, ${a[1]}); if x <= y { x } else { y } }`;
           return `if ${a[0]} <= ${a[1]} { ${a[0]} } else { ${a[1]} }`;
         case "Nat.add":
           return `(${a[0]} + ${a[1]})`;
@@ -1008,7 +1025,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       return `if ${c} {\n${pad}    ${t}\n${pad}} else {\n${pad}    ${e}\n${pad}}`;
     }
     case "Let": {
-      const nextCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
+      const nextCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed) };
       const stmts = expr.bindings
         .map((b) => {
           const val = emitRustExpr(b.value, nextCtx, indent + 4);
@@ -1031,9 +1048,18 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       }
       const armLines = expr.arms.map((arm) => {
         const pat = emitRustPattern(arm.pattern, ir);
-        const armCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
+        const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed) };
         if (arm.pattern.kind === "Some" && !ir.ownedMode) armCtx.borrowed.add(arm.pattern.bind);
         const body = emitRustExpr(arm.body, armCtx, indent + 8, ownership);
+        if (arm.pattern.kind === "Ctor" && ir.trees?.sizes.has(arm.pattern.adt)) {
+          const adt = ir.adtByName.get(arm.pattern.adt);
+          if (!adt) throw new Bend2RattleUnsupportedError(arm.pattern.adt, "missing tree type");
+          const children = childBindings(adt, arm.pattern);
+          if (children.length) {
+            const moves = children.map(name => `${pad}        let ${name} = *${name};`).join("\n");
+            return `${pad}    ${pat} => {\n${moves}\n${pad}        ${body}\n${pad}    },`;
+          }
+        }
         return `${pad}    ${pat} => ${body},`;
       });
       return `match ${scrut} {\n${armLines.join("\n")}\n${pad}}`;
@@ -1055,7 +1081,7 @@ function emitListMatch(
   const wildcard = expr.arms.find((a) => a.pattern.kind === "Wildcard");
   const emitArm = (arm: (typeof expr.arms)[number] | undefined, binds: string[]): string => {
     if (!arm) return "";
-    const armCtx: RustCtx = { ir, borrowed: new Set(ctx.borrowed) };
+    const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed) };
     for (const b of binds) armCtx.borrowed.add(b);
     return emitRustExpr(arm.body, armCtx, indent + 8, ownership);
   };
@@ -1067,7 +1093,13 @@ function emitListMatch(
   let consBody: string;
   if (consArm && consArm.pattern.kind === "ListCons") {
     const p = consArm.pattern;
-    consBody = `${pad}    let ${p.head} = ${scrut}[0];\n${pad}    let ${p.tail} = &${scrut}[1..];\n${pad}    ${emitArm(consArm, [p.head])}`;
+    const text = ctx.textSlices?.has(scrut);
+    const next = new Set(ctx.textSlices);
+    if (text) next.add(p.tail);
+    const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed), textSlices: next };
+    armCtx.borrowed.add(p.head);
+    const value = `${scrut}[0]${text ? ".as_str()" : ""}`;
+    consBody = `${pad}    let ${p.head} = ${value};\n${pad}    let ${p.tail} = &${scrut}[1..];\n${pad}    ${emitRustExpr(consArm.body, armCtx, indent + 8, ownership)}`;
   } else if (wildcard) {
     consBody = `${pad}    ${emitArm(wildcard, wildcard.pattern.kind === "Wildcard" && wildcard.pattern.bind ? [wildcard.pattern.bind] : [])}`;
   } else {
@@ -1184,6 +1216,7 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
     const renamedBody = renameExprVars(plan.bodyExpr, bodyEnvRenames);
     const ctx: RustCtx = {
       ir,
+      clones: treeClones(ir, plan.params, renamedBody),
       borrowed: new Set(
         plan.params
           .filter((p) => p.type.kind === "String")
@@ -1251,16 +1284,19 @@ function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {
   }
 }
 
-function emitAdtRust(adt: IrAdt): string {
+function emitAdtRust(adt: IrAdt, ir: IrModule): string {
   const lines: string[] = [];
+  const derive = ir.trees?.owned.has(adt.shortName) ? "#[derive(Clone)]" : "#[derive(Clone, Copy)]";
   if (adt.kind === "enum") {
-    lines.push("#[derive(Clone, Copy)]");
+    lines.push(derive);
     lines.push(`pub enum ${adt.shortName} {`);
     for (const c of adt.ctors) {
       if (c.fields.length === 0) {
         lines.push(`    ${c.shortName},`);
       } else {
-        const tys = c.fields.map((f) => rustValueType(f.type, false)).join(", ");
+        const tys = c.fields.map(f =>
+          selfField(adt, f) ? `Box<${adt.shortName}>` : rustValueType(f.type, false),
+        ).join(", ");
         lines.push(`    ${c.shortName}(${tys}),`);
       }
     }
@@ -1281,7 +1317,7 @@ function emitAdtRust(adt: IrAdt): string {
   }
 
   const ctor = adt.ctors[0]!;
-  lines.push("#[derive(Clone, Copy)]");
+  lines.push(derive);
   lines.push(`pub struct ${adt.shortName} {`);
   for (const f of ctor.fields) {
     lines.push(`    pub ${f.rustName}: ${rustValueType(f.type, false)},`);
@@ -1413,7 +1449,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
   }
 
   for (const adt of ir.adts) {
-    lines.push(emitAdtRust(adt));
+    lines.push(emitAdtRust(adt, ir));
     lines.push("");
   }
 
@@ -1479,6 +1515,9 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
     lines.push("{");
     const ctx: RustCtx = {
       ir,
+      clones: treeClones(ir, def.params, def.body),
+      textSlices: new Set(def.params.filter(p => owned && p.type.kind === "List" && p.type.inner.kind === "String")
+        .map(p => p.rustName)),
       borrowed: new Set(
         def.params
           .filter(
@@ -1511,6 +1550,7 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
   lines.push("from RattleGenerated.Prelude use ThisTarget");
   lines.push("mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where");
   lines.push(`use Rattle.${crateName}.crate.given {𝓁} as given`);
+  if (ir.trees) lines.push(`use Rattle.${crateName}.specs as specs`);
   lines.push("from native.List use length");
   lines.push("");
   for (const def of ir.defs) {
@@ -1521,6 +1561,8 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
       measure = first.rustName;
     } else if (first.type.kind === "List") {
       measure = `length ${first.rustName}.now`;
+    } else if (first.type.kind === "Adt" && ir.trees?.sizes.has(first.type.name)) {
+      measure = `specs.${ir.trees.sizes.get(first.type.name)} ${first.rustName}`;
     } else {
       throw new Bend2RattleUnsupportedError(
         def.shortName,
@@ -1547,7 +1589,7 @@ export function emitRattleCrate(
   const files: GeneratedFile[] = [];
 
   const isBinary = Boolean(opts.wireSource);
-  const needsStd = isBinary || ir.ownedMode;
+  const needsStd = isBinary || ir.ownedMode || Boolean(ir.trees);
   const buildBazel = isBinary
     ? `load("//bazel:rules.bzl", "rattle_binary")\n\nrattle_binary(\n    name = "${opts.crateName}",\n    deps = ["//library/std"],\n)\n`
     : `load("//bazel:rules.bzl", "rattle_library")\n\nrattle_library(\n    name = "${opts.crateName}",${needsStd ? '\n    deps = ["//library/std"],' : ""}\n)\n`;
