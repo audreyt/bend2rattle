@@ -1,11 +1,20 @@
 #![dialect(Rust)]
 
 use crate::kernel;
+use crate::callbacks::checked_lookup;
+
+fn read_at(_: u64, items: &[u64], i: u64) -> u64 { items[i as usize] }
+fn wrong(_: u64, _: &[u64], _: u64) -> u64 { 99 }
+fn forbidden(_: u64, _: &[u64], _: u64) -> u64 { panic!("called outside domain") }
 
 #[unconfined]
 pub fn run() -> u8 {
     // A distinct failure code identifies the inclusive-bound mutant.
     if kernel::lookup(2, &[5, 8], 2).is_some() { return 41; }
+    assert_eq!(checked_lookup(read_at, 2, &[5, 8], 1), Some(8));
+    assert_eq!(checked_lookup(wrong, 2, &[5, 8], 1), None);
+    assert_eq!(checked_lookup(forbidden, 2, &[5, 8], 2), None);
+    assert_eq!(checked_lookup(forbidden, 3, &[5, 8], 0), None);
     assert!(kernel::lookup(3, &[5, 8], 0).is_none());
     assert!(kernel::lookup(1, &[5, 8], 0).is_none());
     assert!(kernel::lookup(0, &[], 0).is_none());

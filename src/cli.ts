@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
-import { loadVerifiedBendBundle } from "./loader.ts";
+import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { validateScalars } from "./validate.ts";
 
 interface CliArgs {
@@ -18,21 +18,30 @@ interface CliArgs {
   allowUnprovedLaws: boolean;
   check: boolean;
   validateScalars?: boolean;
+  recursive?: boolean;
+  closures?: boolean;
+  dependent?: boolean;
+  implementation?: string;
 }
+
+const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent"]);
+const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
 function parseArgs(argv: string[]): CliArgs {
   const map = new Map<string, string>();
   const flags = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg === "--allow-unproved-laws" || arg === "--check" || arg === "--validate-scalars") {
+    const arg = argv[i];
+    if (!arg || flags.has(arg) || map.has(arg)) throw new TypeError(`Invalid or repeated option: ${arg}`);
+    if (switches.has(arg)) {
       flags.add(arg);
       continue;
     }
-    if (!arg.startsWith("--") || i + 1 >= argv.length) {
-      throw new Error(`Invalid CLI argument: ${arg}`);
+    const value = argv[++i];
+    if (!options.has(arg) || !value || value.startsWith("--")) {
+      throw new TypeError(`Invalid CLI argument: ${arg}`);
     }
-    map.set(arg, argv[++i]!);
+    map.set(arg, value);
   }
   const required = (k: string): string => {
     const v = map.get(k);
@@ -51,25 +60,24 @@ function parseArgs(argv: string[]): CliArgs {
     allowUnprovedLaws: flags.has("--allow-unproved-laws"),
     check: flags.has("--check"),
     validateScalars: flags.has("--validate-scalars"),
+    recursive: flags.has("--recursive"),
+    closures: flags.has("--closures"),
+    dependent: flags.has("--dependent"),
+    implementation: map.get("--implementation"),
   };
 }
 
-export async function runBend2Rattle(args: CliArgs): Promise<{
-  fileCount: number;
-  lawCount: number;
-  defCount: number;
-  adtCount: number;
-}> {
-  const bundle = await loadVerifiedBendBundle({
-    compilerLockPath: args.compilerLock,
-    compilerCacheDir: args.compilerCache,
-    kernelPath: args.kernel,
-    lawsPath: args.laws,
-    proofPath: args.proof,
-    allowUnprovedLaws: args.allowUnprovedLaws,
-  });
-  const ir = extractIrModule(bundle);
-  const wireSource = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
+async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: string) {
+  if (args.closures || args.dependent) {
+    if (args.validateScalars || args.allowUnprovedLaws) {
+      throw new TypeError("Extension modes require checked input and do not implement --validate-scalars");
+    }
+    const emitted = args.closures
+      ? await (await import("./closures.ts")).emitClosures(bundle, args.crateName, wireSource)
+      : await (await import("./dependent.ts")).emitDependent(bundle, args.crateName, wireSource, args.implementation);
+    return { files: emitted.files, counts: null };
+  }
+  const ir = extractIrModule(bundle, { recursive: args.recursive ?? false });
   const emitted = emitRattleCrate(bundle, ir, {
     crateName: args.crateName,
     wireSource,
@@ -84,6 +92,31 @@ export async function runBend2Rattle(args: CliArgs): Promise<{
     console.log(`VALIDATED scalar=${validated.checked.length} ${validated.checked.join(",")}`);
   }
 
+  return { files: emitted.files, counts: {
+    lawCount: emitted.manifest.laws.length,
+    defCount: emitted.manifest.runtime_defs.length,
+    adtCount: emitted.manifest.adts.length,
+  } };
+}
+
+export async function runBend2Rattle(args: CliArgs) {
+  if (args.implementation !== undefined && !args.dependent) {
+    throw new TypeError("--implementation requires --dependent");
+  }
+  if ([args.closures, args.dependent, args.recursive].filter(Boolean).length > 1) {
+    throw new TypeError("Choose only one of --recursive, --closures, --dependent");
+  }
+  if (!/^[a-z][a-z0-9_]*$/.test(args.crateName)) throw new TypeError("Invalid crate name");
+  const bundle = await loadVerifiedBendBundle({
+    compilerLockPath: args.compilerLock,
+    compilerCacheDir: args.compilerCache,
+    kernelPath: args.kernel,
+    lawsPath: args.laws,
+    proofPath: args.proof,
+    allowUnprovedLaws: args.allowUnprovedLaws,
+  });
+  const wire = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
+  const emitted = await lower(args, bundle, wire);
   const outDir = resolve(args.out);
   if (args.check) {
     for (const file of emitted.files) {
@@ -104,21 +137,16 @@ export async function runBend2Rattle(args: CliArgs): Promise<{
     }
   }
 
-  return {
-    fileCount: emitted.files.length,
-    lawCount: emitted.manifest.laws.length,
-    defCount: emitted.manifest.runtime_defs.length,
-    adtCount: emitted.manifest.adts.length,
-  };
+  return { fileCount: emitted.files.length, ...emitted.counts };
 }
 
 if (import.meta.main) {
   await (async () => {
     const args = parseArgs(process.argv.slice(2));
     const summary = await runBend2Rattle(args);
-    console.log(
-      `Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount} adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`,
-    );
+    const counts = summary.defCount === undefined ? "" :
+      ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;
+    console.log(`Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount}${counts}`);
   })().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

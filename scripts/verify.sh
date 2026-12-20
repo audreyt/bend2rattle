@@ -43,4 +43,8 @@ bash examples/press/negative.sh "$native"
 emit probe --kernel examples/probe.bend
 if [[ $mode == --rattle ]]; then bash scripts/prove.sh "$pkg/probe" probe; fi
 bash scripts/higher.sh "$mode"
+bash scripts/recursive.sh "$mode"
+bash scripts/closures.sh "$mode"
+bash scripts/dependent.sh "$mode"
+bash scripts/certificates.sh
 bash scripts/bootstrap.sh "$mode"

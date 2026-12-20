@@ -8,6 +8,7 @@ import type { Layout } from "./dependent-layout.ts";
 import { Lower } from "./dependent-lower.ts";
 import { bool, close, Terms, unsupported, variable } from "./dependent-terms.ts";
 import type { Entry, Value } from "./dependent-terms.ts";
+import { checkedImplementation } from "./dependent-callback.ts";
 
 export interface Boundary {
   readonly entry: Entry;
@@ -85,10 +86,18 @@ function compile(terms: Terms) {
   return { ir, signatures };
 }
 
-export function emitDependent(bundle: LoadedBendBundle, crateName: string, wire?: string) {
+export function emitDependent(bundle: LoadedBendBundle, crateName: string, wire?: string, implementation?: string) {
   const terms = new Terms(bundle);
   const { ir, signatures } = compile(terms);
   const emitted = emitRattleCrate(bundle, ir, { crateName, wireSource: wire });
+  const callback = implementation === undefined ? undefined :
+    checkedImplementation(signatures.get(implementation) ?? unsupported(implementation, "unknown implementation entry"));
+  if (callback) {
+    const root = emitted.files.find(f => f.relPath === (wire ? "src/main.rt" : "src/lib.rt"));
+    if (!root) unsupported(implementation ?? "dependent", "missing crate root");
+    root.content += wire ? "mod callbacks;\n" : "pub mod callbacks;\n";
+    emitted.files.push({ relPath: "src/callbacks.rt", content: callback.content });
+  }
   const boundaries = [...signatures.values()].map(({ entry, def, domains, result }) => ({
     source: entry.name, target: def.rustName,
     parameters: entry.params.map((p, i) => ({
@@ -99,6 +108,7 @@ export function emitDependent(bundle: LoadedBendBundle, crateName: string, wire?
   const metadata = {
     format: "bend2rattle-dependent-v1", boundaries,
     rejected: "None", evidence: "checked Bend terms; no target proof claimed",
+    callback: callback && { implementation, entry: callback.entry, pointer: callback.pointer },
     families: bundle.book.order.filter(k => !bundle.baseNames.has(k) && bundle.book.tlds[k]?.$ === "ADT"),
     type_level: [...terms.aliases], specialized: [...terms.specialized],
   };
