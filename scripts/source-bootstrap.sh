@@ -82,6 +82,12 @@ build emitter
 cmp "$checked/stage0/src/kernel.rt" "$work/rebuilt.rt"
 cmp "$checked/stage0/specs/Lib.antt" "$work/rebuilt.antt"
 echo 'SOURCE_CROSS_MATCH kernel.rt+Lib.antt'
+mkdir -p "$work/certificate/src" "$work/certificate/specs"
+cp "$work/rebuilt.rt" "$work/certificate/src/kernel.rt"
+cp "$work/rebuilt.antt" "$work/certificate/specs/Lib.antt"
+cp -R "$checked/validation" "$work/certificate/"
+bun checker/check.ts --kernel boot/backend.bend --out "$work/certificate" \
+  --trusted-sha256 a81ec66386f4900476e074d994650643a6a931fc556dbc95ad83422ea183385d
 exe=$native_compiler
 if printf 'def dangling() -> String:\n  "open\n' | "$exe" > "$work/rejected"; then
   exit 1

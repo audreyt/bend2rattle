@@ -12,5 +12,5 @@
     "noUncheckedIndexedAccess": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "scripts", "examples"]
+  "include": ["src", "scripts", "examples", "checker"]
 }
