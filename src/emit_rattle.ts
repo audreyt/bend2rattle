@@ -1,6 +1,7 @@
 import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, toSnakeIdent } from "./ir.ts";
 import type {
   IrAdt,
+  IrDef,
   IrExpr,
   IrModule,
   IrPattern,
@@ -14,6 +15,7 @@ import {
   returnModelRef,
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
+import { overflowConditions } from "./overflow.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, selfField, sizeEquations } from "./recursive.ts";
@@ -79,6 +81,8 @@ function anttType(t: IrType, prefixSpecs: boolean): string {
     case "Bool":
       return "Bool";
     case "Nat":
+    case "U32":
+    case "Char":
       return "ℕ";
     case "String":
       return "List ℕ";
@@ -98,6 +102,9 @@ function rustParamType(t: IrType, owned: boolean): string {
       return "bool";
     case "Nat":
       return "u64";
+    case "U32":
+    case "Char":
+      return "u32";
     case "String":
       return "&str";
     case "Maybe":
@@ -118,6 +125,9 @@ function rustValueType(t: IrType, owned: boolean): string {
       return "bool";
     case "Nat":
       return "u64";
+    case "U32":
+    case "Char":
+      return "u32";
     case "String":
       return owned ? "String" : "&'static str";
     case "Maybe":
@@ -172,6 +182,7 @@ function emitAnttExpr(
     case "BoolLit":
       return expr.value ? "true" : "false";
     case "NatLit":
+    case "U32Lit":
       return expr.value.toString();
     case "StrLit": {
       if (expr.value === "") return "[]";
@@ -225,6 +236,55 @@ function emitAnttExpr(
           return `((${a[0]}) + (${a[1]}))`;
         case "Nat.sub":
           return `((${a[0]}) - (${a[1]}))`;
+        case "Nat.mul":
+          return `((${a[0]}) * (${a[1]}))`;
+        case "Nat.div":
+          return `((${a[0]}) / (${a[1]}))`;
+        case "Nat.mod":
+          return `((${a[0]}) % (${a[1]}))`;
+        // The library states its machine operations in the same form.
+        case "U32.add":
+          return `(((${a[0]}) + (${a[1]})) % 4294967296)`;
+        case "U32.sub":
+          return `(((${a[0]}) + 4294967296 - (${a[1]})) % 4294967296)`;
+        case "U32.mul":
+          return `(((${a[0]}) * (${a[1]})) % 4294967296)`;
+        case "U32.div":
+          return `(cond (eqb (${a[1]}) 0) 0 ((${a[0]}) / (${a[1]})))`;
+        case "U32.mod":
+          return `(cond (eqb (${a[1]}) 0) (${a[0]}) ((${a[0]}) % (${a[1]})))`;
+        case "U32.and":
+          return `(bit_and (${a[0]}) (${a[1]}))`;
+        case "U32.or":
+          return `(bit_or (${a[0]}) (${a[1]}))`;
+        case "U32.xor":
+          return `(bit_xor (${a[0]}) (${a[1]}))`;
+        case "U32.not":
+          return `(4294967295 - (${a[0]}))`;
+        case "U32.inc":
+          return `(((${a[0]}) + 1) % 4294967296)`;
+        case "U32.shl":
+          return `(((${a[0]}) * 2) % 4294967296)`;
+        case "U32.shr":
+          return `((${a[0]}) / 2)`;
+        case "U32.shln":
+          return `(cond (ltb (${a[1]}) 32) (((${a[0]}) * 2 ^ (${a[1]})) % 4294967296) 0)`;
+        case "U32.shrn":
+          return `(cond (ltb (${a[1]}) 32) ((${a[0]}) / 2 ^ (${a[1]})) 0)`;
+        case "U32.is_eq":
+          return `(eqb (${a[0]}) (${a[1]}))`;
+        case "U32.is_lt":
+          return `(ltb (${a[0]}) (${a[1]}))`;
+        case "U32.is_le":
+          return `(leb (${a[0]}) (${a[1]}))`;
+        case "U32.is_gt":
+          return `(ltb (${a[1]}) (${a[0]}))`;
+        case "U32.is_ge":
+          return `(leb (${a[1]}) (${a[0]}))`;
+        case "U32.to_nat":
+          return `(${a[0]})`;
+        case "U32.from_nat":
+          return `((${a[0]}) % 4294967296)`;
         case "Nat.show":
           return `(of_natural (${a[0]}))`;
         case "String.eq":
@@ -600,7 +660,16 @@ function emitSpecsLibAntt(ir: IrModule): string {
   if (usedPrims.has("String.starts_with")) {
     lines.push("from Rattle.core.specs.Sequences.Search use starts_with as bytes-starts-with");
   }
-  if (usedPrims.has("Nat.sub")) lines.push("from Prim.Native.Nat use ◌-◌");
+  const used = (...ops: string[]) => ops.some((op) => usedPrims.has(op));
+  if (used("Nat.sub", "U32.sub", "U32.not")) lines.push("from Prim.Native.Nat use ◌-◌");
+  const operators = [
+    ...(used("Nat.mul", "U32.mul", "U32.shl", "U32.shln") ? ["◌*◌"] : []),
+    ...(used("Nat.div", "U32.div", "U32.shr", "U32.shrn") ? ["◌/◌"] : []),
+    ...(used("Nat.mod", "U32.add", "U32.sub", "U32.mul", "U32.mod", "U32.inc", "U32.shl", "U32.shln", "U32.from_nat") ? ["◌%◌"] : []),
+    ...(used("U32.shln", "U32.shrn") ? ["◌^◌"] : []),
+    ...(used("U32.and") ? ["bit_and"] : []), ...(used("U32.or") ? ["bit_or"] : []), ...(used("U32.xor") ? ["bit_xor"] : []),
+  ];
+  if (operators.length > 0) lines.push(`from RattleGenerated.Prelude use ${operators.join(", ")}`);
   if (usedPrims.has("Nat.show")) {
     lines.push("from Rattle.core.specs.Numbers.Decimal use of_natural");
   }
@@ -615,7 +684,7 @@ function emitSpecsLibAntt(ir: IrModule): string {
   ) {
     lines.push("from native.List use get_elem?, length");
   }
-  if (hasNatMatch(ir) || ir.defs.some((d) => d.recursive && d.params[0]?.type.kind === "Nat")) {
+  if (hasNatMatch(ir) || ir.defs.some((d) => d.recursive && d.params[d.decreasing ?? 0]?.type.kind === "Nat")) {
     lines.push("from Prim.Native.Nat use zero, suc");
   }
   lines.push("");
@@ -682,14 +751,19 @@ function emitSpecsLibAntt(ir: IrModule): string {
     if (size) lines.push(...sizeEquations(adt, size));
   }
 
-  for (const def of ir.defs) {
+  const conditions = ir.structural ? overflowConditions(ir) : new Map<string, IrDef>();
+  // The conditions exist only in the specs, so only the specs can call them.
+  const scope = { ...ir, defByName: new Map([...ir.defByName, ...[...conditions.values()].map((d) => [d.shortName, d] as const)]) };
+  for (const def of ir.defs.flatMap((d) => [d, conditions.get(d.shortName) ?? []].flat())) {
     const paramTys = def.params.map((p) => anttType(p.type, false));
     const retTy = anttType(def.returnType, false);
     const sig = paramTys.length === 0 ? retTy : `${paramTys.join(" → ")} → ${retTy}`;
     lines.push(`abbrev pub ${def.anttName} : ${sig}`);
     const env = new Map<string, string>();
     for (const p of def.params) env.set(p.rustName, p.rustName);
-    if (def.recursive) {
+    if (def.recursive && ir.structural) {
+      lines.push(...recursiveClauses(def, scope));
+    } else if (def.recursive) {
       const first = def.params[0]!;
       if (
         def.body.kind !== "Match" ||
@@ -711,7 +785,7 @@ function emitSpecsLibAntt(ir: IrModule): string {
         lines.push(`${lhs} = ${emitAnttExpr(arm.body, ir, armEnv, false)}`);
       }
     } else {
-      const bodyStr = emitAnttExpr(def.body, ir, env, false);
+      const bodyStr = emitAnttExpr(def.body, scope, env, false);
       const lhs =
         def.params.length === 0
           ? def.anttName
@@ -722,6 +796,104 @@ function emitSpecsLibAntt(ir: IrModule): string {
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
+}
+
+// AnTT accepts recursion only through the patterns on the left of a clause.
+// Turn each match on a parameter, or on a part of one, into clauses, and
+// carry the lets above it to the right-hand sides.
+function recursiveClauses(def: IrDef, ir: IrModule): string[] {
+  const lines: string[] = [];
+  const parts = new Set(def.params.map((p) => p.rustName));
+  const visit = (
+    body: IrExpr, patterns: readonly string[], env: ReadonlyMap<string, string>, open: ReadonlySet<string>,
+    lets: readonly { readonly name: string; readonly value: IrExpr }[],
+  ): void => {
+    if (body.kind === "Let") {
+      const inner = new Map(env);
+      for (const b of body.bindings) inner.set(b.name, b.name);
+      return visit(body.body, patterns, inner, open, [...lets, ...body.bindings]);
+    }
+    const direct = body.kind === "Match" && body.scrutinee.kind === "Var" && open.has(body.scrutinee.name);
+    const right: IrExpr = direct || lets.length === 0 ? body : { kind: "Let", bindings: [...lets], body };
+    // A match that sits in an argument has to move to the left as well, if a
+    // recursive call depends on it.
+    const split = direct ? body : recursiveMatch(right, open, def.shortName);
+    if (split?.kind !== "Match" || split.scrutinee.kind !== "Var") {
+      lines.push(`${[def.anttName, ...patterns].join(" ")} = ${emitAnttExpr(right, ir, new Map(env), false)}`);
+      return;
+    }
+    const target = split.scrutinee.name;
+    for (const { pattern, binds, body: arm, whole } of coveringArms(split.arms, ir)) {
+      const replace = (text: string) => text.replace(new RegExp(`(?<![\\w.])${target}(?!\\w)`, "g"), () => pattern);
+      const inner = new Map([...env].map(([k, v]) => [k, replace(v)]));
+      inner.set(target, pattern);
+      for (const b of binds) inner.set(b, b);
+      if (whole) inner.set(whole, pattern);
+      visit(replaceNode(right, split, arm), patterns.map(replace), inner,
+        new Set([...open, ...binds].filter((x) => x !== target)), direct ? lets : []);
+    }
+  };
+  visit(def.body, def.params.map((p) => p.rustName), new Map([...parts].map((p) => [p, p])), parts, []);
+  return lines;
+}
+
+/** The first match on an open variable whose arms call the function again. */
+function recursiveMatch(node: unknown, open: ReadonlySet<string>, name: string): IrExpr | undefined {
+  if (typeof node !== "object" || node === null) return;
+  const expr = node as IrExpr;
+  if (expr.kind === "Match" && expr.scrutinee.kind === "Var" && open.has(expr.scrutinee.name) && callsFunction(expr.arms, name)) return expr;
+  for (const child of Object.values(node)) {
+    const found = recursiveMatch(child, open, name);
+    if (found) return found;
+  }
+}
+
+function callsFunction(node: unknown, name: string): boolean {
+  if (typeof node !== "object" || node === null) return false;
+  const expr = node as IrExpr;
+  return (expr.kind === "Call" && expr.fn === name) || Object.values(node).some((child) => callsFunction(child, name));
+}
+
+function replaceNode<T>(node: T, from: IrExpr, to: IrExpr): T {
+  if ((node as unknown) === from) return to as T;
+  if (Array.isArray(node)) return node.map((child) => replaceNode(child, from, to)) as T;
+  if (typeof node !== "object" || node === null) return node;
+  return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, replaceNode(v, from, to)])) as T;
+}
+
+interface CoveringArm {
+  readonly pattern: string;
+  readonly binds: readonly string[];
+  readonly body: IrExpr;
+  /** The name of the whole value, if a wildcard gave it one. */
+  readonly whole?: string;
+}
+
+/** The arms of a match with every wildcard written out per constructor. */
+function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrModule): CoveringArm[] {
+  const first = arms.find((a) => a.pattern.kind !== "Wildcard")!.pattern;
+  const all: { readonly key: string; readonly pattern: string; readonly binds: readonly string[] }[] =
+    first.kind === "Bool" ? [{ key: "true", pattern: "true", binds: [] }, { key: "false", pattern: "false", binds: [] }]
+    : first.kind === "NatZero" || first.kind === "NatSucc"
+      ? [{ key: "zero", pattern: "zero", binds: [] }, { key: "suc", pattern: "(suc rest_n)", binds: ["rest_n"] }]
+    : first.kind === "Ctor" ? ir.adtByName.get(first.adt)!.ctors.map((c) => {
+        const binds = c.fields.map((_, n) => `rest_${n}`);
+        return { key: c.shortName, pattern: binds.length ? `(${c.shortName} ${binds.join(" ")})` : c.shortName, binds };
+      })
+    : [];
+  const key = (p: IrPattern) => p.kind === "Bool" ? String(p.value) : p.kind === "NatZero" ? "zero" : p.kind === "NatSucc" ? "suc"
+    : p.kind === "Ctor" ? p.ctor : "";
+  const wildcard = arms.find((a) => a.pattern.kind === "Wildcard");
+  return all.flatMap((c): CoveringArm[] => {
+    const arm = arms.find((a) => a.pattern.kind !== "Wildcard" && key(a.pattern) === c.key);
+    if (arm) {
+      const { text, binds } = anttClausePattern(arm.pattern);
+      return [{ pattern: text, binds, body: arm.body }];
+    }
+    if (!wildcard) return [];
+    const whole = wildcard.pattern.kind === "Wildcard" ? wildcard.pattern.bind : undefined;
+    return [{ pattern: c.pattern, binds: c.binds, body: wildcard.body, ...(whole && { whole }) }];
+  });
 }
 
 function emitProofsLibAntt(ir: IrModule, crateName: string): string {
@@ -908,6 +1080,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       return expr.value ? "true" : "false";
     case "NatLit":
       return `${expr.value}u64`;
+    case "U32Lit":
+      return `${expr.value}u32`;
     case "StrLit":
       return ownedWanted ? `String::from(${quoteString(expr.value)})` : quoteString(expr.value);
     case "NoneLit":
@@ -973,7 +1147,59 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         case "Nat.add":
           return `(${a[0]} + ${a[1]})`;
         case "Nat.sub":
+          // Bend's subtraction stops at zero.
+          if (ir.structural) return `{ let (x, y) = (${a[0]}, ${a[1]}); if x < y { 0u64 } else { x - y } }`;
           return `(${a[0]} - ${a[1]})`;
+        case "Nat.mul":
+          return `(${a[0]} * ${a[1]})`;
+        case "Nat.div":
+          return `(${a[0]} / ${a[1]})`;
+        case "Nat.mod":
+          return `(${a[0]} % ${a[1]})`;
+        case "U32.add":
+          return `(${a[0]}).wrapping_add(${a[1]})`;
+        case "U32.sub":
+          return `(${a[0]}).wrapping_sub(${a[1]})`;
+        case "U32.mul":
+          return `(${a[0]}).wrapping_mul(${a[1]})`;
+        case "U32.div":
+          if (isNonzero(expr.args[1])) return `(${a[0]} / ${a[1]})`;
+          return `{ let (x, y) = (${a[0]}, ${a[1]}); if y == 0 { 0u32 } else { x / y } }`;
+        case "U32.mod":
+          if (isNonzero(expr.args[1])) return `(${a[0]} % ${a[1]})`;
+          return `{ let (x, y) = (${a[0]}, ${a[1]}); if y == 0 { x } else { x % y } }`;
+        case "U32.and":
+          return `(${a[0]} & ${a[1]})`;
+        case "U32.or":
+          return `(${a[0]} | ${a[1]})`;
+        case "U32.xor":
+          return `(${a[0]} ^ ${a[1]})`;
+        case "U32.not":
+          return `(!${a[0]})`;
+        case "U32.inc":
+          return `(${a[0]}).wrapping_add(1u32)`;
+        case "U32.shl":
+          return `(${a[0]}).wrapping_shl(1u32)`;
+        case "U32.shr":
+          return `(${a[0]} >> 1u32)`;
+        case "U32.shln":
+          return `{ let (x, n) = (${a[0]}, ${a[1]}); if n < 32 { x.wrapping_shl(n as u32) } else { 0u32 } }`;
+        case "U32.shrn":
+          return `{ let (x, n) = (${a[0]}, ${a[1]}); if n < 32 { x >> (n as u32) } else { 0u32 } }`;
+        case "U32.is_eq":
+          return `(${a[0]} == ${a[1]})`;
+        case "U32.is_lt":
+          return `(${a[0]} < ${a[1]})`;
+        case "U32.is_le":
+          return `(${a[0]} <= ${a[1]})`;
+        case "U32.is_gt":
+          return `(${a[0]} > ${a[1]})`;
+        case "U32.is_ge":
+          return `(${a[0]} >= ${a[1]})`;
+        case "U32.to_nat":
+          return `u64::from(${a[0]})`;
+        case "U32.from_nat":
+          return `((${a[0]} % 4294967296u64) as u32)`;
         case "Nat.show":
           return `(${a[0]}).to_string()`;
         case "String.eq":
@@ -1304,7 +1530,11 @@ function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {
 
 function emitAdtRust(adt: IrAdt, ir: IrModule): string {
   const lines: string[] = [];
-  const derive = ir.trees?.owned.has(adt.shortName) ? "#[derive(Clone)]" : "#[derive(Clone, Copy)]";
+  // Bend may drop any value; Rattle asks each type to say so.
+  const drop = ir.structural ? ", Drop" : "";
+  // A recursive drop ends because the value is finite; its size says so.
+  const total = ir.structural && ir.trees?.sizes.has(adt.shortName) ? "\n#[total]" : "";
+  const derive = ir.trees?.owned.has(adt.shortName) ? `#[derive(Clone${drop})]${total}` : "#[derive(Clone, Copy)]";
   if (adt.kind === "enum") {
     lines.push(derive);
     lines.push(`pub enum ${adt.shortName} {`);
@@ -1351,6 +1581,8 @@ function emitAdtRust(adt: IrAdt, ir: IrModule): string {
   lines.push("}");
   return lines.join("\n");
 }
+
+const isNonzero = (e: IrExpr | undefined) => e?.kind === "U32Lit" && e.value !== 0;
 
 function usesNatAdd(e: IrExpr): boolean {
   switch (e.kind) {
@@ -1501,6 +1733,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
 
   lines.push(...emitListGetHelpers(ir));
 
+  const conditions = ir.structural ? overflowConditions(ir) : new Map<string, IrDef>();
   for (const def of ir.defs) {
     const owned = ir.ownedMode;
     const needsLt =
@@ -1520,7 +1753,10 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
       def.params.length === 0
         ? `specs.${def.anttName}`
         : `specs.${def.anttName} ${def.params.map((p) => `(${paramModelRef(p.rustName, p.type, owned)})`).join(" ")}`;
-    if (def.returnType.kind === "Nat" && usesNatAdd(def.body)) {
+    const condition = conditions.get(def.shortName);
+    if (condition) {
+      lines.push(`    requires fits { ${specCall.replace(`specs.${def.anttName}`, `specs.${condition.anttName}`)} ≡ true }`);
+    } else if (!ir.structural && def.returnType.kind === "Nat" && usesNatAdd(def.body)) {
       lines.push(`    requires { ${specCall} < 2 ^ 64 }`);
     }
     lines.push(`    ensures def_eq { ${resRef} ≡ ${specCall} }`);
@@ -1570,10 +1806,20 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
   lines.push(`use Rattle.${crateName}.crate.given {𝓁} as given`);
   if (ir.trees) lines.push(`use Rattle.${crateName}.specs as specs`);
   lines.push("from native.List use length");
+  if (ir.structural) lines.push("from RattleGenerated.Prelude use ℕ", "from RattleOwnership.References use RefValue");
   lines.push("");
+  if (ir.structural) {
+    for (const [name, size] of ir.trees?.sizes ?? []) {
+      lines.push(`abbrev pub kernel-${name}-impl-Drop-drop-size : specs.${name} → ℕ`);
+      lines.push(`kernel-${name}-impl-Drop-drop-size = specs.${size}`);
+      lines.push(`abbrev pub kernel-${name}-impl-Clone-clone-size : RefValue specs.${name} → ℕ`);
+      lines.push(`kernel-${name}-impl-Clone-clone-size self = specs.${size} self.now`);
+      lines.push("");
+    }
+  }
   for (const def of ir.defs) {
     if (!def.recursive) continue;
-    const first = def.params[0]!;
+    const first = def.params[def.decreasing ?? 0]!;
     let measure: string;
     if (first.type.kind === "Nat") {
       measure = first.rustName;
@@ -1619,7 +1865,7 @@ export function emitRattleCrate(
   files.push({ relPath: "BUILD.bazel", content: buildBazel });
   files.push({ relPath: "specs/Lib.antt", content: emitSpecsLibAntt(ir) });
   files.push({ relPath: "proofs/Lib.antt", content: emitProofsLibAntt(ir, opts.crateName) });
-  if (ir.defs.some((d) => d.recursive)) {
+  if (ir.defs.some((d) => d.recursive) || (ir.structural && ir.trees)) {
     files.push({
       relPath: "proofs/Invariants.antt",
       content: emitInvariantsAntt(ir, opts.crateName),

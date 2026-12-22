@@ -23,9 +23,10 @@ interface CliArgs {
   dependent?: boolean;
   implementation?: string;
   lawsModule?: boolean;
+  structural?: boolean;
 }
 
-const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module"]);
+const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural"]);
 const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
 function parseArgs(argv: string[]): CliArgs {
@@ -66,6 +67,7 @@ function parseArgs(argv: string[]): CliArgs {
     dependent: flags.has("--dependent"),
     implementation: map.get("--implementation"),
     lawsModule: flags.has("--laws-module"),
+    structural: flags.has("--structural"),
   };
 }
 
@@ -79,7 +81,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
       : await (await import("./dependent.ts")).emitDependent(bundle, args.crateName, wireSource, args.implementation);
     return { files: emitted.files, counts: null };
   }
-  const ir = extractIrModule(bundle, { recursive: args.recursive ?? false });
+  const ir = extractIrModule(bundle, { recursive: args.recursive ?? false, structural: args.structural ?? false });
   const emitted = emitRattleCrate(bundle, ir, {
     crateName: args.crateName,
     wireSource,
@@ -109,8 +111,8 @@ export async function runBend2Rattle(args: CliArgs) {
   if (args.lawsModule && (!args.laws || args.closures || args.dependent)) {
     throw new TypeError("--laws-module requires --laws, without --closures or --dependent");
   }
-  if ([args.closures, args.dependent, args.recursive].filter(Boolean).length > 1) {
-    throw new TypeError("Choose only one of --recursive, --closures, --dependent");
+  if ([args.closures, args.dependent, args.recursive, args.structural].filter(Boolean).length > 1) {
+    throw new TypeError("Choose only one of --recursive, --closures, --dependent, --structural");
   }
   if (!/^[a-z][a-z0-9_]*$/.test(args.crateName)) throw new TypeError("Invalid crate name");
   const bundle = await loadVerifiedBendBundle({

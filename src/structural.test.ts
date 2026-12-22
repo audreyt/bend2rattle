@@ -1,0 +1,67 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { emitRattleCrate } from "./emit_rattle.ts";
+import { extractIrModule } from "./ir.ts";
+import { loadVerifiedBendBundle } from "./loader.ts";
+
+const compilerLockPath = join(import.meta.dir, "../bend-compiler.lock.json");
+
+async function translate(source: string) {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-structural-"));
+  try {
+    const kernelPath = join(dir, "kernel.bend");
+    writeFileSync(kernelPath, `import Base\n\n${source}\n`);
+    const bundle = await loadVerifiedBendBundle({ compilerLockPath, kernelPath });
+    const ir = extractIrModule(bundle, { structural: true });
+    const { files } = emitRattleCrate(bundle, ir, { crateName: "tiny" });
+    return { ir, kernel: files.find((f) => f.relPath === "src/kernel.rt")!.content };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+describe("structural mode", () => {
+  test("makes one datatype and one function per choice of types", async () => {
+    const { ir, kernel } = await translate(
+      "def f(xs: List<Nat>) -> List<Nat>:\n  List.take(&1, Nat, xs, 2n)\n" +
+      "def g(xs: List<Bool>) -> List<Bool>:\n  List.take(&1, Bool, xs, 2n)");
+    expect(ir.adts.map((a) => a.shortName).sort()).toEqual(["ListBool", "ListNat"]);
+    expect(ir.defs.map((d) => d.shortName).sort()).toEqual(["List.take.Bool", "List.take.Nat", "f", "g"]);
+    expect(kernel).toContain("ConNat(u64, Box<ListNat>)");
+  });
+
+  test("computes a shared argument once", async () => {
+    const { kernel } = await translate(
+      "def twice(-A: Data, +x: A, f: A -> A -> A) -> A:\n  f(x, x)\n" +
+      "def slow(n: Nat) -> Nat:\n  Nat.add(n, 1n)\n" +
+      "def probe(n: Nat) -> Nat:\n  twice(Nat, slow(n), a => b => Nat.add(a, b))");
+    expect(kernel.slice(kernel.indexOf("pub fn probe")).split("slow(").length - 1).toBe(1);
+  });
+
+  test("records which parameter gets smaller", async () => {
+    const { ir } = await translate("def probe(k: Nat, n: Nat) -> Nat:\n  match n:\n    case 0n:\n      k\n    case 1n+p:\n      1n+probe(k, p)");
+    expect(ir.defByName.get("probe")).toMatchObject({ recursive: true, decreasing: 1 });
+  });
+
+  test("asks the caller for room before every addition", async () => {
+    const { kernel } = await translate(
+      "def next(n: Nat) -> Nat:\n  Nat.add(n, 1n)\n" +
+      "def probe(n: Nat) -> Bool:\n  Nat.is_eq(next(n), 3n)\n" +
+      "def same(n: Nat) -> Bool:\n  Nat.is_eq(n, 3n)");
+    const required = [...kernel.matchAll(/pub fn (\w+).*\n +requires fits \{ specs\.(\w+)/g)].map((m) => [m[1], m[2]]);
+    expect(required).toEqual([["next", "next_fits"], ["probe", "probe_fits"]]);
+  });
+
+  test("refuses recursion with no single smaller parameter", async () => {
+    // Bend accepts this lexicographic order.
+    const ackermann = "def probe(+m: Nat, n: Nat) -> Nat:\n  match m n:\n    case 0n n:\n      1n+n\n" +
+      "    case 1n+p 0n:\n      probe(p, 1n)\n    case 1n+p 1n+q:\n      probe(p, probe(1n+p, q))";
+    await expect(translate(ackermann)).rejects.toThrow("no single parameter gets smaller");
+  });
+
+  test("refuses to invent a value of an empty type", async () => {
+    await expect(translate("def probe(e: Empty) -> Nat:\n  match e:")).rejects.toThrow("no runtime value");
+  });
+});

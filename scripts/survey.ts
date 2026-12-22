@@ -1,0 +1,42 @@
+#!/usr/bin/env bun
+// Write one Rattle library per accepted probe under OUT, for a proof survey:
+//   bun scripts/survey.ts OUT [NAME...]
+// Then build them all with Bazel's --keep_going and count what proves. Delete
+// the old outputs first: Bazel keeps those of a target that no longer builds.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { emitRattleCrate } from "../src/emit_rattle.ts";
+import { extractIrModule } from "../src/ir.ts";
+import { loadVerifiedBendBundle } from "../src/loader.ts";
+import { allProbes, lock } from "./coverage-probes.ts";
+
+const [out, ...only] = process.argv.slice(2);
+if (!out) throw new TypeError("usage: bun scripts/survey.ts OUT [NAME...]");
+const scratch = mkdtempSync(join(tmpdir(), "b2r-survey-"));
+const index: [string, string][] = [];
+try {
+  for (const { name, source } of await allProbes()) {
+    if (source === null || (only.length > 0 && !only.includes(name))) continue;
+    const kernelPath = join(scratch, "probe.bend");
+    writeFileSync(kernelPath, `import Base\n\n${source}\n`);
+    const crateName = `p${index.length}`;
+    let files;
+    try {
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
+      files = emitRattleCrate(bundle, extractIrModule(bundle, { structural: true }), { crateName }).files;
+    } catch {
+      continue; // Refused: coverage.ts reports these.
+    }
+    for (const file of files) {
+      const path = join(out, crateName, file.relPath);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, file.content);
+    }
+    index.push([crateName, name]);
+  }
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}
+writeFileSync(join(out, "index.json"), JSON.stringify(Object.fromEntries(index), null, 1) + "\n");
+console.log(`SURVEY crates=${index.length}`);

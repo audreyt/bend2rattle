@@ -2,6 +2,7 @@ import type { BendDef, LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { filterPut, instances } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
+import { apply, hasVariable, isNative, StructuralTypes, substitute, telescope } from "./structural.ts";
 
 export interface Definition {
   readonly name: string;
@@ -44,6 +45,11 @@ class Specializer {
   private readonly special;
   private readonly reserved = new Set<string>();
   readonly pending = new Set<Definition>();
+  private readonly opened = new Map<string, Definition>();
+  /** The source name of each opened definition, and of the one being entered. */
+  private readonly origin = new Map<string, string>();
+  private readonly references = new Map<string, ReadonlySet<string>>();
+  private header = "";
   private remaining = 100_000;
   private next = 0;
 
@@ -51,8 +57,11 @@ class Specializer {
     private readonly helpers: ReadonlyMap<string, Definition>,
     private readonly curried: ReadonlyMap<string, Definition>,
     private readonly bundle: LoadedBendBundle,
+    private readonly structural?: StructuralTypes,
+    /** Helpers that cannot recurse on their own, so every call expands them. */
+    private readonly expanded: ReadonlySet<string> = new Set(),
   ) {
-    this.templates = instances(bundle);
+    this.templates = instances(bundle, structural !== undefined);
     this.special = new Set([...helpers.keys(), ...curried.keys(), ...this.templates.keys()]);
   }
 
@@ -79,7 +88,15 @@ class Specializer {
   private casesWithFields(node: Suspension, count: number, tail: readonly Suspension[], depth: number): LTerm {
     if (!count) return this.reduce(node, tail, depth + 1);
     const { term, scope } = node;
-    if (term.$ !== "Lam") throw new Bend2RattleUnsupportedError("match", "missing field");
+    if (term.$ !== "Lam") {
+      if (!this.structural) throw new Bend2RattleUnsupportedError("match", "missing field");
+      // The handler takes its fields without naming them, for example by
+      // matching on the first one. Name them here.
+      const binders = Array.from({ length: count }, () => this.fresh());
+      const fields = binders.map(({ i, k }) => suspend({ $: "Var", k, i }));
+      return binders.reduceRight<LTerm>((f, { i, k }) => ({ $: "Lam", k, i, f }),
+        this.reduce(node, [...fields, ...tail], depth + 1));
+    }
     const { i, k } = this.fresh();
     const inner = new Map(scope);
     inner.set(term.i, suspend({ $: "Var", k, i }));
@@ -115,7 +132,9 @@ class Specializer {
             (fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), term,
           );
         }
-        if (term.k === "List.filter.put") {
+        const generic = this.structural && this.callable(term.k);
+        if (generic) return this.open(generic, args, depth);
+        if (!this.structural && term.k === "List.filter.put") {
           return this.reduce(suspend(filterPut(this.bundle)), args, depth + 1);
         }
         const helper = this.helpers.get(term.k) ?? this.curried.get(term.k);
@@ -142,6 +161,7 @@ class Specializer {
           ? this.reduce({ term: term.x, scope }, args, depth + 1)
           : { ...term, T: visit(term.T), x: visit(term.x) };
       case "Let": {
+        if (this.structural) return this.shareLet(term, scope, args, depth);
         const inner = new Map(scope);
         for (const [j, x] of term.v.entries()) {
           const index = term.i[j];
@@ -180,22 +200,190 @@ class Specializer {
       case "Qua":
       case "Qnt":
         return proceed(term);
+      case "Rwt":
+        // A rewrite changes the type of its body, not the value.
+        if (this.structural) return this.reduce({ term: term.f, scope }, args, depth + 1);
+        throw new Bend2RattleUnsupportedError("specialization", `cannot specialize ${term.$}`);
+      case "Rfl":
+      case "Typ":
+      case "Min":
+        if (this.structural) return proceed(term);
+        throw new Bend2RattleUnsupportedError("specialization", `cannot specialize ${term.$}`);
       default:
         throw new Bend2RattleUnsupportedError("specialization", `cannot specialize ${term.$}`);
     }
   }
 
+  // A definition to expand at this call, unless it has a native operation or
+  // is an ordinary function of the kernel.
+  private callable(name: string): Definition | undefined {
+    const helper = this.helpers.get(name);
+    if (helper) return helper;
+    if (!this.bundle.baseNames.has(name) || isNative(name)) return;
+    const def = this.bundle.book.tlds[name];
+    if (def?.$ !== "Def" || !def.v || this.structural!.isTypeLevel(name)) return;
+    const { term_lower } = this.bundle.bend;
+    return { name, type: term_lower(def.T, 0), body: term_lower(def.v, 0) };
+  }
+
+  // Fix the erased arguments. A function that still takes or returns another
+  // function is inlined; any other becomes one ordinary definition per type.
+  private open(def: Definition, args: readonly Suspension[], depth: number): LTerm {
+    const types = this.structural!;
+    const { binders } = telescope(def.type);
+    const inline = (): LTerm => {
+      if (this.reaches(def.name, def.name) && !this.helps(def.name) && !this.expanded.has(def.name)) {
+        throw new Bend2RattleUnsupportedError(def.name, "recursive function that takes or returns a function");
+      }
+      this.used.add(def.name);
+      return this.inline(def, binders, args, depth);
+    };
+    // Base writes some recursion as a function and helpers that call it back.
+    // Fold the helpers into the function that is being entered.
+    if (args.length < binders.length || this.helps(def.name) || this.expanded.has(def.name)) return inline();
+    let type = def.type;
+    let label = def.name;
+    const fixed: (LTerm | undefined)[] = [];
+    for (const [n] of binders.entries()) {
+      if (type.$ !== "All") throw new TypeError("telescope changed length");
+      if (type.q.$ !== "None") {
+        if (types.isFunction(type.A)) return inline();
+        fixed.push(undefined);
+        type = type.B;
+        continue;
+      }
+      const value = this.reduce(args[n]!, [], depth + 1);
+      if (telescope(type.A).result.$ === "Typ") {
+        if (hasVariable(value)) throw new Bend2RattleUnsupportedError(def.name, "type argument is not closed");
+        // Name a type family by its body: Sigma's second type, for example.
+        const family = telescope(type.A).binders.reduce<LTerm>((t) => (t.$ === "Lam" ? t.f : t), value);
+        label += `.${types.isFunction(family) ? `Fn${n}` : types.name(family, def.name)}`;
+      }
+      fixed.push(value);
+      type = substitute(type.B, type.i, value);
+    }
+    if (types.isFunction(type)) return inline();
+    this.used.add(def.name);
+    if (!this.opened.has(label)) {
+      // Rebuild the signature without its erased binders.
+      const rebuild = (t: LTerm, n: number): LTerm => {
+        if (n === binders.length || t.$ !== "All") return t;
+        const value = fixed[n];
+        return value ? rebuild(substitute(t.B, t.i, value), n + 1) : { ...t, B: rebuild(t.B, n + 1) };
+      };
+      const signature = rebuild(def.type, 0);
+      const live = telescope(signature).binders;
+      let next = 0;
+      const actual = fixed.map((value) => value ?? { $: "Var", k: live[next]!.k, i: live[next++]!.i } as LTerm);
+      const body = live.reduceRight<LTerm>((f, b) => ({ $: "Lam", k: b.k, i: b.i, f }), apply(def.body, actual));
+      const opened = { name: label, type: signature, body };
+      this.opened.set(label, opened);
+      this.origin.set(label, def.name);
+      this.pending.add(opened);
+    }
+    const live = args.filter((_, n) => n >= binders.length || !fixed[n]);
+    return live.reduce<LTerm>((f, x) => app(f, this.reduce(x, [], depth + 1)), { $: "Ref", k: label });
+  }
+
+  // Bind each argument that is not trivial, so that it is computed once.
+  private inline(
+    def: Definition, binders: readonly Extract<LTerm, { $: "All" }>[], args: readonly Suspension[], depth: number,
+  ): LTerm {
+    const kept: { readonly k: string; readonly i: number; readonly v: LTerm }[] = [];
+    const actual = args.map((arg, n): Suspension => {
+      const binder = binders[n];
+      const v = this.reduce(arg, [], depth + 1);
+      if (!binder || binder.q.$ === "None" || v.$ === "Var" || isConstant(v) || this.isFunctionValue(v)) return suspend(v);
+      const { i, k } = this.fresh();
+      kept.push({ k, i, v });
+      return suspend({ $: "Var", k, i });
+    });
+    const f = this.reduce(suspend(def.body), actual, depth + 1);
+    if (kept.length === 0) return f;
+    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f };
+  }
+
+  private helps(name: string): boolean {
+    return this.header !== "" && name !== this.header && this.reaches(name, this.header) && this.reaches(this.header, name);
+  }
+
+  /** Whether a call of `from` can lead to a call of `to`. */
+  private reaches(from: string, to: string): boolean {
+    const seen = new Set<string>();
+    const queue = [from];
+    for (let name = queue.pop(); name !== undefined; name = queue.pop()) {
+      for (const next of this.callees(name)) {
+        if (next === to) return true;
+        if (!seen.has(next)) {
+          seen.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  }
+
+  private callees(name: string): ReadonlySet<string> {
+    const known = this.references.get(name);
+    if (known) return known;
+    const found = new Set<string>();
+    const def = this.bundle.book.tlds[name];
+    if (def?.$ === "Def" && def.v && !isNative(name)) collectNames(this.bundle.bend.term_lower(def.v, 0), found);
+    this.references.set(name, found);
+    return found;
+  }
+
+  // Keep a let that names a first-order value, so that it is computed once.
+  private shareLet(
+    term: Extract<LTerm, { $: "Let" }>, scope: Suspension["scope"], args: readonly Suspension[], depth: number,
+  ): LTerm {
+    const inner = new Map(scope);
+    const kept: { readonly k: string; readonly i: number; readonly q: (typeof term.q)[number]; readonly v: LTerm }[] = [];
+    for (const [j, x] of term.v.entries()) {
+      const v = this.reduce({ term: x, scope }, [], depth + 1);
+      if (isConstant(v) || this.isFunctionValue(v)) {
+        inner.set(term.i[j]!, suspend(v));
+        continue;
+      }
+      const binder = this.fresh();
+      inner.set(term.i[j]!, suspend({ $: "Var", k: binder.k, i: binder.i }));
+      kept.push({ k: binder.k, i: binder.i, q: term.q[j]!, v });
+    }
+    const f = this.reduce({ term: term.f, scope: inner }, args, depth + 1);
+    if (kept.length === 0) return f;
+    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map((b) => b.q), v: kept.map((b) => b.v), f };
+  }
+
+  private isFunctionValue(term: LTerm): boolean {
+    if (term.$ === "Lam" || term.$ === "Mat") return true;
+    let head: LTerm = term;
+    let count = 0;
+    while (head.$ === "App") {
+      head = head.f;
+      count++;
+    }
+    if (head.$ !== "Ref") return false;
+    const type = this.opened.get(head.k)?.type ?? this.templates.get(head.k)?.type ?? this.typeOf(head.k);
+    return type !== undefined && telescope(type).binders.length > count;
+  }
+
+  private typeOf(name: string): LTerm | undefined {
+    const def = this.bundle.book.tlds[name];
+    return def?.$ === "Def" ? this.bundle.bend.term_lower(def.T, 0) : undefined;
+  }
+
   normalize(term: LTerm): LTerm {
-    if (!needsReduction(term, this.special)) return term;
+    if (!this.structural && !needsReduction(term, this.special)) return term;
     return this.reduce(suspend(term), [], 0);
   }
 
   entry(def: Definition): LTerm {
+    this.header = this.structural ? this.origin.get(def.name) ?? def.name : "";
     this.reserved.clear();
     for (let t = def.type; t.$ === "All"; t = t.B) {
       this.reserved.add(t.k.replaceAll("_", "").toLowerCase());
     }
-    if (!this.curried.has(def.name)) return this.normalize(def.body);
+    if (!this.structural && !this.curried.has(def.name)) return this.normalize(def.body);
     // Eta-expand a function-valued result even when a match or a partial
     // application, rather than a lambda, supplies the returned function.
     const args: Suspension[] = [];
@@ -211,6 +399,10 @@ class Specializer {
     }, result);
   }
 
+  source(name: string): string {
+    return this.origin.get(name) ?? name;
+  }
+
   finish(): readonly string[] {
     for (const name of this.helpers.keys()) {
       if (!this.used.has(name)) {
@@ -221,9 +413,23 @@ class Specializer {
   }
 }
 
+/** Built from constructors only, so there is nothing to compute. */
+function isConstant(term: LTerm): boolean {
+  return term.$ === "Ref" || (term.$ === "Ctr" && term.x.every(isConstant));
+}
+
+function collectNames(term: unknown, found: Set<string>): void {
+  if (Array.isArray(term)) return term.forEach((t) => collectNames(t, found));
+  if (typeof term !== "object" || term === null) return;
+  if ("$" in term && term.$ === "Ref" && "k" in term && typeof term.k === "string") found.add(term.k);
+  Object.values(term).forEach((t) => collectNames(t, found));
+}
+
 export function prepareDefinitions(
   bundle: LoadedBendBundle,
   raw: readonly (readonly [string, BendDef])[],
+  structural?: StructuralTypes,
+  expanded?: ReadonlySet<string>,
 ) {
   const roots: Definition[] = [];
   const helpers = new Map<string, Definition>();
@@ -239,7 +445,7 @@ export function prepareDefinitions(
       roots.push(def);
     }
   }
-  const pass = new Specializer(helpers, curried, bundle);
+  const pass = new Specializer(helpers, curried, bundle, structural, expanded);
   const definitions = roots.map(d => ({ ...d, body: pass.entry(d) }));
   // Iterating the set visits newly discovered instances once, even when
   // an instance references itself or another instance.
@@ -250,5 +456,7 @@ export function prepareDefinitions(
     definitions,
     normalize: (term: LTerm) => pass.normalize(term),
     finish: () => pass.finish(),
+    /** The Base or kernel definition behind a generated name. */
+    source: (name: string) => pass.source(name),
   };
 }

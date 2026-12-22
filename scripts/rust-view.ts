@@ -10,6 +10,7 @@ const kernel = source("kernel")
   .replace(/^use core::marker::Model;\n/m, "")
   .replace(/^impl Model for \w+ \{\n(?:    ghost .*\n)+\}\n/gm, "")
   .replace(/^#\[total\]\n/gm, "")
+  .replace(/^#\[derive\(Clone, Drop\)\]$/gm, "#[derive(Clone)]")
   .replace(/^    (?:requires|ensures)(?: \w+)? \{ .+ \}\n/gm, "");
 const dialect = (name: string) => source(name).replace(/^#!\[dialect\(Rust\)\]\n/, "").replace(/^#\[unconfined\]\n/gm, "");
 const callbacks = existsSync(join(stage, "src/callbacks.rt"));

@@ -77,6 +77,7 @@ export function treeClones(
       case "ListNil":
       case "NoneLit":
       case "NatLit":
+      case "U32Lit":
       case "BoolLit":
       case "StrLit": return;
       default: return expr satisfies never;

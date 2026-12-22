@@ -36,6 +36,13 @@ Look for `FIXED_POINT stage0=stage1`, `FIXED_POINT stage0=stage2` and
 printed `Artifacts:` directories. Local verification uses Rust projections;
 it does **not** check Rattle contracts.
 
+## Any Bend program
+
+Use [`--structural`](docs/structural.md) for ordinary Bend code. It gives every
+type a target datatype and translates Base from its own source, so lists,
+strings, maps, generic functions and `U32` work together. [Coverage](docs/coverage.md)
+lists every syntax form and Base definition with the measured result.
+
 ## Laws you can read
 
 Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 30
@@ -153,10 +160,9 @@ For the separate Linux proof path, see [Rattle verification](docs/BOOTSTRAP.md#r
 
 ## Limits
 
-The goal is the entire language. [Coverage](docs/coverage.md) lists every
-syntax form and Base definition with the measured result.
+The goal is the entire language; [coverage](docs/coverage.md) shows what is left.
 
-* The default frontend supports selected operations on `Bool`, `Nat`, strings,
+* Without `--structural`, the default frontend supports selected operations on `Bool`, `Nat`, strings,
   lists, options and nonrecursive data types, plus selected structural
   recursion. See [the probe](examples/probe.bend) for examples. The target
   ABI in that mode is first order. The extensions above do not cover

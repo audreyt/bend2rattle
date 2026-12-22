@@ -13,13 +13,14 @@ export function isInstance(name: string): boolean {
   return /~\d+$/.test(name) && !name.startsWith("List.contains~");
 }
 
-export function instances(bundle: LoadedBendBundle): ReadonlyMap<string, Instance> {
+export function instances(bundle: LoadedBendBundle, all = false): ReadonlyMap<string, Instance> {
   const result = new Map<string, Instance>();
   const prefix = bundle.kernelNamespace ? `${bundle.kernelNamespace}.` : "";
   for (const name of bundle.book.order) {
-    if (!isInstance(name) || bundle.baseNames.has(name)) continue;
+    if (all ? !/~\d+$/.test(name) : !isInstance(name)) continue;
+    if (bundle.baseNames.has(name)) continue;
     const local = name.startsWith(prefix) && !name.startsWith("List.");
-    if (!local && !/^List\.(map|filter|foldl|foldr|all|any)~\d+$/.test(name)) continue;
+    if (!all && !local && !/^List\.(map|filter|foldl|foldr|all|any)~\d+$/.test(name)) continue;
     const def = bundle.book.tlds[name];
     if (def?.$ !== "Def" || !def.v) {
       throw new Bend2RattleUnsupportedError(name, "missing template body");

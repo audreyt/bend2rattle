@@ -1,4 +1,4 @@
-import type { IrAdt, IrAdtField, IrExpr, IrModule, IrPattern } from "./ir.ts";
+import type { IrAdt, IrAdtField, IrDef, IrExpr, IrModule, IrPattern } from "./ir.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 export interface TreeLayout {
@@ -66,7 +66,7 @@ export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursive: boolean
     ordered.set(name, adt);
   }
   for (const name of types.keys()) visit(name);
-  if (!sizes.size) return { adts: [...types.values()] };
+  if (!sizes.size) return { adts: [...(recursive ? ordered : types).values()] };
   if (types.has("Box")) throw new Bend2RattleUnsupportedError("Box", "reserved for tree storage");
   return { adts: [...ordered.values()], trees: { sizes, owned } };
 }
@@ -80,6 +80,56 @@ export function childBindings(adt: IrAdt, pat: Extract<IrPattern, { kind: "Ctor"
     const field = ctor.fields[i];
     return field && selfField(adt, field);
   });
+}
+
+// Find a parameter that every self-call replaces by a strict part of itself.
+// Bend's checker allows more, such as a lexicographic order; refuse those.
+export function decreasingParameter(def: IrDef): number | undefined {
+  const roots = new Map(def.params.map((p, n) => [p.rustName, n]));
+  let candidates = new Set(def.params.keys());
+  const visit = (expr: IrExpr, smaller: ReadonlyMap<string, number>): void => {
+    const here = (child: IrExpr) => visit(child, smaller);
+    switch (expr.kind) {
+      case "Call":
+        if (expr.fn === def.shortName) {
+          candidates = new Set([...candidates].filter((n) => {
+            const arg = expr.args[n];
+            return arg?.kind === "Var" && smaller.get(arg.name) === n;
+          }));
+        }
+        return expr.args.forEach(here);
+      case "Match": {
+        here(expr.scrutinee);
+        const target = expr.scrutinee.kind === "Var" ? expr.scrutinee.name : undefined;
+        const root = target === undefined ? undefined : roots.get(target) ?? smaller.get(target);
+        for (const { pattern, body } of expr.arms) {
+          const inner = new Map(smaller);
+          const binds = pattern.kind === "Ctor" ? pattern.binds : pattern.kind === "NatSucc" ? [pattern.bind] : [];
+          for (const bind of binds) root === undefined ? inner.delete(bind) : inner.set(bind, root);
+          visit(body, inner);
+        }
+        return;
+      }
+      case "If": return [expr.cond, expr.thenBranch, expr.elseBranch].forEach(here);
+      case "Let": {
+        const inner = new Map(smaller);
+        for (const b of expr.bindings) {
+          here(b.value);
+          const part = b.value.kind === "Var" ? smaller.get(b.value.name) : undefined;
+          part === undefined ? inner.delete(b.name) : inner.set(b.name, part);
+        }
+        return visit(expr.body, inner);
+      }
+      case "SomeLit": return here(expr.value);
+      case "ListCons": return [expr.head, expr.tail].forEach(here);
+      case "ListLit": return expr.items.forEach(here);
+      case "Ctor":
+      case "Prim": return expr.args.forEach(here);
+      default: return;
+    }
+  };
+  visit(def.body, new Map());
+  return [...candidates].sort((a, b) => a - b)[0];
 }
 
 // The checked source can use a different termination argument. Only emit
@@ -162,6 +212,7 @@ function checkCalls(expr: IrExpr, traversal: Traversal, smaller: ReadonlySet<str
     case "Var":
     case "BoolLit":
     case "NatLit":
+    case "U32Lit":
     case "StrLit": return;
     default: return expr satisfies never;
   }

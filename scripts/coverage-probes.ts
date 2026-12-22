@@ -1,4 +1,13 @@
-// Probes that cannot be derived from a signature. Each is one closed module.
+// Every syntax form and every Base definition, as one closed module each.
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { resolveCompilerCache, type BendModule, type LTerm } from "../src/loader.ts";
+
+export const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
+export const { compilerDir, lock: pinned } = resolveCompilerCache(lock);
+const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
+
+// Probes that cannot be derived from a signature.
 
 /** One probe per form of the Syntax Reference in `bend guide`. */
 export const syntaxProbes: Record<string, string> = {
@@ -72,3 +81,91 @@ export const templateProbes: Record<string, string> = {
   "Array.map": "def probe(a: Array<U32>) -> Array<U32>:\n  Array.map(~U32, ~U32, ~(x => (x + 1 : U32)), a)",
   "App.loop": "def probe(fuel: Nat, w: Window, s: U32) -> IO(Unit):\n  App.loop(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, fuel, w, s)", "App.run": "def probe(s: U32) -> IO(Unit):\n  App.run(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, \"t\", 8, 8, s)", "App.play": "def probe(frames: List<List<Event>>, s: U32) -> IO(Maybe<U32>):\n  App.play(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, frames, s)",
 };
+
+const ref = (k: string): LTerm => ({ $: "Ref", k });
+
+function occurs(i: number, t: unknown): boolean {
+  if (Array.isArray(t)) return t.some((x) => occurs(i, x));
+  if (typeof t !== "object" || t === null) return false;
+  if ("$" in t && t.$ === "Var" && "i" in t && t.i === i) return true;
+  return Object.values(t).some((x) => occurs(i, x));
+}
+
+function replace<T>(i: number, by: LTerm, t: T): T {
+  if (Array.isArray(t)) return t.map((x) => replace(i, by, x)) as T;
+  if (typeof t !== "object" || t === null) return t;
+  if ("$" in t && t.$ === "Var" && "i" in t && t.i === i) return by as T;
+  const out = Object.fromEntries(Object.entries(t).map(([k, v]) => [k, replace(i, by, v)])) as LTerm;
+  if (out.$ === "App" && out.f.$ === "Lam") return replace(out.f.i, out.x, out.f.f) as T;
+  return out as T;
+}
+
+// Give each erased or type-level parameter one concrete value, and pass every
+// other parameter through. The probe then has an ordinary, closed signature.
+function probeFor(name: string, type: LTerm): string | null {
+  const params: string[] = [];
+  const args: string[] = [];
+  let t = type;
+  let final = type;
+  while (final.$ === "All") final = final.B;
+  while (t.$ === "All") {
+    let result = t.A;
+    while (result.$ === "All") result = result.B;
+    const fixed: [string, LTerm] | null =
+      t.A.$ === "Qnt" ? ["&2", { $: "Qua", q: { $: "Many" } }]
+      : t.A.$ === "Typ" ? ["Nat", ref("Nat")]
+      : result.$ === "Typ" ? ["_ => Nat", { $: "Lam", k: "_", i: -1, f: ref("Nat") }]
+      : bend.term_show(t.A) === "Nat" && (t.q.$ === "None" || final.$ === "Typ" || occurs(t.i, t.B)) ? ["3n", ref("3n")]
+      : null;
+    if (fixed) {
+      args.push(fixed[0]);
+      t = replace(t.i, fixed[1], t.B);
+    } else {
+      const x = `x${params.length}`;
+      const mark = t.q.$ === "None" ? "-" : t.q.$ === "Many" ? "+" : "";
+      params.push(`${mark}${x}: ${bend.term_show(t.A)}`);
+      args.push(x);
+      t = replace(t.i, { $: "Var", k: x, i: 1000 + params.length }, t.B);
+    }
+  }
+  if (t.$ === "Eql") return null;
+  if (t.$ === "Typ") return `def probe(x: ${name}(${args.join(", ")})) -> ${name}(${args.join(", ")}):\n  x`;
+  return `def probe(${params.join(", ")}) -> ${bend.term_show(t)}:\n  ${name}(${args.join(", ")})`;
+}
+
+function typeProbe(name: string, type: LTerm): string {
+  const args: string[] = [];
+  let t = type;
+  while (t.$ === "All") {
+    args.push(t.A.$ === "Qnt" ? "&2" : t.A.$ === "Typ" ? "Nat" : bend.term_show(t.A) === "Nat" ? "3n" : "_ => Nat");
+    t = t.B;
+  }
+  const full = args.length ? `${name}<${args.join(", ")}>` : name;
+  return `def probe(x: ${full}) -> ${full}:\n  x`;
+}
+
+export interface Probe {
+  readonly group: string;
+  readonly name: string;
+  readonly source: string | null;
+}
+
+export async function allProbes(): Promise<Probe[]> {
+  const book = bend.book_nil();
+  await bend.book_load(book, join(compilerDir, "bend2/base.bend"), "", new Map());
+  const probes: Probe[] = [];
+  for (const [name, source] of Object.entries(syntaxProbes)) probes.push({ group: "syntax", name, source });
+  for (const name of new Set(book.order)) {
+    const tld = book.tlds[name];
+    if (!tld || name.includes("~")) continue;
+    const type = bend.term_lower(tld.T, 0);
+    const source = tld.$ === "ADT" ? typeProbe(name, type) : probeFor(name, type);
+    probes.push({ group: tld.$ === "ADT" ? "type" : name.split(".")[0]!, name, source });
+  }
+  for (const name of Object.keys(book.tmps)) {
+    const source = templateProbes[name];
+    if (!source) throw new Error(`no probe for template ${name}`);
+    probes.push({ group: name.split(".")[0]!, name, source });
+  }
+  return probes;
+}
