@@ -142,6 +142,41 @@ describe("structural mode", () => {
     ] }]);
   });
 
+  test("keeps just the captured value and applies a local function without a step", async () => {
+    const { ir } = await translate(
+      "type Wrap is Type:\n  Hold{f: Nat -> Nat}\ndef probe(x: Nat, y: Bool) -> Wrap:\n  Hold{Nat.add(x)}");
+    expect(ir.adtByName.get("FnNatToNat")!.ctors.map((c) => c.fields.map((f) => f.name))).toEqual([["x"]]);
+    expect(ir.defByName.get("apply.FnNatToNat")!.returnType).toEqual({ kind: "Nat" });
+  });
+
+  test("waits until application to ask for a captured callback", async () => {
+    const { ir } = await translate(
+      "type Wrap is Type:\n  Hold{f: Nat -> Nat}\ndef probe(f: Nat -> Nat) -> Wrap:\n  Hold{x => f(x)}");
+    expect(ir.defByName.get("probe")!.returnType).toEqual({ kind: "Adt", name: "Wrap" });
+    expect(ir.defByName.get("apply.FnNatToNat")).toMatchObject({ decreasing: 0, returnType: { kind: "Adt", name: "StepNat" } });
+    expect(ir.programs?.flatMap((p) => p.requests.map((r) => r.action))).toEqual(["FnNatToNat"]);
+  });
+
+  test("refuses a recursive callback user with no descent", async () => {
+    await expect(translate("@unsafe def probe(f: Nat -> Nat, x: Nat) -> Nat:\n  probe(f, x)"))
+      .rejects.toThrow("no parameter or lexicographic order decreases");
+  });
+
+  test("keeps the source function and its namesake dispatcher apart", async () => {
+    const { ir } = await translate(
+      "type Wrap is Type:\n  Hold{f: Nat -> Nat}\ndef apply.FnNatToNat(x: Nat) -> Nat:\n  1n+x\n" +
+      "def probe(b2r_arg0: Nat) -> Wrap:\n  Hold{x => apply.FnNatToNat(Nat.max(x, b2r_arg0))}");
+    const apply = ir.adtByName.get("FnNatToNat")!.given!.apply!;
+    expect(ir.defByName.get(apply)!.rustName).toBe("apply_fn_nat_to_nat_2");
+    expect([...ir.defByName.get(apply)!.calls]).toEqual(["apply.FnNatToNat"]);
+  });
+
+  test("refuses a field that would need infinitely many closure layouts", async () => {
+    await expect(translate(
+      "type Cell<A: Type> is Type:\n  Cell{a: A}\ntype Chain<A: Type> is Type:\n  End{x: A}\n  More{t: Chain<Cell<A>>}\n" +
+      "def probe(x: Chain<(Nat -> Nat)>) -> Nat:\n  0n")).rejects.toThrow("type argument A grows");
+  });
+
   test("goes back to the start for a last call and unwinds a stack for a pending sum", async () => {
     const loop = (last: string) => "def all(xs: List<String>) -> IO(Nat):\n  match xs:\n    case Nil{}:\n      IO.pure(Nat, 0n)\n    case x <> rest:\n" +
       `      do IO<Nat>:\n        IO.print(x)\n${last}\ndef probe(xs: List<String>) -> IO(Nat):\n  all(xs)`;
@@ -279,7 +314,8 @@ describe("structural mode", () => {
       `  keep(@n:Nat -> {n == ${rhs} : Nat}, m)`;
     const { specs } = await translate(call("n"));
     expect(specs).toContain("probe m = (keep_Fn0 (m))");
-    await expect(translate(call("m"))).rejects.toThrow("type argument is not closed");
+    // This one has no name of its own, so the call is expanded.
+    expect((await translate(call("m"))).specs).toContain("probe m = m");
   });
 
   test("keeps the result type of an empty match in an expanded let", async () => {
@@ -326,9 +362,11 @@ describe("structural mode", () => {
     expect(kernel).toContain("unreachable!()");
   });
 
-  test("does not give a foreign effect a fabricated handle for kernel code", async () => {
-    await expect(translate(
+  test("gives a foreign effect a kernel function that the host can apply", async () => {
+    const { kernel } = await translate(
       "def ask(f: Nat -> Nat) -> IO(Nat):\n  import \"./ask.js\"\ndef step(n: Nat) -> Nat:\n  1n+n\n" +
-      "def probe() -> IO(Nat):\n  ask(step)")).rejects.toThrow("kernel function 'step' has no host callback handle");
+      "def probe() -> IO(Nat):\n  ask(step)");
+    expect(kernel).toContain("StepNat::AskNat(FnNatToNat::FnNatToNat1, ");
+    expect(kernel).toContain("FnNatToNat::FnNatToNat1 => step(b2r_arg0)");
   });
 });

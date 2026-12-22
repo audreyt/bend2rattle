@@ -1,13 +1,14 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
-import { JOIN, PROGRAM, prepareDefinitions } from "./specialize.ts";
+import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.ts";
 import { fieldNames, lawNames, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
+import { sequenceCalls, waitingCalls } from "./applications.ts";
 import { mentions } from "./preconditions.ts";
 import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit } from "./string-literals.ts";
-import { isStatic, NATIVE_OPERATIONS, StructuralTypes, type StructuralCtor } from "./structural.ts";
+import { isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
 
@@ -67,6 +68,7 @@ export interface IrAdt {
     readonly passed: readonly ("value" | "proof" | "nothing")[]; readonly params: readonly IrType[];
     readonly answer: IrType; readonly io: boolean; readonly program?: LTerm | undefined;
     start?: string;
+    apply?: string;
   };
 }
 
@@ -399,6 +401,20 @@ export function extractIrModule(
   relays: ReadonlySet<string> = new Set(),
   boxed = false,
 ): IrModule {
+  try {
+    return lowerModule(bundle, options, relays, boxed, false);
+  } catch (error) {
+    if (!options.structural || !(error instanceof NeedsClosures)) throw error;
+    return lowerModule(bundle, options, relays, boxed, true);
+  }
+}
+
+function lowerModule(
+  bundle: LoadedBendBundle,
+  options: { readonly recursive?: boolean; readonly structural?: boolean },
+  relays: ReadonlySet<string>,
+  boxed: boolean, closures: boolean,
+): IrModule {
   const { book, bend, libraryNames, kernelNamespace, lawsNamespace } = bundle;
   const kPrefix = qualifyPrefix(kernelNamespace);
   const lPrefix = lawsNamespace !== null ? qualifyPrefix(lawsNamespace) : null;
@@ -530,7 +546,7 @@ export function extractIrModule(
     rawDefs.push([name, tld]);
   }
 
-  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays);
+  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays, closures);
   interface Rest {
     readonly resume: string;
     readonly suffix: string;
@@ -573,10 +589,18 @@ export function extractIrModule(
   const controls = structural?.names.locals() ?? new Names();
   const nextParam = controls.claim("b2r_next");
   const answerParam = controls.claim("b2r_answer");
-  for (const { name: fullName, type: loweredT, frame } of prepared.definitions) {
+  for (const { name: fullName, type: loweredT, frame, body } of prepared.definitions) {
     const shortName = structural?.names.sourceName(fullName) ?? stripPrefix(fullName, kernelNamespace);
     const { binders: source, ret } = splitAll(loweredT);
-    const isProof = source.map((b) => structural !== undefined && (b.q === "None" || isStatic(b.typeTerm) || structural.isProof(b.typeTerm)));
+    const isProof = source.map((b) => {
+      if (!structural) return false;
+      if (b.q === "None" || isStatic(b.typeTerm) || structural.isProof(b.typeTerm)) return true;
+      // A function on types has no runtime representation. If it never
+      // occurs in the specialized body, no caller has to supply it.
+      if (!closures || b.typeTerm.$ !== "All" || usesBinder(body, b.i)) return false;
+      const { binders, ret } = splitAll(b.typeTerm);
+      return ret.$ === "Typ" || binders.some((arg) => arg.typeTerm.$ === "Typ");
+    });
     if (structural) proofs.set(fullName, isProof);
     const binders = source.filter((_, n) => !isProof[n]);
     const params: IrParam[] = [];
@@ -774,52 +798,61 @@ export function extractIrModule(
     })));
   };
 
+  // The arguments of a dispatcher can themselves be captured by another one.
+  const locals = structural?.names.locals([nextParam, answerParam, ...[...sigByFullName.values()].flatMap((s) => s.params.map((p) => p.rustName))]) ?? controls;
+  const stackParam = locals.claim("b2r_stack");
+  const fnParam = locals.claim("b2r_fn");
+  const idParam = locals.claim("b2r_id");
+
+  // A suspended computation keeps only the variables its body reads.
+  type Branches = Pick<Rest, "adt" | "arms" | "calls" | "step">;
+  const capture = (rest: Branches, body: IrExpr, env: ReadonlyMap<string, IrType>): Extract<IrExpr, { kind: "Ctor" }> => {
+    const name = rest.adt.shortName;
+    const used = variableNames(body);
+    const captured = [...env].filter(([n]) => used.has(n)).map(([name, type]) => ({ name, type }));
+    const state = structural!.claim(`${name}${rest.adt.ctors.length}`);
+    rest.adt.ctors.push({ fullName: state, shortName: state, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
+    rest.arms.push({ pattern: { kind: "Ctor", adt: name, ctor: state, binds: captured.map((c) => c.name) }, body });
+    return { kind: "Ctor", adt: name, ctor: state, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
+  };
+  const scopeTypes = (env: Map<number, string>) => new Map([...env].map(([i, name]) => [name, variableTypes.get(i)!]));
+
   // An IO program stops at each request. What is left to do becomes a value
   // that holds the variables it needs, and a function that goes on from there.
   const lowerRest = (
     rest: Rest, next: Extract<LTerm, { $: "Lam" }>, env: Map<number, string>, ctx: string, mode: "runtime" | "law",
   ): IrExpr => {
-    const name = rest.adt.shortName;
     const inner = new Map(env);
     const bind = localName(next.k, inner);
     inner.set(next.i, bind);
     variableTypes.set(next.i, rest.answer);
     const body = lowerExpr(next.f, inner, ctx, mode, rest.calls, rest.step);
-    // Names are unique along a path, so a name in the body is that variable.
-    const used = variableNames(body);
-    const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
-    const state = structural!.claim(`${name}${rest.arms.length}`);
-    rest.adt.ctors.push({ fullName: state, shortName: state, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
-    rest.arms.push({
-      pattern: { kind: "Ctor", adt: name, ctor: state, binds: captured.map((c) => c.name) },
-      body: { kind: "Let", bindings: [{ name: bind, value: { kind: "Var", name: answerParam } }], body },
-    });
-    return { kind: "Ctor", adt: name, ctor: state, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
+    const value = typed({ kind: "Var", name: answerParam }, rest.answer);
+    return capture(rest, { kind: "Let", bindings: [{ name: bind, value }], body }, scopeTypes(env));
   };
   const actions = new Map<string, string>();
+  const byCtor = new Map<string, Request>();
   const requests = new Map<string, { ctor: string; action: string; answer: IrType; resume: string }[]>();
-  interface Request {
+  interface Request<Field extends { name: string; type: IrType } = { name: string; type: IrType }> {
     readonly action: string;
     readonly label: string;
-    readonly params: readonly { readonly name: string; readonly type: IrType; readonly value: LTerm }[];
+    readonly params: readonly Field[];
     readonly answer: IrType;
   }
-  const lowerRequest = (
-    { action, label, params, answer }: Request, next: LTerm | undefined,
-    env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
+  const request = (
+    { action, label, params, answer }: Request, step: Extract<IrType, { kind: "Adt" }>,
+    save: (rest: Rest) => IrExpr, values: () => IrExpr[],
   ): IrExpr => {
-    if (next?.$ !== "Lam" || step?.kind !== "Adt") {
-      throw new Bend2RattleUnsupportedError(ctx, `${action} without a known continuation`);
-    }
     const stepAdt = structural!.adtByName.get(step.name)!;
     const rest = restFor("After", step, answer);
     const name = rest.adt.shortName;
-    const state = lowerRest(rest, next, env, ctx, mode);
+    const state = save(rest);
     const key = JSON.stringify([step.name, action, label, name, params.map((p) => p.type)]);
     let ctor = actions.get(key);
     if (!ctor) {
       ctor = structural!.claim(`${label}${rest.result}`);
       actions.set(key, ctor);
+      byCtor.set(ctor, { action, label, params, answer });
       const fields = fieldNames();
       stepAdt.ctors.push({
         fullName: action, shortName: ctor,
@@ -829,20 +862,32 @@ export function extractIrModule(
       const known = requests.get(step.name) ?? [];
       requests.set(step.name, [...known, { ctor, action, answer, resume: rest.resume }]);
     }
-    return {
-      kind: "Ctor", adt: step.name, ctor,
-      args: [...params.map((p) => lowerExpr(p.value, env, ctx, mode, callsOut, p.type)), state],
-    };
+    return { kind: "Ctor", adt: step.name, ctor, args: [...values(), state] };
+  };
+  const lowerRequest = (
+    action: Request<{ name: string; type: IrType; value: LTerm }>, next: LTerm | undefined,
+    env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
+  ): IrExpr => {
+    if (next?.$ !== "Lam" || step?.kind !== "Adt") {
+      throw new Bend2RattleUnsupportedError(ctx, `${action.action} without a known continuation`);
+    }
+    return request(action, step, (rest) => lowerRest(rest, next, env, ctx, mode),
+      () => action.params.map((p) => lowerExpr(p.value, env, ctx, mode, callsOut, p.type)));
   };
 
   // An IO program as a value: the host's own, or one of these, which holds the
   // variables that it needs. A function starts it.
-  const starts = new Map<string, { readonly adt: IrAdt; readonly step: IrType; readonly arms: { pattern: IrPattern; body: IrExpr }[]; readonly calls: Set<string> }>();
+  const starts = new Map<string, Branches>();
   const lowerProgram = (
     program: LTerm, env: Map<number, string>, ctx: string, mode: "runtime" | "law", expected: IrType | undefined,
   ): IrExpr => {
     const adt = expected?.kind === "Adt" ? structural!.adtByName.get(expected.name) : undefined;
     if (!adt?.given?.program) throw new Bend2RattleUnsupportedError(ctx, "IO program of unknown type");
+    if (closures) {
+      const start = application(adt, ctx);
+      adt.kind = "enum";
+      return capture(start, lowerExpr(program, new Map(env), ctx, mode, start.calls, start.step), scopeTypes(env));
+    }
     let start = starts.get(adt.shortName);
     if (!start) {
       const step = structural!.step(adt.given.program, ctx);
@@ -856,12 +901,56 @@ export function extractIrModule(
       starts.set(adt.shortName, start);
     }
     const body = lowerExpr(program, new Map(env), ctx, mode, start.calls, start.step);
-    const used = variableNames(body);
-    const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
-    const ctor = structural!.claim(`${adt.shortName}${adt.ctors.length}`);
-    adt.ctors.push({ fullName: ctor, shortName: ctor, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
-    start.arms.push({ pattern: { kind: "Ctor", adt: adt.shortName, ctor, binds: captured.map((c) => c.name) }, body });
-    return { kind: "Ctor", adt: adt.shortName, ctor, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
+    return capture(start, body, scopeTypes(env));
+  };
+
+  const param = (name: string, rustName: string, type: IrType): IrParam => ({ name, rustName, quant: "Many", type });
+  const applications = new Map<string, Branches & { readonly args: IrParam[] }>();
+  const pendingIO = new Map<string, { source: IrAdt; frame: Rest }>();
+  const dispatcher = (adt: IrAdt) => {
+    const kind = adt.given!.program ? "start" : "apply";
+    return adt.given![kind] ??= structural!.names.generated(`${kind} ${adt.shortName}`, `${kind}.${adt.shortName}`);
+  };
+  const application = (adt: IrAdt, ctx: string) => {
+    const known = applications.get(adt.shortName);
+    if (known) return known;
+    const given = adt.given;
+    const type = structural?.functionTypes.get(adt.shortName);
+    if (!structural || !given || !type) throw new Bend2RattleUnsupportedError(ctx, "function value of unknown type");
+    const result = given.program ?? splitAll(structural.normalize(type)).ret;
+    const step = given.io ? structural.step(result, ctx) : given.answer;
+    // An inner closure can capture an argument of the outer dispatcher.
+    const args = given.params.map((t, i) => param(`arg${i}`, locals.claim(`b2r_arg${i}`), t));
+    const branches: Branches & { readonly args: IrParam[] } = { adt, step, args, arms: [], calls: new Set() };
+    applications.set(adt.shortName, branches);
+    return branches;
+  };
+
+  const lowerClosure = (term: LTerm, adt: IrAdt, env: Map<number, string>, ctx: string): IrExpr => {
+    const type = structural?.functionTypes.get(adt.shortName);
+    if (!type || !adt.given) throw new Bend2RattleUnsupportedError(ctx, "function value of unknown type");
+    const { args, body } = prepared.invoke(term, type);
+    const branches = application(adt, ctx);
+    const inner = new Map(env);
+    // Re-entering the same dispatcher must not shadow a captured argument.
+    const aliases: { name: string; value: IrExpr }[] = [];
+    for (const [id, name] of env) {
+      if (!branches.args.some((p) => p.rustName === name)) continue;
+      const alias = locals.claim(name);
+      aliases.push({ name: alias, value: typed({ kind: "Var", name }, variableTypes.get(id)!) });
+      inner.set(id, alias);
+    }
+    const scope = scopeTypes(inner);
+    let n = 0;
+    for (const [i, arg] of args.entries()) {
+      if (adt.given.passed[i] !== "value") continue;
+      const p = branches.args[n++]!;
+      inner.set(arg.i, p.rustName);
+      variableTypes.set(arg.i, p.type);
+    }
+    adt.kind = "enum";
+    const value = capture(branches, lowerExpr(body, inner, ctx, "runtime", branches.calls, branches.step), scope);
+    return aliases.length ? { kind: "Let", bindings: aliases, body: value } : value;
   };
 
   // What several branches of an IO program go on with is a function of its own.
@@ -952,7 +1041,21 @@ export function extractIrModule(
 
   const lowerExpr = (
     term: LTerm, env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, expected?: IrType,
-  ): IrExpr => structural?.shown(expected) ?? convert(lowerTerm(term, env, ctx, mode, callsOut, expected), expected, ctx);
+  ): IrExpr => {
+    const adt = expected?.kind === "Adt" && structural?.adtByName.get(expected.name);
+    if (closures && adt && adt.given && term.$ !== "Var" && term.$ !== "Let" && term.$ !== "Ann" && mode === "runtime") {
+      const { head } = unapply(term);
+      if (head.$ !== "Ref" || head.k !== PROGRAM) return lowerClosure(term, adt, env, ctx);
+    }
+    try {
+      return structural?.shown(expected) ?? convert(lowerTerm(term, env, ctx, mode, callsOut, expected), expected, ctx);
+    } catch (error) {
+      if (!closures && adt && adt.given && mode === "runtime" && error instanceof Bend2RattleUnsupportedError) {
+        throw new NeedsClosures(ctx, "stored function or IO program");
+      }
+      throw error;
+    }
+  };
 
   const lowerTerm = (
     term: LTerm,
@@ -1099,10 +1202,7 @@ export function extractIrModule(
       const sig = sigByFullName.get(term.k);
       if (sig) {
         if (sig.params.length !== 0) {
-          if (expected?.kind === "Adt" && structural?.adtByName.get(expected.name)?.given) {
-            throw new Bend2RattleUnsupportedError(ctx, `kernel function '${sig.shortName}' has no host callback handle`);
-          }
-          throw new Bend2RattleUnsupportedError(
+          throw new NeedsClosures(
             ctx,
             `unapplied function reference '${sig.shortName}' (higher-order usage unsupported)`,
           );
@@ -1110,7 +1210,7 @@ export function extractIrModule(
         callsOut.add(sig.shortName);
         return typed({ kind: "Call", fn: sig.shortName, args: [] }, sig.returnType);
       }
-      throw new Bend2RattleUnsupportedError(ctx, `unsupported bare reference '${term.k}'`);
+      throw new NeedsClosures(ctx, `unsupported bare reference '${term.k}'`);
     }
 
     if (term.$ === "App") {
@@ -1134,6 +1234,28 @@ export function extractIrModule(
         ] }, frame.step);
       }
       const given = type?.kind === "Adt" ? structural?.adtByName.get(type.name)?.given : undefined;
+      const next = args.at(-1);
+      const tail = next?.$ === "Lam" && next.f.$ === "Ctr" && next.f.k === "Emit" &&
+        next.f.x[0]?.$ === "Var" && next.f.x[0].i === next.i;
+      if (type?.kind === "Adt" && given && (args.length === given.passed.length ||
+          (closures && given.io && args.length === given.passed.length + 2))) {
+        if (!closures) throw new NeedsClosures(ctx, "indirect application");
+        const branches = application(structural!.adtByName.get(type.name)!, ctx);
+        const fn = dispatcher(branches.adt);
+        callsOut.add(fn);
+        const values = args.filter((_, n) => given.passed[n] === "value");
+        const call = typed({ kind: "Call", fn, args: [lowerExpr(head, env, ctx, mode, callsOut),
+          ...values.map((x, n) => lowerExpr(x, env, ctx, mode, callsOut, given.params[n]))] }, branches.step);
+        if (!given.io || tail) return call;
+        if (next?.$ !== "Lam" || expected?.kind !== "Adt" || branches.step.kind !== "Adt") {
+          throw new Bend2RattleUnsupportedError(ctx, "stored IO call without a continuation");
+        }
+        const rest = restFor("Frames", expected, given.answer);
+        const bind = structural!.names.generated(`bind ${rest.adt.shortName}`, `bind.${rest.suffix}`);
+        pendingIO.set(bind, { source: structural!.adtByName.get(branches.step.name)!, frame: rest });
+        callsOut.add(bind);
+        return typed({ kind: "Call", fn: bind, args: [call, lowerRest(rest, next, env, ctx, mode)] }, expected);
+      }
       if (type?.kind === "Adt" && given && args.length === given.passed.length + 2) {
         const values = args.filter((_, n) => given.passed[n] === "value");
         const params = given.params.map((t, n) => ({ name: `x${n}`, type: t, value: values[n]! }));
@@ -1352,11 +1474,11 @@ export function extractIrModule(
       if (type?.kind === "Adt" && structural?.unionOf(type)) {
         throw new Bend2RattleUnsupportedError(ctx, `cannot call a function inside the value-dependent type ${type.name} as a host callback`);
       }
-      throw new Bend2RattleUnsupportedError(ctx, `higher-order/indirect call head '${head.$}' is unsupported`);
+      throw new NeedsClosures(ctx, `higher-order/indirect call head '${head.$}' is unsupported`);
     }
 
     if (term.$ === "Lam") {
-      throw new Bend2RattleUnsupportedError(ctx, "first-class lambda/closure value is unsupported");
+      throw new NeedsClosures(ctx, "lambda without a known function type");
     }
     if (term.$ === "Hol") {
       throw new Bend2RattleUnsupportedError(ctx, `hole '?${term.k}' is forbidden`);
@@ -1708,44 +1830,258 @@ export function extractIrModule(
     defs.push(def);
     defByName.set(def.shortName, def);
   }
-  const entries = [
-    ...[...rests.values()].map((rest) => ({ ...rest, shortName: rest.resume })),
-    ...[...starts.values()].map((start) => ({ ...start, shortName: start.adt.given!.start!, answer: undefined })),
-  ];
-  for (const { adt, step, answer, arms, calls, shortName } of entries) {
-    if (!arms.length) throw new Bend2RattleUnsupportedError(shortName, "IO continuation has no reachable frame");
-    const param = (name: string, rustName: string, type: IrType): IrParam => ({ name, rustName, quant: "Many", type });
-    const def: IrDef = {
-      fullName: shortName, shortName, ...structural!.names.fn(shortName, shortName),
-      params: [param("next", nextParam, { kind: "Adt", name: adt.shortName }), ...(answer ? [param("answer", answerParam, answer)] : [])],
-      returnType: step,
-      body: { kind: "Match", scrutinee: { kind: "Var", name: nextParam }, arms }, calls, recursive: false,
-    };
+  const generated = (shortName: string, params: IrParam[], returnType: IrType, body: IrExpr, calls: Set<string>): IrDef => {
+    const def = { fullName: shortName, shortName, ...structural!.names.fn(shortName, shortName), params, returnType, body, calls, recursive: false };
     defs.push(def);
     defByName.set(shortName, def);
+    return def;
+  };
+  const entry = ({ adt, step, arms, calls }: Branches, rest?: Rest) => {
+    const name = rest?.resume ?? adt.given!.start!;
+    if (!arms.length) throw new Bend2RattleUnsupportedError(name, "IO continuation has no reachable frame");
+    const params = [param("next", nextParam, { kind: "Adt", name: adt.shortName })];
+    if (rest) params.push(param("answer", answerParam, rest.answer));
+    return generated(name, params, step, { kind: "Match", scrutinee: { kind: "Var", name: nextParam }, arms }, calls);
+  };
+  let continueAction: string | undefined;
+  const returns = new Map<Rest, string>();
+  const returnCase = (frame: Rest, step: string) => {
+    const known = returns.get(frame);
+    if (known) return known;
+    const types = structural!;
+    continueAction ??= types.names.generated("frame return", CONTINUE);
+    const ctor = types.claim(`Continue${frame.suffix}`);
+    const value = { name: "value", rustName: "value", type: frame.answer };
+    types.adtByName.get(step)!.ctors.push({
+      fullName: continueAction, shortName: ctor,
+      fields: [value, { name: "next", rustName: "next", type: { kind: "Adt", name: frame.adt.shortName } }],
+    });
+    requests.set(step, [...(requests.get(step) ?? []), { ctor, action: continueAction, answer: frame.answer, resume: frame.resume }]);
+    byCtor.set(ctor, { action: continueAction, label: `Continue${typeName(frame.answer)}In`, params: [value], answer: frame.answer });
+    returns.set(frame, ctor);
+    return ctor;
+  };
+  const resuming = new Map<string, Rest>();
+  if (closures && structural) {
+    const outside = new Set<string>();
+    const input = (type: IrType): void => {
+      if (type.kind !== "Adt" || outside.has(type.name)) return;
+      outside.add(type.name);
+      const adt = structural.adtByName.get(type.name)!;
+      if (adt.given) input(adt.given.answer);
+      else for (const c of adt.ctors) for (const f of c.fields) input(f.type);
+    };
+    for (const def of defs) {
+      if (prepared.entries.has(def.fullName)) for (const p of def.params) input(p.type);
+      if (def.calls.has(def.shortName) && decreasingParameter(def) === undefined) {
+        throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call");
+      }
+    }
+    for (const rs of requests.values()) for (const r of rs) input(r.answer);
+    const hosts = new Map<string, IrAdt>();
+    const hostRequest = (adt: IrAdt): Request => {
+      const action = adt.shortName;
+      const { params, answer } = adt.given!;
+      return { action, label: `Call${action}`, answer, params: [
+        { name: "f", type: { kind: "Adt", name: action } }, ...params.map((type, i) => ({ name: `x${i}`, type })),
+      ] };
+    };
+    const results = new Map(prepared.definitions.map((d) => [structural.names.sourceName(d.name), splitAll(d.type).ret]));
+    for (const [name, { adt, arms, calls, step, args }] of applications) {
+      const given = adt.given!;
+      const type: IrType = { kind: "Adt", name };
+      const fn = dispatcher(adt);
+      const params = [param("fn", fnParam, type), ...args];
+      const result = given.program ?? splitAll(structural.normalize(structural.functionTypes.get(name)!)).ret;
+      results.set(fn, result);
+      const shown = structural.shown(step);
+      if (shown) {
+        generated(fn, params, step, shown, new Set());
+        continue;
+      }
+      if (!arms.length && !given.io) {
+        hosts.set(fn, adt);
+        continue;
+      }
+      if (outside.has(name) || !arms.length) {
+        const ctor = adt.ctors[0]!.shortName;
+        const handle: IrExpr = { kind: "Ctor", adt: name, ctor, args: [{ kind: "Var", name: idParam }] };
+        const inputs = [handle, ...args.map((p) => ({ kind: "Var", name: p.rustName } as const))];
+        let body: IrExpr;
+        if (given.io && step.kind === "Adt") {
+          body = request(hostRequest(adt), step, (rest) => capture(rest, {
+            kind: "Ctor", adt: step.name, ctor: structural.adtByName.get(step.name)!.ctors[0]!.shortName,
+            args: [{ kind: "Var", name: answerParam }],
+          }, new Map()), () => inputs);
+        } else {
+          const host = structural.names.generated(`host ${name}`, `host.${name}`);
+          hosts.set(host, adt);
+          calls.add(host);
+          body = { kind: "Call", fn: host, args: inputs };
+        }
+        arms.unshift({
+          pattern: { kind: "Ctor", adt: name, ctor, binds: [idParam] }, body,
+        });
+      } else {
+        adt.ctors.shift();
+        adt.handle = false;
+      }
+      generated(fn, params, step, { kind: "Match", scrutinee: { kind: "Var", name: fnParam }, arms }, calls);
+    }
+
+    // A caller with work left lends its stack to a copy of the callee.
+    // As for IO, tail calls keep the same stack and returns pop one frame.
+    const { waiting, cycles } = waitingCalls(defByName, hosts, new Set([...applications.values()].map((a) => dispatcher(a.adt))));
+    for (const rest of rests.values()) {
+      if ([...rest.calls].some((fn) => waiting.has(fn))) {
+        resuming.set(entry(rest, rest).shortName, rest);
+      }
+    }
+    const originals = new Map(defs.map((d) => [d.shortName, { ...d }]));
+    const workers = new Map<string, IrDef>();
+    const answers = new Map<string, IrType>();
+    for (const def of defs) {
+      const name = def.shortName;
+      const frame = frames.get(name);
+      const original = workers.get(name) ?? originals.get(name);
+      const resume = resuming.get(name);
+      if (!original || (!resume && !waiting.has(original.shortName))) continue;
+      const result = results.get(original.shortName);
+      const suspended = resume || (result && structural.program(result));
+      const step = frame?.step ?? (suspended ? original.returnType : result && structural.step({ $: "App", f: { $: "Ref", k: "IO" }, x: result }, name));
+      if (step?.kind !== "Adt") throw new Bend2RattleUnsupportedError(name, "unknown callback step");
+      def.returnType = step;
+      const stack: IrExpr = { kind: "Var", name: stackParam };
+      const finish = (value: IrExpr): IrExpr => suspended ? value : frame ? { kind: "Call", fn: frame.resume, args: [stack, value] }
+        : { kind: "Ctor", adt: step.name, ctor: structural.adtByName.get(step.name)!.ctors[0]!.shortName, args: [value] };
+      def.body = sequenceCalls({ ...original, params: def.params }, {
+        adts: structural.adtByName, waiting, step, typeOf: (e) => typeOf(e, name),
+        finish,
+        call: (fn, args, env, then) => {
+          const save = (rest: Rest): IrExpr => {
+            const bind = locals.claim(`b2r_reply${answers.size}`);
+            answers.set(bind, rest.answer);
+            const value = typed({ kind: "Var", name: bind }, rest.answer);
+            const body = (then ?? finish)(value);
+            const scope = new Map([...env, ...answers]);
+            scope.delete(bind);
+            // This is the incoming answer, not the previous resume's argument.
+            scope.delete(answerParam);
+            return capture(rest, { kind: "Let", bindings: [{ name: bind, value: { kind: "Var", name: answerParam } }], body }, scope);
+          };
+          const host = hosts.get(fn);
+          if (host?.given) {
+            return request(hostRequest(host), step, save, () => args);
+          }
+          // A dispatcher and a function it calls cannot recurse together.
+          // The host already has the answer: the function to apply next.
+          const enter = (target: string, values: IrExpr[]): IrExpr => {
+            if (!cycles.get(fn)?.includes(original.shortName) || original.shortName === fn) return { kind: "Call", fn: target, args: values };
+            const [first, ...others] = defByName.get(target)!.params;
+            if (first?.type.kind !== "Adt") throw new Bend2RattleUnsupportedError(name, "missing function to resume");
+            const answerName = first.type.name;
+            continueAction ??= structural.names.generated("frame return", CONTINUE);
+            return request({ action: continueAction, label: `Continue${answerName}In`, params: [first], answer: first.type },
+              step, (rest) => {
+                const scope = new Map(others.map((p) => [p.rustName, p.type]));
+                const args = [answerParam, ...scope.keys()].map((name) => ({ kind: "Var", name } as const));
+                const state = capture(rest, { kind: "Call", fn: target, args }, scope);
+                return { ...state, args: values.slice(1) };
+              }, () => [values[0]!]);
+          };
+          // An IO worker already passes its stack in the call itself.
+          if (!then && (!frame || suspended)) return enter(fn, args);
+          const callee = originals.get(fn);
+          const answer = results.get(fn);
+          if (!callee || !answer) throw new Bend2RattleUnsupportedError(name, `unknown callback result of ${fn}`);
+          if (structural.program(answer)) throw new Bend2RattleUnsupportedError(name, "nested application of a suspended IO step");
+          const rest = restFor("Frames", step, callee.returnType);
+          const worker = structural.names.generated(`callback worker ${fn} ${rest.result}`, `${fn}.into.${rest.result}`);
+          if (!workers.has(worker)) {
+            workers.set(worker, callee);
+            frames.set(worker, rest);
+            generated(worker, [...callee.params, param("stack", stackParam, { kind: "Adt", name: rest.adt.shortName })], step, callee.body, new Set());
+          }
+          return enter(worker, [...args, then ? save(rest) : stack]);
+        },
+      });
+      // A callback may add another arm to the very continuation it runs in.
+      if (resume && def.body.kind === "Match") {
+        resume.arms.splice(0, def.body.arms.length, ...def.body.arms);
+        def.body.arms = resume.arms;
+      }
+    }
+    // A stored program owns its steps. Forward each request with the caller's
+    // stack, and pop that stack only when the program emits its answer.
+    const forwards = [...pendingIO].map(([fn, { source, frame }]) => {
+      frames.set(fn, frame);
+      const arms: Rest["arms"] = [];
+      const stackType: IrType = { kind: "Adt", name: frame.adt.shortName };
+      const input = locals.claim("b2r_step");
+      generated(fn, [param("step", input, { kind: "Adt", name: source.shortName }), param("stack", stackParam, stackType)],
+        frame.step, { kind: "Match", scrutinee: { kind: "Var", name: input }, arms }, new Set());
+      return { fn, source, frame, arms, stackType };
+    });
+    // Closing a cycle below can add a return case. A forwarder must
+    // cover that case too, even for a return through a different stack.
+    for (const frame of new Set(frames.values())) {
+      const step = frame.step;
+      if (step.kind === "Adt" && forwards.some((f) => f.source.shortName === step.name)) returnCase(frame, step.name);
+    }
+    // Forwarding from one result type can add a request to another.
+    while (forwards.some(({ arms, source }) => arms.length < source.ctors.length)) {
+      for (const { fn, source, frame, arms, stackType } of forwards) {
+        const step = frame.step;
+        if (step.kind !== "Adt") throw new Bend2RattleUnsupportedError(fn, "missing IO step");
+        const target = structural.adtByName.get(step.name)!;
+        const stack: IrExpr = { kind: "Var", name: stackParam };
+        for (const c of source.ctors.slice(arms.length)) {
+          const binds = c.fields.map((f) => locals.claim(f.rustName));
+          const args: IrExpr[] = binds.map((name) => ({ kind: "Var", name }));
+          let body: IrExpr;
+          if (c.fullName === "Emit") {
+            body = { kind: "Call", fn: frame.resume, args: [stack, ...args] };
+          } else if (c.fullName === "Exit" || c.fullName === "Halt") {
+            const ctor = target.ctors.find((t) => t.fullName === c.fullName)!;
+            body = { kind: "Ctor", adt: step.name, ctor: ctor.shortName, args };
+          } else {
+            const action = byCtor.get(c.shortName);
+            const next = c.fields.at(-1)?.type;
+            const rest = next?.kind === "Adt" && rests.get(next.name);
+            if (!action || !rest) throw new Bend2RattleUnsupportedError(fn, "unknown IO continuation");
+            const scope = new Map([[stackParam, stackType], [binds.at(-1)!, next]]);
+            const resume: IrExpr = { kind: "Call", fn: rest.resume, args: [args.pop()!, { kind: "Var", name: answerParam }] };
+            body = request(action, step, (after) => capture(after, { kind: "Call", fn, args: [resume, stack] }, scope), () => args);
+          }
+          arms.push({ pattern: { kind: "Ctor", adt: source.shortName, ctor: c.shortName, binds }, body });
+        }
+      }
+    }
+  }
+  for (const rest of rests.values()) if (!resuming.has(rest.resume)) entry(rest, rest);
+  for (const start of starts.values()) entry(start);
+  if (closures) {
+    for (const def of defs) {
+      def.calls = new Set();
+      mentions(def.body, (e) => {
+        if (e.kind === "Call") def.calls.add(e.fn);
+        return false;
+      });
+      for (const fn of def.calls) if (!defByName.has(fn)) throw new Bend2RattleUnsupportedError(def.shortName, `unresolved callback ${fn}`);
+    }
   }
 
   const groups = () => components(defByName.keys(), (name) => [...defByName.get(name)!.calls].filter((c) => defByName.has(c)));
   // Popping a frame can start another descent. Break only those cycles,
   // leaving a pop that just goes on to the frame below as structural recursion.
-  let continueAction: string | undefined;
   if (frames.size && structural) {
     for (const group of groups()) {
       if (group.length === 1) continue;
       for (const frame of new Set(frames.values())) {
-        const name = frame.adt.shortName;
         const resume = frame.resume;
         if (!group.includes(resume) || frame.step.kind !== "Adt") continue;
         const step = frame.step.name;
-        continueAction ??= structural.names.generated("frame return", CONTINUE);
-        const ctor = structural.claim(`Continue${frame.suffix}`);
-        structural.adtByName.get(step)!.ctors.push({
-          fullName: continueAction, shortName: ctor, fields: [
-            { name: "value", rustName: "value", type: frame.answer },
-            { name: "next", rustName: "next", type: { kind: "Adt", name } },
-          ],
-        });
-        requests.set(step, [...(requests.get(step) ?? []), { ctor, action: continueAction, answer: frame.answer, resume }]);
+        const ctor = returnCase(frame, step);
         for (const member of group) {
           const def = defByName.get(member)!;
           if (member !== resume && def.calls.has(resume)) deferReturns(def, resume, step, ctor);
@@ -1764,7 +2100,7 @@ export function extractIrModule(
   // A group of one recurses only if it calls itself.
   const recursiveGroups = groups()
     .filter((group) => group.length > 1 || defByName.get(group[0]!)!.calls.has(group[0]!));
-  if (frames.size && recursiveGroups.some((group) => group.length > 1)) {
+  if ((frames.size || closures) && recursiveGroups.some((group) => group.length > 1)) {
     throw new Bend2RattleUnsupportedError("IO", "mutually recursive calls remain after returning through frames");
   }
   for (const member of recursiveGroups.flat()) {
@@ -1852,7 +2188,7 @@ export function extractIrModule(
   if (structural) {
     layout = layoutAdts(structural.adtByName, "mutual", structural.names.specs);
     // Only a recursive layout imports Box. Keep the source spelling otherwise.
-    if (layout.trees && structural.adtByName.has("Box")) return extractIrModule(bundle, options, relays, true);
+    if (layout.trees && structural.adtByName.has("Box")) return lowerModule(bundle, options, relays, true, closures);
     for (const [name, adt] of structural.adtByName) adtByName.set(name, adt);
     for (const adt of layout.adts) {
       if (layout.trees && adt.ctors.every((c) => c.fields.some((f) => childField(adt, f, layout.trees)))) {
@@ -1873,7 +2209,7 @@ export function extractIrModule(
       // This function has others folded into it, but it only hands on what one
       // of them takes apart. That one has to stand for the recursion, so that
       // the definitions open one argument at a time. Start again.
-      return extractIrModule(bundle, options, new Set([...relays, name]), boxed);
+      return lowerModule(bundle, options, new Set([...relays, name]), boxed, closures);
     }
   }
   uncalled.push(...prepared.uncalled().map((name) => stripPrefix(name, kernelNamespace)));

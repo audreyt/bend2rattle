@@ -84,9 +84,21 @@ proved that it does the same as Bend's runtime. The tests compare the two.
 ## Functions
 
 A generic function becomes one ordinary function per choice of types. If nothing
-uses it at a type, it is left out, and the translator says so. A function that
-takes or returns another function is expanded where it is called; one that only
-the host calls is described [below](#functions-from-outside).
+uses it at a type, it is left out, and the translator says so. The translator
+first tries to expand a function that takes or returns another function at
+each call. This often leaves no function values at all.
+
+A function can stay in a field. Expansion can also reach the same function
+again, or run out of room. Then the translator keeps functions as data.
+For example, `Nat -> Nat` becomes `FnNatToNat`. Each lambda or partial
+application gets a constructor. Its fields hold the values it needs later.
+A named function may need no fields. `apply_fn_nat_to_nat(f, x)` matches
+on `f` and runs the chosen body.
+
+A lambda can make another of the same type. The inner one keeps the outer
+argument in a field, apart from the argument it will get when called.
+Applying `x => f(f(x))` can descend twice on the same field `f`, even if
+the function that builds the closure descends on a list or a number.
 
 Of functions that call each other, the one that takes an argument apart stands
 for the recursion, and the others are folded into it. Used on its own, such a
@@ -156,9 +168,12 @@ On return the program takes the top frame off the stack and uses the answer.
 That can start another call, as when a tree walk moves from left to right.
 If this would make two functions call each other, the program returns a
 `ContinueAInB(value, next)` step instead. `A` is the type of the answer and
-`B` is the final result type. The host calls the matching `resume_frames_...`
-function at once, with `next` first and `value` second. For example,
+`B` is the final result type. The host calls the matching resume function
+at once, with `next` first and `value` second. For example,
 `ContinueNatInNat(n, next)` means `resume_frames_nat_in_nat(next, n)`.
+If applying a closure calls a function that applies closures, the same
+trick can break the cycle. `ContinueFnNatToNatInNat(f, next)` means
+`resume_after_fn_nat_to_nat_in_nat(next, f)`.
 Meet its precondition as usual. Do not perform or count a request.
 
 ## Functions from outside
@@ -170,15 +185,20 @@ any action of an IO program. So a function that makes such a call returns a
 `StepA` too, even if it does no IO in Bend. The host is trusted to answer the
 same call in the same way, as a Bend function would.
 
-A program that the kernel makes for the host to run, as in `IO.fork`, is a value
-of a type such as `IOBool`. If it is `IOBoolHandle(id)` it is one of the host's
-own. If not, `start_iobool(program)` gives its first step.
+A program stored in a field or given to the host, as in `IO.fork`, is a
+value of a type such as `IOBool`. If it is `IOBoolHandle(id)` it is one
+of the host's own. If not, `start_iobool(program)` gives its first step.
+The kernel can also run it. If work follows, a frame holds that work.
+Requests pass through with the frame attached. Only `Emit` runs the frame.
+`Halt` and `Exit` stop the whole computation.
 
-Inside the kernel, a function that takes or returns another is still expanded
-where it is called. This also works when the caller puts a lambda in a record
-that the function takes apart. A closure that must survive this expansion is
-refused. A kernel function cannot stand in for a host callback in a foreign
-request either. It has no handle that the host gave it.
+For a returned function, call its `apply` with the function value first,
+then the arguments. If the type can hold a host function too, it has a
+handle constructor. Storing a handle does not call it. Applying it does.
+An application that can reach a host call returns a step, as do its callers.
+If only local functions can occur and no step is needed, `apply` returns
+the answer itself. As with other generated names, a source declaration can
+take the plain spelling first.
 
 ## Modules without Base
 
@@ -221,7 +241,7 @@ operations only as a part of them. For these, Bend's checker confirms each
 answer. `bun scripts/survey.ts OUT` writes the same probes as Rattle libraries,
 to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 684 of 684 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 719 of 719 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
@@ -231,12 +251,12 @@ program is. What a precondition mentions stays open, because the tactic has to
 look into it. The proof for a law opens all that the law mentions. A program that
 uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 31 of the libraries got one false equation in `specs/`.
+As a negative control, 35 of the libraries got one false equation in `specs/`.
 They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs
-and the parts that their branches share, functions from outside, functions that
-call each other, recursion over several arguments, types that contain each
+and the parts that their branches share, functions from outside, functions kept
+as data, functions that call each other, recursion over several arguments, types that contain each
 other, types chosen by a value, empty types and names that would clash. Two programs with laws got one
-false law, each in both forms. Rattle rejected all 35, and proved each original.
+false law, each in both forms. Rattle rejected all 39, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

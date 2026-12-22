@@ -142,6 +142,8 @@ const isStuck = (type: LTerm): boolean => type.$ === "App" && unapply(type).head
 
 export class StructuralTypes {
   readonly adtByName = new Map<string, IrAdt>();
+  readonly functionTypes = new Map<string, LTerm>();
+  private readonly naming = new Set<string>();
   /** Types chosen by an index, such as Word(n), with the cases of each. */
   private readonly families = new Map<string, readonly string[]>();
   private readonly familyOf = new Map<string, string>();
@@ -301,11 +303,29 @@ export class StructuralTypes {
     return arm.$ === "Efq" ? found : [...found, ...this.choices(apply(arm, args))];
   }
 
-  /** Erase free indices only. An arrow can bind its own indices. */
+  /** Whether it has free indices. An arrow can bind its own. */
+  isOpen(type: LTerm): boolean {
+    return mentions(freeVariables(type, () => ANY), ANY.i);
+  }
+
+  /** Erase free indices only. */
   withoutValues(type: LTerm, ctx: string): LTerm {
-    const result = freeVariables(type, () => ANY);
-    if (mentions(result, ANY.i) && this.isFunction(type)) throw new Unsupported(ctx, "type argument is not closed");
-    return result;
+    if (this.isOpen(type) && this.isFunction(type)) throw new Unsupported(ctx, "type argument is not closed");
+    return freeVariables(type, () => ANY);
+  }
+
+  // Grow<A> with a Grow<Pair<A, A>> inside would need a target type for every size.
+  private checkGrowth(type: string, ctor: BendCtr, parameters: number, ctx: string): void {
+    const { binders } = telescope(this.bundle.bend.term_lower(ctor.T, 0));
+    for (const field of binders.slice(parameters)) {
+      if (field.q.$ === "None" || field.A.$ !== "ADT" || field.A.k !== type) continue;
+      for (const [i, arg] of field.A.x.entries()) {
+        const b = binders[i];
+        if (b?.A.$ === "Typ" && arg.$ === "ADT" && this.typeArguments(arg).some((a) => a.$ === "Var" && a.i === b.i)) {
+          throw new Unsupported(ctx, `type argument ${b.k} grows inside ${type}.${ctor.k}`);
+        }
+      }
+    }
   }
 
   isTypeLevel(name: string): boolean {
@@ -388,10 +408,15 @@ export class StructuralTypes {
     const type = this.normalize(term);
     if (type.$ === "Ref" && type.k.startsWith("#Param")) return type.k.slice(1);
     if (type.$ === "All") {
+      const key = JSON.stringify(type);
+      if (this.naming.has(key)) throw new Unsupported(ctx, "function type unfolds into itself");
+      this.naming.add(key);
       const { binders, result: to } = telescope(this.arrows(type));
       const args = binders.filter((b) => this.passed(b) === "value").map((b) => this.name(b.A, ctx));
       const signature = binders.map((b) => this.passed(b)).join(" ");
-      return this.names.type(`host function ${signature}`, "Fn", [...args, "To", this.name(to, ctx)]);
+      const name = this.names.type(`host function ${signature}`, "Fn", [...args, "To", this.name(to, ctx)]);
+      this.naming.delete(key);
+      return name;
     }
     const handle = this.handle(type);
     if (handle) return this.names.type(handle.k, this.localName(handle.k), handle.args.map((a) => this.name(a, ctx)));
@@ -481,6 +506,7 @@ export class StructuralTypes {
   private given(term: LTerm, ctx: string): IrType {
     const name = this.name(term, ctx);
     if (!this.adtByName.has(name)) {
+      this.functionTypes.set(name, term);
       const { binders, result } = telescope(this.arrows(term));
       const answer = this.program(result);
       const adt = this.open(name, name);
@@ -550,6 +576,7 @@ export class StructuralTypes {
     // Register before visiting the fields: they can mention this type.
     this.adtByName.set(name, adt);
     for (const { ctor, args } of found) {
+      this.checkGrowth(fullName, ctor, args.length, ctx);
       const fields: IrAdtCtor["fields"] = [];
       const fieldScope = fieldNames();
       const erased: boolean[] = [];

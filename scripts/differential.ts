@@ -21,7 +21,8 @@ const PAIRS = 256;
 const STEPS = 12;
 
 // These take a depth: their work doubles, or quadruples, with every step.
-const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow", "parallel let of recursive calls"]);
+const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow", "parallel let of recursive calls",
+  "double a closure", "double a callback"]);
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
 const tag = (name: string) => name.slice(name.indexOf(":") + 1);
@@ -123,6 +124,19 @@ function givenChoices(given: NonNullable<IrAdt["given"]>, ir: IrModule): Value[]
 /** What the scripted host answers, in turn. */
 const answersFor = (type: IrType, ir: IrModule): Value[] => samples(type, ir, 2, [0, 1, 2, 5]).slice(0, 7);
 
+// Observe a returned function at the same arguments in both runtimes.
+function applications(adt: IrAdt, ir: IrModule) {
+  const apply = adt.given?.apply && ir.defByName.get(adt.given.apply);
+  if (!apply || !adt.given || adt.kind !== "enum") return;
+  const inputs = adt.given.params.map((t) => answersFor(t, ir));
+  if (inputs.some((xs) => !xs.length)) throw new TypeError(`no samples for ${adt.shortName}`);
+  const rows = Array.from({ length: Math.max(1, ...inputs.map((xs) => xs.length)) }, (_, i) =>
+    inputs.map((xs, j) => xs[(i + j) % xs.length]!));
+  const result = apply.returnType;
+  const step = result.kind === "Adt" && ir.adtByName.get(result.name)?.fullName === "IO.OP" ? result.name : "";
+  return { apply, rows, step };
+}
+
 // Both printers write constructors as Name(field, ...), scalars as numbers.
 function rustPrinters(ir: IrModule): string {
   const call = (t: IrType, x: string): string =>
@@ -130,11 +144,22 @@ function rustPrinters(ir: IrModule): string {
   const f32 = "fn show_f32(x: &f32) -> String { if x.is_nan() { \"nan\".to_string() } else { x.to_bits().to_string() } }";
   const char = "fn show_char(x: u32) -> String { char::from_u32(x).map_or(0xFFFD, |c| c as u32).to_string() }";
   return [f32, char, ...ir.adts.map((adt) => {
+    const calls = applications(adt, ir);
+    if (calls) {
+      const own = adt.handle ? `${adt.shortName}::${adt.ctors[0]!.shortName}(id) => format!("${adt.shortName}({},)", id),` : "";
+      const answers = calls.rows.map((row) => {
+        const value = `kernel::${calls.apply.rustName}(${["other.clone()", ...row.map((v) => v.rust)].join(", ")})`;
+        return calls.step ? `drive_${calls.step}(${value})` : call(calls.apply.returnType, `&${value}`);
+      });
+      return `fn show_${adt.shortName}(x: &${adt.shortName}) -> String {
+    match x { ${own} other => [${answers.join(", ")}].join("|") }
+}`;
+    }
     if (adt.given?.program && adt.kind === "enum") {
-      const own = adt.ctors[0]!.shortName;
+      const own = adt.handle ? `${adt.shortName}::${adt.ctors[0]!.shortName}(id) => format!("${adt.shortName}({},)", id),` : "";
       const start = ir.defByName.get(adt.given.start!)!.rustName;
       return `fn show_${adt.shortName}(x: &${adt.shortName}) -> String {
-    match x { ${adt.shortName}::${own}(id) => ["${adt.ctors[0]!.fullName}(".to_string(), id.to_string(), ",)".to_string()].concat(),
+    match x { ${own}
         other => ["{".to_string(), drive_${stepOf(adt, ir)}(kernel::${start}(other.clone())), "}".to_string()].concat() }
 }`;
     }
@@ -156,6 +181,7 @@ function jsPrinter(type: IrType, ir: IrModule): string {
     text: adt.fullName === "String",
     array: adt.fullName === "Array",
     handle: adt.handle === true,
+    apply: !!adt.given?.apply,
     step: stepOf(adt, ir),
     union: adt.union ? adt.ctors.map((c) => c.fields[0]!.type).map((t) => [t.kind, t.kind === "Adt" ? t.name : ""]) : null,
     ctors: Object.fromEntries(adt.ctors.map((c) => [tag(c.fullName), c.fields.map((f) => [f.name, f.type.kind, f.type.kind === "Adt" ? f.type.name : ""])])),
@@ -195,6 +221,7 @@ function show(table, [kind, name], v) {
     return show(table, types[0], v);
   }
   if (adt.text) return codes(v).map((c) => "SCon(" + c + ",").join("") + "SNil()" + ",)".repeat(codes(v).length);
+  if (adt.apply && v.id === undefined) return GIVEN[name].apply(v);
   // A program that the kernel made for the host: run it to see what it does.
   if (adt.step && v.id === undefined) return "{" + drive(v, adt.step) + "}";
   if (adt.handle) {
@@ -269,7 +296,16 @@ function jsGiven(ir: IrModule): string {
     const printers = given.passed.flatMap((p) => (p === "nothing" ? [] : [p === "proof" ? "null" : jsPrinter(params.shift()!, ir)]));
     const js = (values: readonly Value[]) => `[${values.map((v) => v.js).join(", ")}]`;
     const choices = givenChoices(given, ir);
-    return [`${shortName}: {io: ${given.io}, params: [${printers.join(", ")}], answers: (first) => ${
+    const calls = applications(ir.adtByName.get(shortName)!, ir);
+    const observations = calls?.rows.map((row) => {
+      const values = [...row];
+      const args = given.passed.flatMap((p) => p === "nothing" ? [] : [p === "proof" ? "null" : values.shift()!.js]);
+      const value = args.reduce((f, a) => `${f}(${a})`, "f");
+      if (given.io) return `drive(${value}, "${calls.step}")`;
+      const printed = `${jsPrinter(given.answer, ir)}(${value})`;
+      return calls.step ? `"Emit(" + ${printed} + ",)"` : printed;
+    });
+    return [`${shortName}: {io: ${given.io}, params: [${printers.join(", ")}], apply: f => [${observations?.join(", ") ?? ""}].join("|"), answers: (first) => ${
       choices ? `first ? ${js(choices[0]!)} : ${js(choices[1]!)}` : js(answersFor(given.answer, ir))}}`];
   });
   return `const GIVEN = {${types.join(", ")}};\n${JS_GIVEN}`;

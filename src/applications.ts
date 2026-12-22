@@ -1,4 +1,8 @@
 import type { LTerm } from "./loader.ts";
+import type { IrAdt, IrDef, IrExpr, IrType } from "./ir.ts";
+import { components } from "./graph.ts";
+import { mentions } from "./preconditions.ts";
+import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { isTemplateHelper } from "./templates.ts";
 
 // A local closure may be the only higher-order value in the whole file.
@@ -27,4 +31,85 @@ export function freshBinder(reserved: ReadonlySet<string>, next: number) {
   let index = next;
   while (reserved.has(`b2rlocal${index}`)) index++;
   return { i: -1_000_000 - index, k: `b2r_local${index}`, next: index + 1 };
+}
+
+/** A call may need to wait for the host, even through other definitions. */
+export function waitingCalls(defs: ReadonlyMap<string, IrDef>, hosts: ReadonlyMap<string, IrAdt>, apply: ReadonlySet<string>) {
+  const waiting = new Set(hosts.keys());
+  const cycles = new Map<string, readonly string[]>();
+  for (const group of components(defs.keys(), (name) => [...defs.get(name)!.calls].filter((n) => defs.has(n)))) {
+    if (group.length === 1) continue;
+    for (const name of group) if (apply.has(name)) {
+      waiting.add(name);
+      cycles.set(name, group);
+    }
+  }
+  for (let before = -1; before !== waiting.size;) {
+    before = waiting.size;
+    for (const def of defs.values()) if ([...def.calls].some((name) => waiting.has(name))) waiting.add(def.shortName);
+  }
+  return { waiting, cycles };
+}
+
+type Then = (value: IrExpr) => IrExpr;
+type Scope = ReadonlyMap<string, IrType>;
+interface Steps {
+  readonly adts: ReadonlyMap<string, IrAdt>;
+  readonly waiting: ReadonlySet<string>;
+  readonly step: IrType;
+  readonly typeOf: (expr: IrExpr) => IrType;
+  readonly call: (fn: string, args: IrExpr[], env: Scope, then: Then | undefined) => IrExpr;
+  readonly finish: Then;
+}
+
+// For a stored function we learn whether it can reach a host handle only
+// after typing all its constructors. Sequence just the calls that can.
+export function sequenceCalls(def: IrDef, steps: Steps): IrExpr {
+  const visit = (expr: IrExpr, env: Scope, then?: Then): IrExpr => {
+    const done = then ?? steps.finish;
+    if (!mentions(expr, (e) => e.kind === "Call" && steps.waiting.has(e.fn))) return done(expr);
+    const each = (args: IrExpr[], build: (values: IrExpr[]) => IrExpr, values: IrExpr[] = []): IrExpr => {
+      const arg = args[values.length];
+      return arg ? visit(arg, env, (v) => each(args, build, [...values, v])) : build(values);
+    };
+    switch (expr.kind) {
+      case "Call":
+        return each(expr.args, (args) => steps.waiting.has(expr.fn)
+          ? steps.call(expr.fn, args, env, then) : done({ ...expr, args }));
+      case "Ctor":
+      case "Prim":
+        return each(expr.args, (args) => done({ ...expr, args }));
+      case "If":
+        return visit(expr.cond, env, (cond) => ({
+          ...expr, cond, resultType: steps.step, thenBranch: visit(expr.thenBranch, env, then), elseBranch: visit(expr.elseBranch, env, then),
+        }));
+      case "Match":
+        return visit(expr.scrutinee, env, (scrutinee) => ({
+          ...expr, scrutinee, arms: expr.arms.map(({ pattern, body }) => {
+            const inner = new Map(env);
+            if (pattern.kind === "Ctor") {
+              const ctor = steps.adts.get(pattern.adt)?.ctors.find((c) => c.shortName === pattern.ctor);
+              if (!ctor) throw new Bend2RattleUnsupportedError(def.shortName, "unknown closure pattern");
+              ctor.fields.forEach((f, i) => inner.set(pattern.binds[i]!, f.type));
+            }
+            if (pattern.kind === "NatSucc") inner.set(pattern.bind, { kind: "Nat" });
+            if (pattern.kind === "Wildcard" && pattern.bind) inner.set(pattern.bind, steps.typeOf(expr.scrutinee));
+            return { pattern, body: visit(body, inner, then) };
+          }),
+        }));
+      case "Let": {
+        const bind = (n: number, scope: Scope): IrExpr => {
+          const binding = expr.bindings[n];
+          if (!binding) return visit(expr.body, scope, then);
+          const inner = new Map(scope).set(binding.name, steps.typeOf(binding.value));
+          return visit(binding.value, scope, (value) => ({
+            kind: "Let", bindings: [{ ...binding, value }], body: bind(n + 1, inner),
+          }));
+        };
+        return bind(0, env);
+      }
+      default: throw new Bend2RattleUnsupportedError(def.shortName, `cannot resume a call inside ${expr.kind}`);
+    }
+  };
+  return visit(def.body, new Map(def.params.map((p) => [p.rustName, p.type])));
 }

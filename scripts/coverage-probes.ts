@@ -1258,4 +1258,279 @@ def count(d: Nat, +i: Nat, t: Tree(d)) -> Nat:
       Nat.add(count(p, i, x), count(p, i, y))
 def probe(+n: Nat, i: Nat) -> Nat:
   count(3n, i, gen(3n, n))`,
+  "stored lambda": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def probe() -> Wrap:
+  Hold{x => x}`,
+  "stored reference": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def ident(x: Nat) -> Nat:
+  x
+def probe() -> Wrap:
+  Hold{ident}`,
+  "stored native": `type Wrap is Type:
+  Hold{f: Bool -> Bool}
+def probe() -> Wrap:
+  Hold{Bool.not}`,
+  "stored addition": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def probe() -> Wrap:
+  Hold{Nat.add(1n)}`,
+  "stored partial call": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def fst(x: Nat, y: Nat) -> Nat:
+  x
+def probe(x: Nat) -> Wrap:
+  Hold{fst(x)}`,
+  "stored match": `type Wrap is Type:
+  Hold{f: Bool -> Bool}
+def choose(f: Bool -> Bool, x: Bool) -> Bool:
+  match x:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+def probe() -> Wrap:
+  Hold{choose(x => x)}`,
+  "partial callback": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def probe(f: Nat -> Nat -> Nat) -> Wrap:
+  Hold{f(1n)}`,
+  "captured callback": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def probe(f: Nat -> Nat) -> Wrap:
+  Hold{x => f(x)}`,
+  "erased proof function": `def ident(-A: Type, x: A) -> A:
+  x
+def probe() -> Nat:
+  p = ident(@n:Nat -> {n == n : Nat}, n => {==})(0n)
+  0n`,
+  "stored IO": `type Wrap is Type:
+  Hold{x: IO(Unit)}
+def probe() -> Wrap:
+  Hold{IO.print("")}`,
+  "stored indirect IO": `type Wrap is Type:
+  Hold{x: IO(Nat)}
+def probe(f: Nat -> IO(Nat)) -> Wrap:
+  Hold{f(0n)}`,
+  "stored spawn": `type Wrap is Type:
+  Hold{x: IO(String) -> IO(Unit)}
+def probe() -> Wrap:
+  Hold{IO.spawn(String)}`,
+  "recursive map with callback": `@unsafe def each(+f: Nat -> Nat, xs: List<Nat>) -> List<Nat>:
+  match xs:
+    case Nil{}:
+      []
+    case x <> rest:
+      f(x) <> each(f, rest)
+def probe(f: Nat -> Nat, xs: List<Nat>) -> List<Nat>:
+  each(f, xs)`,
+  "list of functions": `def probe(fs: List<&1, Nat -> Nat>, n: Nat) -> Nat:
+  match fs:
+    case Nil{}:
+      n
+    case f <> rest:
+      probe(rest, f(n))`,
+  "double a closure": `@unsafe def go(n: Nat, +f: Nat -> Nat) -> Nat -> Nat:
+  match n:
+    case 0n:
+      f
+    case 1n+p:
+      go(p, x => f(f(x)))
+def probe(n: Nat, x: Nat) -> Nat:
+  go(n, y => 1n+y, x)`,
+  "double a callback": `@unsafe def go(n: Nat, +f: Nat -> Nat) -> Nat -> Nat:
+  match n:
+    case 0n:
+      f
+    case 1n+p:
+      go(p, x => f(f(x)))
+def probe(n: Nat, f: Nat -> Nat, x: Nat) -> Nat:
+  go(n, f, x)`,
+  "sum by continuation": `def sum(xs: List<Nat>, k: Nat -> Nat) -> Nat:
+  match xs:
+    case Nil{}:
+      k(0n)
+    case x <> rest:
+      sum(rest, n => k(Nat.add(n, x)))
+def probe(xs: List<Nat>) -> Nat:
+  sum(xs, n => n)`,
+  "closure calls loop": `@unsafe def loop(n: Nat, f: Nat -> Nat) -> Nat:
+  match n:
+    case 0n:
+      f(0n)
+    case 1n+p:
+      loop(p, x => loop(x, f))
+def probe(n: Nat) -> Nat:
+  loop(n, x => x)`,
+  "nested twice": `@unsafe def twice(+f: Nat -> Nat, x: Nat) -> Nat:
+  f(f(x))
+def probe(x: Nat) -> Nat:
+  twice(twice(twice(twice(twice(twice(twice(twice(twice(y => Succ{y})))))))), x)`,
+  "stored recursive result": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def go(n: Nat) -> Nat -> Nat:
+  match n:
+    case 0n:
+      x => x
+    case 1n+p:
+      x => go(p, 1n+x)
+def probe(n: Nat) -> Wrap:
+  Hold{go(n)}`,
+  "run stored IO": `type Wrap is Type:
+  Hold{x: IO(Unit)}
+def make(s: String) -> Wrap:
+  Hold{IO.print(s)}
+def run(w: Wrap) -> IO(Unit):
+  match w:
+    case Hold{x}:
+      x
+def probe(s: String) -> IO(Unit):
+  run(make(s))`,
+  "callback in stored IO function": `type Wrap is Type:
+  Hold{f: Nat -> IO(Nat)}
+def probe(f: Nat -> Nat) -> Wrap:
+  Hold{x => IO.pure(Nat, f(x))}`,
+  "closure inside a result": `type Inner is Type:
+  I{g: Nat -> Nat}
+type Outer is Type:
+  O{f: Nat -> Inner}
+def probe() -> Outer:
+  O{x => I{y => Nat.add(x, y)}}`,
+  "callback after stored IO": `type Wrap is Type:
+  Hold{x: IO(Nat)}
+def probe(f: Nat -> Nat) -> Wrap:
+  Hold{do IO<Nat>:
+    n : Nat <- IO.now()
+    return f(1n+n)}`,
+  "stored IO then print": `type Wrap is Type:
+  Hold{x: IO(Unit)}
+def make(s: String) -> Wrap:
+  Hold{IO.print(s)}
+def run(w: Wrap) -> IO(Unit):
+  match w:
+    case Hold{x}:
+      do IO<Unit>:
+        x
+        IO.print("done")
+def probe(s: String) -> IO(Unit):
+  run(make(s))`,
+  "nested same closure": `type Chain is Type:
+  End{n: Nat}
+  Link{f: Nat -> Chain}
+def probe() -> Chain:
+  Link{x => Link{y => End{Nat.add(x, y)}}}`,
+  "stored IO changes result": `type Job is Type:
+  Run{task: IO(Nat)}
+def make(s: String) -> Job:
+  Run{do IO<Nat>:
+    IO.print(s)
+    IO.now()}
+def check(job: Job, n: Nat) -> IO(Bool):
+  match job:
+    case Run{task}:
+      do IO<Bool>:
+        t : Nat <- task
+        return Nat.is_lt(t, n)
+def probe(s: String, n: Nat) -> IO(Bool):
+  check(make(s), n)`,
+  "closure control names": `type Wrap is Type:
+  Hold{f: Nat -> Nat}
+def apply.FnNatToNat(x: Nat) -> Nat:
+  1n+x
+def host.FnNatToNat(x: Nat) -> Nat:
+  apply.FnNatToNat(x)
+def probe(b2r_arg0: Nat, b2r_fn: Nat -> Nat) -> Wrap:
+  Hold{n => b2r_fn(Nat.max(host.FnNatToNat(n), b2r_arg0))}`,
+  "recursive default arm": `def use(f: Nat -> Nat, x: Nat) -> Nat:
+  f(x)
+def probe(n: Nat) -> Nat:
+  use(\\{Zero: 9n; Nat.double}, n)`,
+  "chosen two argument function": `def pick(b: Bool) -> U32 -> U32 -> U32:
+  match b:
+    case True{}:
+      U32.add
+    case False{}:
+      U32.mul
+def use(f: U32 -> U32 -> U32, x: U32) -> U32:
+  f(x, 3)
+def probe(b: Bool, x: U32) -> U32:
+  use(pick(b), x)`,
+  "closure in an array": `def first(a: Array<(U32 -> U32)>, n: U32) -> U32:
+  match a:
+    case ALeaf{f}:
+      f(n)
+    case ANode{l, r}:
+      first(l, n)
+def probe(x: U32, n: U32) -> U32:
+  first(ALeaf{y => U32.add(x, y)}, n)`,
+  "resume after pass": `def read(r: Result<&1, &1, U32 & String, Nat>) -> IO(Nat):
+  do IO<Nat>:
+    n : Nat <- IO.pass(Nat, r)
+    IO.print("ok")
+    return n
+def probe(r: Result<&1, &1, U32 & String, Nat>) -> IO(Nat):
+  read(r)`,
+  "unused function on types": `def constant(t: Type) -> Nat:
+  1n
+def count(n: Nat, f: Type -> Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      1n+count(p, constant)
+def probe(n: Nat) -> Nat:
+  count(n, constant)`,
+  "checks around a stored program": `type Hook is Type:
+  Hook{f: Nat -> IO(Nat)}
+def note(b: Bool) -> IO(Unit):
+  match b:
+    case True{}:
+      IO.print("yes")
+    case False{}:
+      IO.pure(Unit, Unit{})
+def run(h: Hook, +n: Nat) -> IO(Nat):
+  match h:
+    case Hook{f}:
+      do IO<Nat>:
+        u : Unit <- note(Nat.is_lt(n, 3n))
+        u : Unit <- note(Nat.is_lt(n, 1n))
+        +x : Nat <- f(n)
+        u : Unit <- note(Nat.is_lt(x, 2n))
+        u : Unit <- note(Nat.is_lt(n, 2n))
+        IO.pure(Nat, x)
+def make(b: Bool, +k: Nat) -> Hook:
+  match b:
+    case True{}:
+      Hook{x => IO.pure(Nat, Nat.add(x, k))}
+    case False{}:
+      Hook{x => IO.bind(Unit, Nat, IO.print("hook"), u => IO.pure(Nat, k))}
+def probe(b: Bool, +n: Nat, k: Nat) -> IO(Nat):
+  run(make(b, k), n)`,
+  "a stored function between checks": `type Rule is Type:
+  Rule{f: Nat -> Bool}
+def note(b: Bool, n: Nat) -> IO(Nat):
+  match b:
+    case True{}:
+      do IO<Nat>:
+        IO.print("yes")
+        IO.pure(Nat, 1n+n)
+    case False{}:
+      IO.pure(Nat, n)
+def pick(b: Bool, +k: Nat) -> Rule:
+  match b:
+    case True{}:
+      Rule{x => Nat.is_lt(x, k)}
+    case False{}:
+      Rule{x => Nat.is_eq(x, k)}
+def use(r: Rule, n: Nat) -> Bool:
+  match r:
+    case Rule{f}:
+      f(n)
+def probe(+b: Bool, +n: Nat, +k: Nat) -> IO(Nat):
+  do IO<Nat>:
+    +a : Nat <- note(use(pick(b, k), n), n)
+    +c : Nat <- note(use(pick(b, a), k), a)
+    d : Nat <- note(use(pick(Bool.not(b), c), a), c)
+    IO.pure(Nat, d)`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));
