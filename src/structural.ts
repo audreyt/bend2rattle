@@ -404,6 +404,12 @@ export class StructuralTypes {
       this.fields(c, type.x).some((b) => b.q.$ !== "None" && this.isFunction(b.A)));
   }
 
+  /** The constructors of a datatype, as its source declares them. */
+  declared(name: string): readonly BendCtr[] {
+    const source = this.bundle.book.tlds[name];
+    return source?.$ === "ADT" ? source.c : [];
+  }
+
   fields(ctor: BendCtr, args: readonly (LTerm | undefined)[]) {
     const { binders } = telescope(this.bundle.bend.term_lower(ctor.T, 0));
     const offset = binders.length - ctor.n;

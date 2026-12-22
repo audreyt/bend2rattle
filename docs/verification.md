@@ -70,6 +70,33 @@ These checks do not prove the UTF-8 correspondence or the target code.
 `bash scripts/prefix.sh --rattle` requires a bootstrapped `RATTLE_ROOT`
 and runs the separate target proof gate before comparing the executable.
 
+## Back to Bend
+
+`bun scripts/roundtrip.ts KERNEL` turns the generated `src/kernel.rt` back
+into Bend and puts it in one program with its source. That program makes
+inputs from a seed, runs both versions and counts the answers that differ.
+It uses all CPU cores. Add `--depth 20` for 2^20 inputs per function.
+Do not confuse it with [the round trip of the specs](roundtrip.md): there Bend
+proves equations, here it computes answers.
+
+[plain-bend.ts](../scripts/plain-bend.ts) reads only the text of the kernel.
+It knows nothing of the IR, so a mistake in the translation is still there
+afterwards. It stops at a form it does not know.
+
+The script compares the functions of the file itself, and those of Base that
+it uses, if they take and return data. It lists the ones it leaves out: they
+take or return functions, or their types have erased fields or proofs.
+Numbers are close to the literals of the program or below 4,000. Texts are
+often literals of the program. If a type has few values, inputs repeat.
+
+`--mutants 30` changes one operator, Boolean or number of the translation at
+a time, in up to 30 places. In 13 programs it noticed 208 of 231 changes. Of
+the others, 17 cannot change an answer, such as `>=` to `>` in a maximum. Five
+are in functions that the script leaves out. One needs a number above 2^32.
+
+A match says nothing about compiled Rust, the contracts or the proofs. If the
+way back misreads the target just as the translator miswrote it, both agree.
+
 ## How callbacks disappear
 
 `src/specialize.ts` retains each argument with its lexical environment.
@@ -95,6 +122,7 @@ results use the local Rust projection, not a Linux Rattle verdict.
 | `bun run test` | 106 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
 | `bun scripts/differential.ts` | 778 modules in `--structural` mode, 24,540 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
+| `bun scripts/roundtrip.ts --depth 20` | 172 functions in 13 programs, 180,355,072 comparisons and no difference. CI does not run it: it needs clang |
 | `bun scripts/official.ts` | Every program in Bend's own repository, translated and, if it has a `main`, run in both. It downloads the repository, so CI does not run it; see [the result](official.md) |
 | `bun scripts/survey.ts OUT`, then Rattle | 778 of 778 of the same modules proved as generated. Forty-nine copies with a false equation or law were rejected; see [structural mode](structural.md) |
 | `bun scripts/readback.ts --mutate` | The specs of 732 of the same modules, read back in full: Bend proved every equation about the original functions, and rejected a changed copy of each; see [the round trip](roundtrip.md#results) |
