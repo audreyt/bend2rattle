@@ -45,6 +45,8 @@ if [[ $mode == --rattle ]]; then bash scripts/prove.sh "$pkg/probe" probe; fi
 bash scripts/prefix.sh "$mode"
 bash scripts/checkin.sh "$mode"
 bun scripts/coverage.ts --check
+bun test ./checker
+bun scripts/readback.ts --sample --mutate
 bash scripts/higher.sh "$mode"
 bash scripts/recursive.sh "$mode"
 bash scripts/closures.sh "$mode"

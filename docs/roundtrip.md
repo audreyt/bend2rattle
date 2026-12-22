@@ -1,0 +1,242 @@
+# Read a structural spec back into Bend
+
+Rattle checks a function against its AnTT definition. Both come from the
+translator. Here is a separate check: read the definition on disk, turn its
+cases into Bend equalities and ask Bend to prove each one against the original
+module. No code from `src/` is imported by the reader.
+
+## Try it
+
+After `bun run setup`, save this as `kernel.bend`:
+
+```bend
+import Base
+
+def bump(n: Nat) -> Nat:
+  Nat.add(n, 1n)
+
+def say(s: String) -> IO(Unit):
+  IO.print(s)
+```
+
+Use a fresh directory. Keep the source and its imports in place.
+
+```sh
+bun src/cli.ts --compiler-lock bend-compiler.lock.json --structural \
+  --kernel kernel.bend --crate-name example --out out
+bun checker/roundtrip.ts --kernel kernel.bend --out out
+```
+
+In `out/specs/Lib.antt`, look for these three equations:
+
+```text
+bump n = ((n) + (1))
+say s = (IOPrintUnit (s) (AfterUnitInUnit0))
+resume_AfterUnitInUnit b2r_next b2r_answer = (elim (b2r_next) [ AfterUnitInUnit0 ↦ (EmitUnit (b2r_answer)) ])
+```
+
+The last command prints `ROUNDTRIP functions=2 equations=2 confirmed=2 outside=0 unread=0`.
+The reader copies the source beside `out/roundtrip/Back.bend`, giving each
+import a plain local name. You can move the whole `roundtrip/` directory.
+Here is `Back.bend`:
+
+```bend
+import Base
+import ./Original.bend as K
+
+law back_bump_1:
+  for n: Nat
+  {K.bump(n) == Nat.add(n, 1n) : Nat}
+def back_bump_1(n):
+  {==}
+
+law back_say_1:
+  for s: String
+  {K.say(s)(Unit, v => Emit{v}) == IO.print(s)(Unit, answer0 => Emit{answer0}) : IO.OP<Unit>}
+def back_say_1(s):
+  {==}
+```
+
+`bump` has one equation for every `n`. For `say`, the reader follows the
+request to its `resume` case and binds the reply. It compares the next IO
+operation, including what to do with the reply. It never prints `s`.
+
+Change the `1` to `2` in the right side of `bump` in `out/specs/Lib.antt`.
+Run just the reader again. Bend rejects the new equation; the command exits
+nonzero. A file with `# Unread`, `# Outside` or `# Unconfirmed` is a diagnostic. Even if
+Bend accepts its remaining laws, it is not a successful round trip.
+
+## What the reader checks
+
+* `checker/book.ts` checks the pinned Bend files and loads the original book.
+  The left side of a law calls that book. Its signatures supply argument
+  types, erased parameters and proof fields. The right side comes from the
+  parsed AnTT expression, not the Bend function body.
+* `checker/catalog.ts` checks the manifest against the public `def_eq`
+  contracts in `src/kernel.rt`, including argument order. It looks for missing
+  source definitions as well as missing target equations. `foreign_effects`
+  is an optional map from a request tag to a foreign declaration. Different
+  module names can give the same tag stem. The reader checks the declaration
+  and uses the resulting call in the law.
+* `checker/antt.ts` groups tokens, not lines. It checks constructor coverage
+  and rejects missing or overlapping clauses. The reader splits matches on
+  inputs, substitutes lets, opens known closures and continuations and checks
+  for unread helpers. A recursive call becomes a call to the original Bend
+  function, not a recursive expansion of its body.
+* Some target expressions have several readings. For example `x * 2` may
+  come from `Nat.mul` or `Nat.double`. Bend must accept the chosen reading.
+  A literal table needs a proof for the default too. For a word, the first
+  bit that differs from all keys leaves the rest of the word arbitrary.
+* For an inlined helper, follow `EXPANDED` to the caller laws that cover its
+  uses. They say nothing about other inputs to the helper. An unused generic
+  has no instance to prove. Neither adds a confirmed equation of its own.
+* A request can need two proofs: one for the operation and arguments, then
+  one for what follows, for an arbitrary reply. A host function stands for
+  a variable of its Bend function type. The reader follows the dispatch
+  and resume equations. A host IO handle cannot enter `start` if its
+  contract requires a condition that computes to false on that constructor.
+* The reader checks each law and reloads the whole file. `functions` counts
+  mapped definitions, not every generated helper. `equations` counts proof
+  obligations after splitting. One input can have thousands. `unread` counts
+  problems in a single crate, but counts incomplete crates in a survey.
+
+## Run a survey
+
+```sh
+bun test ./checker
+bun scripts/readback.ts --sample --mutate
+bun scripts/readback.ts --mutate
+bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
+```
+
+CI runs the tests and the small sample. The full surveys measure coverage;
+expect a nonzero exit if a generated crate is unread, a mutation survives,
+or a requested kernel verdict is missing. `LIST.json` is an array of paths to
+local `.bend` files. The driver writes under the printed `Artifacts:` directory.
+See `report.json` for each input, its `Back.bend` path, problems and verdict.
+An official input gets a separate reader process with a 12 second limit.
+When it times out, look for the last function in `failed`. A short equation
+can make Bend evaluate a large closed call, such as a whole search.
+
+| Survey field | What to count |
+| --- | --- |
+| `inputs`, `generated`, `generation_failed` | Files tried, crates produced, and inputs the translator refused. The full probe list includes an intentional hole. |
+| `confirmed` | Crates with at least one equation, all proved and no outstanding problem. |
+| `outside` | Crates outside the comparison, with no other reading failure. Never count these as confirmed. |
+| `unread` | Other incomplete crates, including timeouts. Any unread crate causes a nonzero exit. |
+| `equations`, `confirmed_equations` | Obligations reached and proofs checked, including those in partial results. A killed process contributes no equations. |
+| `verdict` | Fully confirmed crates also accepted by BendTT, or `off`. |
+| `checker_seconds`, `seconds` | Wall time through generation, reading and optional mutations, then total time including the optional kernel run. |
+
+For one crate, `confirmed` counts equations and `outside` counts reasons.
+Base only declares `F32.show`, `F32.read` and the atomic array operations.
+The translator supplies `src/runtime.bend`; Bend cannot compare that code
+with an absent definition. In a crate with shared `cells`, writes through
+one handle reach the other. Bend computes `Array.fork` as two copies.
+The reader sets these crates aside as a whole.
+
+`--verdict` also works on probes. Point it at a trusted full Bend distribution
+that matches the pinned checker. The driver runs the following for each
+fully read file, with a 60 second limit. You need Lean to build the kernel.
+CI does not run it.
+
+```sh
+bun BEND_DIR/bend2/main.ts out/roundtrip/Back.bend --verdict
+```
+
+Only `ALL PROOFS CHECK` with exit status zero counts. The TypeScript checker
+and the BendTT kernel can disagree. An unsupported feature or an exhausted
+budget is not a counterexample.
+
+`--mutate` swaps like-typed arguments, branches or constructors, drops a
+call, changes an IO reply, changes a result or a shared literal, or removes a clause
+when no replacement is available. It keeps the original. Inspect `mutant/`
+beside the crate. Count rejection only if the original passed. An unchanged
+meaning can survive a textual edit. In that case the driver also removes the
+equation in `omission/` and reports that result separately. `changed` counts
+attempts. `rejected` and `accepted` count only complete originals. The rest
+are `inconclusive`. A second rejection never erases a first acceptance.
+
+So look at an accepted change before you call it a hole. `Map.new` and
+`Set.new` both reduce to `MTip`: one in place of the other is no error, and
+the driver puts in a map with an entry. `Image.sink` returns `Unit` for every
+image, so only the missing equation can fail there.
+
+## Results
+
+On 2026-12-22, with Bend 2.0.41:
+
+| | [Probes](coverage.md) | [Programs in Bend's repository](official.md) |
+| --- | --- | --- |
+| Translated | 778 | 1,372 |
+| Read in full, and Bend proved every equation | 732 | 1,028 |
+| Of those, also accepted by the kernel proved in Lean | 719 | 921 |
+| Outside the comparison | 29 | 37 |
+| Not read in full | 17 | 307 |
+| Equations proved | 9,797 of 9,814 | 26,095 of 27,049 |
+
+A program that is not read in full is no sign of an error. The largest groups are
+equations that Bend cannot settle by computing, types that depend on a value, and
+the 12 second limit. The kernel takes no `@unsafe` or foreign code.
+
+For each of the 732 probes, Bend also rejected a changed copy. We then made 5,849
+random changes in the equations of the same probes, and Bend rejected 5,801. We
+looked at the other 48. None of them changes an answer. Most are in a branch for a
+value that cannot exist. The others put in an equal value, or change one that the
+program never uses.
+
+## A difference in float patterns
+
+Bend can distinguish two NaNs by their bits. The target gives every NaN
+bits `2143289344`. In the `float literal bits` probe, the spec thus returns
+`3` for both `2143289344` and `2143289345`. Bend returns `3` and `5`.
+The translator refuses an explicit case for a different NaN. This case
+matches the canonical NaN, with a default for other inputs. The reader
+reports `outside`: the target cannot distinguish the two inputs.
+
+To reproduce it, save this file under `contrast/` next to the probe's
+`probe.bend`, then check it with `--verdict`:
+
+```bend
+import Base
+import ../probe.bend as K
+
+def from_bits(x: U32) -> F32:
+  match x:
+    case U32{w}:
+      F32{w}
+
+law canonical:
+  {K.probe(from_bits(2143289344)) == 3 : U32}
+def canonical():
+  {==}
+
+law adjacent:
+  {K.probe(from_bits(2143289345)) == 5 : U32}
+def adjacent():
+  {==}
+```
+
+The reader takes the target's own bits operation for `F32.bits`. That is exact
+for every float except such a NaN.
+
+## Limits
+
+Rattle checks the target code against the spec. Bend checks that the
+original functions satisfy the equations the reader recovered. To connect
+the two, we use the fact that exhaustive equations with terminating
+recursion have one solution. AnTT checks termination of the definitions.
+The comparison applies where the target preconditions hold.
+
+Trust this reader, including its treatment of data and its table of
+primitives. Without `--verdict`, trust Bend's checker. With `--verdict`,
+trust the translation from Bend's checked book to the text the kernel
+reads. That step has no proof. To inspect it, run `bun BEND_DIR/bend2/main.ts
+out/roundtrip/Back.bend -o back.bendtt` and read the law in `back.bendtt`.
+The Lean proof for the kernel in `bend2/bendtt.lean` says that no definition
+it accepts has type `Empty` and that live code halts.
+
+This check does not establish the host's behavior, the accuracy of a math
+library or that `fits` holds for a particular input. Use a trusted compiler,
+local inputs and a private output directory. A manifest cannot authenticate
+the files it describes.

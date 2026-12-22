@@ -1,0 +1,248 @@
+import { existsSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { cacheKey, file, pins, sha256 } from "./check.ts";
+import { reject } from "./source.ts";
+
+// The pinned checker's public book, not the translator's lowered terms.
+export type Term =
+  | { $: "All"; k: string; q: { $: string }; A: Term; B: Term }
+  | { $: "App"; f: Term; x: Term }
+  | { $: "Ref" | "Var"; k: string }
+  | { $: "Typ" | "Eql" | "Qnt" | "Qua" | "Lit" | "Mat" | "Ctr" | "Lam" | "ADT" | "Let" | "Ann" | "Rwt" | "Rfl" | "Efq" | "Min" };
+export type Decl = { $: "Def"; T: unknown; v: unknown; n: number; x: number; i?: string[]; e?: unknown; u?: boolean }
+  | { $: "ADT"; T: unknown; n: number; c: { k: string; n: number; T: unknown }[] };
+export interface Book {
+  tlds: Record<string, Decl>;
+  ctrs: Record<string, unknown>;
+  order: string[];
+  tmps: Record<string, Map<string, string>>;
+  hols: number;
+}
+type Head = { $: "All"; k: string; A: unknown; B: (v: Term & { i: number }) => Head } | { $: "Eql"; a: unknown };
+export interface Compiler {
+  term_wnf(book: Book, term: unknown): unknown;
+  term_force(term: unknown): unknown;
+  book_nil(): Book;
+  book_load(book: Book, path: string, ns: string, seen: Map<string, string | null>): Promise<number>;
+  book_valid(book: Book, done?: number): void;
+  parse_book(book: Book, dir: string, text: string, ns: string, aliases: Record<string, string>): void;
+  term_lower(t: unknown, depth?: number): Term;
+  term_show(t: Term, top?: number, bound?: string[], file?: { ns: string; al: Record<string, string> }): string;
+  term_key(t: Term): string;
+  err_show(e: unknown): string;
+}
+
+function fork(book: Book): Book {
+  return { ...book, order: [...book.order], ctrs: { ...book.ctrs }, tlds: { ...book.tlds },
+    tmps: Object.fromEntries(Object.entries(book.tmps).map(([k, v]) => [k, new Map(v)])) };
+}
+
+export async function compiler() {
+  const home = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+  const dir = realpathSync(join(home, "bend2rattle", cacheKey, "bend2"));
+  for (const [key, digest] of Object.entries(pins)) {
+    if (sha256(file(join(dir, key))) !== digest) reject(`Bend pin mismatch: ${key}`);
+  }
+  const bend: Compiler = await import(pathToFileURL(join(dir, "bend.ts")).href);
+  const base = bend.book_nil();
+  const seen = new Map<string, string | null>();
+  await bend.book_load(base, join(dir, "base.bend"), "", seen);
+  bend.book_valid(base);
+  return { bend, base, seen };
+}
+export type Engine = Awaited<ReturnType<typeof compiler>>;
+
+// book_load would download a missing package. Inspect the import graph first.
+// Foreign bodies are declarations, never scripts to run.
+type Imports = Map<string, Map<string, string>>;
+function offline(path: string, seen: Imports): boolean {
+  if (seen.has(path)) return false;
+  let base = false;
+  const imports = new Map<string, string>();
+  seen.set(path, imports);
+  const store = resolve(process.env.BEND_LIB ?? join(homedir(), ".bend/lib"));
+  for (const line of file(path).toString().split("\n").map((s) => s.trim())) {
+    if (!line || line.startsWith("#")) continue;
+    if (/^import\s+Base\s*(?:#.*)?$/.test(line)) { base = true; continue; }
+    const match = /^import\s+(\S+)\s+as\s+\w+\s*(?:#.*)?$/.exec(line);
+    if (!match) {
+      if (/^import\b/.test(line)) reject("unsupported import");
+      break;
+    }
+    const spec = match[1]!;
+    const pkg = /^(0x[0-9a-f]+|[^/]*@[^/]*)\/(.+)$/.exec(spec);
+    let next = resolve(dirname(path), spec);
+    if (pkg) {
+      const id = pkg[1]!;
+      const hash = id.startsWith("0x") ? id : file(join(store, "names", id)).toString().trim();
+      if (!/^0x[0-9a-f]{32,64}$/.test(hash)) reject("unknown package digest");
+      next = join(store, hash, pkg[2]!);
+    }
+    if (!existsSync(next)) reject(`missing local import ${spec}`);
+    const real = realpathSync(next);
+    imports.set(spec, real);
+    if (offline(real, seen)) base = true;
+  }
+  return base;
+}
+
+export type Param = { name: string; type: string; erased: boolean; proof: boolean };
+export type Signature = { params: Param[]; result: string };
+export function subst(text: string, bindings: ReadonlyMap<string, string>): string {
+  return text.replace(/[\w.]+/g, (word) => bindings.get(word) ?? word);
+}
+
+export class Source {
+  readonly aliases: Record<string, string> = { K: "K" };
+  readonly imports: string[] = [];
+  private readonly graph: Imports = new Map();
+  private readonly base: Book;
+  readonly book: Book;
+  readonly bend: Compiler;
+  readonly kernel: string;
+  constructor(readonly engine: Engine, kernel: string) {
+    this.bend = engine.bend;
+    this.kernel = realpathSync(kernel);
+    this.base = offline(this.kernel, this.graph) ? engine.base : this.bend.book_nil();
+    if (this.base === engine.base) this.imports.push("import Base");
+    this.book = fork(this.base);
+  }
+
+  async load(back: string) {
+    const seen = new Map(this.engine.seen);
+    try {
+      await this.bend.book_load(this.book, this.kernel, "K", seen);
+      this.bend.book_valid(this.book, this.base.order.length);
+    } catch (e) { reject(this.bend.err_show(e)); }
+    if (this.book.hols) reject("unfinished Bend source");
+    const folder = realpathSync(dirname(back));
+    const files = new Map<string, string>();
+    for (const [path, ns] of seen) {
+      if (!ns) continue;
+      const alias = ns === "K" ? "K" : `Lib${Object.keys(this.aliases).length}`;
+      this.aliases[alias] = ns;
+      const name = alias === "K" ? "Original.bend" : `${alias}.bend`;
+      files.set(path, name);
+      this.imports.push(`import ./${name} as ${alias}`);
+    }
+    // Keep the proof portable even when the checkout path isn't a Bend name.
+    for (const [path, name] of files) {
+      const dest = join(folder, name);
+      if (this.graph.has(dest)) reject("proof output would overwrite an input");
+      const imports = this.graph.get(path);
+      const text = file(path).toString().replace(/^([ \t]*import[ \t]+)(\S+)(?=[ \t]+as\b)/gm, (_, prefix, spec) => {
+        const target = files.get(imports?.get(spec) ?? "") ?? reject(`unresolved import ${spec}`);
+        return `${prefix}./${target}`;
+      });
+      writeFileSync(dest, text);
+    }
+  }
+
+  explain(e: unknown) {
+    return e instanceof Error ? e.message : this.bend.err_show(e);
+  }
+
+  show(t: Term, bound: string[] = []) {
+    return this.bend.term_show(t, -1, [...bound], { ns: "", al: this.aliases });
+  }
+
+  argument(t: Term) {
+    const depth = (t.$ === "All" || t.$ === "Lam") && "i" in t && typeof t.i === "number" ? t.i : 0;
+    return this.show(t, Array(depth).fill(""));
+  }
+
+  name(key: string): string {
+    return this.show({ $: "Ref", k: key });
+  }
+
+  signature(T: unknown): Signature {
+    const params: Param[] = [];
+    const bound: string[] = [];
+    let t = this.bend.term_lower(T);
+    while (t.$ === "All") {
+      const type = this.show(t.A, bound);
+      params.push({ name: t.k, type, erased: t.q.$ === "None", proof: t.A.$ === "Eql" });
+      bound.push(t.k);
+      t = t.B;
+    }
+    return { params, result: this.show(t, bound) };
+  }
+
+  // Reduce a type family on the chosen index. This only suggests the
+  // representation: the final law keeps the original dependent type.
+  normalize(type: string, bound: string[]): string {
+    const b = fork(this.book);
+    const intro = bound.map((v) => `  for ${v}: Nat\n`).join("");
+    const law = `law back_type:\n${intro}  for back_value: ${type}\n  {back_value == back_value : ${type}}\n`;
+    this.bend.parse_book(b, "", law, "", this.aliases);
+    let tel = b.tlds.back_type!.T as Head;
+    for (const [i, k] of bound.entries()) {
+      if (tel.$ !== "All") reject("invalid telescope");
+      tel = tel.B({ $: "Var", k, i });
+    }
+    if (tel.$ !== "All") reject("missing type");
+    return this.show(this.bend.term_lower(this.bend.term_wnf(b, tel.A), bound.length), bound);
+  }
+
+  private left(law: string) {
+    const b = fork(this.book);
+    this.bend.parse_book(b, "", law, "", this.aliases);
+    const d = b.tlds[b.order.at(-1)!]!;
+    let t = d.T as Head;
+    const bound: string[] = [];
+    while (t.$ === "All") {
+      const i = bound.length;
+      bound.push(t.k);
+      t = t.B({ $: "Var", k: t.k, i });
+    }
+    return { term: this.bend.term_wnf(this.book, t.a), bound };
+  }
+
+  continuation(law: string, name: string) {
+    const { term, bound } = this.left(law);
+    if (!term || typeof term !== "object" || !("x" in term) || !("$" in term) || term.$ !== "App") return;
+    const k = this.bend.term_force(term.x);
+    if (!k || typeof k !== "object" || !("$" in k) || k.$ !== "Lam" || !("f" in k) || typeof k.f !== "function") return;
+    const value = k.f({ $: "Var", k: name, i: bound.length });
+    return this.show(this.bend.term_lower(value, bound.length + 1), [...bound, name]);
+  }
+
+  // Try each argument. Both the link and every branch still need proofs.
+  stuck(law: string) {
+    const { term, bound } = this.left(law);
+    let head = this.bend.term_lower(term, bound.length);
+    const xs: string[] = [];
+    while (head.$ === "App") {
+      xs.unshift(this.show(head.x, bound));
+      head = head.f;
+    }
+    if (head.$ !== "Ref" || !xs.length) return [];
+    const callee = this.name(head.k);
+    return xs.map((_, i) => (x: string) => `${callee}(${xs.with(i, x).join(", ")})`).reverse();
+  }
+
+  // Isolate failed readings. An unsuccessful check can leave a half-filled
+  // declaration (or a new template instance) in the book it was given.
+  tryLaw(text: string): string | undefined {
+    const b = fork(this.book);
+    const done = b.order.length;
+    try {
+      this.bend.parse_book(b, "", text, "", this.aliases);
+      this.bend.book_valid(b, done);
+      if (b.hols || b.order.length !== done + 2) return "incomplete law";
+    } catch (e) { return this.explain(e); }
+  }
+
+  async checkFile(path: string) {
+    const { seen } = this.engine;
+    const base = this.base;
+    const b = fork(base);
+    try {
+      await this.bend.book_load(b, path, "", new Map(seen));
+      this.bend.book_valid(b, base.order.length);
+    } catch (e) { reject(this.bend.err_show(e)); }
+    if (b.hols) reject("unfinished proof file");
+  }
+}

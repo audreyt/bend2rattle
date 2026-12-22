@@ -1,0 +1,257 @@
+#!/usr/bin/env bun
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { cover, expr, parseSpecs, type Clause } from "./antt.ts";
+import { compiler, Source, type Engine } from "./book.ts";
+import { Catalog, message, type Function, type Problem } from "./catalog.ts";
+import { file } from "./check.ts";
+import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
+import { links } from "./contracts.ts";
+import { Reader } from "./reader.ts";
+import { NaNPayload, table } from "./tables.ts";
+import { infer } from "./primitives.ts";
+import { reject } from "./source.ts";
+
+export type Report = { functions: number; equations: number; confirmed: number; unread: Problem[]; outside: Problem[]; expanded?: Problem[] };
+export function summary(r: Report) {
+  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed} outside=${r.outside.length} unread=${r.unread.length}`;
+}
+
+// An inlined function has no independent contract. Follow every use back to
+// a proved caller, without mistaking a recursive cycle for a caller.
+function account(c: Catalog, report: Report, checked: Set<string>) {
+  for (const [key, generic] of c.omitted) {
+    const name = c.source.name(key);
+    const seen = new Set([key]);
+    const roots = new Set<string>();
+    for (const k of seen) {
+      for (const caller of c.callers.get(k) ?? []) {
+        if (c.omitted.has(caller)) seen.add(caller);
+        else roots.add(caller);
+      }
+    }
+    const callers = [...roots];
+    if ((!generic && !callers.length) || callers.some((k) => !checked.has(k))) {
+      report.unread.push({ name, reason: "no matching definition or complete caller proof" });
+    } else {
+      const reason = callers.length ? `uses covered by ${callers.map((k) => c.source.name(k)).join(", ")}` : "unused generic";
+      (report.expanded ??= []).push({ name, reason });
+    }
+  }
+}
+
+type Proof = { text: string; used: Set<string>; count: number };
+function prove(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, name: string): Proof {
+  try {
+    return direct(c, goal, row, name);
+  } catch (error) {
+    const proof = table(c, goal, row.body, name);
+    if (!proof) throw error;
+    return proof;
+  }
+}
+
+function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, name: string, depth = 0): Proof {
+  if (depth > 48) reject("continuation expansion limit");
+  if (/\.then(?: |$)/.test(c.generated.get(row.body.head) ?? "")) {
+    const def = c.specs.defs.get(row.body.head) ?? reject("missing continuation");
+    const body = select(c, def, row.body.args);
+    if (body.head === "elim") {
+      const proof = direct(c, goal, { ...row, body }, name, depth + 1);
+      proof.used.add(def.name);
+      return proof;
+    }
+  }
+  // A call with a neutral argument may not unfold in Bend. Prove
+  // f(xs) = helper(..., scrutinee), then check helper on every constructor.
+  if (row.body.head === "elim") {
+    const x = row.body.args[0]!;
+    const { type } = arms(c.specs, row.body);
+    const domain = infer(c, x, goal.scope) ?? c.byTarget.get(type);
+    if (domain) for (const context of c.source.stuck(goal.law(name, "0n"))) {
+      const reader = new Reader(c, 0);
+      const link = goal.law(name, context(reader.read(x, domain, goal.scope)));
+      if (!c.source.tryLaw(link)) {
+        const v = expr("back_case");
+        const parts = cases(c, { patterns: [v], body: expr("elim", v, ...row.body.args.slice(1)) });
+        const proofs = [link];
+        let count = 1;
+        for (const [i, part] of parts.entries()) {
+          const scope = new Map(goal.scope);
+          const a = possible(() => bind(c, part.patterns[0]!, domain, scope));
+          if (a === undefined) continue;
+          const left = context(a);
+          const branch = direct(c, { ...goal, scope, law: (n, rhs, lhs = left, env = scope) => goal.law(n, rhs, lhs, env) },
+            part, `${name}_case${i}`, depth + 1);
+          proofs.push(branch.text);
+          count += branch.count;
+          for (const h of branch.used) reader.used.add(h);
+        }
+        return { text: proofs.join("\n"), used: reader.used, count };
+      }
+    }
+  }
+  let why = "no reading";
+  let count = 1;
+  let request: Reader["request"];
+  for (let n = 0; n < count; n++) {
+    const reader = new Reader(c, n === 32 ? -1 : n);
+    const rhs = reader.read(row.body, goal.type, goal.scope);
+    const text = goal.law(name, rhs);
+    const error = c.source.tryLaw(text);
+    if (!error) return { text, used: reader.used, count: 1 };
+    if (!n && reader.request?.text === rhs) request = reader.request;
+    if (!n) why = error;
+    count = Math.min(33, 2 ** reader.choices);
+  }
+  // Separate the request from its continuation. The link proves the
+  // operation and arguments; the next law quantifies over every reply.
+  if (request) {
+    const { call, result, fresh, answer, next, used } = request;
+    if (!result) {
+      const scope = new Map(goal.scope);
+      scope.set(fresh, { text: `(${call})`, type: answer, inline: true });
+      const proof = direct(c, { ...goal, scope }, { patterns: [], body: next }, `${name}_value`, depth + 1);
+      for (const h of used) proof.used.add(h);
+      return proof;
+    }
+    const left = c.source.continuation(goal.law(name, "0n"), fresh);
+    if (left) {
+      const link = goal.law(name, `${call}(${result}, ${fresh} => ${left})`);
+      if (!c.source.tryLaw(link)) {
+        const scope = new Map(goal.scope);
+        scope.set(fresh, { text: fresh, type: answer });
+        const proof = direct(c, { ...goal, scope, law: (n, rhs, lhs = left, env = scope) => goal.law(n, rhs, lhs, env) },
+          { patterns: [], body: next }, `${name}_reply`, depth + 1);
+        for (const h of proof.used) used.add(h);
+        return { text: `${link}\n${proof.text}`, used, count: proof.count + 1 };
+      }
+    }
+  }
+  return reject(`Bend rejected ${name}: ${why}`);
+}
+
+export async function roundtrip(engine: Engine, kernel: string, out: string, progress?: (phase: string) => void): Promise<Report> {
+  const report: Report = { functions: 0, equations: 0, confirmed: 0, unread: [], outside: [] };
+  const back = join(out, "roundtrip/Back.bend");
+  const read = (path: string) => file(join(out, path)).toString("utf8");
+  const lines: string[] = [];
+  mkdirSync(dirname(back), { recursive: true });
+  try {
+    const rows = links(read("bend2rattle.manifest.json"), read("src/kernel.rt"));
+    const text = read("specs/Lib.antt");
+    if (text.length > 5_000_000) reject("specification exceeds reader limit");
+    const spec = parseSpecs(text, new Set(rows.rows.map((r) => r.antt_name)));
+    const source = new Source(engine, kernel);
+    await source.load(back);
+    const c = new Catalog(source, spec, rows);
+    const used = new Set<string>();
+    const checked = new Set<string>();
+    const incomplete = new Set<string>();
+    lines.push(...source.imports, "");
+    report.unread.push(...c.errors);
+    if (c.outside.length) {
+      report.outside.push(...c.outside);
+      writeFileSync(back, [...lines, ...c.outside.map((p) => `# Outside: ${p.name}: ${p.reason}`)].join("\n") + "\n");
+      return report;
+    }
+    for (const [name, fn] of c.functions) {
+      progress?.(name);
+      report.functions++;
+      const before = report.confirmed;
+      const failures = report.unread.length;
+      let n = 0;
+      for (const clause of fn.def.clauses) {
+        let parts: Clause[];
+        try { parts = cases(c, clause); }
+        catch (e) { report.equations++; report.unread.push({ name, reason: message(e) }); continue; }
+        for (const row of parts) {
+          const law = `back_${name}_${++n}`;
+          report.equations++;
+          try {
+            const goal = possible(() => obligation(c, fn, row));
+            if (!goal) { report.equations--; continue; }
+            const proof = prove(c, goal, row, law);
+            for (const helper of proof.used) used.add(helper);
+            for (const pattern of row.patterns) if (pattern.head === "$word" && pattern.args[1]) used.add(pattern.args[1].head);
+            lines.push(proof.text);
+            report.equations += proof.count - 1;
+            report.confirmed += proof.count;
+          } catch (e) {
+            if (e instanceof NaNPayload) {
+              report.equations--;
+              report.outside.push({ name: law, reason: e.message });
+              for (const [model, kind] of c.models) if (kind === "bits") used.add(model);
+              continue;
+            }
+            report.unread.push({ name: law, reason: source.explain(e) });
+          }
+        }
+      }
+      if (report.confirmed === before && report.unread.length === failures && !report.outside.length) {
+        report.unread.push({ name, reason: "no reachable equation proved" });
+      }
+      if (report.confirmed > before && report.unread.length === failures) checked.add(fn.key);
+      else incomplete.add(fn.key);
+    }
+    for (const key of incomplete) checked.delete(key);
+    account(c, report, checked);
+    // Unfolding one continuation is not evidence for its siblings.
+    for (const [name, origin] of c.generated) {
+      if (!/^(resume|apply|start)\./.test(origin) || !used.has(name)) continue;
+      const type = spec.defs.get(name)!.types[0]!;
+      for (const tag of spec.data.get(type)?.keys() ?? []) {
+        if (used.has(`${name}:${tag}`)) continue;
+        // start runs local programs only. A handle belongs to the host.
+        const guard = spec.guards.get(`${name}_fits`);
+        if (origin.startsWith("start.") && tag === `${type}Handle` && rows.guarded.has(name) &&
+            guard && guard.types.join() === `${type},Bool`) {
+          cover(spec.data, [type], guard.clauses.map((r) => r.patterns), guard.name);
+          const fits = select(c, guard, [expr(tag, expr("#id"))]);
+          if (fits.head === "false" && !fits.args.length) {
+            lines.push(`# ${name}: ${tag} excluded by ${guard.name}`);
+            continue;
+          }
+        }
+        report.unread.push({ name, reason: `unread case ${tag}` });
+      }
+    }
+    for (const name of spec.defs.keys()) {
+      if (!used.has(name) && !c.functions.has(name) && !c.errors.some((p) => p.name === name)) {
+        report.unread.push({ name, reason: "unread auxiliary definition" });
+      }
+    }
+    if (!report.equations && !report.unread.length && !report.outside.length) reject("no runtime equations");
+    for (const p of report.outside) lines.push(`# Outside: ${p.name}: ${p.reason}`);
+    for (const p of report.expanded ?? []) lines.push(`# ${p.name}: ${p.reason}`);
+    for (const p of report.unread) lines.push(`# Unread: ${p.name.replace(/\s/g, " ")}`);
+    writeFileSync(back, lines.join("\n") + "\n");
+    if (report.confirmed) {
+      progress?.("whole proof file");
+      await source.checkFile(back);
+    }
+  } catch (e) {
+    report.confirmed = 0;
+    delete report.expanded;
+    report.unread.push({ name: "crate", reason: message(e) });
+    writeFileSync(back, "# Unconfirmed: " + message(e).replace(/\s+/g, " ").slice(0, 500) + "\n");
+  }
+  return report;
+}
+
+if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  const usage = "usage: bun checker/roundtrip.ts --kernel K.bend --out CRATE";
+  const arg = (flag: string) => {
+    const i = argv.indexOf(flag);
+    if (i < 0 || !argv[i + 1] || argv.length !== 4) reject(usage);
+    return resolve(argv[i + 1]!);
+  };
+  const progress = process.env.B2R_TRACE_CHECK ? (phase: string) => console.error(`CHECKING ${phase}`) : undefined;
+  const report = await roundtrip(await compiler(), arg("--kernel"), arg("--out"), progress);
+  for (const { name, reason } of report.outside) console.error(`OUTSIDE ${name}: ${reason}`);
+  for (const { name, reason } of report.expanded ?? []) console.error(`EXPANDED ${name}: ${reason}`);
+  for (const { name, reason } of report.unread) console.error(`UNREAD ${name}: ${reason.replace(/\s+/g, " ").slice(0, 360)}`);
+  console.log(summary(report));
+  if (report.unread.length || report.equations !== report.confirmed) process.exitCode = 1;
+}

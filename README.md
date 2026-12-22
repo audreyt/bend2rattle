@@ -52,6 +52,18 @@ lists every syntax form and Base definition with the measured result.
 [Bend's own programs](docs/official.md) does the same for every program in
 Bend's repository.
 
+## Read a translation back
+
+| Question | Who checks it? |
+| --- | --- |
+| Does the generated function end and meet its AnTT definition under its precondition? | Rattle, through `def_eq` |
+| Do those equations hold for the original functions? | Bend checks the laws in `roundtrip/Back.bend` |
+| Do the proofs also pass the kernel proved in Lean? | BendTT, with `--verdict` |
+
+Run `bun scripts/readback.ts --sample --mutate` for a small set of programs
+and negative controls. [The round trip](docs/roundtrip.md) shows one law
+and explains what you still have to trust.
+
 ## Laws you can read
 
 Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 31

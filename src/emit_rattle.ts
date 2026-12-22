@@ -67,6 +67,7 @@ export interface Bend2RattleManifest {
   specialized_defs: readonly string[];
   uncalled_generic_defs?: readonly string[];
   runtime_primitives_used: string[];
+  foreign_effects?: Record<string, string>;
   laws: {
     name: string;
     placement: "direct_ensures" | "executable_witness" | "pure_lemma_witness" | "laws_module";
@@ -2130,6 +2131,11 @@ export function emitRattleCrate(
   if (ir.usesListLastStr) runtimePrimitivesUsed.push("rt_list_last_str");
   if (ir.usesListContainsStr) runtimePrimitivesUsed.push("rt_list_contains_str");
 
+  // A module path and an effect name can collapse to the same constructor.
+  const foreign = (ir.programs ?? []).flatMap((p) => p.requests.flatMap(({ ctor, action }) => {
+    const d = bundle.book.tlds[action];
+    return d?.$ === "Def" && d.i && !bundle.baseNames.has(action) ? [[ctor, stripPrefix(action, bundle.kernelNamespace)]] : [];
+  }));
   const manifest: Bend2RattleManifest = {
     format: "bend2rattle-manifest-v1",
     crate_name: opts.crateName,
@@ -2168,6 +2174,7 @@ export function emitRattleCrate(
     specialized_defs: ir.specialized,
     ...(ir.uncalled && { uncalled_generic_defs: ir.uncalled }),
     runtime_primitives_used: runtimePrimitivesUsed,
+    ...(foreign.length && { foreign_effects: Object.fromEntries(foreign) }),
     laws: opts.lawsSource !== undefined
       ? ir.laws.map((l) => ({
         name: l.shortName,
