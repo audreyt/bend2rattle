@@ -1,34 +1,67 @@
-import type { IrExpr, IrModule, IrType } from "./ir.ts";
+import type { IrExpr, IrModule, IrPattern, IrType } from "./ir.ts";
 
 type Parameter = { readonly rustName: string; readonly type: IrType };
 
 // Walk backwards: move on the last use on each path, clone only when
 // another use can follow. A match consumes its scrutinee before its arm.
+// The result has the variables to clone, with their types where known.
 export function treeClones(
   ir: IrModule,
   params: readonly Parameter[],
   body: IrExpr,
-): ReadonlySet<IrExpr> | undefined {
+): ReadonlyMap<IrExpr, IrType | undefined> | undefined {
   const trees = ir.trees;
   if (!trees) return;
   const owns = (t: IrType) => t.kind === "Adt" && trees.owned.has(t.name);
-  const clones = new Set<IrExpr>();
-  const roots = new Set(params.filter(p => owns(p.type)).map(p => p.rustName));
+  const clones = new Map<IrExpr, IrType | undefined>();
+  type Locals = ReadonlyMap<string, IrType | undefined>;
+  const roots = new Map(params.filter(p => owns(p.type)).map(p => [p.rustName, p.type]));
 
-  function visit(expr: IrExpr, locals: ReadonlySet<string>, live: Set<string>): void {
+  function within(pattern: IrPattern, locals: Locals): Map<string, IrType | undefined> {
+    const inner = new Map(locals);
+    if (pattern.kind === "Ctor") {
+      const ctor = ir.adtByName.get(pattern.adt)?.ctors.find(c => c.shortName === pattern.ctor);
+      pattern.binds.forEach((name, i) => {
+        const field = ctor?.fields[i];
+        if (field && owns(field.type)) inner.set(name, field.type);
+      });
+    } else if (pattern.kind === "Wildcard" && pattern.bind) {
+      inner.set(pattern.bind, undefined);
+    }
+    return inner;
+  }
+
+  function typeOf(expr: IrExpr, locals: Locals): IrType | undefined {
+    switch (expr.kind) {
+      case "Var": return locals.get(expr.name);
+      case "Ctor": return { kind: "Adt", name: expr.adt };
+      case "Call": return ir.defByName.get(expr.fn)?.returnType;
+      case "If": return expr.resultType;
+      case "Let": return typeOf(expr.body, bound(expr.bindings, locals));
+      case "Match": return expr.arms.map(a => typeOf(a.body, within(a.pattern, locals))).find(t => t);
+      default: return;
+    }
+  }
+
+  function bound(bindings: Extract<IrExpr, { kind: "Let" }>["bindings"], locals: Locals): Map<string, IrType | undefined> {
+    const inner = new Map(locals);
+    for (const { name, value } of bindings) inner.set(name, typeOf(value, inner));
+    return inner;
+  }
+
+  function visit(expr: IrExpr, locals: Locals, live: Set<string>): void {
     const before = (x: IrExpr) => visit(x, locals, live);
     switch (expr.kind) {
       case "Var":
         if (locals.has(expr.name)) {
-          if (live.has(expr.name)) clones.add(expr);
+          if (live.has(expr.name)) clones.set(expr, locals.get(expr.name));
           live.add(expr.name);
         }
         return;
       case "Let": {
-        const inner = new Set(locals);
-        // Let binders carry no type in this IR. Conservatively include
-        // them: even an alias of a tree may be used more than once.
-        for (const binding of expr.bindings) inner.add(binding.name);
+        // Include every binder, also one of unknown type: even an alias of
+        // a tree may be used more than once.
+        const inner = bound(expr.bindings, locals);
         visit(expr.body, inner, live);
         for (const binding of expr.bindings.toReversed()) {
           live.delete(binding.name);
@@ -49,17 +82,7 @@ export function treeClones(
         const after = new Set(live);
         for (const { pattern, body } of expr.arms) {
           const arm = new Set(after);
-          const inner = new Set(locals);
-          if (pattern.kind === "Ctor") {
-            const ctor = ir.adtByName.get(pattern.adt)?.ctors.find(c => c.shortName === pattern.ctor);
-            pattern.binds.forEach((name, i) => {
-              const field = ctor?.fields[i];
-              if (field && owns(field.type)) inner.add(name);
-            });
-          } else if (pattern.kind === "Wildcard" && pattern.bind) {
-            inner.add(pattern.bind);
-          }
-          visit(body, inner, arm);
+          visit(body, within(pattern, locals), arm);
           for (const name of arm) if (locals.has(name)) live.add(name);
         }
         before(expr.scrutinee);
@@ -87,4 +110,15 @@ export function treeClones(
   }
   visit(body, roots, new Set());
   return clones;
+}
+
+/** The name of an array that is copied. Bend has one array there, and each use of it sees what the others write. */
+export function copiedArray(ir: IrModule, clones: ReturnType<typeof treeClones>): string | undefined {
+  const holds = (type: IrType | undefined, seen: ReadonlySet<string> = new Set()): boolean => {
+    if (type?.kind !== "Adt" || seen.has(type.name)) return false;
+    const adt = ir.adtByName.get(type.name);
+    const inside = new Set(seen).add(type.name);
+    return adt?.fullName === "Array" || (adt?.ctors.some((c) => c.fields.some((f) => holds(f.type, inside))) ?? false);
+  };
+  for (const [expr, type] of clones ?? []) if (expr.kind === "Var" && holds(type)) return expr.name;
 }

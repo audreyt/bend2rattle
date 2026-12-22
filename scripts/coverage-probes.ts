@@ -1023,4 +1023,239 @@ def probe(+x: Item, +n: Nat, +b: Bool) -> Nat & Bool:
               (Nat.add(n, p), b)
             case _ _:
               (n, o)`,
+  "a named arrow in recursion": `def Fn() -> Type:
+  Nat -> Nat
+def bump(k: Nat) -> Fn():
+  x => Nat.add(x, k)
+def probe(n: Nat, x: Nat) -> Nat:
+  match n:
+    case 0n:
+      x
+    case 1n+p:
+      f = Bool.pick(Fn(), Nat.is_eq(x, 0n), bump(1n), bump(2n))
+      f(probe(p, 1n))`,
+  "a named callback field": `def Ask() -> Type:
+  Nat -> IO(Nat)
+type Holder<-A: Type> is Type:
+  Hold{ask: A}
+def probe(h: Holder<Ask()>, n: Nat) -> IO(Nat):
+  match h:
+    case Hold{ask}:
+      ask(n)`,
+  "a named type family": `type Wrap<-F: Bool -> Type> is Type:
+  Hold{b: Bool, x: F(b)}
+def Pick(b: Bool) -> Type:
+  match b:
+    case True{}:
+      Nat
+    case False{}:
+      Bool
+def make(b: Bool) -> Wrap<Pick>:
+  match b:
+    case True{}:
+      Hold{True{}, 3n}
+    case False{}:
+      Hold{False{}, False{}}
+def read(w: Wrap<Pick>) -> Nat:
+  match w:
+    case Hold{True{}, x}:
+      x
+    case Hold{False{}, b}:
+      Bool.pick(Nat, b, 0n, 1n)
+def probe(b: Bool) -> Nat:
+  read(make(b))`,
+  "two kinds of list": `def Pick(b: Bool) -> Type:
+  match b:
+    case True{}:
+      List<Nat>
+    case False{}:
+      List<Bool>
+def make(b: Bool, n: Nat) -> Pick(b):
+  match b:
+    case True{}:
+      [n]
+    case False{}:
+      []
+def first(b: Bool, x: Pick(b)) -> Nat:
+  match b x:
+    case True{} Nil{}:
+      0n
+    case True{} h <> t:
+      h
+    case False{} Nil{}:
+      2n
+    case False{} h <> t:
+      Bool.pick(Nat, h, 1n, 3n)
+def probe(+b: Bool, n: Nat) -> Nat:
+  first(b, make(b, n))`,
+  "a let from an empty match": `def absurd(f: Nat -> Nat, x: Empty) -> Nat:
+  match x:
+def probe(m: Maybe<&2, Empty>, n: Nat) -> IO(Nat):
+  match m:
+    case None{}:
+      IO.pure(Nat, n)
+    case Some{x}:
+      y = absurd(z => z, x)
+      IO.pure(Nat, y)`,
+  "a let from one choice": `def Pick(b: Bool) -> Type:
+  match b:
+    case True{}:
+      Nat
+    case False{}:
+      Bool
+def down(f: Nat -> Nat, n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      f(p)
+def read(b: Bool, x: Pick(b)) -> Nat:
+  match b:
+    case True{}:
+      y = down(z => z, x)
+      y
+    case False{}:
+      0n
+def probe(b: Bool, n: Nat) -> Nat:
+  match b:
+    case True{}:
+      read(True{}, n)
+    case False{}:
+      read(False{}, True{})`,
+  "a closed dependent arrow": `def keep(-F: Type, n: Nat) -> Nat:
+  n
+def probe(n: Nat) -> Nat:
+  keep(@b:Bool -> {b == b : Bool}, n)`,
+  "a hidden value across IO": `type Pack is Type:
+  Pack{-A: Type, x: A}
+def probe(p: Pack) -> IO(Pack):
+  match p:
+    case Pack{A, x}:
+      do IO<Pack>:
+        IO.print("ok")
+        IO.pure(Pack, Pack{A, x})`,
+  "a list of hidden values": `type Pack is Type:
+  Pack{-A: Type, x: List<A>}
+def probe(p: Pack) -> Pack:
+  match p:
+    case Pack{A, xs}:
+      Pack{A, List.take(&1, A, xs, 2n)}`,
+  "hiding a list element type": `type Pack is Type:
+  Pack{-A: Type, x: List<A>}
+def count(p: Pack) -> Nat:
+  match p:
+    case Pack{A, xs}:
+      List.length(&1, A, xs)
+def probe(xs: List<Bool>) -> Nat:
+  count(Pack{Bool, xs})`,
+  "a type template": `def Pick(~A: Type) -> Type:
+  A
+def keep(A: Data, q: Quant, x: A) -> A:
+  x
+def probe(n: Nat) -> Pick(~Nat):
+  keep(Nat, &2, n)`,
+  "a family over types": `def count(-F: Data -> Data, xs: List<&2, F(Nat)>) -> Nat:
+  match xs:
+    case Nil{}:
+      0n
+    case x <> rest:
+      1n+count(F, rest)
+def probe(xs: List<&2, Maybe<&2, Nat>>) -> Nat:
+  count(A => Maybe<&2, A>, xs)`,
+  "a constructor in a bind": `def probe(x: U32) -> Result<&2, &2, Bool, U32>:
+  do Result<&2, &2, Bool, U32>:
+    n : U32 <- Done{x}
+    return U32.add(n, 1)`,
+  "a refuted branch": `def When(b: Bool) -> Type:
+  match b:
+    case True{}:
+      Unit
+    case False{}:
+      Empty
+def clash(e: {True{} == False{} : Bool}) -> Empty:
+  %e : When(_)
+  Unit{}
+def read(b: Bool, e: {True{} == b : Bool}, n: Nat) -> Nat:
+  match b:
+    case True{}:
+      n
+    case False{}:
+      Empty.absurd(Nat, clash(e))
+def probe(n: Nat) -> Nat:
+  read(True{}, {==}, n)`,
+  "a recursive family at fixed depth": `def Row(n: Nat) -> Type:
+  match n:
+    case 0n:
+      U32
+    case 1n+p:
+      U32 & Row(p)
+def build(n: Nat, +x: U32) -> Row(n):
+  match n:
+    case 0n:
+      x
+    case 1n+p:
+      (x, build(p, x))
+def probe(x: U32) -> Row(2n):
+  build(2n, x)`,
+  "two layouts of a recursive field": `type Chain<-b: Bool> is Data:
+  End{}
+  More{next: Cell(b)}
+def Cell(b: Bool) -> Data:
+  match b:
+    case False{}:
+      Nat
+    case True{}:
+      Chain<True{}>
+def size(c: Chain<True{}>) -> Nat:
+  match c:
+    case End{}:
+      0n
+    case More{next}:
+      1n+size(next)
+def value(c: Chain<False{}>) -> Nat:
+  match c:
+    case End{}:
+      0n
+    case More{x}:
+      x
+def probe(n: Nat) -> Nat:
+  Nat.max(size(More{More{End{}}}), value(More{n}))`,
+  "numbers that differ deep inside": `def isTwo(n: Nat) -> Type:
+  match n:
+    case 2n:
+      Unit
+    case _:
+      Empty
+def clash(e: {2n == 3n : Nat}) -> Empty:
+  %e : isTwo(_)
+  Unit{}
+def read(b: Bool, e: {True{} == b : Bool}, n: Nat) -> Nat:
+  match b:
+    case True{}:
+      n
+    case False{}:
+      1n+n
+def probe(n: Nat) -> Nat:
+  read(True{}, {==}, n)`,
+  "a number at the depth of a type": `def Tree(d: Nat) -> Data:
+  match d:
+    case 0n:
+      Nat
+    case 1n+p:
+      Sigma<&2, &2, Tree(p), _ => Tree(p)>
+def gen(d: Nat, +i: Nat) -> Tree(d):
+  match d:
+    case 0n:
+      i
+    case 1n++p:
+      (gen(p, 1n+Nat.double(i)), gen(p, Nat.double(i)))
+def count(d: Nat, +i: Nat, t: Tree(d)) -> Nat:
+  match d:
+    case 0n:
+      Bool.pick(Nat, Cmp.is_eq(Nat.cmp(t, i)), 1n, 0n)
+    case 1n++p:
+      (x, y) = t
+      Nat.add(count(p, i, x), count(p, i, y))
+def probe(+n: Nat, i: Nat) -> Nat:
+  count(3n, i, gen(3n, n))`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));

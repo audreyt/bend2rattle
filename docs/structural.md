@@ -28,7 +28,10 @@ a `u32` that holds the code point, and `MaybeNan<f32>`, a float whose NaN has no
 bits. Every other type becomes a datatype, with one copy per choice of type
 arguments. `List<Nat>` is `ListNat` with constructors `NilNat` and `ConNat`.
 `Nat & Bool` is `PairNatBool`. `String` is `Text`, a list of characters, as in
-Base. Quantities, erased fields and proof fields leave no trace.
+Base. Types and quantities have no runtime payload, even without a `-`.
+They can still decide which copy to use. A type template such as `Pick(~Nat)`
+is evaluated with its actual arguments. An erased field or a proof takes no
+space in the record.
 
 A field that leads back to its own type is boxed. Types that contain each other,
 such as a tree with a `List` of trees, are declared in one block and get a
@@ -43,13 +46,29 @@ word, goes through two generated functions, `U32.to_word` and `U32.of_word`.
 
 A type can also be chosen by a value, as in a `T(b)` that is `Nat` for one `b`
 and `List<Bool>` for the other. The target has a datatype with one constructor
-for each choice, `TNat` and `TListBool`. The translator adds and removes them
-where Bend knows which one it is. If two choices have a constructor of the same
-name, such as two kinds of list, it cannot always tell, and refuses.
+for each choice, `TNat` and `TListBool`. The translator adds and removes these
+tags where Bend knows the choice. Two kinds of list can both have a `Nil`.
+The type Bend checked in that branch tells the translator which list to build
+or take apart. If the choice is still unknown, it refuses to guess.
+
+The same rule applies inside a field. A record at `True` and one at `False`
+share a layout that covers both choices. If a function builds a recursive
+type at a variable depth, a caller that knows the depth uses that same type.
+The target does not unroll it into a different nest of pairs.
+
+In `Pack{-A: Type, x: A}` the program can move `x` but does not know its type.
+The host gives such a value a number. When the program packs a value itself,
+the target keeps the value with a tag for its type. For `x: List<A>` only the
+elements are hidden. The program can still take the list apart. A field that
+proves `A` equals a known type lets the target use that type directly. It cannot
+turn a host function on `Nat` into one on hidden values. That would change
+what the host must accept and return, so the translator refuses it.
 
 A type without a value, such as `Empty`, holds Rust's `Infallible`, so no code
 can make one. A Rattle contract gives such a type one value all the same, and
 so do the specs: `EmptyNever`. What a function gives for it means nothing.
+Where a proof turns another value into one of such a type, no call can get
+there, and the precondition says so: it is false.
 
 Base only declares the basic `F32` operations. Bend's runtime rounds each
 result to 32 bits, and so does the target. Its specs use Rattle's IEEE 754 definitions
@@ -90,7 +109,8 @@ Rust operation: wrapping `U32` arithmetic, shifts, comparisons, and `Nat`
 addition, multiplication and division. Everything else in Base is translated,
 except `Array.fork` and `Array.join`. Their two arrays share their cells, so an
 answer can depend on which of two threads writes first. A function here has one
-answer.
+answer. `@unsafe` code can also use one array twice. In Bend each use then sees
+what the other writes, and a copy here would not, so that is refused too.
 
 A function that adds or multiplies `Nat`s or has a branch that an index rules
 out, itself or through a call, gets a precondition:
@@ -155,8 +175,10 @@ of a type such as `IOBool`. If it is `IOBoolHandle(id)` it is one of the host's
 own. If not, `start_iobool(program)` gives its first step.
 
 Inside the kernel, a function that takes or returns another is still expanded
-where it is called, so nothing of this shows. A lambda that is stored in a
-datatype and returned to the host is refused.
+where it is called. This also works when the caller puts a lambda in a record
+that the function takes apart. A closure that must survive this expansion is
+refused. A kernel function cannot stand in for a host callback in a foreign
+request either. It has no handle that the host gave it.
 
 ## Modules without Base
 
@@ -199,7 +221,7 @@ operations only as a part of them. For these, Bend's checker confirms each
 answer. `bun scripts/survey.ts OUT` writes the same probes as Rattle libraries,
 to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 666 of 666 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 684 of 684 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
@@ -209,12 +231,12 @@ program is. What a precondition mentions stays open, because the tactic has to
 look into it. The proof for a law opens all that the law mentions. A program that
 uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 29 of the libraries got one false equation in `specs/`.
+As a negative control, 31 of the libraries got one false equation in `specs/`.
 They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs
 and the parts that their branches share, functions from outside, functions that
 call each other, recursion over several arguments, types that contain each
 other, types chosen by a value, empty types and names that would clash. Two programs with laws got one
-false law, each in both forms. Rattle rejected all 33, and proved each original.
+false law, each in both forms. Rattle rejected all 35, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

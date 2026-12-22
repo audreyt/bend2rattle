@@ -22,7 +22,7 @@ import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Lit
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, childField, sizeEquations } from "./recursive.ts";
-import { treeClones } from "./recursive_ownership.ts";
+import { copiedArray, treeClones } from "./recursive_ownership.ts";
 import { quoteString, utf8ByteList } from "./string-literals.ts";
 
 export interface EmitOptions {
@@ -351,7 +351,8 @@ function emitAnttExpr(
       let out = "";
       for (const b of expr.bindings) {
         const val = emitAnttExpr(b.value, ir, nextEnv, inClause, replaceTarget);
-        out += `let ${b.name} = ${val} in `;
+        const annotation = b.type ? ` : ${anttType(b.type, inClause)}` : "";
+        out += `let ${b.name}${annotation} = ${val} in `;
         nextEnv.set(b.name, b.name);
       }
       return `(${out}${emitAnttExpr(expr.body, ir, nextEnv, inClause, replaceTarget)})`;
@@ -1085,7 +1086,7 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
 interface RustCtx {
   ir: IrModule;
   readonly textSlices?: ReadonlySet<string>;
-  readonly clones?: ReadonlySet<IrExpr>;
+  readonly clones?: ReturnType<typeof treeClones>;
   /** Variables whose String value is borrowed (&str); all other String vars are owned. */
   borrowed: Set<string>;
 }
@@ -1870,9 +1871,12 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
     }
 
     lines.push("{");
+    const clones = treeClones(ir, def.params, def.body);
+    const shared = copiedArray(ir, clones);
+    if (shared) throw new Bend2RattleUnsupportedError(def.shortName, `${shared} holds an array and is used twice, so each use would see what the other writes`);
     const ctx: RustCtx = {
       ir,
-      clones: treeClones(ir, def.params, def.body),
+      clones,
       textSlices: new Set(def.params.filter(p => owned && p.type.kind === "List" && p.type.inner.kind === "String")
         .map(p => p.rustName)),
       borrowed: new Set(

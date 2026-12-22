@@ -199,6 +199,11 @@ describe("structural mode", () => {
     expect(ir.defs.filter((d) => d.shortName.startsWith("probe.then"))).toHaveLength(19);
   });
 
+  test("refuses to copy an array that two uses share", async () => {
+    const kept = "@unsafe\ndef probe(+a: Array<U32>) -> Array<U32> & Array<U32>:\n  (Array.set(U32, a, 0, 7), a)";
+    await expect(translate(kept)).rejects.toThrow("a holds an array and is used twice");
+  });
+
   test("refuses a self-call with no decrease, even with @unsafe", async () => {
     await expect(translate("@unsafe def probe(x: Nat) -> Nat:\n  probe(x)")).rejects.toThrow("no parameter or lexicographic order");
   });
@@ -255,7 +260,75 @@ describe("structural mode", () => {
     const { ir } = await translate(`${types}def probe(b: Bool) -> T(b):\n  match b:\n    case True{}:\n      1n\n    case False{}:\n      False{}`);
     expect(ir.adtByName.get("T")!.ctors.map((c) => [c.shortName, c.fields[0]!.type.kind])).toEqual([["TNat", "Nat"], ["TBool", "Bool"]]);
     const lists = types.replace("      Nat", "      List<&2, Nat>").replace("      Bool\n", "      List<&2, Bool>\n");
-    await expect(translate(`${lists}def probe(b: Bool) -> T(b):\n  match b:\n    case True{}:\n      []\n    case False{}:\n      []`))
-      .rejects.toThrow("more than one type of T has the constructor Nil");
+    const { specs } = await translate(`${lists}def probe(b: Bool) -> T(b):\n  match b:\n    case True{}:\n      []\n    case False{}:\n      []`);
+    expect(specs).toContain("true \u21a6 (TListNat (NilNat)) | false \u21a6 (TListBool (NilBool))");
+  });
+
+  test("expands a named arrow without capturing the preceding argument", async () => {
+    const { specs } = await translate("def Fn() -> Type:\n  Nat -> Nat\ndef probe(k: Nat) -> Fn():\n  x => Nat.sub(k, x)");
+    expect(specs).toContain("probe k arg1 = ((k) - (arg1))");
+  });
+
+  test("returns a named callback from the host without calling it", async () => {
+    const { specs } = await translate("def Fn() -> Type:\n  Nat -> Nat\ndef probe(f: Fn(), g: Fn(), b: Bool) -> Fn():\n  Bool.pick(Fn(), b, f, g)");
+    expect(specs).toContain("probe f g b = (cond (b) (f) (g))");
+  });
+
+  test("counts only free variables in an erased function type", async () => {
+    const call = (rhs: string) => "def keep(-A: Type, x: Nat) -> Nat:\n  x\ndef probe(+m: Nat) -> Nat:\n" +
+      `  keep(@n:Nat -> {n == ${rhs} : Nat}, m)`;
+    const { specs } = await translate(call("n"));
+    expect(specs).toContain("probe m = (keep_Fn0 (m))");
+    await expect(translate(call("m"))).rejects.toThrow("type argument is not closed");
+  });
+
+  test("keeps the result type of an empty match in an expanded let", async () => {
+    const { specs } = await translate(
+      "def absurd(f: Bool -> Bool, x: Empty) -> Bool:\n  match x:\n" +
+      "def probe(x: Empty) -> Nat:\n  y = absurd(b => b, x)\n  Bool.pick(Nat, y, 1n, 2n)");
+    expect(specs).toMatch(/let \w+ : Bool = \(elim .*EmptyNever \u21a6 false/);
+  });
+
+  test("keeps host handles and the actual values packed by the kernel apart", async () => {
+    const { ir, specs } = await translate(
+      "type Pack is Type:\n  Pack{-A: Type, x: A}\ndef probe(b: Bool, n: Nat) -> Pack:\n" +
+      "  match b:\n    case True{}:\n      Pack{Nat, n}\n    case False{}:\n      Pack{Bool, True{}}");
+    expect(ir.adtByName.get("Hidden")?.ctors.map((c) => c.shortName)).toEqual(["HiddenHandle", "HiddenNat", "HiddenBool"]);
+    expect(specs).toContain("true \u21a6 (MkPack ((HiddenNat (n)))) | false \u21a6 (MkPack ((HiddenBool (true))))");
+  });
+
+  test("does not change the interface of a callback when hiding its argument type", async () => {
+    await expect(translate("type Pack is Type:\n  Pack{-A: Type, f: A -> A}\ndef probe(f: Nat -> Nat) -> Pack:\n  Pack{Nat, f}"))
+      .rejects.toThrow("cannot change its interface from FnNatToNat to FnHiddenToHidden");
+  });
+
+  test("reads branch types in the book that owns the constructors", async () => {
+    const { specs } = await translate(
+      "type Bit is Data:\n  On{}\n  Off{}\ntype Nat is Data:\n  Zero{}\ntype Bag<-A: Data> is Data:\n  Nil{}\n" +
+      "def Pick(b: Bit) -> Data:\n  match b:\n    case On{}: Bag<Nat>\n    case Off{}: Bag<Bit>\n" +
+      "def probe(b: Bit) -> Pick(b):\n  match b:\n    case On{}: Nil{}\n    case Off{}: Nil{}", undefined, {}, "");
+    expect(specs).toContain("On \u21a6 (PickBagNat (NilNat)) | Off \u21a6 (PickBagBit (NilBit))");
+  });
+
+  test("uses an equality that identifies a hidden field type", async () => {
+    const { ir } = await translate(
+      "type Seal is Data:\n  Seal{-A: Data, x: A, e: {A == Nat : Type}}\n" +
+      "def probe(s: Seal) -> Nat:\n  match s:\n    case Seal{A, x, e}:\n      %e : _\n      x");
+    expect(ir.adtByName.get("Seal")?.ctors[0]?.fields.map((f) => f.type)).toEqual([{ kind: "Nat" }]);
+  });
+
+  test("requires a false precondition for a refutation, not a value of Empty", async () => {
+    const { kernel, specs } = await translate(
+      "def T(b: Bool) -> Type:\n  match b:\n    case True{}: Unit\n    case False{}: Empty\n" +
+      "def clash(e: {True{} == False{} : Bool}) -> Empty:\n  %e : T(_)\n  Unit{}");
+    expect(specs).toContain("clash_fits = false");
+    expect(kernel).toContain("requires fits { specs.clash_fits \u2261 true }");
+    expect(kernel).toContain("unreachable!()");
+  });
+
+  test("does not give a foreign effect a fabricated handle for kernel code", async () => {
+    await expect(translate(
+      "def ask(f: Nat -> Nat) -> IO(Nat):\n  import \"./ask.js\"\ndef step(n: Nat) -> Nat:\n  1n+n\n" +
+      "def probe() -> IO(Nat):\n  ask(step)")).rejects.toThrow("kernel function 'step' has no host callback handle");
   });
 });

@@ -1,6 +1,6 @@
-import { stripPrefix, toSnakeIdent, type IrAdt, type IrAdtCtor, type IrExpr, type IrType } from "./ir.ts";
+import { stripPrefix, toAnttIdent, toSnakeIdent, type IrAdt, type IrAdtCtor, type IrDef, type IrExpr, type IrType } from "./ir.ts";
 import { F32_OPERATIONS } from "./f32.ts";
-import type { LoadedBendBundle, LTerm } from "./loader.ts";
+import type { BendCtr, LoadedBendBundle, LTerm } from "./loader.ts";
 import { fieldNames, type StructuralNames } from "./names.ts";
 import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
 
@@ -14,7 +14,7 @@ const NATIVE: Readonly<Record<string, IrType>> = {
 const NATIVE_CONSTRUCTORS: Readonly<Record<string, readonly string[]>> = {
   Bool: ["True", "False"], Nat: ["Zero", "Succ"], U32: ["U32"], Char: ["Chr"], F32: ["F32"],
 };
-const NAMES: Readonly<Record<string, string>> = { Sigma: "Pair", String: "Text", "IO.OP": "Step" };
+const NAMES: Readonly<Record<string, string>> = { Sigma: "Pair", String: "Text", "IO.OP": "Step", "#Hidden": "Hidden" };
 
 const bool: IrType = { kind: "Bool" };
 const nat: IrType = { kind: "Nat" };
@@ -52,6 +52,12 @@ export function telescope(type: LTerm): { readonly binders: Extract<LTerm, { $: 
   return { binders, result };
 }
 
+// A type or a quantity has no payload, even without a leading minus.
+export function isStatic(type: LTerm): boolean {
+  const { result } = telescope(type);
+  return result.$ === "Typ" || result.$ === "Qnt";
+}
+
 export function unapply(term: LTerm): { readonly head: LTerm; readonly args: LTerm[] } {
   const args: LTerm[] = [];
   let head = term;
@@ -62,21 +68,25 @@ export function unapply(term: LTerm): { readonly head: LTerm; readonly args: LTe
   return { head, args };
 }
 
-export function hasVariable(term: unknown): boolean {
-  if (Array.isArray(term)) return term.some(hasVariable);
-  if (typeof term !== "object" || term === null) return false;
-  return ("$" in term && term.$ === "Var") || Object.values(term).some(hasVariable);
+// Resolve variables in their own scope. A binder is in scope in the body,
+// not in the domain of an arrow or the values of a parallel let.
+export function freeVariables(term: LTerm, lookup: (i: number) => LTerm | undefined): LTerm {
+  const walk = (t: unknown, bound: ReadonlySet<number>): unknown => {
+    if (Array.isArray(t)) return t.map((x) => walk(x, bound));
+    if (typeof t !== "object" || t === null) return t;
+    let inner = bound;
+    if ("$" in t && "i" in t) {
+      if (t.$ === "Var" && typeof t.i === "number") return bound.has(t.i) ? t : lookup(t.i) ?? t;
+      if (typeof t.i === "number") inner = new Set([...bound, t.i]);
+      if (Array.isArray(t.i)) inner = new Set([...bound, ...t.i]);
+    }
+    return Object.fromEntries(Object.entries(t).map(([k, v]) => [k, walk(v, k === "B" || k === "f" ? inner : bound)]));
+  };
+  return walk(term, new Set()) as LTerm;
 }
 
-// Only closed terms are substituted, so no binder can capture anything.
 export function substitute(term: LTerm, i: number, by: LTerm): LTerm {
-  const walk = (t: unknown): unknown => {
-    if (Array.isArray(t)) return t.map(walk);
-    if (typeof t !== "object" || t === null) return t;
-    if ("$" in t && t.$ === "Var" && "i" in t && t.i === i) return by;
-    return Object.fromEntries(Object.entries(t).map(([k, v]) => [k, walk(v)]));
-  };
-  return walk(term) as LTerm;
+  return freeVariables(term, (j) => j === i ? by : undefined);
 }
 
 export function mentions(term: unknown, i: number): boolean {
@@ -86,9 +96,33 @@ export function mentions(term: unknown, i: number): boolean {
     Object.values(term).some((t) => mentions(t, i));
 }
 
+export function collectNames(term: unknown, found = new Set<string>()): Set<string> {
+  if (typeof term !== "object" || term === null) return found;
+  if ("$" in term && term.$ === "Ref" && "k" in term && typeof term.k === "string") found.add(term.k);
+  Object.values(term).forEach((t) => collectNames(t, found));
+  return found;
+}
+
 export interface StructuralCtor extends IrAdtCtor {
   /** For each source field, whether the target has no such field. */
   readonly erased: readonly boolean[];
+}
+
+// A type bound by a pattern, not a free choice of a generic function.
+const HIDDEN = { $: "Ref", k: "#Hidden" } satisfies LTerm;
+
+// A later field can prove what an earlier type field stands for. Only
+// use a closed witness: an index in this pattern must not escape it.
+export function witnesses(fields: readonly Extract<LTerm, { $: "All" }>[]): (LTerm | undefined)[] {
+  return fields.map(({ A, i }) => {
+    if (A.$ !== "Typ") return;
+    for (const { A: eq } of fields) {
+      if (eq.$ !== "Eql" || eq.T.$ !== "Typ") continue;
+      const known = eq.a.$ === "Var" && eq.a.i === i ? eq.b : eq.b.$ === "Var" && eq.b.i === i ? eq.a : undefined;
+      if (known && !mentions(freeVariables(known, () => ANY), ANY.i)) return known;
+    }
+    return HIDDEN;
+  });
 }
 
 /** The types that a match on a value chooses from, by their names. */
@@ -102,7 +136,7 @@ interface Union {
 const PROOF = "EqProof";
 
 /** Stands for any value on which a type depends. */
-const ANY: LTerm = { $: "Var", k: "_", i: -1 };
+const ANY = { $: "Var", k: "_", i: -1 } satisfies LTerm;
 
 const isStuck = (type: LTerm): boolean => type.$ === "App" && unapply(type).head.$ === "Mat";
 
@@ -112,20 +146,39 @@ export class StructuralTypes {
   private readonly families = new Map<string, readonly string[]>();
   private readonly familyOf = new Map<string, string>();
   private readonly unions = new Map<string, Union>();
+  private readonly recursive = new Set<string>();
+  /** Field types before the constructor hides its type arguments. */
+  readonly packed = new WeakMap<StructuralCtor, (args: readonly LTerm[]) => readonly IrType[]>();
+  readonly conversions = new Map<string, IrDef>();
   /** Types whose constructors are known, but not yet whether they have a value. */
   private readonly unchecked: IrAdt[] = [];
-  private readonly withoutValue = new Map<string, readonly IrAdtCtor[]>();
+  readonly withoutValue = new Map<string, readonly IrAdtCtor[]>();
   private nesting = 0;
 
   constructor(private readonly bundle: LoadedBendBundle, readonly names: StructuralNames) {
+    const recursive = new Set<string>();
     for (const [name, def] of Object.entries(bundle.book.tlds)) {
       if (def?.$ !== "Def" || !def.v || !this.isTypeLevel(name)) continue;
+      const body = bundle.bend.term_lower(def.v, 0);
+      const refs = new Set<string>();
+      collectNames(body, refs);
+      if (refs.has(name)) recursive.add(name);
       const { binders } = telescope(bundle.bend.term_lower(def.T, 0));
       if (binders.length === 0 || binders.some((b) => telescope(b.A).result.$ === "Typ")) continue;
-      const cases = this.cases(bundle.bend.term_lower(def.v, 0));
+      const cases = this.cases(body);
       if (!cases || cases.length < 2 || cases.some((c) => this.familyOf.has(c))) continue;
       this.families.set(name, cases);
       for (const c of cases) this.familyOf.set(c, name);
+    }
+    // A family used only at fixed depths can reduce as usual. Decide
+    // which need a shared recursive layout before registering any of them.
+    if (recursive.size) for (const def of Object.values(bundle.book.tlds)) {
+      if (def.$ !== "Def") continue;
+      const { binders, result } = telescope(bundle.bend.term_lower(def.T));
+      for (const t of [...binders.map((b) => b.A), result]) {
+        const { head } = unapply(t);
+        if (head.$ === "Ref" && recursive.has(head.k) && this.normalize(t) === t) this.recursive.add(head.k);
+      }
     }
   }
 
@@ -138,12 +191,11 @@ export class StructuralTypes {
       return first && rest && [...first, ...rest];
     }
     const type = this.normalize(term);
-    return type.$ === "ADT" && !Object.hasOwn(NATIVE, type.k) && type.x.every((x) => !this.isType(x)) ? [type.k] : undefined;
-  }
-
-  private isType(term: LTerm): boolean {
-    const { $ } = this.normalize(term);
-    return $ === "ADT" || $ === "All" || $ === "Typ" || $ === "Eql";
+    // An argument that is a stuck match can still be a type. Ask the
+    // declaration, not the shape of the argument, before dropping it.
+    if (type.$ !== "ADT" || Object.hasOwn(NATIVE, type.k) || this.typeArguments(type).length) return;
+    const source = this.bundle.book.tlds[type.k];
+    return source?.$ === "ADT" && source.c.length ? [type.k] : undefined;
   }
 
   // The index decides only which constructors can occur, so one datatype with
@@ -155,25 +207,44 @@ export class StructuralTypes {
   }
 
   /** Unfold type-level definitions, such as Pair or Set, at the head. */
-  normalize(term: LTerm): LTerm {
-    if (term.$ === "Ann") return this.normalize(term.x);
+  normalize(term: LTerm, keepIO = false): LTerm {
+    const next = (t: LTerm) => this.normalize(t, keepIO);
+    if (term.$ === "Ann") return next(term.x);
+    if (term.$ === "Rwt") return next(term.f);
     const { head, args } = unapply(term);
+    if (head.$ === "Let") {
+      // Do not expand shared computations inside an erased equality.
+      let tail = head.f;
+      while (tail.$ === "Let") tail = tail.f;
+      if (tail.$ === "Eql") return tail;
+      return next(apply(freeVariables(head.f, (i) => head.v[head.i.indexOf(i)]), args));
+    }
     if (head.$ === "Lam" && args.length > 0) {
-      return this.normalize(apply(substitute(head.f, head.i, args[0]!), args.slice(1)));
+      // Substitute together. An argument can have a free level with the
+      // same number as a later binder of the definition.
+      const values = new Map<number, LTerm>();
+      let body: LTerm = head;
+      while (body.$ === "Lam" && values.size < args.length) {
+        values.set(body.i, args[values.size]!);
+        body = body.f;
+      }
+      return next(apply(freeVariables(body, (i) => values.get(i)), args.slice(values.size)));
     }
     if (head.$ === "Mat" && args.length > 0) {
       const scrutinee = this.normalize(args[0]!);
       if (scrutinee.$ !== "Ctr") return term;
       const rest = args.slice(1);
-      return this.normalize(scrutinee.k === head.k
+      return next(scrutinee.k === head.k
         ? apply(head.h, [...scrutinee.x, ...rest])
         : apply(head.m, [scrutinee, ...rest]));
     }
     if (head.$ === "Ref") {
-      if (this.families.has(head.k)) return term;
+      // The result at a known depth must have the same layout as the
+      // recursive call that builds it, not a tower of unrolled pairs.
+      if (this.families.has(head.k) || this.recursive.has(head.k) || (keepIO && head.k === "IO")) return term;
       const def = this.bundle.book.tlds[head.k];
       if (def?.$ === "Def" && def.v && this.isTypeLevel(head.k)) {
-        const unfolded = this.normalize(apply(this.bundle.bend.term_lower(def.v, 0), args));
+        const unfolded = next(apply(this.bundle.bend.term_lower(def.v, 0), args));
         return isStuck(unfolded) ? term : unfolded;
       }
       if (def?.$ === "ADT" && args.length === 0) return { $: "ADT", k: head.k, x: [], r: [] };
@@ -191,11 +262,15 @@ export class StructuralTypes {
       const def = this.bundle.book.tlds[head.k];
       if (def?.$ !== "Def" || !def.v) return;
       const { binders } = telescope(this.bundle.bend.term_lower(def.T, 0));
+      if (args.length !== binders.length) throw new Unsupported(ctx, `type family ${head.k} needs ${binders.length} arguments, got ${args.length}`);
       const params = args.filter((_, n) => telescope(binders[n]!.A).result.$ === "Typ");
       name = this.names.type(head.k, this.localName(head.k), params.map((a) => this.name(a, ctx)));
       const known = this.unions.get(name);
       if (known) return known;
-      body = apply(this.bundle.bend.term_lower(def.v, 0), args);
+      // One union serves all indices. A partly known first use must not
+      // remove alternatives needed by later callers.
+      const indices = args.map((a, n) => isStatic(binders[n]!.A) ? a : ANY);
+      body = apply(this.bundle.bend.term_lower(def.v, 0), indices);
     } else if (!isStuck(type)) return;
     const types = new Map<string, LTerm>();
     const union: Union = { name, types, complete: false };
@@ -226,18 +301,11 @@ export class StructuralTypes {
     return arm.$ === "Efq" ? found : [...found, ...this.choices(apply(arm, args))];
   }
 
-  /** The type with ANY for each variable. It has the same target type. */
-  withoutValues(type: LTerm): LTerm {
-    const walk = (t: unknown, bound: ReadonlySet<number>): unknown => {
-      if (Array.isArray(t)) return t.map((x) => walk(x, bound));
-      if (typeof t !== "object" || t === null) return t;
-      if ("$" in t && "i" in t && typeof t.i === "number") {
-        if (t.$ === "Var") return bound.has(t.i) ? t : ANY;
-        bound = new Set([...bound, t.i]);
-      }
-      return Object.fromEntries(Object.entries(t).map(([k, v]) => [k, walk(v, bound)]));
-    };
-    return walk(type, new Set()) as LTerm;
+  /** Erase free indices only. An arrow can bind its own indices. */
+  withoutValues(type: LTerm, ctx: string): LTerm {
+    const result = freeVariables(type, () => ANY);
+    if (mentions(result, ANY.i) && this.isFunction(type)) throw new Unsupported(ctx, "type argument is not closed");
+    return result;
   }
 
   isTypeLevel(name: string): boolean {
@@ -246,7 +314,8 @@ export class StructuralTypes {
   }
 
   isProof(type: LTerm): boolean {
-    return this.normalize(type).$ === "Eql";
+    const normal = this.normalize(type);
+    return normal.$ === "All" ? this.isProof(telescope(normal).result) : normal.$ === "Eql";
   }
 
   /** The one value of the type of a proof. */
@@ -260,9 +329,39 @@ export class StructuralTypes {
     return this.normalize(type).$ === "All";
   }
 
+  // A record containing a callback needs the same treatment as a direct
+  // callback argument. Its consumer can run at the construction site.
+  takesCallback(term: LTerm): boolean {
+    const type = this.normalize(term);
+    if (type.$ !== "ADT") return type.$ === "All";
+    const source = this.bundle.book.tlds[type.k];
+    return source?.$ === "ADT" && source.c.some((c) =>
+      this.fields(c, type.x).some((b) => b.q.$ !== "None" && this.isFunction(b.A)));
+  }
+
+  fields(ctor: BendCtr, args: readonly (LTerm | undefined)[]) {
+    const { binders } = telescope(this.bundle.bend.term_lower(ctor.T, 0));
+    const offset = binders.length - ctor.n;
+    const fields = binders.slice(offset);
+    if (!args.length) return fields;
+    const params = new Map(binders.slice(0, offset).map((b, n) => [b.i, args[n]]));
+    return fields.map((b) => ({ ...b, A: freeVariables(b.A, (i) => params.get(i)) }));
+  }
+
+  // Expose arrows hidden behind a name, but leave IO for the step translation.
+  // An alias starts counting its binders at zero again.
+  arrows(type: LTerm, depth = 0): LTerm {
+    if (this.program(type)) return type;
+    const arrow = this.normalize(type);
+    if (arrow.$ !== "All") return type;
+    const B = this.arrows(arrow.B, depth + 1);
+    if (arrow.i === depth) return { ...arrow, B };
+    return { ...arrow, i: depth, B: substitute(B, arrow.i, { $: "Var", k: arrow.k, i: depth }) };
+  }
+
   /** The A of an IO(A). */
   program(type: LTerm): LTerm | undefined {
-    const { head, args } = unapply(type.$ === "Ann" ? type.x : type);
+    const { head, args } = unapply(this.normalize(type, true));
     return head.$ === "Ref" && head.k === "IO" && args.length === 1 ? args[0] : undefined;
   }
 
@@ -276,6 +375,7 @@ export class StructuralTypes {
   // runtime makes them, so the target holds a number that the host chose.
   private handle(type: LTerm): { readonly k: string; readonly args: readonly LTerm[] } | undefined {
     const { head, args } = unapply(type);
+    if (head.$ === "Ref" && head.k === HIDDEN.k) return { k: head.k, args };
     if (head.$ !== "Ref" || !this.bundle.baseNames.has(head.k)) return;
     const def = this.bundle.book.tlds[head.k];
     return def?.$ === "Def" && !def.v && !def.i && this.isTypeLevel(head.k) ? { k: head.k, args } : undefined;
@@ -286,8 +386,9 @@ export class StructuralTypes {
     const result = this.program(term);
     if (result) return this.names.type("IO program", "IO", [this.name(result, ctx)]);
     const type = this.normalize(term);
+    if (type.$ === "Ref" && type.k.startsWith("#Param")) return type.k.slice(1);
     if (type.$ === "All") {
-      const { binders, result: to } = telescope(type);
+      const { binders, result: to } = telescope(this.arrows(type));
       const args = binders.filter((b) => this.passed(b) === "value").map((b) => this.name(b.A, ctx));
       const signature = binders.map((b) => this.passed(b)).join(" ");
       return this.names.type(`host function ${signature}`, "Fn", [...args, "To", this.name(to, ctx)]);
@@ -298,11 +399,11 @@ export class StructuralTypes {
     if (family) return this.names.type(family, this.localName(family), []);
     const union = this.union(type, ctx);
     if (union) return union.complete && union.types.size === 1 ? [...union.types.keys()][0]! : union.name;
-    if (type.$ === "Eql") return this.names.type("equality proof", PROOF, []);
+    if (type.$ === "Eql" || isStatic(type)) return this.names.type("equality proof", PROOF, []);
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return type.k;
     const base = this.localName(type.k);
-    return this.names.type(type.k, base, this.typeArguments(type, ctx).map((a) => this.name(a, ctx)));
+    return this.names.type(type.k, base, this.typeArguments(type).map((a) => this.name(a, ctx)));
   }
 
   private localName(fullName: string): string {
@@ -352,7 +453,7 @@ export class StructuralTypes {
       }
       return { kind: "Adt", name: union.name };
     }
-    if (type.$ === "Eql") {
+    if (type.$ === "Eql" || isStatic(type)) {
       const name = this.name(type, ctx);
       if (!this.adtByName.has(name)) {
         this.open(name, "equality proof").ctors.push({ fullName: `${PROOF}.Shown`, shortName: this.claim("Shown"), fields: [] });
@@ -361,7 +462,7 @@ export class StructuralTypes {
     }
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return NATIVE[type.k]!;
-    const suffix = this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
+    const suffix = this.typeArguments(type).map((a) => this.name(a, ctx)).join("");
     return this.register(type.k, this.name(type, ctx), suffix, [type], ctx);
   }
 
@@ -372,7 +473,7 @@ export class StructuralTypes {
 
   /** What a caller has at run time for a parameter of a function value. */
   private passed(binder: Extract<LTerm, { $: "All" }>): "value" | "proof" | "nothing" {
-    return binder.q.$ === "None" ? "nothing" : this.isProof(binder.A) ? "proof" : "value";
+    return binder.q.$ === "None" ? "nothing" : isStatic(binder.A) || this.isProof(binder.A) ? "proof" : "value";
   }
 
   // A function or an IO program that comes from outside. The target cannot run
@@ -380,7 +481,7 @@ export class StructuralTypes {
   private given(term: LTerm, ctx: string): IrType {
     const name = this.name(term, ctx);
     if (!this.adtByName.has(name)) {
-      const { binders, result } = this.program(term) ? { binders: [], result: term } : telescope(this.normalize(term));
+      const { binders, result } = telescope(this.arrows(term));
       const answer = this.program(result);
       const adt = this.open(name, name);
       adt.kind = "struct";
@@ -416,8 +517,8 @@ export class StructuralTypes {
     for (; type.$ === "All"; n++) {
       const value = args[n];
       if (!value) throw new Unsupported(ctx, `${name} without all of its arguments`);
-      if (type.q.$ === "None") {
-        label += this.name(value, ctx);
+      if (type.q.$ === "None" || isStatic(type.A)) {
+        if (type.q.$ === "None" && type.A.$ === "Typ") label += this.name(value, ctx);
         type = substitute(type.B, type.i, value);
       } else {
         params.push({ name: type.k, type: this.resolve(type.A, ctx), value });
@@ -438,34 +539,86 @@ export class StructuralTypes {
     const found = sources.flatMap(({ k, x }) => {
       const source = this.bundle.book.tlds[k];
       if (source?.$ !== "ADT") throw new Unsupported(ctx, `type '${k}' has no constructors to translate`);
-      const parameters = telescope(this.bundle.bend.term_lower(source.T, 0)).binders.length;
-      return source.c.map((ctor) => ({ ctor, args: x ?? Array<undefined>(parameters).fill(undefined) }));
+      // All value indices share this layout. A field whose type depends on
+      // one must hold every choice, even if the first use fixes the index.
+      const { binders } = telescope(this.bundle.bend.term_lower(source.T, 0));
+      const args = binders.map((b, n) => isStatic(b.A) ? x?.[n] : ANY);
+      return source.c.map((ctor) => ({ ctor, args }));
     });
     const ctors: StructuralCtor[] = [];
     const adt: IrAdt = { fullName, shortName: name, kind: "enum", ctors };
     // Register before visiting the fields: they can mention this type.
     this.adtByName.set(name, adt);
     for (const { ctor, args } of found) {
-      let tele = this.bundle.bend.term_lower(ctor.T, 0);
-      for (const arg of args) {
-        if (tele.$ !== "All") throw new Unsupported(ctx, `constructor '${ctor.k}' has too few parameters`);
-        tele = arg ? substitute(tele.B, tele.i, arg) : tele.B;
-      }
       const fields: IrAdtCtor["fields"] = [];
       const fieldScope = fieldNames();
       const erased: boolean[] = [];
-      for (const field of telescope(tele).binders) {
-        const gone = field.q.$ === "None" || this.normalize(field.A).$ === "Eql";
+      const hidden = new Map<number, number>();
+      const binders = this.fields(ctor, args);
+      const types = witnesses(binders);
+      const replace = (type: LTerm, values?: readonly LTerm[]) => {
+        for (const [i, n] of hidden) type = substitute(type, i, values?.[n] ?? types[n]!);
+        return type;
+      };
+      for (const [n, field] of binders.entries()) {
+        const gone = field.q.$ === "None" || isStatic(field.A) || this.isProof(field.A);
         erased.push(gone);
+        if (gone && field.A.$ === "Typ") hidden.set(field.i, n);
         if (gone) continue;
-        fields.push({ name: field.k, rustName: fieldScope.claim(toSnakeIdent(field.k)), type: this.resolve(field.A, `${name}.${ctor.k}.${field.k}`) });
+        fields.push({ name: field.k, rustName: fieldScope.claim(toSnakeIdent(field.k)), type: this.resolve(replace(field.A), `${name}.${ctor.k}.${field.k}`) });
       }
       const shortName = this.names.ctor(name, ctor.k, suffix);
-      ctors.push({ fullName: ctor.k, shortName, fields, erased });
+      const entry = { fullName: ctor.k, shortName, fields, erased };
+      if (hidden.size) this.packed.set(entry, (values) =>
+        binders.flatMap((b, n) => erased[n] ? [] : [this.resolve(replace(b.A, values), ctx)]));
+      ctors.push(entry);
     }
     if (ctors.length === 1 && ctors[0]!.fields.length > 0) adt.kind = "struct";
     this.unchecked.push(adt);
     return result;
+  }
+
+  // A host value has an id. A value made here has a known type: keep the
+  // value itself, with a tag. The program can carry it but cannot inspect it.
+  hide(value: IrExpr, from: IrType, to: IrType, calls: Set<string>, ctx: string): IrExpr {
+    const name = (t: IrType) => t.kind === "Adt" ? t.name : t.kind;
+    if (name(from) === name(to)) return value;
+    const target = to.kind === "Adt" && this.adtByName.get(to.name);
+    if (target && target.fullName === HIDDEN.k) {
+      target.kind = "enum";
+      const tag = `Hidden${name(from)}`;
+      let ctor = target.ctors.find((c) => c.fullName === tag);
+      if (!ctor) target.ctors.push(ctor = { fullName: tag, shortName: this.claim(tag), fields: [{ name: "value", rustName: "value", type: from }] });
+      return { kind: "Ctor", adt: target.shortName, ctor: ctor.shortName, args: [value] };
+    }
+    // For List<A> and the like only the elements are hidden. Rebuild the
+    // same constructors, once per pair of concrete and abstract types.
+    const source = from.kind === "Adt" && this.adtByName.get(from.name);
+    if (target && target.given) throw new Unsupported(ctx, `a function or IO program cannot change its interface from ${name(from)} to ${name(to)} when its type is hidden`);
+    if (!source || !target || source.fullName !== target.fullName || target.handle || source.empty || target.empty) {
+      throw new Unsupported(ctx, `cannot hide the type of ${name(from)} inside ${name(to)}`);
+    }
+    const fn = `hide.${source.shortName}.as.${target.shortName}`;
+    calls.add(fn);
+    if (!this.conversions.has(fn)) {
+      const body: Extract<IrExpr, { kind: "Match" }> = { kind: "Match", scrutinee: { kind: "Var", name: "value" }, arms: [] };
+      const inner = new Set<string>();
+      this.conversions.set(fn, {
+        fullName: fn, shortName: fn, rustName: toSnakeIdent(fn), anttName: toAnttIdent(fn), body, calls: inner,
+        params: [{ name: "value", rustName: "value", quant: "Lone", type: from }], returnType: to, recursive: false,
+      });
+      for (const ctor of source.ctors) {
+        const dest = target.ctors.find((c) => c.fullName === ctor.fullName);
+        if (!dest || dest.fields.length !== ctor.fields.length) throw new Unsupported(ctx, `cannot hide erased fields of ${ctor.fullName}`);
+        const binds = ctor.fields.map((_, n) => `field${n}`);
+        const args = ctor.fields.map((f, n) => this.hide({ kind: "Var", name: binds[n]! }, f.type, dest.fields[n]!.type, inner, ctx));
+        body.arms.push({
+          pattern: { kind: "Ctor", adt: source.shortName, ctor: ctor.shortName, binds },
+          body: { kind: "Ctor", adt: target.shortName, ctor: dest.shortName, args },
+        });
+      }
+    }
+    return { kind: "Call", fn, args: [value] };
   }
 
   // A type has no value if each of its constructors needs one that has none.
@@ -519,13 +672,30 @@ export class StructuralTypes {
   }
 
   /** The one type of a union that has this constructor, or that has none at all. */
-  choose(union: IrAdt, constructor: string | undefined, ctx: string): IrAdtCtor {
+  choose(union: IrAdt, term: LTerm, ctx: string): IrAdtCtor {
+    const constructor = term.$ === "Ctr" || term.$ === "Mat" ? term.k : undefined;
     const has = (type: IrType): boolean => {
       if (type.kind !== "Adt") return constructor !== undefined && (NATIVE_CONSTRUCTORS[type.kind] ?? []).includes(constructor);
       const adt = this.adtByName.get(type.name)!;
       return constructor === undefined ? adt.empty === true : this.constructors(adt).some((c) => c.fullName === constructor);
     };
-    const [found, other] = union.ctors.filter((c) => has(c.fields[0]!.type));
+    const choices = union.ctors.filter((c) => has(c.fields[0]!.type));
+    const [found, other] = choices;
+    if (other) {
+      const note = this.bundle.bend.notes.get(term)?.();
+      const type = term.$ === "Ctr" ? note : note?.$ === "All" ? note.A : undefined;
+      if (type) {
+        // Inspect one layer of a recursive family, leaving the children
+        // in their shared representation.
+        const { head, args } = unapply(type);
+        const def = head.$ === "Ref" && this.recursive.has(head.k) && this.bundle.book.tlds[head.k];
+        const choice = def && def.$ === "Def" && def.v
+          ? apply(this.bundle.bend.term_lower(def.v), args) : type;
+        const name = this.name(choice, ctx);
+        const chosen = choices.find((c) => c.fullName === `${union.shortName}.${name}`);
+        if (chosen) return chosen;
+      }
+    }
     if (!found || other) throw new Unsupported(ctx, `${found ? "more than one" : "no"} type of ${union.shortName} has the constructor ${constructor ?? "of an empty match"}`);
     return found;
   }
@@ -539,25 +709,20 @@ export class StructuralTypes {
 
   // Quantities and value indices leave no trace at runtime. A family such as
   // the second component of Sigma has one target type for all its arguments.
-  private typeArguments(type: Extract<LTerm, { $: "ADT" }>, ctx: string): LTerm[] {
+  private typeArguments(type: Extract<LTerm, { $: "ADT" }>): LTerm[] {
     const source = this.bundle.book.tlds[type.k];
     if (source?.$ !== "ADT") return [];
     const { binders } = telescope(this.bundle.bend.term_lower(source.T, 0));
     return type.x.flatMap((arg, i) => {
-      const { binders: inner, result } = telescope(binders[i]!.A);
-      if (result.$ !== "Typ") return [];
-      let body = arg;
-      for (const _ of inner) {
-        body = this.normalizeFamily(body);
-        if (body.$ !== "Lam") throw new Unsupported(ctx, `cannot apply type family ${this.show(arg)}`);
-        body = body.f;
-      }
-      return [body];
+      const domain = binders[i]!.A;
+      return telescope(domain).result.$ === "Typ" ? [this.familyBody(domain, arg)] : [];
     });
   }
 
-  private normalizeFamily(term: LTerm): LTerm {
-    return term.$ === "Lam" ? term : this.normalize(term);
+  // Name a family at unknown indices. For a family over types, put a
+  // distinct placeholder in each slot. Only the name uses these arguments.
+  familyBody(domain: LTerm, arg: LTerm): LTerm {
+    return apply(arg, telescope(domain).binders.map((b, i) => b.A.$ === "Typ" ? { $: "Ref", k: `#Param${i}` } : ANY));
   }
 
   private show(term: LTerm): string {

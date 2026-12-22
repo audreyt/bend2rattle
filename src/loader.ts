@@ -90,6 +90,8 @@ export interface BendBook {
 }
 
 export interface BendModule {
+  /** Types from the checker, read only when the syntax leaves a choice. */
+  readonly notes: WeakMap<LTerm, () => LTerm>;
   book_nil(): BendBook;
   book_load(
     book: BendBook,
@@ -135,6 +137,7 @@ const GLOBAL: ReadonlySet<string> = new Set(["Ref", "ADT", "Ctr", "Mat"]);
 export async function importBend(compilerDir: string): Promise<BendModule> {
   const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
   const checked = new WeakMap<object, LTerm>();
+  const notes = new WeakMap<LTerm, () => LTerm>();
   const books = new WeakMap<object, Origin>();
   const origins = new WeakMap<object, Origin>();
   const unknown: Origin = { templates: new Map(), rename: (name) => name };
@@ -146,7 +149,13 @@ export async function importBend(compilerDir: string): Promise<BendModule> {
     if (typeof term !== "object" || term === null) return term;
     const t = term as LTerm | Literal;
     if (t.$ === "Lit") return plain(writeOut(t), scope, origin);
-    if (isNoted(t)) return plain(t.x, scope, origin);
+    if (isNoted(t)) {
+      const value = plain(t.x, scope, origin) as LTerm;
+      if (value.$ === "Ctr" || value.$ === "Mat" || value.$ === "Efq") {
+        notes.set(value, () => plain(bend.term_lower(t.T, scope), scope, origin) as LTerm);
+      }
+      return value;
+    }
     if (t.$ === "App") {
       const args: LTerm[] = [];
       let head: LTerm = t;
@@ -170,12 +179,16 @@ export async function importBend(compilerDir: string): Promise<BendModule> {
   // A let does not say the type of its value. Keep the note if the value does not either.
   const named = (x: LTerm, scope: number, origin: Origin): unknown => {
     const value = plain(x, scope, origin) as LTerm;
-    if (!isNoted(x) || (value.$ !== "Ctr" && value.$ !== "Lam" && value.$ !== "Mat")) return value;
+    if (!isNoted(x)) return value;
+    // A call may turn into a match when a helper is expanded.
+    if (value.$ === "App") notes.set(value, () => plain(bend.term_lower(x.T, scope), scope, origin) as LTerm);
+    if (value.$ !== "Ctr" && value.$ !== "Lam" && value.$ !== "Mat") return value;
     const T = plain(bend.term_lower(x.T, scope), scope, origin) as LTerm;
     return value.$ === "Ctr" && (T.$ !== "ADT" || T.x.length === 0) ? value : { $: "Ann", x: value, T };
   };
   return {
     ...bend,
+    notes,
     book_valid(book, done) {
       bend.book_valid(book, done);
       const origin: Origin = { templates: new Map(), rename: (name) => name };
@@ -183,7 +196,9 @@ export async function importBend(compilerDir: string): Promise<BendModule> {
       for (const [name, instances] of Object.entries(book.tmps)) origin.templates.set(name, { parameters: (book.tlds[name] as BendDef).x, instances });
       for (const tld of Object.values(book.tlds)) {
         for (const term of tld.$ === "Def" ? [tld.T, tld.v] : [tld.T, ...tld.c.map((c) => c.T)]) if (term) origins.set(term, origin);
-        if (tld.$ === "Def" && tld.v && tld.e) checked.set(tld.v, tld.e);
+        // A template is checked on placeholders, without the lambdas for
+        // its parameters. Only its instances have a closed checked body.
+        if (tld.$ === "Def" && !tld.x && tld.v && tld.e) checked.set(tld.v, tld.e);
       }
     },
     book_rename(book, rename) {
