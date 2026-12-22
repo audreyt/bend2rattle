@@ -1,5 +1,6 @@
 import type { IrAdt, IrAdtField, IrDef, IrExpr, IrModule, IrPattern } from "./ir.ts";
 import { components } from "./graph.ts";
+import type { Names } from "./names.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 export interface TreeLayout {
@@ -35,7 +36,7 @@ export function sizeEquations(adt: IrAdt, trees: TreeLayout): string[] {
   return lines;
 }
 
-export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursion: "none" | "direct" | "mutual"): {
+export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursion: "none" | "direct" | "mutual", specs?: Names): {
   readonly adts: IrAdt[];
   readonly trees?: TreeLayout;
 } {
@@ -57,7 +58,10 @@ export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursion: "none" 
     for (const name of group) {
       const adt = types.get(name)!;
       adts.push(adt);
-      if (recursive) sizes.set(name, `b2r_size_${name}`);
+      if (recursive) {
+        const size = `b2r_size_${name}`;
+        sizes.set(name, specs?.claim(size) ?? size);
+      }
       if (recursive || uses(name).some((used) => owned.has(used))) owned.add(name);
       if (group.length > 1) cycles.set(name, group);
       // Only the fields of an enum are put in boxes.
@@ -68,7 +72,7 @@ export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursion: "none" 
     }
   }
   if (!sizes.size) return { adts: recursion === "none" ? [...types.values()] : adts };
-  if (types.has("Box")) throw new Bend2RattleUnsupportedError("Box", "reserved for tree storage");
+  if (recursion === "direct" && types.has("Box")) throw new Bend2RattleUnsupportedError("Box", "reserved for tree storage");
   return { adts, trees: { sizes, owned, cycles } };
 }
 

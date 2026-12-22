@@ -12,6 +12,15 @@ bun src/cli.ts --compiler-lock bend-compiler.lock.json --structural \
 
 See [coverage](coverage.md) for what it accepts today.
 
+## Names
+
+Bend names come first. If two names look the same in Rust or AnTT, the first
+in the source keeps that spelling. The other gets a number, as in `probe_2`.
+Generated names, including frames and their resume functions, come last.
+If you call a type `Text`, Bend's `String` becomes `Text2`. When two imports
+have the same short name, `bend2rattle.manifest.json` keeps the full Bend
+paths alongside the target names.
+
 ## Types
 
 `Bool`, `Nat`, `U32`, `Char` and `F32` have a native form: `bool`, `u64`, `u32`,
@@ -175,7 +184,7 @@ operations only as a part of them. For these, Bend's checker confirms each
 answer. `bun scripts/survey.ts OUT` writes the same probes as Rattle libraries,
 to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 627 of 627 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 645 of 645 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
@@ -185,11 +194,11 @@ program is. What a precondition mentions stays open, because the tactic has to
 look into it. The proof for a law opens all that the law mentions. A program that
 uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 23 of the libraries got one false equation in `specs/`.
+As a negative control, 25 of the libraries got one false equation in `specs/`.
 They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs,
 functions from outside, functions that call each other, types that contain each
-other, types chosen by a value and empty types. Two programs with laws got one
-false law, each in both forms. Rattle rejected all 27, and proved each original.
+other, types chosen by a value, empty types and names that would clash. Two programs with laws got one
+false law, each in both forms. Rattle rejected all 29, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

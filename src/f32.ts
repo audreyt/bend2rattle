@@ -1,4 +1,5 @@
 import type { IrModule, IrType } from "./ir.ts";
+import { runtimeName } from "./names.ts";
 
 // A Bend F32 is a `MaybeNan<f32>`, which contracts see as an IEEE float with
 // one NaN. Bend's runtime rounds each result to 32 bits, as these do.
@@ -50,9 +51,17 @@ const elementary = (method: string, model: string): F32Operation => ({
 const ONE = 0x3f800000;
 const INFINITY = 0x7f800000;
 
+const bitsOperation = (name: string): F32Operation => ({
+  args: [f32], result: u32, rust: (a) => `${name}(${a})`, spec: (a) => `(${name} (${a}))`,
+});
+
+export function floatOperation(op: string, ir: IrModule): F32Operation | undefined {
+  return op === "F32.bits" && ir.support ? bitsOperation(ir.support.bits) : F32_OPERATIONS[op];
+}
+
 export const F32_OPERATIONS: Readonly<Record<string, F32Operation>> = {
   // Not in Base: the inverse of F32.bits, for a program that builds an F32 from a word.
-  "F32.of_bits": {
+  [runtimeName("F32.of_bits")]: {
     args: [u32], result: f32,
     rust: (a) => `MaybeNan::<f32>::new(f32::from_bits(${a}))`,
     spec: (a) => `(b2r_float.canonicalize (b2r_bits.of_bits b2r_float.binary32 (${a})))`,
@@ -105,18 +114,18 @@ export const F32_OPERATIONS: Readonly<Record<string, F32Operation>> = {
     rust: (a) => `{ let x = ${a}; if x < ${f32Literal.rust(TWO_TO_32)} { FloatCast::<u32>::cast(x) } else { 0u32 } }`,
     spec: (a) => `(cond (b2r_compare.lt (${a}) ${f32Literal.spec(TWO_TO_32)}) (b2r_numbers.float_as_unsigned 32 (${a})) 0)`,
   },
-  "F32.bits": { args: [f32], result: u32, rust: (a) => `b2r_f32_bits(${a})`, spec: (a) => `(b2r_f32_bits (${a}))` },
+  "F32.bits": bitsOperation("b2r_f32_bits"),
 };
 
 // The target does not fix the bits of a NaN, so choose the usual ones. That the
 // others keep their bits needs a lemma, which the tactic does not find.
-export const F32_BITS = {
-  spec: `abbrev pub b2r_f32_bits : b2r_float.Float → ℕ
-b2r_f32_bits x = (cond (b2r_float.is_nan (x)) ${NAN_BITS} (b2r_bits.to_bits b2r_float.binary32 (x)))
+export const floatBits = (name: string) => ({
+  spec: `abbrev pub ${name} : b2r_float.Float → ℕ
+${name} x = (cond (b2r_float.is_nan (x)) ${NAN_BITS} (b2r_bits.to_bits b2r_float.binary32 (x)))
 `,
   rust: `#[total]
-fn b2r_f32_bits(x: MaybeNan<f32>) -> u32
-    ensures def_eq { result ≡ specs.b2r_f32_bits (x) }
+fn ${name}(x: MaybeNan<f32>) -> u32
+    ensures def_eq { result ≡ specs.${name} (x) }
 {
     let bits = x.to_bits();
     if x.is_nan() { ${NAN_BITS}u32 } else { bits }
@@ -132,14 +141,14 @@ same_float (nan _ _ _) _ same number = grind_qf only (same, number)
 same_float (inf _) _ same _ = same
 same_float (fin _ _ _) _ same _ = same
 
-pub kernel-b2r_f32_bits-returns-clause-def_eq {𝓁} : needs.kernel-b2r_f32_bits-returns-clause-def_eq-goal {𝓁}
-kernel-b2r_f32_bits-returns-clause-def_eq known =
+pub kernel-${name}-returns-clause-def_eq {𝓁} : needs.kernel-${name}-returns-clause-def_eq-goal {𝓁}
+kernel-${name}-returns-clause-def_eq known =
     let kept : is_nan known.args.x ≡ false → known.to_bits-bits.result ≡ to_bits binary32 known.args.x =
         λ number. sym (to_bits-of_bits binary32 known.to_bits-bits.result known.to_bits-bits.range)
           ∙ ap (to_bits binary32) (same_float _ _ known.to_bits-bits.ensures.value number) in
     grind_qf (kept)
 `,
-};
+});
 
 export const F32_SPEC_IMPORTS = [
   "use RattleIeee.Arithmetic as b2r_arith", "use RattleIeee.Bits as b2r_bits", "use RattleIeee.Compare as b2r_compare",

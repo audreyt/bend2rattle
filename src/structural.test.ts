@@ -20,9 +20,10 @@ async function translate(source: string, laws?: string, beside: Readonly<Record<
       compilerLockPath, kernelPath, structural: true, ...(laws && { lawsPath, allowUnprovedLaws: true }),
     });
     const ir = extractIrModule(bundle, { structural: true });
-    const { files } = emitRattleCrate(bundle, ir, { crateName: "tiny" });
+    const { files, manifest } = emitRattleCrate(bundle, ir, { crateName: "tiny" });
     const content = (path: string) => files.find((f) => f.relPath === path)!.content;
-    return { ir, kernel: content("src/kernel.rt"), specs: content("specs/Lib.antt") };
+    return { ir, manifest, kernel: content("src/kernel.rt"), specs: content("specs/Lib.antt"),
+      module: () => emitRattleCrate(bundle, ir, { crateName: "tiny", lawsSource: laws }) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -204,8 +205,29 @@ describe("structural mode", () => {
     expect(kernel).toContain("    ConRose(Box<Rose>, Box<ListRose>),");
   });
 
-  test("refuses a name that the shipped definitions use", async () => {
-    await expect(translate("def F32.text.digits(n: Nat) -> Nat:\n  n\ndef probe(n: Nat) -> Nat:\n  F32.text.digits(n)")).rejects.toThrow("name is reserved");
+  test("keeps calls in the shipped definitions separate from kernel calls", async () => {
+    const { ir, kernel } = await translate("def F32.text.digits(n: Nat) -> Nat:\n  n\n" +
+      "def probe(n: Nat) -> String:\n  F32.show(F32.from_nat(F32.text.digits(n)))");
+    expect(ir.defByName.get("probe")!.calls.has("F32.text.digits")).toBe(true);
+    expect(kernel).toContain("f32_text_digits(n)");
+    expect(kernel).toContain("f32_text_digits_2(f32_text_mantissa(b)");
+  });
+
+  test("assigns target names in source order, not call order", async () => {
+    const { manifest } = await translate("@unsafe\ndef Probe(n: Nat) -> Nat:\n  probe(n)\n@unsafe\ndef probe(n: Nat) -> Nat:\n  n");
+    expect(manifest.runtime_defs.map((d) => [d.bend_name, d.rust_name, d.antt_name])).toEqual([
+      ["probe", "probe_2", "probe"], ["Probe", "probe", "Probe"],
+    ]);
+  });
+
+  test("names laws consistently in contracts, modules and proofs", async () => {
+    const { manifest, module } = await translate("def id(n: Nat) -> Nat:\n  n",
+      "law a.b:\n  for n: Nat\n  {K.id(n) == n : Nat}\n" +
+      "law a_b:\n  for n: Nat\n  {K.id(n) == n : Nat}\n");
+    expect(manifest.laws.map((l) => [l.name, l.clause_name])).toEqual([["a.b", "a_b"], ["a_b", "a_b_2"]]);
+    const separate = module();
+    expect(separate.manifest.laws.map((l) => l.rattle_fn)).toEqual(["laws::a_b", "laws::a_b_2"]);
+    expect(separate.files.find((f) => f.relPath === "proofs/Lib.antt")!.content).toContain("needs.laws-a_b_2-returns-goal");
   });
 
   test("holds a value whose type depends on another in a type with every choice", async () => {

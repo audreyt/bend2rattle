@@ -112,6 +112,31 @@ export const syntaxProbes: Record<string, string> = {
 
 /** What a probe needs beside it, by file name. */
 const probeFiles: Record<string, Readonly<Record<string, string>>> = {
+  "module paths and constructors": {
+    "lib/shapes.bend": `import Base
+type Shape is Data:
+  Square{n: Nat}
+def side(x: Shape) -> Nat:
+  match x:
+    case Square{n}:
+      Nat.max(n, 7n)
+`,
+    "lib_shapes.bend": `import Base
+type Shape is Data:
+  Square{n: Nat}
+def side(x: Shape) -> Nat:
+  match x:
+    case Square{n}:
+      Nat.min(n, 2n)
+`,
+  },
+  "package and local path": {
+    "other.bend": "import Base\n\ndef f(n: Nat) -> Nat:\n  Nat.min(n, 1n)\n",
+  },
+  "foreign and internal actions": {
+    "first.js": "io_eff(CID(b2r.continue), () => 1);\n",
+    "second.js": "io_eff(CID(B2rContinue), () => 2);\n",
+  },
   "foreign effect": { "clock.js": "io_eff(CID(Clock.now), () => 7);\n" },
   "import of another file": { "other.bend": "import Base\n\ndef f(n: Nat) -> Nat:\n  Nat.max(n, 1n)\n" },
   "a program in several files": {
@@ -573,4 +598,165 @@ def probe(xs: List<String>, b2r_answer: Nat) -> IO(Bool):
           do IO<Nat>:
             n : Nat <- probe(rest)
             IO.pure(Nat, 1n+n)`,
+  "case and dots": `def Probe(n: Nat) -> Nat:
+  Nat.min(n, 3n)
+def a.b(n: Nat) -> Nat:
+  Nat.max(n, 2n)
+def a_b(n: Nat) -> Nat:
+  Nat.add(n, 1n)
+def probe(n: Nat) -> Nat:
+  a_b(a.b(Probe(n)))`,
+  "reserved and local names": `def max(n: Nat) -> Nat:
+  Nat.add(n, 1n)
+def k_max(n: Nat) -> Nat:
+  Nat.min(n, 8n)
+def max_fits(n: Nat) -> Nat:
+  n
+def k_max_fits(n: Nat) -> Nat:
+  max_fits(n)
+def probe(kMax: Nat) -> Nat:
+  k_max_fits(max(k_max(kMax)))`,
+  "text and list names": `type Text is Data:
+  Caption{s: String}
+type ListNat is Data:
+  Items{xs: List<&2, Nat>}
+def probe(s: String, xs: List<&2, Nat>) -> Text & ListNat:
+  (Caption{s}, Items{List.take(&2, Nat, xs, 2n)})`,
+  "constructor and field names": `type Foo is Data:
+  Foo{myField: Nat, my_field: Nat}
+type MkFoo is Data:
+  Blank{}
+def probe(x: MkFoo, y: Foo) -> Foo:
+  match y:
+    case Foo{a, b}:
+      Foo{b, a}`,
+  "empty model name": `type VoidNever is Data:
+  Blank{}
+type Void is Data:
+def probe(x: VoidNever, y: Maybe<&2, Void>) -> VoidNever:
+  match y:
+    case None{}:
+      x
+    case Some{v}:
+      match v:`,
+  "tree storage and measure": `type Box is Data:
+  End{}
+  More{x: Box}
+def b2r_size_Box2(n: Nat) -> Nat:
+  n
+def probe(x: Box) -> Nat:
+  match x:
+    case End{}:
+      b2r_size_Box2(0n)
+    case More{t}:
+      1n+probe(t)`,
+  "step and state names": `type AfterUnitInUnit is Data:
+  Note{s: String}
+type StepUnit is Data:
+  Write{note: AfterUnitInUnit}
+def probe(x: StepUnit) -> IO(Unit):
+  match x:
+    case Write{Note{s}}:
+      IO.print(s)`,
+  "start and resume names": `def start.IOBool(b: Bool) -> Bool:
+  Bool.not(b)
+def resume.AfterUnitInUnit(b: Bool) -> Bool:
+  start.IOBool(b)
+def probe(b: Bool) -> IO(Unit):
+  IO.spawn(Bool, IO.pure(Bool, resume.AfterUnitInUnit(b)))`,
+  "word and float helpers": `def U32.to_word(n: U32) -> U32:
+  U32.inc(n)
+def F32.of_bits(n: U32) -> U32:
+  U32.to_word(n)
+def b2r_f32_bits(n: U32) -> U32:
+  F32.of_bits(n)
+def bits(b2r_f32_bits_2: F32) -> U32:
+  F32.bits(b2r_f32_bits_2)
+def convert(x: U32) -> U32:
+  match x:
+    case U32{w}:
+      bits(F32{w})
+def probe(x: U32) -> U32:
+  convert(b2r_f32_bits(x))`,
+  "imports and keywords": `def text_eq(x: U32) -> U32:
+  U32.and(x, 15)
+def bit_and(x: U32) -> U32:
+  U32.inc(x)
+def str_eq(x: U32) -> U32:
+  bit_and(x)
+def ghost(x: U32) -> U32:
+  str_eq(x)
+def probe(requires: U32) -> U32:
+  ghost(text_eq(requires))`,
+  "generic function name": `def List.take.Nat(n: Nat) -> Nat:
+  Nat.min(n, 2n)
+def probe(xs: List<&2, Nat>, n: Nat) -> List<&2, Nat>:
+  List.take(&2, Nat, xs, List.take.Nat(n))`,
+  "equal type spellings": `type A is Data:
+  First{}
+type AB is Data:
+  Second{}
+type BC is Data:
+  Third{}
+type C is Data:
+  Fourth{}
+def probe(x: A & BC, y: AB & C) -> AB & C:
+  y`,
+  "wildcard binder": `def probe(nat_p: Nat, n: Nat) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case _:
+      nat_p`,
+  "module paths and constructors": `import ./lib/shapes.bend as Left
+import ./lib_shapes.bend as Right
+
+def probe(r: Right.Shape, l: Left.Shape) -> Nat & Nat:
+  (Right.side(r), Left.side(l))`,
+  "package and local path": `import bigger@1.0.0.0/other.bend as Published
+import ./other.bend as Local
+
+def probe(+n: Nat) -> Nat & Nat:
+  (Local.f(n), Published.f(n))`,
+  "frame and worker names": `type FramesNatInNat is Data:
+  ContinueNatInNat{n: Nat}
+type Tree is Data:
+  Tip{x: FramesNatInNat}
+  Node{l: Tree, r: Tree}
+def probe.into.Nat(n: Nat) -> Nat:
+  Nat.min(n, 5n)
+def resume.FramesNatInNat2(n: Nat) -> Nat:
+  probe.into.Nat(n)
+def probe(t: Tree) -> IO(Nat):
+  match t:
+    case Tip{ContinueNatInNat{n}}:
+      IO.pure(Nat, resume.FramesNatInNat2(n))
+    case Node{l, r}:
+      do IO<Nat>:
+        a : Nat <- probe(l)
+        b : Nat <- probe(r)
+        IO.pure(Nat, Nat.max(a, b))`,
+  "resume and captured names": `def resume.FramesNatInNat(n: Nat) -> Nat:
+  Nat.min(n, 9n)
+def b2r_next(n: Nat) -> Nat:
+  resume.FramesNatInNat(n)
+def probe(xs: List<Nat>, +b2r_answer: Nat) -> IO(Nat):
+  match xs:
+    case Nil{}:
+      IO.pure(Nat, b2r_answer)
+    case x <> rest:
+      do IO<Nat>:
+        n : Nat <- probe(rest, x)
+        IO.pure(Nat, b2r_next(Nat.max(n, b2r_answer)))`,
+  "foreign and internal actions": `def b2r.continue() -> IO(U32):
+  import "./first.c"
+  import "./first.js"
+def B2rContinue() -> IO(U32):
+  import "./second.c"
+  import "./second.js"
+def probe() -> IO(U32):
+  do IO<U32>:
+    a : U32 <- b2r.continue()
+    b : U32 <- B2rContinue()
+    IO.pure(U32, U32.add(a, b))`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));

@@ -14,6 +14,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bits32 } from "./words.ts";
+import { runtimeName } from "./names.ts";
 
 export interface CompilerLock {
   version: string;
@@ -97,6 +98,8 @@ export interface BendModule {
     seen: Map<string, string | null>,
   ): Promise<void>;
   book_valid(book: BendBook, done?: number): void;
+  /** Give the names that the terms of this book mention another spelling. */
+  book_rename(book: BendBook, rename: (name: string) => string): void;
   /** The same book, with a namespace for every name that has none. */
   book_within(book: BendBook, ns: string): BendBook;
   term_lower(term: unknown, dep?: number): LTerm;
@@ -182,6 +185,9 @@ export async function importBend(compilerDir: string): Promise<BendModule> {
         for (const term of tld.$ === "Def" ? [tld.T, tld.v] : [tld.T, ...tld.c.map((c) => c.T)]) if (term) origins.set(term, origin);
         if (tld.$ === "Def" && tld.v && tld.e) checked.set(tld.v, tld.e);
       }
+    },
+    book_rename(book, rename) {
+      books.get(book)!.rename = rename;
     },
     book_within(book, ns) {
       const within = (name: string) => (name.includes(":") ? name : `${ns}:${name}`);
@@ -433,8 +439,12 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     await bend.book_load(baseBook, realpathSync(join(import.meta.dir, "runtime.bend")), "", baseSeen);
     bend.book_valid(baseBook, checked);
     const implemented = new Map<string, BendDef>();
+    // A kernel can define a function with the name of one of these helpers.
+    const helpers = new Set(Object.keys(baseBook.tlds).filter((k) => !baseNames.has(k) && !k.startsWith("Runtime.")));
+    const apart = (name: string) => (helpers.has(name) ? runtimeName(name) : name);
+    bend.book_rename(baseBook, apart);
     for (const [name, tld] of Object.entries(baseBook.tlds)) {
-      if (!baseNames.has(name) && tld.$ === "Def") implemented.set(name.replace(/^Runtime\./, ""), tld);
+      if (!baseNames.has(name) && tld.$ === "Def") implemented.set(apart(name).replace(/^Runtime\./, ""), tld);
     }
 
     const entryAbs = absProof ?? absLaws ?? absKernel;
@@ -494,7 +504,6 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       );
     }
     for (const [name, tld] of Object.entries(book.tlds)) {
-      if (!baseNames.has(name) && implemented.has(name)) throw new Error(`name is reserved: ${name}`);
       if (tld.$ === "Def" && !baseNames.has(name) && !opts.structural && (tld.u || tld.i !== undefined)) {
         throw new Error(`Disallowed @unsafe or foreign Bend definition: ${name}`);
       }

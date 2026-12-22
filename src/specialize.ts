@@ -3,6 +3,7 @@ import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
+import { spelling } from "./names.ts";
 import { fromWord, toWord, WORD_DEFINITIONS } from "./words.ts";
 import { apply, hasVariable, isNative, StructuralTypes, substitute, telescope, unapply } from "./structural.ts";
 
@@ -38,7 +39,7 @@ function signature(type: LTerm): { readonly arity: number; readonly open: boolea
 }
 
 /** Marks an IO program that is a value, for the host to run. */
-export const PROGRAM = "b2r.program";
+export const PROGRAM = "IO program";
 
 // What an IO(A) is applied to when nothing follows it: give the result.
 function finish(result: LTerm): Suspension[] {
@@ -388,9 +389,9 @@ class Specializer {
         const outer = this.reduce(args.at(-2)!, [], depth + 1);
         // Inside a still open bind, neither the result nor the rest is fixed.
         if (outer.$ === "Var") return call(args);
-        const worker = `${name}.into.${this.structural.name(outer, name)}`;
+        const resultName = this.structural.name(outer, name);
+        const worker = this.structural.names.generated(`worker ${name} ${resultName}`, `${name}.into.${resultName}`);
         if (!this.workers.has(worker)) {
-          if (this.bundle.book.tlds[worker]) throw new Bend2RattleUnsupportedError(name, `IO worker name collision: ${worker}`);
           const binder = this.fresh();
           const frame = { answer: value, result: outer, under: { $: "Var", i: binder.i, k: binder.k } } as const;
           this.workers.add(worker);
@@ -455,7 +456,7 @@ class Specializer {
     }
     if (args.length < binders.length) return inline();
     let type = def.type;
-    let label = def.name;
+    const parts: string[] = [];
     const fixed: (LTerm | undefined)[] = [];
     for (const [n] of binders.entries()) {
       if (type.$ !== "All") throw new TypeError("telescope changed length");
@@ -473,13 +474,15 @@ class Specializer {
         value = types.withoutValues(value);
         // Name a type family by its body: Sigma's second type, for example.
         const family = telescope(type.A).binders.reduce<LTerm>((t) => (t.$ === "Lam" ? t.f : t), value);
-        label += `.${types.isFunction(family) ? `Fn${n}` : types.name(family, def.name)}`;
+        parts.push(types.isFunction(family) ? `Fn${n}` : types.name(family, def.name));
       }
       fixed.push(value);
       type = substitute(type.B, type.i, value);
     }
     if (types.isFunction(type)) return inline();
     this.used.add(def.name);
+    const label = !parts.length && this.bundle.libraryNames.has(def.name) ? def.name
+      : types.names.generated(JSON.stringify([def.name, ...parts]), [spelling(def.name), ...parts].join("."));
     if (!this.opened.has(label)) {
       // Rebuild the signature without its erased binders.
       const rebuild = (t: LTerm, n: number): LTerm => {
@@ -678,7 +681,7 @@ class Specializer {
     if (name && !this.structural) {
       throw new Bend2RattleUnsupportedError(name, "open higher-order or generic definition has no concrete caller");
     }
-    return [...this.used].sort();
+    return [...this.used].map(spelling).sort();
   }
 }
 

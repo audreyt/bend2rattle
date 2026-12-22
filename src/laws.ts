@@ -1,5 +1,6 @@
 import type { IrDef, IrExpr, IrLaw, IrLawBinder, IrModule, IrProp, IrType } from "./ir.ts";
 import { Bend2RattleUnsupportedError, toSnakeIdent } from "./ir.ts";
+import { Names } from "./names.ts";
 
 export interface DirectLawAttachment {
   kind: "direct";
@@ -271,7 +272,7 @@ export function planLaws(ir: IrModule): LawPlanningResult {
   for (const d of ir.defs) directByDef.set(d.shortName, []);
   const witnesses: WitnessLawPlan[] = [];
   const allPlans: LawPlan[] = [];
-  const usedWitnessNames = new Set(ir.defs.map((d) => d.rustName));
+  const usedWitnessNames = new Names(ir.defs.map((d) => d.rustName));
 
   for (const law of ir.laws) {
     const occs: CallOccurrence[] = [];
@@ -347,12 +348,7 @@ export function planLaws(ir: IrModule): LawPlanningResult {
       continue;
     }
 
-    let witnessName = toSnakeIdent(`law_${law.shortName}`);
-    let suffix = 2;
-    while (usedWitnessNames.has(witnessName)) {
-      witnessName = toSnakeIdent(`law_${law.shortName}_${suffix++}`);
-    }
-    usedWitnessNames.add(witnessName);
+    const witnessName = usedWitnessNames.claim(toSnakeIdent(`law_${law.shortName}`));
 
     let executable = false;
     let bodyExpr: IrExpr | null = null;
@@ -374,9 +370,10 @@ export function planLaws(ir: IrModule): LawPlanningResult {
         executable = true;
         bodyExpr = law.conclusion.lhs;
         returnType = law.conclusion.eqType;
+        const taken = new Names(usedWitnessNames.taken);
         params = law.binders.map((b) => ({
           name: b.name,
-          rustName: toSnakeIdent(b.name),
+          rustName: ir.structural ? taken.claim(toSnakeIdent(b.name)) : toSnakeIdent(b.name),
           type: b.type,
         }));
       }

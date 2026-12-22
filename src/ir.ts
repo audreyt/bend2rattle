@@ -1,5 +1,7 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { PROGRAM, prepareDefinitions } from "./specialize.ts";
+import { fieldNames, lawNames, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
+export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
 import { mentions } from "./preconditions.ts";
 import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
@@ -56,13 +58,15 @@ export interface IrAdt {
   empty?: boolean;
   /** For a type that each constructor leads back to: any value, which its model has to name. */
   any?: IrExpr;
+  anyName?: string;
   /** For a type that depends on a value: a constructor for each type it can be, which Bend does not have. */
   union?: boolean;
   /** For a handle of a function or an IO program: how the host is to call it. */
   given?: {
     /** What each parameter is in Bend, and the types of those that are values. */
     readonly passed: readonly ("value" | "proof" | "nothing")[]; readonly params: readonly IrType[];
-    readonly answer: IrType; readonly answerName: string; readonly io: boolean; readonly program?: LTerm | undefined;
+    readonly answer: IrType; readonly io: boolean; readonly program?: LTerm | undefined;
+    start?: string;
   };
 }
 
@@ -97,7 +101,7 @@ export type IrPrimitiveOp =
       "is_eq" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_nat" | "from_nat"}`
   | `F32.${"add" | "sub" | "mul" | "div" | "mod" | "neg" | "abs" | "sqrt" | "floor" | "ceil" | "trunc" |
       "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "atan2" | "pow" |
-      "is_eq" | "is_ne" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_u32" | "bits" | "of_bits"}`
+      "is_eq" | "is_ne" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_u32" | "bits" | "of_bits runtime"}`
   | "U32.to_f32"
   | "Nat.show"
   | "String.eq"
@@ -175,6 +179,8 @@ export interface IrLawBinder {
 export interface IrLaw {
   fullName: string;
   shortName: string;
+  clauseName?: string;
+  rustName?: string;
   binders: IrLawBinder[];
   hypotheses: IrProp[];
   conclusion: IrProp;
@@ -191,7 +197,10 @@ export interface IrProgram {
 }
 
 export interface IrModule {
+  readonly support?: ReturnType<StructuralNames["support"]>;
+  readonly renamed?: ReadonlyMap<string, string>;
   readonly programs?: readonly IrProgram[];
+  readonly continueAction?: string;
   readonly trees?: TreeLayout;
   /** Every datatype is a target datatype, and subtraction stops at zero. */
   readonly structural?: boolean;
@@ -214,142 +223,6 @@ export interface IrModule {
   recursiveGroups: string[][];
   /** Owned String/Vec returns (String.append, Nat.show, list construction, List returns). */
   ownedMode: boolean;
-}
-
-export function qualifyPrefix(ns: string): string {
-  return ns === "" ? "" : `${ns}:`;
-}
-
-export function stripPrefix(fullName: string, ns: string): string {
-  const prefix = qualifyPrefix(ns);
-  if (prefix && fullName.startsWith(prefix)) return fullName.slice(prefix.length);
-  // An imported module is named by the way to it. Leave out where that starts.
-  return fullName.replace(/^(\.\.\/)+|^0x[0-9a-f]+\//, "");
-}
-
-// AnTT's keywords, from antt/tools/words/words.json.
-const ANTT_KEYWORDS = [
-  "data", "record", "where", "module", "mutual", "deriving", "use", "mod",
-  "pub", "package", "unfoldable", "abbrev", "axiom", "unfold", "open", "unfolding",
-  "ruleset", "let", "in", "do", "elim", "as", "infix", "infixl",
-  "infixr", "Type", "coe", "fcoe", "tcoe", "hcom", "com",
-];
-
-// One name serves a variable in the Rust code, its contract and the specs. A
-// variable `zero` or `suc` would be a constructor on the left of an equation.
-const RUST_RESERVED = new Set([
-  ...ANTT_KEYWORDS, "zero", "suc",
-  "abstract", "become", "box", "break", "continue", "do", "extern", "final", "gen", "macro", "override", "priv",
-  "try", "typeof", "unsafe", "unsized", "virtual", "yield",
-  "type",
-  "match",
-  "in",
-  "fn",
-  "let",
-  "ref",
-  "mod",
-  "pub",
-  "use",
-  "loop",
-  "move",
-  "self",
-  "Self",
-  "super",
-  "crate",
-  "impl",
-  "trait",
-  "where",
-  "for",
-  "if",
-  "else",
-  "while",
-  "return",
-  "struct",
-  "enum",
-  "const",
-  "static",
-  "mut",
-  "as",
-  "async",
-  "await",
-  "dyn",
-  "true",
-  "false",
-  "result",
-  "specs",
-  "types",
-  "contracts",
-  "tt",
-  "the",
-  "max",
-  "min",
-  "length",
-  "take",
-  "drop",
-  "cond",
-  "not",
-  "eqb",
-  "leb",
-  "ltb",
-]);
-
-export function toSnakeIdent(name: string): string {
-  const replaced = name
-    .replaceAll(".", "_")
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .replace(/[^A-Za-z0-9_]/g, "_")
-    .toLowerCase();
-  const base = /^\d/.test(replaced) ? `n_${replaced}` : replaced;
-  return RUST_RESERVED.has(base) ? `b_${base}` : base;
-}
-
-const ANTT_RESERVED = new Set([
-  ...ANTT_KEYWORDS, "zero", "suc",
-  "data",
-  "record",
-  "where",
-  "mod",
-  "pub",
-  "from",
-  "use",
-  "as",
-  "abbrev",
-  "let",
-  "in",
-  "elim",
-  "true",
-  "false",
-  "not",
-  "cond",
-  "max",
-  "min",
-  "length",
-  "take",
-  "drop",
-  "eqb",
-  "leb",
-  "ltb",
-  "Bool",
-  "List",
-  "Option",
-  "None",
-  "Some",
-  "Result",
-  "Ok",
-  "Err",
-  "Unit",
-  "Type",
-  "tt",
-  "result",
-  "specs",
-  "types",
-  "contracts",
-]);
-
-export function toAnttIdent(name: string): string {
-  const replaced = name.replaceAll(".", "_").replace(/[^A-Za-z0-9_]/g, "_");
-  const base = /^\d/.test(replaced) ? `n_${replaced}` : replaced;
-  return ANTT_RESERVED.has(base) ? `k_${base}` : base;
 }
 
 function unapply(term: LTerm): { head: LTerm; args: LTerm[] } {
@@ -523,6 +396,7 @@ export function extractIrModule(
   bundle: LoadedBendBundle,
   options: { readonly recursive?: boolean; readonly structural?: boolean } = {},
   relays: ReadonlySet<string> = new Set(),
+  boxed = false,
 ): IrModule {
   const { book, bend, libraryNames, kernelNamespace, lawsNamespace } = bundle;
   const kPrefix = qualifyPrefix(kernelNamespace);
@@ -542,7 +416,7 @@ export function extractIrModule(
   };
 
   const orderedNames = [...new Set(book.order)];
-  const structural = options.structural ? new StructuralTypes(bundle) : undefined;
+  const structural = options.structural ? new StructuralTypes(bundle, new StructuralNames(bundle, isKernelSymbol, boxed)) : undefined;
 
   const rawAdts: [string, BendADT][] = [];
   const knownAdts = new Set<string>();
@@ -657,6 +531,9 @@ export function extractIrModule(
 
   const prepared = prepareDefinitions(bundle, rawDefs, structural, relays);
   interface Rest {
+    readonly resume: string;
+    readonly suffix: string;
+    readonly result: string;
     readonly adt: IrAdt;
     readonly step: IrType;
     readonly answer: IrType;
@@ -665,34 +542,44 @@ export function extractIrModule(
   }
   const rests = new Map<string, Rest>();
   const frames = new Map<string, Rest>();
-  const restFor = (name: string, step: IrType, answer: IrType, ctx: string): Rest => {
+  const typeName = (t: IrType) => t.kind === "Adt" ? t.name : t.kind;
+  const restFor = (kind: "Frames" | "After", step: Extract<IrType, { kind: "Adt" }>, answer: IrType): Rest => {
+    const types = structural!;
+    const emitted = types.adtByName.get(step.name)?.ctors.find((c) => c.fullName === "Emit")?.fields[0]?.type;
+    if (!emitted) throw new Bend2RattleUnsupportedError(step.name, "missing IO result");
+    const result = typeName(emitted);
+    const parts = [typeName(answer), "In", result];
+    const name = types.names.type(`IO ${kind}`, kind, parts);
     const known = rests.get(name);
-    if (known) {
-      if (!sameType(step, known.step) || !sameType(answer, known.answer)) {
-        throw new Bend2RattleUnsupportedError(ctx, `continuation type name collision: ${name}`);
-      }
-      return known;
-    }
-    const rest = { adt: structural!.open(name, name, ctx), step, answer, arms: [], calls: new Set<string>() };
+    if (known) return known;
+    const resume = types.names.generated(`resume ${name}`, `resume.${name}`);
+    const rest = { adt: types.open(name, name), step, answer, resume, suffix: parts.join(""), result, arms: [], calls: new Set<string>() };
     rests.set(name, rest);
     return rest;
   };
-  // A frame can carry a parameter into a scope that binds both names.
-  const reserved = prepared.definitions.some((d) => d.frame) ? ["b2r_next", "b2r_answer"] : [];
   const sigByFullName = new Map<
     string,
     { shortName: string; rustName: string; anttName: string; params: IrParam[]; returnType: IrType }
   >();
   /** Positions of proofs and other erased arguments, which structural mode drops. */
   const proofs = new Map<string, readonly boolean[]>();
+  // Allocate all callees before their parameters, including forward calls.
+  const targets = new Map(prepared.definitions.map(({ name }) => {
+    const local = stripPrefix(name, kernelNamespace);
+    return [name, structural?.names.fn(name, local) ?? { rustName: toSnakeIdent(local), anttName: toAnttIdent(local) }];
+  }));
+  // Captured variables and the inputs of a resume function share a scope.
+  const controls = structural?.names.locals() ?? new Names();
+  const nextParam = controls.claim("b2r_next");
+  const answerParam = controls.claim("b2r_answer");
   for (const { name: fullName, type: loweredT, frame } of prepared.definitions) {
-    const shortName = stripPrefix(fullName, kernelNamespace);
+    const shortName = structural?.names.sourceName(fullName) ?? stripPrefix(fullName, kernelNamespace);
     const { binders: source, ret } = splitAll(loweredT);
     const isProof = source.map((b) => structural !== undefined && (b.q === "None" || structural.normalize(b.typeTerm).$ === "Eql"));
     if (structural) proofs.set(fullName, isProof);
     const binders = source.filter((_, n) => !isProof[n]);
     const params: IrParam[] = [];
-    const seenParamNames = new Set(reserved);
+    const seenParamNames = structural?.names.locals([nextParam, answerParam]) ?? new Names();
     for (const b of binders) {
       if (b.q === "None") {
         throw new Bend2RattleUnsupportedError(
@@ -701,29 +588,21 @@ export function extractIrModule(
         );
       }
       const pType = parseType(b.typeTerm, `${shortName}(${b.name})`);
-      let rustParam = b.name === "_" ? `arg${params.length}` : toSnakeIdent(b.name);
-      if (seenParamNames.has(rustParam)) {
-        let idx = 2;
-        while (seenParamNames.has(`${rustParam}_${idx}`)) idx++;
-        rustParam = `${rustParam}_${idx}`;
-      }
-      seenParamNames.add(rustParam);
+      const rustParam = seenParamNames.claim(b.name === "_" ? `arg${params.length}` : toSnakeIdent(b.name));
       params.push({ name: b.name, rustName: rustParam, quant: b.q, type: pType });
     }
     const result: LTerm = frame ? { $: "App", f: { $: "Ref", k: "IO" }, x: frame.result } : ret;
     const returnType = structural?.program(result) ? structural.step(result, `${shortName} return`) : parseType(result, `${shortName} return`);
     if (frame && structural && returnType.kind === "Adt") {
       const answer = structural.resolve(frame.answer, shortName);
-      const name = `Frames${structural.name(frame.answer, shortName)}In${returnType.name.replace(/^Step/, "")}`;
-      frames.set(fullName, restFor(name, returnType, answer, shortName));
-      const rustName = toSnakeIdent(frame.under.k);
-      if (seenParamNames.has(rustName)) throw new Bend2RattleUnsupportedError(shortName, "frame parameter name collision");
-      params.push({ name: rustName, rustName, quant: "Many", type: { kind: "Adt", name } });
+      const rest = restFor("Frames", returnType, answer);
+      frames.set(fullName, rest);
+      const rustName = seenParamNames.claim(toSnakeIdent(frame.under.k));
+      params.push({ name: frame.under.k, rustName, quant: "Many", type: { kind: "Adt", name: rest.adt.shortName } });
     }
     sigByFullName.set(fullName, {
       shortName,
-      rustName: toSnakeIdent(shortName),
-      anttName: toAnttIdent(shortName),
+      ...targets.get(fullName)!,
       params,
       returnType,
     });
@@ -770,6 +649,7 @@ export function extractIrModule(
   // shadowing a child must never give a different value its descent evidence.
   const localName = (name: string, env: ReadonlyMap<number, string>): string => {
     const base = toSnakeIdent(name);
+    if (structural) return structural.names.locals([...env.values(), nextParam, answerParam]).claim(base, "_", 1);
     if (!layout.trees && !structural) return base;
     const taken = new Set([...env.values(), ...seenRust, ...seenAntt]);
     let result = base;
@@ -813,10 +693,11 @@ export function extractIrModule(
     return undefined;
   };
   let temporaries = 0;
+  const temporaryNames = structural?.names.locals([...sigByFullName.values()].flatMap((s) => s.params.map((p) => p.rustName)));
   // Name a value unless it is a variable already, so that it is evaluated once.
   const named = (value: IrExpr, ctx: string, body: (name: IrExpr) => IrExpr): IrExpr => {
     if (value.kind === "Var" || value.kind === "NatLit" || value.kind === "U32Lit" || value.kind === "F32Lit") return body(value);
-    const name = `b2r_value${temporaries++}`;
+    const name = temporaryNames!.claim(`b2r_value${temporaries++}`);
     const type = typeOf(value, ctx);
     return { kind: "Let", bindings: [{ name, value }], body: body(typed({ kind: "Var", name }, type)) };
   };
@@ -838,7 +719,7 @@ export function extractIrModule(
   ): IrExpr => {
     const other = resultType && structural!.inhabitant(resultType);
     if (!resultType || !other) throw new Bend2RattleUnsupportedError(ctx, "match whose impossible branch has no known type");
-    const name = `b2r_value${temporaries++}`;
+    const name = temporaryNames!.claim(`b2r_value${temporaries++}`);
     return named(value, ctx, (scrutinee) => ({
       kind: "Match", scrutinee,
       arms: union.ctors.map((c) => ({
@@ -898,42 +779,46 @@ export function extractIrModule(
     // Names are unique along a path, so a name in the body is that variable.
     const used = variableNames(body);
     const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
-    const state = structural!.claim(`${name}${rest.arms.length}`, ctx);
+    const state = structural!.claim(`${name}${rest.arms.length}`);
     rest.adt.ctors.push({ fullName: state, shortName: state, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
     rest.arms.push({
       pattern: { kind: "Ctor", adt: name, ctor: state, binds: captured.map((c) => c.name) },
-      body: { kind: "Let", bindings: [{ name: bind, value: { kind: "Var", name: "b2r_answer" } }], body },
+      body: { kind: "Let", bindings: [{ name: bind, value: { kind: "Var", name: answerParam } }], body },
     });
     return { kind: "Ctor", adt: name, ctor: state, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
   };
+  const actions = new Map<string, string>();
   const requests = new Map<string, { ctor: string; action: string; answer: IrType; resume: string }[]>();
   interface Request {
     readonly action: string;
     readonly label: string;
     readonly params: readonly { readonly name: string; readonly type: IrType; readonly value: LTerm }[];
     readonly answer: IrType;
-    readonly answerName: string;
   }
   const lowerRequest = (
-    { action, label, params, answer, answerName }: Request, next: LTerm | undefined,
+    { action, label, params, answer }: Request, next: LTerm | undefined,
     env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
   ): IrExpr => {
     if (next?.$ !== "Lam" || step?.kind !== "Adt") {
       throw new Bend2RattleUnsupportedError(ctx, `${action} without a known continuation`);
     }
-    const name = `After${answerName}In${step.name.replace(/^Step/, "")}`;
-    const rest = restFor(name, step, answer, ctx);
-    const state = lowerRest(rest, next, env, ctx, mode);
     const stepAdt = structural!.adtByName.get(step.name)!;
-    const ctor = `${label}${step.name.replace(/^Step/, "")}`;
-    if (!stepAdt.ctors.some((c) => c.shortName === ctor)) {
+    const rest = restFor("After", step, answer);
+    const name = rest.adt.shortName;
+    const state = lowerRest(rest, next, env, ctx, mode);
+    const key = JSON.stringify([step.name, action, label, name, params.map((p) => p.type)]);
+    let ctor = actions.get(key);
+    if (!ctor) {
+      ctor = structural!.claim(`${label}${rest.result}`);
+      actions.set(key, ctor);
+      const fields = fieldNames();
       stepAdt.ctors.push({
-        fullName: action, shortName: structural!.claim(ctor, ctx),
-        fields: [...params.map((p) => ({ name: p.name, rustName: toSnakeIdent(p.name), type: p.type })),
-          { name: "next", rustName: "next", type: { kind: "Adt", name } }],
+        fullName: action, shortName: ctor,
+        fields: [...params.map((p) => ({ name: p.name, rustName: fields.claim(toSnakeIdent(p.name)), type: p.type })),
+          { name: "next", rustName: fields.claim("next"), type: { kind: "Adt", name } }],
       });
       const known = requests.get(step.name) ?? [];
-      requests.set(step.name, [...known, { ctor, action, answer, resume: `resume.${name}` }]);
+      requests.set(step.name, [...known, { ctor, action, answer, resume: rest.resume }]);
     }
     return {
       kind: "Ctor", adt: step.name, ctor,
@@ -952,6 +837,7 @@ export function extractIrModule(
     let start = starts.get(adt.shortName);
     if (!start) {
       const step = structural!.step(adt.given.program, ctx);
+      adt.given.start = structural!.names.generated(`start ${adt.shortName}`, `start.${adt.shortName}`);
       const bind = "b2r_unused";
       adt.kind = "enum";
       start = { adt, step, calls: new Set(), arms: [{
@@ -963,7 +849,7 @@ export function extractIrModule(
     const body = lowerExpr(program, new Map(env), ctx, mode, start.calls, start.step);
     const used = variableNames(body);
     const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
-    const ctor = structural!.claim(`${adt.shortName}${adt.ctors.length}`, ctx);
+    const ctor = structural!.claim(`${adt.shortName}${adt.ctors.length}`);
     adt.ctors.push({ fullName: ctor, shortName: ctor, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
     start.arms.push({ pattern: { kind: "Ctor", adt: adt.shortName, ctor, binds: captured.map((c) => c.name) }, body });
     return { kind: "Ctor", adt: adt.shortName, ctor, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
@@ -1168,7 +1054,7 @@ export function extractIrModule(
       const type = head.$ === "Var" ? variableTypes.get(head.i) : undefined;
       const frame = frames.get(ctx);
       if (frame && type?.kind === "Adt" && type.name === frame.adt.shortName && args.length === 1) {
-        const fn = `resume.${type.name}`;
+        const fn = frame.resume;
         callsOut.add(fn);
         return typed({ kind: "Call", fn, args: [
           lowerExpr(head, env, ctx, mode, callsOut, type), lowerExpr(args[0]!, env, ctx, mode, callsOut, frame.answer),
@@ -1180,7 +1066,7 @@ export function extractIrModule(
         const params = given.params.map((t, n) => ({ name: `x${n}`, type: t, value: values[n]! }));
         return lowerRequest({
           action: type.name, label: `Call${type.name}`, params: [{ name: "f", type, value: head }, ...params],
-          answer: given.answer, answerName: given.answerName,
+          answer: given.answer,
         }, args.at(-1), env, ctx, mode, callsOut, expected);
       }
       if (head.$ === "Mat" || (structural && head.$ === "Efq")) {
@@ -1209,7 +1095,7 @@ export function extractIrModule(
             const { arity, ...request } = structural.signature(fnName, args, ctx);
             return lowerRequest({ action: fnName, ...request }, args.length === arity + 2 ? args.at(-1) : undefined, env, ctx, mode, callsOut, expected);
           }
-          const native = NATIVE_OPERATIONS[fnName];
+          const native = Object.hasOwn(NATIVE_OPERATIONS, fnName) && NATIVE_OPERATIONS[fnName];
           if (native && args.length === native.args.length) {
             return prim(fnName as IrPrimitiveOp, ...args.map((a, n) => lowerExpr(a, env, ctx, mode, callsOut, native.args[n])));
           }
@@ -1732,19 +1618,17 @@ export function extractIrModule(
     defByName.set(def.shortName, def);
   }
   const entries = [
-    ...[...rests.values()].map((rest) => ({ ...rest, shortName: `resume.${rest.adt.shortName}` })),
-    ...[...starts.values()].map((start) => ({ ...start, shortName: `start.${start.adt.shortName}`, answer: undefined })),
+    ...[...rests.values()].map((rest) => ({ ...rest, shortName: rest.resume })),
+    ...[...starts.values()].map((start) => ({ ...start, shortName: start.adt.given!.start!, answer: undefined })),
   ];
   for (const { adt, step, answer, arms, calls, shortName } of entries) {
-    if (frames.size && (seenRust.has(toSnakeIdent(shortName)) || seenAntt.has(toAnttIdent(shortName)))) {
-      throw new Bend2RattleUnsupportedError(shortName, "IO continuation name collision");
-    }
     if (!arms.length) throw new Bend2RattleUnsupportedError(shortName, "IO continuation has no reachable frame");
-    const param = (name: string, type: IrType): IrParam => ({ name, rustName: `b2r_${name}`, quant: "Many", type });
+    const param = (name: string, rustName: string, type: IrType): IrParam => ({ name, rustName, quant: "Many", type });
     const def: IrDef = {
-      fullName: shortName, shortName, rustName: toSnakeIdent(shortName), anttName: toAnttIdent(shortName),
-      params: [param("next", { kind: "Adt", name: adt.shortName }), ...(answer ? [param("answer", answer)] : [])], returnType: step,
-      body: { kind: "Match", scrutinee: { kind: "Var", name: "b2r_next" }, arms }, calls, recursive: false,
+      fullName: shortName, shortName, ...structural!.names.fn(shortName, shortName),
+      params: [param("next", nextParam, { kind: "Adt", name: adt.shortName }), ...(answer ? [param("answer", answerParam, answer)] : [])],
+      returnType: step,
+      body: { kind: "Match", scrutinee: { kind: "Var", name: nextParam }, arms }, calls, recursive: false,
     };
     defs.push(def);
     defByName.set(shortName, def);
@@ -1753,22 +1637,24 @@ export function extractIrModule(
   const groups = () => components(defByName.keys(), (name) => [...defByName.get(name)!.calls].filter((c) => defByName.has(c)));
   // Popping a frame can start another descent. Break only those cycles,
   // leaving a pop that just goes on to the frame below as structural recursion.
+  let continueAction: string | undefined;
   if (frames.size && structural) {
     for (const group of groups()) {
       if (group.length === 1) continue;
       for (const frame of new Set(frames.values())) {
         const name = frame.adt.shortName;
-        const resume = `resume.${name}`;
+        const resume = frame.resume;
         if (!group.includes(resume) || frame.step.kind !== "Adt") continue;
         const step = frame.step.name;
-        const ctor = structural.claim(`Continue${name.slice("Frames".length)}`, resume);
+        continueAction ??= structural.names.generated("frame return", CONTINUE);
+        const ctor = structural.claim(`Continue${frame.suffix}`);
         structural.adtByName.get(step)!.ctors.push({
-          fullName: CONTINUE, shortName: ctor, fields: [
+          fullName: continueAction, shortName: ctor, fields: [
             { name: "value", rustName: "value", type: frame.answer },
             { name: "next", rustName: "next", type: { kind: "Adt", name } },
           ],
         });
-        requests.set(step, [...(requests.get(step) ?? []), { ctor, action: CONTINUE, answer: frame.answer, resume }]);
+        requests.set(step, [...(requests.get(step) ?? []), { ctor, action: continueAction, answer: frame.answer, resume }]);
         for (const member of group) {
           const def = defByName.get(member)!;
           if (member !== resume && def.calls.has(resume)) deferReturns(def, resume, step, ctor);
@@ -1818,6 +1704,8 @@ export function extractIrModule(
 
   const laws: IrLaw[] = [];
   if (lawsNamespace !== null) {
+    const clauses = lawNames();
+    const functions = lawNames();
     for (const name of orderedNames) {
       if (!isLawSymbol(name)) continue;
       const tld = book.tlds[name];
@@ -1840,7 +1728,7 @@ export function extractIrModule(
           hypotheses.push(lowerProp(cur.A, env, `law ${shortName} hyp ${cur.k}`, callsOut));
         } else {
           const bType = parseType(cur.A, `law ${shortName} binder ${cur.k}`);
-          const safeName = toAnttIdent(cur.k);
+          const safeName = structural?.names.locals(env.values()).claim(toAnttIdent(cur.k)) ?? toAnttIdent(cur.k);
           binders.push({ name: safeName, type: bType });
           env.set(cur.i, safeName);
           variableTypes.set(cur.i, bType);
@@ -1851,6 +1739,10 @@ export function extractIrModule(
       laws.push({
         fullName: name,
         shortName,
+        ...(structural && {
+          clauseName: clauses.claim(toAnttIdent(shortName)),
+          rustName: functions.claim(toSnakeIdent(shortName)),
+        }),
         binders,
         hypotheses,
         conclusion,
@@ -1859,11 +1751,14 @@ export function extractIrModule(
   }
 
   if (structural) {
-    layout = layoutAdts(structural.adtByName, "mutual");
+    layout = layoutAdts(structural.adtByName, "mutual", structural.names.specs);
+    // Only a recursive layout imports Box. Keep the source spelling otherwise.
+    if (layout.trees && structural.adtByName.has("Box")) return extractIrModule(bundle, options, relays, true);
     for (const [name, adt] of structural.adtByName) adtByName.set(name, adt);
     for (const adt of layout.adts) {
       if (layout.trees && adt.ctors.every((c) => c.fields.some((f) => childField(adt, f, layout.trees)))) {
         adt.any = structural.inhabitant({ kind: "Adt", name: adt.shortName })!;
+        adt.anyName = structural.names.specs.claim(`b2r_any_${adt.shortName}`);
       }
     }
     for (const def of defs) {
@@ -1879,7 +1774,7 @@ export function extractIrModule(
       // This function has others folded into it, but it only hands on what one
       // of them takes apart. That one has to stand for the recursion, so that
       // the definitions open one argument at a time. Start again.
-      return extractIrModule(bundle, options, new Set([...relays, name]));
+      return extractIrModule(bundle, options, new Set([...relays, name]), boxed);
     }
   }
   uncalled.push(...prepared.uncalled().map((name) => stripPrefix(name, kernelNamespace)));
@@ -1890,7 +1785,11 @@ export function extractIrModule(
     adts: layout.adts,
     ...(structural && uncalled.length > 0 && { uncalled }),
     ...(layout.trees && { trees: layout.trees }),
-    ...(structural && { structural: true }),
+    ...(structural && {
+      structural: true, renamed: structural.names.renamed,
+      support: structural.names.support(defs.flatMap((d) => d.params.map((p) => p.rustName))),
+    }),
+    ...(continueAction && { continueAction }),
     ...(requests.size > 0 && { programs: [...requests].map(([step, r]) => ({ step, requests: r })) }),
     adtByName,
     ctorToAdt,

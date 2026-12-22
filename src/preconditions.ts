@@ -1,4 +1,5 @@
 import type { IrDef, IrExpr, IrModule } from "./ir.ts";
+import { Names } from "./names.ts";
 
 // Two things hold in Bend that the target has to be told: a Nat has no upper
 // bound that a proof can see, while a u64 has one, and the index of a type can
@@ -63,14 +64,18 @@ export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
     }
   };
 
-  const taken = new Set(ir.defs.map((d) => d.anttName));
+  const taken = new Names([
+    ...ir.defs.map((d) => d.anttName),
+    ...ir.adts.flatMap((a) => [a.shortName, ...a.ctors.map((c) => c.shortName)]),
+    ...(ir.trees?.sizes.values() ?? []),
+    ...ir.adts.flatMap((a) => a.anyName ?? []),
+    ...Object.values(ir.support ?? {}),
+    ...ir.defs.flatMap((d) => d.params.map((p) => p.rustName)),
+  ]);
   const conditions = new Map<string, IrDef>();
   for (const def of ir.defs) {
     if (!needed.has(def.shortName)) continue;
-    let anttName = `${def.anttName}_fits`;
-    // Base has names such as Nat.read.fits.
-    while (taken.has(anttName)) anttName += "_here";
-    taken.add(anttName);
+    const anttName = taken.condition(def.anttName);
     conditions.set(def.shortName, {
       ...def, shortName: nameOf(def.shortName), anttName, returnType: { kind: "Bool" }, body: fits(def.body), calls: new Set(),
     });

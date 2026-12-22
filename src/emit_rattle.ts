@@ -1,8 +1,9 @@
-import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, toSnakeIdent } from "./ir.ts";
+import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, stripPrefix, toSnakeIdent } from "./ir.ts";
 import type {
   IrAdt,
   IrDef,
   IrExpr,
+  IrLaw,
   IrModule,
   IrPattern,
   IrProp,
@@ -16,7 +17,8 @@ import {
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
 import { preconditions } from "./preconditions.ts";
-import { F32_BITS, F32_KERNEL_IMPORTS, F32_OPERATIONS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
+import { Names } from "./names.ts";
+import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, childField, sizeEquations } from "./recursive.ts";
@@ -53,7 +55,7 @@ export interface Bend2RattleManifest {
     owned_mode: boolean;
     total_functions_stack_caveat: string;
   };
-  adts: { name: string; kind: "enum" | "struct"; constructors: string[] }[];
+  adts: { name: string; kind: "enum" | "struct"; constructors: string[]; bend_name?: string; bend_constructors?: string[] }[];
   runtime_defs: {
     bend_name: string;
     rust_name: string;
@@ -223,7 +225,7 @@ function emitAnttExpr(
     }
     case "Prim": {
       const a = expr.args.map((x) => emitAnttExpr(x, ir, env, inClause, replaceTarget));
-      const f32 = F32_OPERATIONS[expr.op];
+      const f32 = floatOperation(expr.op, ir);
       if (f32) return f32.spec(...a);
       switch (expr.op) {
         case "Bool.and":
@@ -356,6 +358,11 @@ function emitAnttExpr(
       return `(elim (${scrut}) [ ${expandedArms.join(" | ")} ])`;
     }
   }
+}
+
+// A wildcard expands into patterns whose fields must not capture the body.
+function patternNames(ir: IrModule, env: ReadonlyMap<string, string>): Names {
+  return ir.structural ? new Names([...env.keys(), ...ir.defs.map((d) => d.anttName)]) : new Names();
 }
 
 function expandMatchArmsForAntt(
@@ -492,8 +499,9 @@ function expandMatchArmsForAntt(
       }
       if (!hasSucc) {
         const armEnv = new Map(env);
-        if (wildcard.bind) armEnv.set(wildcard.bind, "(suc nat_p)");
-        out.push(`suc nat_p ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
+        const p = patternNames(ir, env).claim("nat_p");
+        if (wildcard.bind) armEnv.set(wildcard.bind, `(suc ${p})`);
+        out.push(`suc ${p} ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
       }
     }
     return out;
@@ -516,7 +524,8 @@ function expandMatchArmsForAntt(
       for (const ctor of adt.ctors) {
         if (covered.has(ctor.shortName)) continue;
         const armEnv = new Map(env);
-        const binds = ctor.fields.map((f, idx) => `${f.rustName}_${idx}`);
+        const names = patternNames(ir, env);
+        const binds = ctor.fields.map((f, idx) => names.claim(`${f.rustName}_${idx}`));
         const ctorVal =
           binds.length === 0
             ? `${sp}${ctor.shortName}`
@@ -722,14 +731,16 @@ function emitSpecsLibAntt(ir: IrModule): string {
     lines.push("from Prim.Native.Nat use zero, suc");
   }
   lines.push("");
-  lines.push("abbrev pub str_eq : List ℕ → List ℕ → Bool");
-  lines.push("str_eq a b = text_eq a b");
+  const eq = ir.support?.eq ?? "str_eq";
+  const empty = ir.support?.empty ?? "str_is_empty";
+  lines.push(`abbrev pub ${eq} : List ℕ → List ℕ → Bool`);
+  lines.push(`${eq} a b = text_eq a b`);
   lines.push("");
-  lines.push("abbrev pub str_is_empty : List ℕ → Bool");
-  lines.push("str_is_empty [] = true");
-  lines.push("str_is_empty (_ ∷ _) = false");
+  lines.push(`abbrev pub ${empty} : List ℕ → Bool`);
+  lines.push(`${empty} [] = true`);
+  lines.push(`${empty} (_ ∷ _) = false`);
   lines.push("");
-  if (usedPrims.has("F32.bits")) lines.push(F32_BITS.spec);
+  if (usedPrims.has("F32.bits")) lines.push(floatBits(ir.support!.bits).spec);
 
   if (usedPrims.has("String.starts_with")) {
     lines.push("abbrev pub str-starts-with : List ℕ → List ℕ → Bool");
@@ -778,8 +789,8 @@ function emitSpecsLibAntt(ir: IrModule): string {
     if (ir.trees?.sizes.has(group[0]!.shortName)) lines.push(...together("abbrev", group.map((adt) => sizeEquations(adt, ir.trees!))));
   }
 
-  for (const { shortName, any } of ir.adts) {
-    if (any) lines.push(`abbrev pub b2r_any_${shortName} : ${shortName}`, `b2r_any_${shortName} = ${emitAnttExpr(any, ir, new Map(), false)}`, "");
+  for (const { shortName, any, anyName } of ir.adts) {
+    if (any) lines.push(`abbrev pub ${anyName} : ${shortName}`, `${anyName} = ${emitAnttExpr(any, ir, new Map(), false)}`, "");
   }
 
   const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
@@ -855,7 +866,7 @@ function recursiveClauses(def: IrDef, ir: IrModule): string[] {
       return;
     }
     const target = split.scrutinee.name;
-    for (const { pattern, binds, body: arm, whole } of coveringArms(split.arms, ir)) {
+    for (const { pattern, binds, body: arm, whole } of coveringArms(split.arms, ir, env)) {
       const replace = (text: string) => text.replace(new RegExp(`(?<![\\w.])${target}(?!\\w)`, "g"), () => pattern);
       const inner = new Map([...env].map(([k, v]) => [k, replace(v)]));
       inner.set(target, pattern);
@@ -902,14 +913,16 @@ interface CoveringArm {
 }
 
 /** The arms of a match with every wildcard written out per constructor. */
-function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrModule): CoveringArm[] {
+function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrModule, env: ReadonlyMap<string, string>): CoveringArm[] {
   const first = arms.find((a) => a.pattern.kind !== "Wildcard")!.pattern;
+  const rest = patternNames(ir, env).claim("rest_n");
   const all: { readonly key: string; readonly pattern: string; readonly binds: readonly string[] }[] =
     first.kind === "Bool" ? [{ key: "true", pattern: "true", binds: [] }, { key: "false", pattern: "false", binds: [] }]
     : first.kind === "NatZero" || first.kind === "NatSucc"
-      ? [{ key: "zero", pattern: "zero", binds: [] }, { key: "suc", pattern: "(suc rest_n)", binds: ["rest_n"] }]
+      ? [{ key: "zero", pattern: "zero", binds: [] }, { key: "suc", pattern: `(suc ${rest})`, binds: [rest] }]
     : first.kind === "Ctor" ? ir.adtByName.get(first.adt)!.ctors.map((c) => {
-        const binds = c.fields.map((_, n) => `rest_${n}`);
+        const names = patternNames(ir, env);
+        const binds = c.fields.map((_, n) => names.claim(`rest_${n}`));
         return { key: c.shortName, pattern: binds.length ? `(${c.shortName} ${binds.join(" ")})` : c.shortName, binds };
       })
     : [];
@@ -966,6 +979,9 @@ function canReturn(e: IrExpr, ir: IrModule): boolean {
   }
 }
 
+const clauseName = (law: IrLaw) => law.clauseName ?? law.shortName;
+const moduleName = (law: IrLaw) => law.rustName ?? toSnakeIdent(law.shortName);
+
 function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningResult): string {
   const lines: string[] = [];
   lines.push("from RattleGenerated.Prelude use ThisTarget");
@@ -976,7 +992,10 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
   if (ir.structural) {
     const bits = collectUsedPrims(ir).has("F32.bits");
     lines.push(`use Rattle.${crateName}.crate.needs as needs`, `use Rattle.${crateName}.specs as specs`);
-    if (bits) lines.push(...F32_BITS.proofImports, "", F32_BITS.proof);
+    if (bits) {
+      const helper = floatBits(ir.support!.bits);
+      lines.push(...helper.proofImports, "", helper.proof);
+    }
     lines.push("");
     const prove = (name: string, opened: readonly IrDef[]) => lines.push(
       `pub ${name} {𝓁} : needs.${name}-goal {𝓁}`, `unfolding ${opened.map((d) => `specs.${d.anttName}`).join(" ")}`,
@@ -992,8 +1011,8 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
       for (const def of mentioned) calledDefs(def.body, ir, mentioned);
       const opened = [...mentioned].filter((d) => closed.has(d));
       if (opened.length === 0) continue;
-      prove(!placed ? `laws-${toSnakeIdent(law.shortName)}-returns`
-        : `kernel-${placed.kind === "direct" ? placed.targetDef.rustName : placed.rustName}-returns-clause-${law.shortName}`, opened);
+      prove(!placed ? `laws-${moduleName(law)}-returns`
+        : `kernel-${placed.kind === "direct" ? placed.targetDef.rustName : placed.rustName}-returns-clause-${clauseName(law)}`, opened);
     }
   }
 
@@ -1219,7 +1238,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
     }
     case "Prim": {
       const a = expr.op === "String.append" ? [] : expr.args.map((x) => emitRustExpr(x, ctx, indent));
-      const f32 = F32_OPERATIONS[expr.op];
+      const f32 = floatOperation(expr.op, ir);
       if (f32) return f32.rust(...a);
       switch (expr.op) {
         case "Bool.and":
@@ -1501,12 +1520,11 @@ function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): strin
   for (const [lawVar, paramExpr] of plan.paramBindings.entries()) {
     env.set(lawVar, paramExpr);
   }
-  for (const q of plan.extraQuantifiers) {
-    env.set(q.name, q.name);
-  }
+  const taken = new Names(plan.targetDef.params.map((p) => p.rustName));
+  for (const q of plan.extraQuantifiers) env.set(q.name, ir.structural ? taken.claim(q.name) : q.name);
 
   const quantPrefix = plan.extraQuantifiers
-    .map((q) => `(${q.name} : ${anttType(q.type, true)}) → `)
+    .map((q) => `(${env.get(q.name)} : ${anttType(q.type, true)}) → `)
     .join("");
 
   const premises: string[] = [];
@@ -1521,7 +1539,7 @@ function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): strin
   }
   const concl = emitAnttProp(plan.law.conclusion, ir, env, replaceTarget);
   const body = premises.length === 0 ? concl : `${premises.join(" → ")} → ${concl}`;
-  return `    ensures ${plan.law.shortName} { ${quantPrefix}${body} }`;
+  return `    ensures ${clauseName(plan.law)} { ${quantPrefix}${body} }`;
 }
 
 function lawStatements(ir: IrModule): Map<string, LawStatement> {
@@ -1529,7 +1547,7 @@ function lawStatements(ir: IrModule): Map<string, LawStatement> {
   for (const law of ir.laws) {
     const env = new Map(law.binders.map((b) => [b.name, b.name]));
     statements.set(law.shortName, {
-      name: toSnakeIdent(law.shortName),
+      name: moduleName(law),
       binders: law.binders.map((b) => ({ name: b.name, type: anttType(b.type, true) })),
       hypotheses: law.hypotheses.map((h) => emitAnttProp(h, ir, env)),
       conclusion: emitAnttProp(law.conclusion, ir, env),
@@ -1558,7 +1576,7 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
     const rhsStr = emitAnttExpr(concl.rhs, ir, env, true);
     const resRef = returnModelRef(plan.returnType, ir.ownedMode);
     lines.push(`pub fn ${plan.rustName}${ltDecl}(${paramList}) -> ${retRust}`);
-    lines.push(`    ensures ${plan.law.shortName} { (${resRef} ≡ ${rhsStr}) }`);
+    lines.push(`    ensures ${clauseName(plan.law)} { (${resRef} ≡ ${rhsStr}) }`);
     lines.push("{");
     const bodyEnvRenames = new Map(plan.params.map((p) => [p.name, p.rustName]));
     const renamedBody = renameExprVars(plan.bodyExpr, bodyEnvRenames);
@@ -1585,7 +1603,7 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
   const concl = emitAnttProp(plan.law.conclusion, ir, env);
   const prop = hyps.length === 0 ? concl : `${hyps.join(" → ")} → ${concl}`;
   lines.push(`pub fn ${plan.rustName}()`);
-  lines.push(`    ensures ${plan.law.shortName} { ${quantPrefix}${prop} }`);
+  lines.push(`    ensures ${clauseName(plan.law)} { ${quantPrefix}${prop} }`);
   lines.push("{}");
   return lines.join("\n");
 }
@@ -1693,7 +1711,7 @@ impl Model for ${adt.shortName} {
         lines.push(`    ghost ${c.shortName} = { λ ${params}. specs.${c.shortName} ${params} };`);
       }
     }
-    if (adt.any) lines.push(`    ghost any = { specs.b2r_any_${adt.shortName} };`);
+    if (adt.any) lines.push(`    ghost any = { specs.${adt.anyName} };`);
     lines.push("}");
     if (cyclic) lines.push("", ...cloneImpl(adt, ir));
     return lines.join("\n");
@@ -1867,7 +1885,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
   }
 
   lines.push(...emitListGetHelpers(ir));
-  if (collectUsedPrims(ir).has("F32.bits")) lines.push(F32_BITS.rust);
+  if (collectUsedPrims(ir).has("F32.bits")) lines.push(floatBits(ir.support!.bits).rust);
 
   const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
   for (const def of ir.defs) {
@@ -2057,6 +2075,10 @@ export function emitRattleCrate(
       name: a.shortName,
       kind: a.kind,
       constructors: a.empty ? [] : a.ctors.map((c) => c.shortName),
+      ...(ir.renamed?.has(a.shortName) && { bend_name: ir.renamed.get(a.shortName) }),
+      ...(!a.empty && a.ctors.some((c) => ir.renamed?.has(c.shortName)) && {
+        bend_constructors: a.ctors.map((c) => ir.renamed?.get(c.shortName) ?? stripPrefix(c.fullName, bundle.kernelNamespace)),
+      }),
     })),
     runtime_defs: ir.defs.map((d) => ({
       bend_name: d.shortName,
@@ -2072,7 +2094,7 @@ export function emitRattleCrate(
       ? ir.laws.map((l) => ({
         name: l.shortName,
         placement: "laws_module" as const,
-        rattle_fn: `laws::${toSnakeIdent(l.shortName)}`,
+        rattle_fn: `laws::${moduleName(l)}`,
       }))
       : plan.allPlans.map((p) =>
       p.kind === "direct"
@@ -2080,13 +2102,13 @@ export function emitRattleCrate(
             name: p.law.shortName,
             placement: "direct_ensures",
             rattle_fn: p.targetDef.rustName,
-            clause_name: p.law.shortName,
+            clause_name: clauseName(p.law),
           }
         : {
             name: p.law.shortName,
             placement: p.mode === "executable" ? "executable_witness" : "pure_lemma_witness",
             rattle_fn: p.rustName,
-            clause_name: p.law.shortName,
+            clause_name: clauseName(p.law),
           },
     ),
   };
