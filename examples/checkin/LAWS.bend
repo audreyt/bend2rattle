@@ -6,8 +6,13 @@
 #
 # NOT promised here: that the language model reads a message correctly, that
 # clocks and sender accounts are right, that the caller looks at every
-# message and asks at the right time of day, or that a sent reminder arrives.
-# Tests and logs cover those.
+# message and asks at the right time of day, that it keeps a separate `tried`
+# for each slot of each day, or that a sent reminder arrives. With one `tried`
+# for the whole period, the first reminder would silence all the others. Tests
+# and logs cover those.
+#
+# A reminder can also be lost. If the program stops after it has recorded
+# `tried` and before it has sent, nothing here sends that reminder later.
 #
 # By choice, bad news does not take back an earlier report. Somebody who says
 # at 16:05 that all is well, and at 19:30 that it is not, still counts as safe

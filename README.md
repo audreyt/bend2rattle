@@ -68,8 +68,8 @@ comments and order of `LAWS.bend`:
 #[total]
 pub fn helper_cannot_answer_for_second()
     ensures {
-        (reading : Reading) → (minute : ℕ) → (slot : Slot) → (now : ℕ) →
-        counts reading ByHelper Second minute slot now ≡ false
+        (reading : Reading) → (sent minute : ℕ) → (slot : Slot) → (today now : ℕ) →
+        counts reading ByHelper Second sent minute slot today now ≡ false
     }
 {}
 ```

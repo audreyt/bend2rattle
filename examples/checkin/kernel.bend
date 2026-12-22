@@ -178,7 +178,8 @@ def needed(a: Ask) -> Bool:
 
 # The three dates are whole days, counted from any fixed day. The time of day
 # is not checked here: the caller must ask at 06:00, 12:00 or 20:00.
-# `tried` is recorded before sending, so an uncertain delivery is not repeated.
+# `tried` belongs to one slot of one day. The caller records it before sending,
+# so an uncertain delivery is not repeated, and a crash in between loses one.
 def may_send(armed: Bool, tried: Bool, +today: Nat, first_day: Nat, last_day: Nat, a: Ask) -> Bool:
   Bool.and(armed, Bool.and(Bool.not(tried),
     Bool.and(Bool.and(Nat.is_le(first_day, today), Nat.is_le(today, last_day)), needed(a))))
