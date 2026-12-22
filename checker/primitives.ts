@@ -62,6 +62,7 @@ export function infer(c: Catalog, e: Expr, scope: Scope): string | undefined {
   if (h === "suc" || h === "zero") return "Nat";
   if (["true", "false", "not", "ltb", "leb", "eqb", "&&", "||"].includes(h) || h.startsWith("b2r_compare.")) return "Bool";
   if (["min", "max", "+", "*"].includes(h)) return "Nat";
+  if (h === "-") return e.args[0]?.head === "4294967295" ? "U32" : "Nat";
   if (h.startsWith("bit_") || (h === "%" && e.args[1]?.head === "4294967296")) return "U32";
   if (h.startsWith("b2r_float.") || h.startsWith("b2r_arith.")) return "F32";
   if (h === "cond" && e.args[0]?.head === "ltb" && e.args[0]?.args[1]?.head === "32") return "U32";

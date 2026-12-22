@@ -24,6 +24,7 @@ type Head = { $: "All"; k: string; A: unknown; B: (v: Term & { i: number }) => H
 export interface Compiler {
   term_wnf(book: Book, term: unknown): unknown;
   term_force(term: unknown): unknown;
+  term_compare(mode: "EQ" | "LE", book: Book, a: unknown, b: unknown, depth?: number): boolean;
   book_nil(): Book;
   book_load(book: Book, path: string, ns: string, seen: Map<string, string | null>, at?: undefined, root?: string): Promise<number>;
   book_valid(book: Book, done?: number): void;
@@ -115,6 +116,7 @@ export class Source {
   readonly bend: Compiler;
   readonly kernel: string;
   private readonly laws: string | undefined;
+  private closed: Book | undefined;
   constructor(readonly engine: Engine, kernel: string, laws?: string) {
     this.bend = engine.bend;
     this.kernel = realpathSync(kernel);
@@ -130,18 +132,19 @@ export class Source {
     try {
       // The translator names other modules by the way from the laws.
       await this.bend.book_load(this.book, this.kernel, "K", seen, undefined, dirname(this.laws ?? this.kernel));
-      if (this.laws) await this.loadLaws(this.laws, seen);
+      if (this.laws) await this.loadBeside(this.laws, "L", dirname(this.laws), seen);
       this.bend.book_valid(this.book, this.base.order.length);
-    } catch (e) { reject(this.bend.err_show(e)); }
+    } catch (e) { reject(this.explain(e)); }
     // The proof of a law can be missing, or in another file.
     const open = Object.entries(this.book.tlds).filter(([k, d]) => k.startsWith("L:") && d.$ === "Def" && d.l && !d.v).length;
     if (this.book.hols !== open) reject("unfinished Bend source");
     const folder = realpathSync(dirname(back));
     const files = new Map<string, string>();
-    let libraries = 0;
     for (const [path, ns] of seen) {
       if (!ns) continue;
-      const alias = ns === "K" || ns === "L" ? ns : `Lib${++libraries}`;
+      // Name a module as the translator does in the names of its types.
+      const plain = ns.replace(/^(?:\.\.\/)+|^0x[0-9a-f]+\//, "").replace(/\W/g, "_");
+      const alias = ns === "K" || ns === "L" ? ns : /^[A-Za-z]/.test(plain) && !(plain in this.aliases) && !["K", "L", "Back", "Original", "Laws"].includes(plain) ? plain : `Lib${Object.keys(this.aliases).length}`;
       this.aliases[alias] = ns;
       if (path === this.laws && !/^(?!import\b)\S/m.test(besideLaws(path))) continue;
       const name = alias === "K" ? "Original.bend" : alias === "L" ? "Laws.bend" : `${alias}.bend`;
@@ -162,24 +165,25 @@ export class Source {
   }
 
   // Bend names a module by the way to it, so an import of the kernel would not
-  // lead to K. Resolve the imports here instead.
-  private async loadLaws(path: string, seen: Map<string, string | null>) {
+  // lead to K. Resolve the imports of LAWS.bend here instead, and those of a
+  // module that only LAWS.bend leads to.
+  private async loadBeside(path: string, ns: string, root: string, seen: Map<string, string | null>) {
     const text = file(path).toString();
-    const root = dirname(path);
     const packages = process.env.BEND_LIB ?? join(homedir(), ".bend/lib");
     const store = existsSync(packages) ? realpathSync(packages) : packages;
     const aliases: Record<string, string> = {};
     for (const [, spec, alias] of text.matchAll(/^import[ \t]+(\S+)[ \t]+as[ \t]+(\w+)/gm)) {
       const target = this.graph.get(path)?.get(spec!) ?? reject(`unresolved import ${spec}`);
-      const name = relative(target.startsWith(store + sep) ? store : root, target).replace(/\.bend$/, "");
-      await this.bend.book_load(this.book, target, name, seen, undefined, root);
+      if (!seen.has(target)) await this.loadBeside(target, relative(target.startsWith(store + sep) ? store : root, target).replace(/\.bend$/, ""), root, seen);
       aliases[alias!] = seen.get(target)!;
     }
-    this.bend.parse_book(this.book, root + sep, text.replace(/^import\b.*$/gm, ""), "L", aliases);
-    seen.set(path, "L");
+    this.bend.parse_book(this.book, dirname(path) + sep, text.replace(/^import\b.*$/gm, ""), ns, aliases);
+    seen.set(path, ns);
   }
 
   explain(e: unknown) {
+    // Bend compares with a call for each step, and it ran out of stack.
+    if (e instanceof RangeError) return "a value here is too large for Bend to compare";
     return e instanceof Error ? e.message : this.bend.err_show(e);
   }
 
@@ -262,16 +266,46 @@ export class Source {
     return xs.map((_, i) => (x: string) => `${callee}(${xs.with(i, x).join(", ")})`).reverse();
   }
 
+  /** What a law says about these variables, as Bend reads it. Nothing in it is checked yet. */
+  states(text: string, variables: readonly object[]): unknown {
+    const b = fork(this.book);
+    this.bend.parse_book(b, "", text, "", this.aliases);
+    return variables.reduce<unknown>((T, v) => (this.bend.term_force(T) as { B: (v: object) => unknown }).B(v), b.tlds[b.order.at(-1)!]!.T);
+  }
+
+  /**
+   * Whether two propositions are the same without computing any call. Bend takes `f(1) == 2`
+   * for `f(3) == 2` if both hold by computing, but they say different things. Only a
+   * function without a definition of its own in the specs is opened.
+   */
+  agree(said: unknown, written: unknown, depth: number, inlined: { has(key: string): boolean }): boolean {
+    this.closed ??= { ...this.book, tlds: Object.assign(Object.create(null), this.book.tlds, Object.fromEntries(
+      Object.entries(this.book.tlds).flatMap(([key, d]) => d.$ !== "Def" || !d.v || inlined.has(key) || this.givesType(d) ? [] : [[key, { ...d, v: null }]]))) };
+    return this.bend.term_compare("EQ", this.closed, said, written, depth);
+  }
+
+  // Such as Or, which stands for a type.
+  private givesType(d: Extract<Decl, { $: "Def" }>): boolean {
+    let t = this.bend.term_lower(d.T);
+    while (t.$ === "All") t = t.B;
+    return t.$ === "Typ";
+  }
+
   // Isolate failed readings. An unsuccessful check can leave a half-filled
   // declaration (or a new template instance) in the book it was given.
-  tryLaw(text: string): string | undefined {
+  tryLaw(text: string, check?: (T: unknown) => string | undefined): string | undefined {
     const b = fork(this.book);
     const done = b.order.length;
     try {
       this.bend.parse_book(b, "", text, "", this.aliases);
       this.bend.book_valid(b, done);
       if (b.hols !== this.book.hols || b.order.length !== done + 2) return "incomplete law";
-    } catch (e) { return this.explain(e); }
+      return check?.(b.tlds[b.order.at(-1)!]!.T);
+    } catch (e) {
+      // Bend stopped in the middle of something. Do not try another reading after that.
+      if (e instanceof RangeError) reject(this.explain(e));
+      return this.explain(e);
+    }
   }
 
   async checkFile(path: string) {
@@ -281,7 +315,7 @@ export class Source {
     try {
       await this.bend.book_load(b, path, "", new Map(seen));
       this.bend.book_valid(b, base.order.length);
-    } catch (e) { reject(this.bend.err_show(e)); }
+    } catch (e) { reject(this.explain(e)); }
     if (b.hols) reject("unfinished proof file");
   }
 }

@@ -124,11 +124,11 @@ program. You do not have to trust it, because each translation can be checked:
 | --- | --- |
 | Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
 | Does that definition say the same as your program? | Bend proves it. [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions |
-| Do the laws in `laws.rt` say the same as yours? | You do. They keep your order and your comments, so that you can compare them |
+| Do the laws in `laws.rt` say the same as yours? | The same reader [compares them](docs/roundtrip.md#read-the-laws-back), and Bend proves that each follows from the other |
 
-With `--read-back`, the second proof comes before you get anything. Unless Bend proves
-every one of these laws, the translator writes no file. This is the law for `sum`,
-about each pair of accounts:
+With `--read-back`, Bend's proofs come before you get anything. If one is missing, the
+translator writes no file. This is what the reader makes of `sum`, for each pair of
+accounts:
 
 <!-- from transfer/roundtrip/Back.bend -->
 ```python
@@ -138,8 +138,9 @@ law back_sum_1:
   {K.sum(Tuple{v0, v1}) == Nat.add(v0, v1) : Nat}
 ```
 
-The option works for 732 of the 778 small libraries and 1,028 of the 1,372 programs.
-For [the others](docs/roundtrip.md#results), leave it out and rely on
+The option works for 732 of the 778 small libraries, 1,032 of the 1,372 programs and
+[147 laws](docs/verification.md) of the examples. For
+[the others](docs/roundtrip.md#results), leave it out and rely on
 [the tests](docs/verification.md), which compare the answers with Bend's own runtime.
 You still trust the reader, Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).

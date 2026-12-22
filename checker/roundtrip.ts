@@ -7,15 +7,17 @@ import { compiler, Source, type Engine } from "./book.ts";
 import { Catalog, message, type Function, type Problem } from "./catalog.ts";
 import { file } from "./check.ts";
 import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
-import { links } from "./contracts.ts";
+import { lawStatements, links } from "./contracts.ts";
+import { readLaw } from "./laws.ts";
 import { Reader } from "./reader.ts";
 import { NaNPayload, table } from "./tables.ts";
 import { infer } from "./primitives.ts";
 import { reject } from "./source.ts";
+import { deepen } from "./stack.ts";
 
-export type Report = { functions: number; equations: number; confirmed: number; unread: Problem[]; outside: Problem[]; expanded?: Problem[] };
+export type Report = { functions: number; equations: number; confirmed: number; laws?: number; unread: Problem[]; outside: Problem[]; expanded?: Problem[] };
 export function summary(r: Report) {
-  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed} outside=${r.outside.length} unread=${r.unread.length}`;
+  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed}${r.laws === undefined ? "" : ` laws=${r.laws}`} outside=${r.outside.length} unread=${r.unread.length}`;
 }
 
 // An inlined function has no independent contract. Follow every use back to
@@ -97,16 +99,25 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
   let why = "no reading";
   let count = 1;
   let request: Reader["request"];
+  let failure: unknown;
   for (let n = 0; n < count; n++) {
     const reader = new Reader(c, n === 32 ? -1 : n);
-    const rhs = reader.read(row.body, goal.type, goal.scope);
+    let rhs: string;
+    try {
+      rhs = reader.read(row.body, goal.type, goal.scope);
+    } catch (e) {
+      if (!n) failure = e;
+      continue;
+    } finally {
+      count = Math.max(count, Math.min(33, 2 ** reader.choices));
+    }
     const text = goal.law(name, rhs);
     const error = c.source.tryLaw(text);
     if (!error) return { text, used: reader.used, count: 1 };
     if (!n && reader.request?.text === rhs) request = reader.request;
     if (!n) why = error;
-    count = Math.min(33, 2 ** reader.choices);
   }
+  if (failure) throw failure;
   // Separate the request from its continuation. The link proves the
   // operation and arguments; the next law quantifies over every reply.
   if (request) {
@@ -197,6 +208,21 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       if (report.confirmed > before && report.unread.length === failures) checked.add(fn.key);
       else incomplete.add(fn.key);
     }
+    const statements = lawStatements(read("bend2rattle.manifest.json"), spec, read);
+    if (statements.size) report.laws = 0;
+    if (statements.size && !laws) report.unread.push({ name: "laws", reason: "needs --laws LAWS.bend" });
+    else for (const [name, statement] of statements) {
+      progress?.(`law ${name}`);
+      try {
+        const law = readLaw(c, name, statement);
+        lines.push(law.text);
+        for (const helper of law.used) used.add(helper);
+        report.laws!++;
+      } catch (e) { report.unread.push({ name: `law ${name}`, reason: source.explain(e) }); }
+    }
+    for (const [key, d] of Object.entries(source.book.tlds)) {
+      if (key.startsWith("L:") && d.$ === "Def" && d.l && !statements.has(key.slice(2))) report.unread.push({ name: `law ${key.slice(2)}`, reason: "Rattle does not prove it" });
+    }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);
     // Unfolding one continuation is not evidence for its siblings.
@@ -243,6 +269,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
 }
 
 if (import.meta.main) {
+  deepen(import.meta.path);
   const path = { type: "string" } as const;
   const { kernel, laws, out } = parseArgs({ options: { kernel: path, laws: path, out: path } }).values;
   if (!kernel || !out) reject("usage: bun checker/roundtrip.ts --kernel K.bend [--laws LAWS.bend] --out CRATE");

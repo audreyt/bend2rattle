@@ -165,10 +165,16 @@ export class Catalog extends Types {
     }
   }
 
+  /** Whether a datatype holds the steps of an IO program. A kernel can have a Step of its own. */
+  isStep(target: string): boolean {
+    return target.startsWith("Step") && !![...this.data.get(target)!.keys()][0]?.startsWith("Emit");
+  }
+
   private resolve(name: string, def: Definition): Function | undefined {
     const book = this.source.book;
     const base = name.replace(/ \d+$/, "");
-    if (book.tlds[`K:${name}`] && book.tlds[`L:${name}`]) reject(`the kernel and LAWS.bend both define ${name}`);
+    const beside = book.tlds[`L:${name}`];
+    if (beside && !(beside.$ === "Def" && beside.l) && book.tlds[`K:${name}`]) reject(`the kernel and LAWS.bend both define ${name}`);
     const keys = [`K:${name}`, name, ...Object.keys(book.tlds).filter((k) => k.includes(":") && simple(k) === name)];
     let key = keys.find((k) => book.tlds[k]?.$ === "Def");
     const fixed = new Map<string, string>();
@@ -233,7 +239,7 @@ export class Catalog extends Types {
     const answer = io(sig.result);
     const step = this.data.get(ret);
     const emitted = step && [...step][0];
-    if (ret.startsWith("Step") && emitted?.[0].startsWith("Emit") && emitted[1].length === 1) {
+    if (step && this.isStep(ret) && emitted?.[1].length === 1) {
       this.register(answer ?? sig.result, emitted[1][0]!);
     } else {
       if (answer) reject(`expected a step for ${key}`);

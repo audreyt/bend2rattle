@@ -7,11 +7,13 @@ import { dirname, join, resolve } from "node:path";
 import { compiler } from "../checker/book.ts";
 import { message } from "../checker/catalog.ts";
 import { roundtrip, type Report } from "../checker/roundtrip.ts";
+import { deepen } from "../checker/stack.ts";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
 import { allProbes, lock, programProbes, writeProbe } from "./coverage-probes.ts";
 
+deepen(import.meta.path);
 const sample = ["recursive datatype", "List.take", "Map.get.skip", "IO.print", "left then right", "stored addition", "a type chosen by a value", "case and dots", "shared text values", "one word literal",
   "Nat.sub", "Bool.pick", "Nat.cmp", "IO.now", "IO.try", "rewrite in a program", "captured callback", "a list of hidden values"];
 const flags = process.argv.slice(2);

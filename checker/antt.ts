@@ -75,6 +75,38 @@ function expression(ts: Token[]): Expr {
 
 export const parseExpr = (text: string): Expr => expression(groups(text));
 
+export type Claim = { readonly op: "≡" | "≢"; readonly sides: readonly [Expr, Expr] } | { readonly op: "⊎"; readonly parts: readonly [Claim, Claim] };
+export type Binder = { readonly name: string; readonly type: string };
+/** A law: variables and conditions, in their order, and what follows from them. */
+export type Statement = { readonly given: readonly (Binder | Claim)[]; readonly says: Claim };
+
+function claim(ts: Token[]): Claim {
+  const [only] = ts;
+  if (ts.length === 1 && typeof only === "object" && only.open === "(") return claim(only.items);
+  const or = ts.indexOf("⊎");
+  if (or >= 0) return { op: "⊎", parts: [claim(ts.slice(0, or)), claim(ts.slice(or + 1))] };
+  const at = ts.findIndex((t) => t === "≡" || t === "≢");
+  if (at < 1) reject("a law without an equation");
+  return { op: ts[at] as "≡" | "≢", sides: [expression(ts.slice(0, at)), expression(ts.slice(at + 1))] };
+}
+
+export function parseLaw(text: string): Statement {
+  const parts: Token[][] = [[]];
+  for (const t of groups(text)) {
+    if (t === "→") parts.push([]);
+    else parts.at(-1)!.push(t);
+  }
+  const says = claim(parts.pop()!);
+  return { says, given: parts.flatMap((part): (Binder | Claim)[] => {
+    const [only] = part;
+    const items = part.length === 1 && typeof only === "object" && only.open === "(" ? only.items : [];
+    const colon = items.indexOf(":");
+    if (colon < 0) return [claim(part)];
+    if (colon < 1 || items.length !== colon + 2) reject("bad variables in a law");
+    return items.slice(0, colon).map((name) => ({ name: word(name), type: word(items[colon + 1]) }));
+  }) };
+}
+
 // Parentheses and brackets are already grouped. Each equation has exactly
 // one top-level '=' and exactly one pattern per argument before it.
 function definition(name: string, ts: Token[]): Definition {

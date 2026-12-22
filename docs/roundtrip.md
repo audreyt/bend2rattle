@@ -101,11 +101,42 @@ successful round trip.
   contract requires a condition that computes to false on that constructor.
 * With `--laws LAWS.bend`, the reader also covers the functions that this file
   defines, if the crate has them. `roundtrip/Laws.bend` is a copy without the laws.
-  Nothing reads the laws themselves back. Compare `src/laws.rt` with `LAWS.bend`.
+* Bend counts down two `Nat`s to compare them. Above about 40,000 that can be too
+  deep, and the reader says so.
 * The reader checks each law and reloads the whole file. `functions` counts
   mapped definitions, not every generated helper. `equations` counts proof
   obligations after splitting. One input can have thousands. `unread` counts
   problems in a single crate, but counts incomplete crates in a survey.
+
+## Read the laws back
+
+With `--laws LAWS.bend`, the reader checks the laws too. It takes what Rattle proves,
+the `ensures` of each function in `src/laws.rt`, and turns it back into Bend. Then
+Bend has to prove that your law follows from Rattle's, and Rattle's from yours. So no
+condition can be missing, and none can be new. This is the first of the two proofs for
+a law in [`examples/laws`](../examples/laws/LAWS.bend):
+
+```bend
+law law_clash_same_1:
+  for proved: @slot: K.Slot -> @real: {Nat.is_lt(L.begins(slot), L.ends(slot)) == True{} : Bool} -> {K.clash(slot, slot) == True{} : Bool}
+  for slot: K.Slot
+  for real: L.Real(slot)
+  {K.clash(slot, slot) == True{} : Bool}
+def law_clash_same_1(proved, slot, real):
+  proved(slot, real)
+```
+
+The two laws need not look the same. Rattle has two conditions for `P & Q`. If a record
+has a proof in it, Rattle has its fields instead, and the proof is a condition.
+
+But any two true laws follow from each other, if Bend can compute that they are true. So
+the reader also compares each condition and the conclusion with yours, and computes
+nothing for that. They have to call the same functions with the same arguments.
+
+In one way, Rattle's law can still say more than yours, but never less. It has one type,
+`ℕ`, for `Nat`, `U32` and `Char`, so a law about each `U32` is about larger numbers too.
+And a proof deeper inside a value, such as in the items of a list, is gone. The reader
+takes these types for the ones in `LAWS.bend`.
 
 ## Run a survey
 
@@ -119,7 +150,9 @@ bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 CI runs the tests and the small sample. The full surveys measure coverage;
 expect a nonzero exit if a generated crate is unread, a mutation survives,
 or a requested kernel verdict is missing. `LIST.json` is an array of paths to
-local `.bend` files. The driver writes under the printed `Artifacts:` directory.
+local `.bend` files. For the results below, it had the 1,372 programs that
+`scripts/official.ts` translates. The driver writes under the printed
+`Artifacts:` directory.
 See `report.json` for each input, its `Back.bend` path, problems and verdict.
 An official input gets a separate reader process with a 12 second limit.
 When it times out, look for the last function in `failed`. A short equation
@@ -176,15 +209,21 @@ On 2026-12-22, with Bend 2.0.41:
 | | [Probes](coverage.md) | [Programs in Bend's repository](official.md) |
 | --- | --- | --- |
 | Translated | 778 | 1,372 |
-| Read in full, and Bend proved every equation | 732 | 1,028 |
-| Of those, also accepted by the kernel proved in Lean | 719 | 921 |
+| Read in full, and Bend proved every equation | 732 | 1,032 |
+| Of those, also accepted by the kernel proved in Lean | 719 | 923 |
 | Outside the comparison | 29 | 37 |
-| Not read in full | 17 | 307 |
-| Equations proved | 9,797 of 9,814 | 26,095 of 27,049 |
+| Not read in full | 17 | 303 |
+| Equations proved | 9,797 of 9,814 | 26,034 of 27,059 |
 
-A program that is not read in full is no sign of an error. The largest groups are
-equations that Bend cannot settle by computing, types that depend on a value, and
-the 12 second limit. The kernel takes no `@unsafe` or foreign code.
+A program that is not read in full is no sign of an error. Most often, its first
+problem is the 12 second limit (57 programs), an equation that Bend cannot settle by
+computing (52) or a value that is too large for it to compare (24).
+
+The kernel takes no `@unsafe` or foreign code, which leaves out 103 of the 1,032
+programs. It accepts 6 more programs, but not what the reader wrote about them: 3 are
+outside what it covers, and 1 is too long for it. In the other 2, Bend's checker
+computes a call that the kernel leaves as it is. So for these 6 you have only the word
+of Bend's checker.
 
 For each of the 732 probes, Bend also rejected a changed copy. We then made 5,849
 random changes in the equations of the same probes, and Bend rejected 5,801. We

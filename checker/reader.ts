@@ -129,7 +129,7 @@ export class Reader {
       const normalized = c.normalize(type, boundNames(scope));
       if (normalized.startsWith("@")) return this.closure(e, normalized, scope, target);
     }
-    if (target?.startsWith("Step") && !type.startsWith("@") && !io(type)) return this.step(e, type, scope);
+    if (target && c.isStep(target) && !type.startsWith("@") && !io(type)) return this.step(e, type, scope);
     if (target && (type.startsWith("@") || io(type))) return this.closure(e, type, scope, target);
     if (target) return construct(this, e, type, scope);
     const helper = c.specs.defs.get(h);
@@ -166,7 +166,9 @@ export class Reader {
       this.used.add(h);
       return this.read(select(c, helper, xs), type, scope);
     }
-    if (type === "Char") return ctor("Chr", [this.read(e, "U32", scope)]);
+    // The choice can be between two characters, or between two numbers for one.
+    const chars = type === "Char" && h === "cond" && this.choose("Char", "U32") === "Char";
+    if (type === "Char" && !chars) return ctor("Chr", [this.read(e, "U32", scope)]);
     if (type === "Nat" && infer(this.c, e, scope) === "U32") return app("U32.to_nat", [this.read(e, "U32", scope)]);
     return primitive(e, type, { choose: this.choose, read: (x, t) => this.read(x, t, scope), infer: (x) => infer(this.c, x, scope) });
   }

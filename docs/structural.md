@@ -201,6 +201,9 @@ The translator refuses a law with `exs`, and one with a condition that has a "fo
 inside or is defined by recursion. A proof deeper inside a value, such as in the items
 of a list, is gone. A law about such a value has to hold without it.
 
+With `--read-back`, Bend proves that each translated law and yours
+[follow from each other](roundtrip.md#read-the-laws-back).
+
 You can prove the laws in Bend. With `--proof PROOF.bend`, Bend has to accept every
 proof before anything is translated. Rattle never sees that proof. With
 `--allow-unproved-laws` you leave it out, and the manifest says so.

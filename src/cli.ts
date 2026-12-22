@@ -184,8 +184,10 @@ export async function runBend2Rattle(args: CliArgs) {
 }
 
 if (import.meta.main) {
+  const argv = process.argv.slice(2);
+  if (argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);
   await (async () => {
-    const args = parseArgs(process.argv.slice(2));
+    const args = parseArgs(argv);
     const summary = await runBend2Rattle(args);
     const counts = summary.defCount === undefined ? "" :
       ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;

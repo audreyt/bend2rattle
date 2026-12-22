@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expr, parseExpr } from "./antt.ts";
-import { compiler } from "./book.ts";
+import { compiler, Source } from "./book.ts";
 import { roundtrip } from "./roundtrip.ts";
 
 // Handwritten inputs keep the oracle independent of the forward translator.
@@ -22,7 +22,7 @@ const contract = `pub fn pick(b: bool, n: u64) -> u64
     ensures def_eq { result ≡ specs.pick (b) (n) }`;
 const link = { bend_name: "pick", antt_name: "pick", rust_name: "pick" };
 
-async function check(equations: string, kernel = source, rt = contract, links = [link], lawsSource?: string) {
+async function check(equations: string, kernel = source, rt = contract, links = [link], lawsSource?: string, statements: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "b2r-rt-test-"));
   try {
     const path = join(dir, "input.bend");
@@ -30,10 +30,13 @@ async function check(equations: string, kernel = source, rt = contract, links = 
     for (const sub of ["src", "specs"]) mkdirSync(join(dir, sub));
     writeFileSync(join(dir, "src/kernel.rt"), rt);
     writeFileSync(join(dir, "specs/Lib.antt"), equations);
-    writeFileSync(join(dir, "bend2rattle.manifest.json"), JSON.stringify({ runtime_defs: links }));
-    const laws = lawsSource && join(dir, "LAWS.bend");
-    if (laws) writeFileSync(laws, lawsSource);
-    const report = await roundtrip(engine, path, dir, { laws });
+    writeFileSync(join(dir, "src/lib.rt"), "pub mod kernel;\npub mod laws;\n");
+    writeFileSync(join(dir, "src/laws.rt"), Object.entries(statements).map(([name, text]) => `#[total]\npub fn ${name}()\n    ensures {\n        ${text}\n    }\n{}\n`).join("\n"));
+    const laws = Object.keys(statements).map((name) => ({ name, placement: "laws_module", rattle_fn: `laws::${name}` }));
+    writeFileSync(join(dir, "bend2rattle.manifest.json"), JSON.stringify({ runtime_defs: links, laws }));
+    const lawsPath = lawsSource && join(dir, "LAWS.bend");
+    if (lawsPath) writeFileSync(lawsPath, lawsSource);
+    const report = await roundtrip(engine, path, dir, { laws: lawsPath });
     return { report, back: readFileSync(join(dir, "roundtrip/Back.bend"), "utf8") };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -125,11 +128,101 @@ test("a function of LAWS.bend has to say the same too", async () => {
   const laws = "import Base\nimport ./input.bend as K\n\ndef none(b: Bool) -> Nat:\n  K.pick(b, 0n)\n\nlaw open:\n  for b: Bool\n  {none(b) == 0n : Nat}\n";
   const none = { bend_name: "none", antt_name: "none", rust_name: "none" };
   const rt = `${contract}\npub fn none(b: bool) -> u64 ensures def_eq { result ≡ specs.none (b) }`;
-  const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, none], laws);
+  const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, none], laws, { open: "(b : Bool) → specs.none b ≡ 0" });
   const { report, back } = await read(0);
-  expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, unread: [], outside: [] });
+  expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, laws: 1, unread: [], outside: [] });
   expect(back).toContain("{L.none(b) == K.pick(b, 0n) : Nat}");
   expect((await read(1)).report.unread.map((p) => p.name)).toEqual(["back_none_1"]);
+});
+
+const lawsFile = `import Base
+import ./input.bend as K
+
+def Small(n: Nat) -> Type:
+  {Nat.is_lt(n, 10n) == True{} : Bool}
+
+type Digit is Data:
+  Digit{value: Nat, -small: Small(value)}
+
+law named:
+  for b: Bool
+  for n: Nat
+  for small: Small(n) & {n != 3n : Nat}
+  {K.pick(b, n) == K.pick(True{}, n) : Nat}
+
+law inside:
+  for digit: Digit
+  {digit == digit : Digit}
+
+law computed:
+  {K.pick(False{}, 3n) == 0n : Nat}
+`;
+const readLaws = (statements: Record<string, string>) =>
+  check(`pub data Digit : Type 0 where\n  MkDigit : ℕ → Digit\n${spec}`, source, contract, [link], lawsFile, statements);
+const named = "(b : Bool) → (n : ℕ) → ltb n 10 ≡ true → n ≢ 3 → specs.pick b n ≡ specs.pick true n";
+const inside = "(v : ℕ) → ltb v 10 ≡ true → specs.MkDigit v ≡ specs.MkDigit v";
+const computed = "specs.pick false 3 ≡ 0";
+
+test("a law and its translation follow from each other", async () => {
+  const { report, back } = await readLaws({ named, inside, computed });
+  expect(report.unread).toEqual([]);
+  expect(report.laws).toBe(3);
+  // The pair and the record of LAWS.bend, from what Rattle has instead.
+  expect(back).toContain("given(b, n, Tuple{small_fst, small_snd})");
+  expect(back).toContain("given(L.Digit{v, digit_small})");
+});
+
+test("notices any difference between a law and its translation", async () => {
+  for (const [law, from, to] of [
+    ["named", " → n ≢ 3", ""],
+    ["named", "n ≢ 3 →", "n ≢ 3 → b ≡ true →"],
+    ["named", "ltb n 10", "ltb n 11"],
+    ["named", "ltb n", "leb n"],
+    ["named", "n ≢ 3", "n ≡ 3"],
+    ["named", "true → n ≢ 3", "true ⊎ n ≢ 3"],
+    ["named", "≡ specs.pick true n", "≡ specs.pick false n"],
+    ["named", "(b : Bool)", "(b : ℕ)"],
+    ["named", "(b : Bool) →", "(b : Bool) → (c : Bool) →"],
+    ["inside", " → ltb v 10 ≡ true", ""],
+    // These are true too. Bend only has to compute them.
+    ["computed", "false 3", "false 4"],
+    ["computed", "specs.pick false 3", "0"],
+  ] as const) {
+    const right = { named, inside, computed };
+    const wrong = right[law].replace(from, to);
+    expect(wrong).not.toBe(right[law]);
+    const { report } = await readLaws({ ...right, [law]: wrong });
+    expect(report.unread.map((p) => p.name)).toEqual([`law ${law}`]);
+    expect(report.laws).toBe(2);
+  }
+});
+
+test("no law can be left out, or be about something else", async () => {
+  expect((await readLaws({ named, computed })).report.unread.map((p) => p.name)).toEqual(["law inside"]);
+  expect((await readLaws({ named, inside, computed, more: "true ≡ true" })).report.unread.map((p) => p.name)).toEqual(["law more"]);
+  // Without `specs.` or an import, this could be a pick from elsewhere.
+  expect((await readLaws({ named: named.replace("specs.", ""), inside, computed })).report.unread[0]!.reason).toContain("pick is not imported");
+});
+
+test("says so if a value is too large for Bend, in one law and in the whole file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-rt-test-"));
+  try {
+    const kernel = join(dir, "input.bend"), back = join(dir, "Back.bend");
+    writeFileSync(kernel, source);
+    const read = new Source(engine, kernel);
+    await read.load(back);
+    const law = `law deep:
+  for n: Nat
+  {Nat.add(1000000n, n) == Nat.add(500000n, Nat.add(500000n, n)) : Nat}
+def deep(n):
+  {==}
+`;
+    writeFileSync(back, [...read.imports, "", law].join("\n"));
+    expect(() => read.tryLaw(law)).toThrow("too large for Bend");
+    await expect(read.checkFile(back)).rejects.toThrow("too large for Bend");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a nested let cannot capture a free argument", async () => {

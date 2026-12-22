@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Laws that have no proof in Bend. Rattle has to find each proof.
+# Read laws back into Bend. Those of lists and laws have no proof there, so
+# Rattle has to find each one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:---rust}
@@ -15,7 +16,7 @@ esac
 echo "Artifacts: $work"
 translate() {
   bun src/cli.ts --structural --read-back --laws-module --allow-unproved-laws --compiler-lock bend-compiler.lock.json \
-    --crate-name "$2" --kernel "$1/kernel.bend" --laws "$1/LAWS.bend" --out "$work/$2"
+    --crate-name "$2" --kernel "$1/${3:-kernel.bend}" --laws "$1/LAWS.bend" --out "$work/$2"
 }
 # Change one law so that it is false. Rattle must not prove it.
 refute() {
@@ -32,6 +33,8 @@ refute() {
 for example in lists laws; do
   translate "examples/$example" "true_$example"
 done
+translate examples/checkin checkin
+translate examples/press press press_kernel.bend
 bun scripts/readme.ts lists "$work/true_lists"
 if [[ $mode == --rattle ]]; then
   for example in lists laws; do
@@ -42,4 +45,4 @@ if [[ $mode == --rattle ]]; then
   # Forget that a booking has at least one hour.
   refute laws '/for real: Real(slot)/d'
 fi
-echo "LAWS mode=$mode laws=$(cat examples/{lists,laws}/LAWS.bend | grep -c '^law ')"
+echo "LAWS mode=$mode laws=$(cat examples/{lists,laws,checkin,press}/LAWS.bend | grep -c '^law ')"
