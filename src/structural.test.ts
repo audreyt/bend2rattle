@@ -22,7 +22,7 @@ async function translate(source: string, laws?: string, beside: Readonly<Record<
     const ir = extractIrModule(bundle, { structural: true });
     const { files, manifest } = emitRattleCrate(bundle, ir, { crateName: "tiny" });
     const content = (path: string) => files.find((f) => f.relPath === path)!.content;
-    return { ir, manifest, kernel: content("src/kernel.rt"), specs: content("specs/Lib.antt"),
+    return { ir, manifest, content, kernel: content("src/kernel.rt"), specs: content("specs/Lib.antt"),
       module: () => emitRattleCrate(bundle, ir, { crateName: "tiny", lawsSource: laws }) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -182,11 +182,31 @@ describe("structural mode", () => {
     expect(ir.defs.map((d) => [d.shortName, d.recursive, [...d.calls]])).toEqual([["walk", true, ["walk"]], ["walk.at", false, ["walk"]]]);
   });
 
-  test("refuses recursion with no single smaller parameter", async () => {
-    // Bend accepts this lexicographic order.
+  test("counts both nested calls when Ackermann decreases in argument order", async () => {
     const ackermann = "def probe(+m: Nat, n: Nat) -> Nat:\n  match m n:\n    case 0n n:\n      1n+n\n" +
       "    case 1n+p 0n:\n      probe(p, 1n)\n    case 1n+p 1n+q:\n      probe(p, probe(1n+p, q))";
-    await expect(translate(ackermann)).rejects.toThrow("no single parameter gets smaller");
+    const { specs, content } = await translate(ackermann);
+    expect(specs).toContain("probe (suc b2r_local0) (suc b2r_local1) = (probe (b2r_local0) ((probe ((suc b2r_local0)) (b2r_local1))))");
+    const nested = specs.split("\n").find((line) => line.startsWith("probe-calls (suc b2r_local0) (suc"));
+    expect(nested?.match(/probe-calls/g)).toHaveLength(3);
+    expect(content("proofs/Invariants.antt")).toContain("kernel-probe-size m n = specs.probe-calls m n");
+    expect(content("proofs/Lib.antt")).toContain("specs.probe-step, specs.probe_fits-step");
+  });
+
+  test("keeps one copy of what follows each of many checks", async () => {
+    const { ir } = await translate("def note(b: Bool) -> IO(Unit):\n  Bool.pick(IO(Unit), b, IO.print(\"y\"), IO.print(\"n\"))\n" +
+      `def probe(+b: Bool) -> IO(Unit):\n  do IO<Unit>:\n${"    u : Unit <- note(b)\n".repeat(20)}    IO.print("end")`);
+    expect(ir.defs.filter((d) => d.shortName.startsWith("probe.then"))).toHaveLength(19);
+  });
+
+  test("refuses a self-call with no decrease, even with @unsafe", async () => {
+    await expect(translate("@unsafe def probe(x: Nat) -> Nat:\n  probe(x)")).rejects.toThrow("no parameter or lexicographic order");
+  });
+
+  test("refuses a cycle that trades one argument for the other", async () => {
+    const cycle = "@unsafe def probe(m: Nat, n: Nat) -> Nat:\n  match m n:\n    case 0n k:\n      k\n" +
+      "    case 1n+p 0n:\n      probe(p, 1n)\n    case 1n+p 1n+q:\n      probe(2n+p, q)";
+    await expect(translate(cycle)).rejects.toThrow("no parameter or lexicographic order");
   });
 
   test("invents no value of an empty type", async () => {

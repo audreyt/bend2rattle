@@ -464,7 +464,8 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         continue;
       }
       const probe = ir.defByName.get("probe")!;
-      const naturals = DEPTH.has(name) ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 5, 31, 32, 40];
+      // Even the small depth samples include Ackermann(4, 1).
+      const naturals = name === "Ackermann" ? [0, 1, 2, 3] : DEPTH.has(name) ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 5, 31, 32, 40];
       const inputs = probe.params.map((p, n) => samples(p.type, ir, 3, naturals, widths[n]));
       const total = inputs.reduce((x, s) => x * s.length, 1);
       if (total === 0) {

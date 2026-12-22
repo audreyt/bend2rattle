@@ -1,5 +1,5 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
-import { PROGRAM, prepareDefinitions } from "./specialize.ts";
+import { JOIN, PROGRAM, prepareDefinitions } from "./specialize.ts";
 import { fieldNames, lawNames, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
@@ -132,7 +132,8 @@ export type IrExpr =
   | { kind: "ListCons"; elem: IrType; head: IrExpr; tail: IrExpr }
   | { kind: "Ctor"; adt: string; ctor: string; args: IrExpr[] }
   | { kind: "Prim"; op: IrPrimitiveOp; args: IrExpr[]; elem?: IrType }
-  | { kind: "Call"; fn: string; args: IrExpr[] }
+  /** For a lexicographic call, the original patterns through the first smaller argument. */
+  | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[] }
   | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr }
   | { kind: "Let"; bindings: { name: string; value: IrExpr }[]; body: IrExpr }
   | {
@@ -163,8 +164,8 @@ export interface IrDef {
   calls: Set<string>;
   /** True when this definition belongs to a (possibly mutual) recursion group. */
   recursive: boolean;
-  /** Which parameter every self-call makes smaller; the first if absent. */
-  decreasing?: number;
+  /** One decreasing parameter (the first if absent), or the parameters in order. */
+  decreasing?: number | "lexicographic";
 }
 
 export type IrProp =
@@ -855,6 +856,42 @@ export function extractIrModule(
     return { kind: "Ctor", adt: adt.shortName, ctor, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
   };
 
+  // What several branches of an IO program go on with is a function of its own.
+  // It takes the variables that it needs, and the answer if it uses that.
+  const joins = new Map<number, { readonly fn: string; readonly captured: readonly IrExpr[]; readonly answer: IrType | undefined; readonly step: IrType }>();
+  const lowerJoin = (
+    [type, rest, branches]: readonly LTerm[], env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
+  ): IrExpr => {
+    if (!type || rest?.$ !== "Lam" || branches?.$ !== "Lam" || !step) throw new Bend2RattleUnsupportedError(ctx, "branches without a known continuation");
+    const fullName = structural!.names.generated(`join ${ctx} ${rest.i}`, `${ctx}.then`);
+    // A variable can have the name already.
+    const inScope = new Set(env.values());
+    let target = structural!.names.fn(fullName, stripPrefix(fullName, kernelNamespace));
+    for (let n = 2; inScope.has(target.rustName) || inScope.has(target.anttName); n++) {
+      target = structural!.names.fn(`${fullName} beside a variable ${n}`, stripPrefix(fullName, kernelNamespace));
+    }
+    const answer = structural!.resolve(type, ctx);
+    const inner = new Map(env);
+    const bind = localName(rest.k, inner);
+    inner.set(rest.i, bind);
+    variableTypes.set(rest.i, answer);
+    const calls = new Set<string>();
+    const body = lowerExpr(rest.f, inner, ctx, mode, calls, step);
+    const used = variableNames(body);
+    const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
+    const def: IrDef = {
+      fullName, shortName: structural!.names.sourceName(fullName), ...target,
+      params: [...captured, ...(used.has(bind) ? [{ name: bind, type: answer }] : [])].map((p) => ({ ...p, rustName: p.name, quant: "Many" })),
+      returnType: step, body, calls, recursive: false,
+    };
+    defs.push(def);
+    defByName.set(def.shortName, def);
+    joins.set(branches.i, {
+      fn: def.shortName, captured: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)), answer: used.has(bind) ? answer : undefined, step,
+    });
+    return lowerExpr(branches.f, env, ctx, mode, callsOut, step);
+  };
+
   const lowerStructuralCtor = (
     term: Extract<LTerm, { $: "Ctr" }>, env: Map<number, string>, ctx: string, mode: "runtime" | "law",
     callsOut: Set<string>, expected: IrType | undefined,
@@ -1051,6 +1088,13 @@ export function extractIrModule(
       const natVal = decodeNatLit(term);
       if (natVal !== null) return { kind: "NatLit", value: natVal };
       const { head, args } = unapply(term);
+      const join = head.$ === "Var" ? joins.get(head.i) : undefined;
+      if (join) {
+        callsOut.add(join.fn);
+        return typed({ kind: "Call", fn: join.fn, args: [
+          ...join.captured, ...(join.answer ? [lowerExpr(args[0]!, env, ctx, mode, callsOut, join.answer)] : []),
+        ] }, join.step);
+      }
       const type = head.$ === "Var" ? variableTypes.get(head.i) : undefined;
       const frame = frames.get(ctx);
       if (frame && type?.kind === "Adt" && type.name === frame.adt.shortName && args.length === 1) {
@@ -1091,6 +1135,7 @@ export function extractIrModule(
         }
         if (structural) {
           if (fnName === PROGRAM) return lowerProgram(args[0]!, env, ctx, mode, expected);
+          if (fnName === JOIN) return lowerJoin(args, env, ctx, mode, callsOut, expected);
           if (structural.effect(fnName)) {
             const { arity, ...request } = structural.signature(fnName, args, ctx);
             return lowerRequest({ action: fnName, ...request }, args.length === arity + 2 ? args.at(-1) : undefined, env, ctx, mode, callsOut, expected);
@@ -1763,14 +1808,14 @@ export function extractIrModule(
     }
     for (const def of defs) {
       if (!def.recursive) continue;
-      const position = decreasingParameter(def);
+      const order = decreasingParameter(def);
       const name = prepared.source(def.fullName);
       const settled = relays.has(name) || !prepared.folds(name);
-      if (position !== undefined && (settled || takesApart(def, position))) {
-        def.decreasing = position;
+      if (order !== undefined && (settled || (typeof order === "number" && takesApart(def, order)))) {
+        def.decreasing = order;
         continue;
       }
-      if (settled) throw new Bend2RattleUnsupportedError(def.shortName, "no single parameter gets smaller in every recursive call");
+      if (settled) throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call");
       // This function has others folded into it, but it only hands on what one
       // of them takes apart. That one has to stand for the recursion, so that
       // the definitions open one argument at a time. Start again.

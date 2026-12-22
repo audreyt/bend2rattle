@@ -96,24 +96,68 @@ export function takesApart(def: IrDef, position: number): boolean {
   return body.kind === "Match" && body.scrutinee.kind === "Var" && body.scrutinee.name === def.params[position]!.rustName;
 }
 
-// Find a parameter that every self-call replaces by a strict part of itself.
-// Bend's checker allows more, such as a lexicographic order; refuse those.
-export function decreasingParameter(def: IrDef): number | undefined {
+type Patterns = ReadonlyMap<string, IrPattern | { kind: "Alias"; value: IrExpr }>;
+
+// A match can give the caller the fields instead of the whole argument.
+function unchanged(arg: IrExpr, name: string, patterns: Patterns): boolean {
+  if (arg.kind === "Var") {
+    if (arg.name === name) return true;
+    const binding = patterns.get(arg.name);
+    if (binding?.kind === "Alias") return unchanged(binding.value, name, patterns);
+  }
+  const pat = patterns.get(name);
+  switch (pat?.kind) {
+    case "NatZero": return arg.kind === "NatLit" && arg.value === 0n;
+    case "NatSucc": {
+      if (arg.kind === "NatLit" && arg.value > 0n) return unchanged({ ...arg, value: arg.value - 1n }, pat.bind, patterns);
+      if (arg.kind !== "Prim" || arg.op !== "Nat.add") return false;
+      const [part, one] = arg.args;
+      return one?.kind === "NatLit" && one.value === 1n && part !== undefined && unchanged(part, pat.bind, patterns);
+    }
+    case "Bool": return arg.kind === "BoolLit" && arg.value === pat.value;
+    case "Ctor": return arg.kind === "Ctor" && arg.adt === pat.adt && arg.ctor === pat.ctor &&
+      arg.args.length === pat.binds.length && pat.binds.every((bind, i) => arg.args[i] !== undefined && unchanged(arg.args[i], bind, patterns));
+    case "Wildcard": return arg.kind === "Var" && arg.name === pat.bind;
+    default: return false;
+  }
+}
+
+// Record the pattern names up to and including the first strict part.
+// AnTT wants the pattern itself, not e.g. p + 1 in place of suc p.
+function descent(def: IrDef, args: readonly IrExpr[], smaller: ReadonlyMap<string, number>, patterns: Patterns): string[] | undefined {
+  const prefix: string[] = [];
+  for (const [i, param] of def.params.entries()) {
+    const arg = args[i];
+    if (!arg) return;
+    if (!unchanged(arg, param.rustName, patterns)) {
+      for (const [name, root] of smaller) {
+        if (root === i && unchanged(arg, name, patterns)) return [...prefix, name];
+      }
+      return;
+    }
+    prefix.push(param.rustName);
+  }
+}
+
+// Prefer a single parameter that gets smaller in every call.
+export function decreasingParameter(def: IrDef): IrDef["decreasing"] {
   const roots = new Map(def.params.map((p, n) => [p.rustName, n]));
   let candidates = new Set(def.params.keys());
+  const prefixes = new Map<Extract<IrExpr, { kind: "Call" }>, string[] | undefined>();
   // A part that was taken apart and is put together again is still that part.
   const partOf = (arg: IrExpr | undefined, smaller: ReadonlyMap<string, number>) =>
     arg?.kind === "Var" ? smaller.get(arg.name)
       : arg?.kind === "Ctor" && arg.args.every((x) => x.kind === "Var") ? smaller.get(rebuilt(arg.ctor, arg.args.map((x) => (x as { name: string }).name)))
       : undefined;
-  const visit = (expr: IrExpr, smaller: ReadonlyMap<string, number>): void => {
-    const here = (child: IrExpr) => visit(child, smaller);
+  const visit = (expr: IrExpr, smaller: ReadonlyMap<string, number>, patterns: Patterns): void => {
+    const here = (child: IrExpr) => visit(child, smaller, patterns);
     switch (expr.kind) {
       case "Call":
         if (expr.fn === def.shortName) {
           candidates = new Set([...candidates].filter((n) => {
             return partOf(expr.args[n], smaller) === n;
           }));
+          prefixes.set(expr, descent(def, expr.args, smaller, patterns));
         }
         return expr.args.forEach(here);
       case "Match": {
@@ -126,19 +170,21 @@ export function decreasingParameter(def: IrDef): number | undefined {
           for (const bind of binds) root === undefined ? inner.delete(bind) : inner.set(bind, root);
           const whole = target === undefined ? undefined : smaller.get(target);
           if (pattern.kind === "Ctor" && whole !== undefined) inner.set(rebuilt(pattern.ctor, binds), whole);
-          visit(body, inner);
+          visit(body, inner, target === undefined ? patterns : new Map(patterns).set(target, pattern));
         }
         return;
       }
       case "If": return [expr.cond, expr.thenBranch, expr.elseBranch].forEach(here);
       case "Let": {
         const inner = new Map(smaller);
+        const bindings = new Map(patterns);
         for (const b of expr.bindings) {
-          here(b.value);
+          visit(b.value, smaller, bindings);
           const part = b.value.kind === "Var" ? smaller.get(b.value.name) : undefined;
           part === undefined ? inner.delete(b.name) : inner.set(b.name, part);
+          bindings.set(b.name, { kind: "Alias", value: b.value });
         }
-        return visit(expr.body, inner);
+        return visit(expr.body, inner, bindings);
       }
       case "SomeLit": return here(expr.value);
       case "ListCons": return [expr.head, expr.tail].forEach(here);
@@ -148,8 +194,11 @@ export function decreasingParameter(def: IrDef): number | undefined {
       default: return;
     }
   };
-  visit(def.body, new Map());
-  return [...candidates].sort((a, b) => a - b)[0];
+  visit(def.body, new Map(), new Map());
+  if (candidates.size) return Math.min(...candidates);
+  if ([...prefixes.values()].includes(undefined)) return;
+  for (const [call, names] of prefixes) call.patternArgs = names;
+  return "lexicographic";
 }
 
 // The checked source can use a different termination argument. Only emit

@@ -16,7 +16,7 @@ import {
   returnModelRef,
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
-import { preconditions } from "./preconditions.ts";
+import { callCount, preconditions } from "./preconditions.ts";
 import { Names } from "./names.ts";
 import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
@@ -333,7 +333,11 @@ function emitAnttExpr(
       const def = ir.defByName.get(expr.fn);
       if (!def) throw new Error(`Unknown def in AnTT emitter: ${expr.fn}`);
       if (expr.args.length === 0) return `${sp}${def.anttName}`;
-      const args = expr.args.map((x) => `(${emitAnttExpr(x, ir, env, inClause, replaceTarget)})`).join(" ");
+      const args = expr.args.map((x, i) => {
+        const name = expr.patternArgs?.[i];
+        const pattern = name === undefined ? undefined : env.get(name);
+        return `(${pattern ?? emitAnttExpr(x, ir, env, inClause, replaceTarget)})`;
+      }).join(" ");
       return `(${sp}${def.anttName} ${args})`;
     }
     case "If": {
@@ -354,7 +358,8 @@ function emitAnttExpr(
     }
     case "Match": {
       const scrut = emitAnttExpr(expr.scrutinee, ir, env, inClause, replaceTarget);
-      const expandedArms = expandMatchArmsForAntt(expr.arms, ir, env, inClause, replaceTarget);
+      const matched = expr.scrutinee.kind === "Var" && /^\w+$/.test(scrut) ? scrut : undefined;
+      const expandedArms = expandMatchArmsForAntt(expr.arms, matched, ir, env, inClause, replaceTarget);
       return `(elim (${scrut}) [ ${expandedArms.join(" | ")} ])`;
     }
   }
@@ -365,8 +370,23 @@ function patternNames(ir: IrModule, env: ReadonlyMap<string, string>): Names {
   return ir.structural ? new Names([...env.keys(), ...ir.defs.map((d) => d.anttName)]) : new Names();
 }
 
+// AnTT does not let a case mention the variable that is matched. There it is
+// the pattern, also in all that was written with it before.
+const inCase = (text: string, matched: string, pattern: string) =>
+  text.replace(new RegExp(`(?<![\\w.])${matched}(?!\\w)`, "g"), () => pattern);
+
+function caseEnv(
+  env: ReadonlyMap<string, string>, matched: string | undefined, value: string, binds: readonly string[], whole?: string,
+): Map<string, string> {
+  const inner = new Map([...env].map(([k, v]) => [k, matched ? inCase(v, matched, value) : v]));
+  for (const b of binds) inner.set(b, b);
+  if (whole) inner.set(whole, value);
+  return inner;
+}
+
 function expandMatchArmsForAntt(
   arms: { pattern: IrPattern; body: IrExpr }[],
+  matched: string | undefined,
   ir: IrModule,
   env: Map<string, string>,
   inClause: boolean,
@@ -388,121 +408,54 @@ function expandMatchArmsForAntt(
   if (!firstPat) {
     throw new Error("Match with only wildcard arm is not supported in AnTT elim");
   }
+  const add = (pattern: string, binds: readonly string[], body: IrExpr, whole?: string): void => {
+    const value = binds.length ? `(${pattern})` : pattern;
+    out.push(`${pattern} ↦ ${emitAnttExpr(body, ir, caseEnv(env, matched, value, binds, whole), inClause, replaceTarget)}`);
+  };
+  const rest = (pattern: string, binds: readonly string[]): void => {
+    if (wildcard) add(pattern, binds, wildcard.body, wildcard.bind);
+  };
 
   if (firstPat.kind === "Bool") {
     const covered = new Set<boolean>();
     for (const arm of explicit) {
       const p = arm.pattern as Extract<IrPattern, { kind: "Bool" }>;
       covered.add(p.value);
-      const bodyStr = emitAnttExpr(arm.body, ir, env, inClause, replaceTarget);
-      out.push(`${p.value ? "true" : "false"} ↦ ${bodyStr}`);
+      add(String(p.value), [], arm.body);
     }
-    if (wildcard) {
-      for (const val of [true, false]) {
-        if (covered.has(val)) continue;
-        const armEnv = new Map(env);
-        if (wildcard.bind) armEnv.set(wildcard.bind, val ? "true" : "false");
-        const bodyStr = emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget);
-        out.push(`${val ? "true" : "false"} ↦ ${bodyStr}`);
-      }
-    }
+    for (const value of [true, false]) if (!covered.has(value)) rest(String(value), []);
     return out;
   }
 
   if (firstPat.kind === "None" || firstPat.kind === "Some") {
-    let hasNone = false;
-    let hasSome = false;
-    for (const arm of explicit) {
-      if (arm.pattern.kind === "None") {
-        hasNone = true;
-        out.push(`None ↦ ${emitAnttExpr(arm.body, ir, env, inClause, replaceTarget)}`);
-      } else if (arm.pattern.kind === "Some") {
-        hasSome = true;
-        const armEnv = new Map(env);
-        armEnv.set(arm.pattern.bind, arm.pattern.bind);
-        out.push(
-          `Some ${arm.pattern.bind} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`,
-        );
-      }
+    for (const { pattern, body } of explicit) {
+      if (pattern.kind === "None") add("None", [], body);
+      else if (pattern.kind === "Some") add(`Some ${pattern.bind}`, [pattern.bind], body);
     }
-    if (wildcard) {
-      if (!hasNone) {
-        const armEnv = new Map(env);
-        if (wildcard.bind) armEnv.set(wildcard.bind, "None");
-        out.push(`None ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
-      }
-      if (!hasSome) {
-        const armEnv = new Map(env);
-        const v = "opt_v";
-        if (wildcard.bind) armEnv.set(wildcard.bind, `(Some ${v})`);
-        out.push(`Some ${v} ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
-      }
-    }
+    if (!explicit.some((a) => a.pattern.kind === "None")) rest("None", []);
+    if (!explicit.some((a) => a.pattern.kind === "Some")) rest("Some opt_v", ["opt_v"]);
     return out;
   }
 
   if (firstPat.kind === "ListNil" || firstPat.kind === "ListCons") {
-    let hasNil = false;
-    let hasCons = false;
-    for (const arm of explicit) {
-      if (arm.pattern.kind === "ListNil") {
-        hasNil = true;
-        out.push(`[] ↦ ${emitAnttExpr(arm.body, ir, env, inClause, replaceTarget)}`);
-      } else if (arm.pattern.kind === "ListCons") {
-        hasCons = true;
-        const armEnv = new Map(env);
-        armEnv.set(arm.pattern.head, arm.pattern.head);
-        armEnv.set(arm.pattern.tail, arm.pattern.tail);
-        out.push(
-          `${arm.pattern.head} ∷ ${arm.pattern.tail} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`,
-        );
-      }
+    for (const { pattern, body } of explicit) {
+      if (pattern.kind === "ListNil") add("[]", [], body);
+      else if (pattern.kind === "ListCons") add(`${pattern.head} ∷ ${pattern.tail}`, [pattern.head, pattern.tail], body);
     }
-    if (wildcard) {
-      if (!hasNil) {
-        const armEnv = new Map(env);
-        if (wildcard.bind) armEnv.set(wildcard.bind, "[]");
-        out.push(`[] ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
-      }
-      if (!hasCons) {
-        const armEnv = new Map(env);
-        if (wildcard.bind) armEnv.set(wildcard.bind, "(list_h ∷ list_t)");
-        out.push(
-          `list_h ∷ list_t ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`,
-        );
-      }
-    }
+    if (!explicit.some((a) => a.pattern.kind === "ListNil")) rest("[]", []);
+    if (!explicit.some((a) => a.pattern.kind === "ListCons")) rest("list_h ∷ list_t", ["list_h", "list_t"]);
     return out;
   }
 
   if (firstPat.kind === "NatZero" || firstPat.kind === "NatSucc") {
-    let hasZero = false;
-    let hasSucc = false;
-    for (const arm of explicit) {
-      if (arm.pattern.kind === "NatZero") {
-        hasZero = true;
-        out.push(`zero ↦ ${emitAnttExpr(arm.body, ir, env, inClause, replaceTarget)}`);
-      } else if (arm.pattern.kind === "NatSucc") {
-        hasSucc = true;
-        const armEnv = new Map(env);
-        armEnv.set(arm.pattern.bind, arm.pattern.bind);
-        out.push(
-          `suc ${arm.pattern.bind} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`,
-        );
-      }
+    for (const { pattern, body } of explicit) {
+      if (pattern.kind === "NatZero") add("zero", [], body);
+      else if (pattern.kind === "NatSucc") add(`suc ${pattern.bind}`, [pattern.bind], body);
     }
-    if (wildcard) {
-      if (!hasZero) {
-        const armEnv = new Map(env);
-        if (wildcard.bind) armEnv.set(wildcard.bind, "zero");
-        out.push(`zero ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
-      }
-      if (!hasSucc) {
-        const armEnv = new Map(env);
-        const p = patternNames(ir, env).claim("nat_p");
-        if (wildcard.bind) armEnv.set(wildcard.bind, `(suc ${p})`);
-        out.push(`suc ${p} ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
-      }
+    if (!explicit.some((a) => a.pattern.kind === "NatZero")) rest("zero", []);
+    if (!explicit.some((a) => a.pattern.kind === "NatSucc")) {
+      const p = patternNames(ir, env).claim("nat_p");
+      rest(`suc ${p}`, [p]);
     }
     return out;
   }
@@ -514,27 +467,13 @@ function expandMatchArmsForAntt(
     for (const arm of explicit) {
       const p = arm.pattern as Extract<IrPattern, { kind: "Ctor" }>;
       covered.add(p.ctor);
-      const armEnv = new Map(env);
-      for (const b of p.binds) armEnv.set(b, b);
-      const patStr =
-        p.binds.length === 0 ? `${sp}${p.ctor}` : `${sp}${p.ctor} ${p.binds.join(" ")}`;
-      out.push(`${patStr} ↦ ${emitAnttExpr(arm.body, ir, armEnv, inClause, replaceTarget)}`);
+      add([sp + p.ctor, ...p.binds].join(" "), p.binds, arm.body);
     }
-    if (wildcard) {
-      for (const ctor of adt.ctors) {
-        if (covered.has(ctor.shortName)) continue;
-        const armEnv = new Map(env);
-        const names = patternNames(ir, env);
-        const binds = ctor.fields.map((f, idx) => names.claim(`${f.rustName}_${idx}`));
-        const ctorVal =
-          binds.length === 0
-            ? `${sp}${ctor.shortName}`
-            : `(${sp}${ctor.shortName} ${binds.join(" ")})`;
-        if (wildcard.bind) armEnv.set(wildcard.bind, ctorVal);
-        const patStr =
-          binds.length === 0 ? `${sp}${ctor.shortName}` : `${sp}${ctor.shortName} ${binds.join(" ")}`;
-        out.push(`${patStr} ↦ ${emitAnttExpr(wildcard.body, ir, armEnv, inClause, replaceTarget)}`);
-      }
+    for (const ctor of adt.ctors) {
+      if (covered.has(ctor.shortName)) continue;
+      const names = patternNames(ir, env);
+      const binds = ctor.fields.map((f, idx) => names.claim(`${f.rustName}_${idx}`));
+      rest([sp + ctor.shortName, ...binds].join(" "), binds);
     }
     return out;
   }
@@ -689,7 +628,21 @@ function together(mark: string, declarations: readonly (readonly string[])[]): s
   return [`${before}mutual`, ...declarations.flatMap((d) => [...d.map((line) => `  ${line}`), ""])];
 }
 
-function emitSpecsLibAntt(ir: IrModule): string {
+// A recursive call can feed another call. Give the tactic one step of
+// both the definition and its condition, without naming Rust branches.
+function specPlan(ir: IrModule) {
+  const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
+  const steps = new Set([...ir.defs, ...conditions.values()].filter((d) => d.decreasing === "lexicographic"));
+  // Long programs overwhelm the tactic if every definition is open. Leave
+  // open what a condition mentions: the tactic alone checks each call.
+  const open = calledDefs([...conditions.values()].map((c) => c.body), ir);
+  const closed = new Set(ir.defs.filter((d) => ir.structural && !open.has(d)));
+  return { conditions, steps, closed };
+}
+
+type SpecPlan = ReturnType<typeof specPlan>;
+
+function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan): string {
   const lines: string[] = [];
   lines.push(
     "from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, leb, ltb, max, min, not, true, ℕ, [], ◌&&◌, ◌+◌, ◌∷◌, ◌||◌",
@@ -727,9 +680,10 @@ function emitSpecsLibAntt(ir: IrModule): string {
   ) {
     lines.push("from native.List use get_elem?, length");
   }
-  if (hasNatMatch(ir) || ir.defs.some((d) => d.recursive && d.params[d.decreasing ?? 0]?.type.kind === "Nat")) {
+  if (hasNatMatch(ir) || ir.defs.some((d) => d.recursive && d.decreasing !== "lexicographic" && d.params[d.decreasing ?? 0]?.type.kind === "Nat")) {
     lines.push("from Prim.Native.Nat use zero, suc");
   }
+  if (steps.size) lines.push("from std.Path use refl, \u25cc\u2261\u25cc");
   lines.push("");
   const eq = ir.support?.eq ?? "str_eq";
   const empty = ir.support?.empty ?? "str_is_empty";
@@ -793,11 +747,10 @@ function emitSpecsLibAntt(ir: IrModule): string {
     if (any) lines.push(`abbrev pub ${anyName} : ${shortName}`, `${anyName} = ${emitAnttExpr(any, ir, new Map(), false)}`, "");
   }
 
-  const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
-  const closed = closedSpecs(ir);
-  // The conditions exist only in the specs, so only the specs can call them.
-  const scope = { ...ir, defByName: new Map([...ir.defByName, ...[...conditions.values()].map((d) => [d.shortName, d] as const)]) };
-  for (const def of ir.defs.flatMap((d) => [d, conditions.get(d.shortName) ?? []].flat())) {
+  // The conditions and call counts exist only in the specs.
+  const definitions = ir.defs.flatMap((d) => [d, conditions.get(d.shortName) ?? [], steps.has(d) ? callCount(d) : []].flat());
+  const scope = { ...ir, defByName: new Map(definitions.map((d) => [d.shortName, d])) };
+  for (const def of definitions) {
     const paramTys = def.params.map((p) => anttType(p.type, false));
     const retTy = anttType(def.returnType, false);
     const sig = paramTys.length === 0 ? retTy : `${paramTys.join(" → ")} → ${retTy}`;
@@ -805,7 +758,16 @@ function emitSpecsLibAntt(ir: IrModule): string {
     const env = new Map<string, string>();
     for (const p of def.params) env.set(p.rustName, p.rustName);
     if (def.recursive && ir.structural) {
-      lines.push(...recursiveClauses(def, scope));
+      const { clauses, expansion } = recursiveClauses(def, scope);
+      for (const { patterns, body } of clauses) lines.push(`${def.anttName} ${patterns} = ${body}`);
+      if (steps.has(def)) {
+        const binders = def.params.map((p, i) => `(${p.rustName} : ${paramTys[i]})`).join(" ");
+        const args = def.params.map((p) => p.rustName).join(" ");
+        const step = `${def.anttName}-step`;
+        lines.push("", `pub ${step} : ${binders} \u2192 ${def.anttName} ${args} \u2261 ${expansion}`);
+        if (closed.has(def)) lines.push(`unfolding ${def.anttName}`);
+        for (const { patterns } of clauses) lines.push(`${step} ${patterns} = refl`);
+      }
     } else if (def.recursive) {
       const first = def.params[0]!;
       if (
@@ -844,13 +806,13 @@ function emitSpecsLibAntt(ir: IrModule): string {
 // AnTT accepts recursion only through the patterns on the left of a clause.
 // Turn each match on a parameter, or on a part of one, into clauses, and
 // carry the lets above it to the right-hand sides.
-function recursiveClauses(def: IrDef, ir: IrModule): string[] {
-  const lines: string[] = [];
+function recursiveClauses(def: IrDef, ir: IrModule) {
+  const clauses: { patterns: string; body: string }[] = [];
   const parts = new Set(def.params.map((p) => p.rustName));
   const visit = (
     body: IrExpr, patterns: readonly string[], env: ReadonlyMap<string, string>, open: ReadonlySet<string>,
     lets: readonly { readonly name: string; readonly value: IrExpr }[],
-  ): void => {
+  ): string => {
     if (body.kind === "Let") {
       const inner = new Map(env);
       for (const b of body.bindings) inner.set(b.name, b.name);
@@ -862,22 +824,22 @@ function recursiveClauses(def: IrDef, ir: IrModule): string[] {
     // recursive call depends on it.
     const split = direct ? body : recursiveMatch(right, open, def.shortName);
     if (split?.kind !== "Match" || split.scrutinee.kind !== "Var") {
-      lines.push(`${[def.anttName, ...patterns].join(" ")} = ${emitAnttExpr(right, ir, new Map(env), false)}`);
-      return;
+      const result = emitAnttExpr(right, ir, new Map(env), false);
+      clauses.push({ patterns: patterns.join(" "), body: result });
+      return result;
     }
     const target = split.scrutinee.name;
-    for (const { pattern, binds, body: arm, whole } of coveringArms(split.arms, ir, env)) {
-      const replace = (text: string) => text.replace(new RegExp(`(?<![\\w.])${target}(?!\\w)`, "g"), () => pattern);
-      const inner = new Map([...env].map(([k, v]) => [k, replace(v)]));
-      inner.set(target, pattern);
-      for (const b of binds) inner.set(b, b);
-      if (whole) inner.set(whole, pattern);
-      visit(replaceNode(right, split, arm), patterns.map(replace), inner,
+    const arms = coveringArms(split.arms, ir, env).map(({ pattern, binds, body: arm, whole }) => {
+      const inner = caseEnv(env, target, pattern, binds, whole);
+      const result = visit(replaceNode(right, split, arm), patterns.map((text) => inCase(text, target, pattern)), inner,
         new Set([...open, ...binds].filter((x) => x !== target)), direct ? lets : []);
-    }
+      const head = pattern.startsWith("(") ? pattern.slice(1, -1) : pattern;
+      return `${head} \u21a6 ${result}`;
+    });
+    return `(elim ${target} [ ${arms.join(" | ")} ])`;
   };
-  visit(def.body, def.params.map((p) => p.rustName), new Map([...parts].map((p) => [p, p])), parts, []);
-  return lines;
+  const expansion = visit(def.body, def.params.map((p) => p.rustName), new Map([...parts].map((p) => [p, p])), parts, []);
+  return { clauses, expansion };
 }
 
 /** The first match on an open variable whose arms call the function again. */
@@ -941,18 +903,6 @@ function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrMo
   });
 }
 
-/**
- * The functions whose definition a proof sees only if it opens it. With all of
- * them open, a long program is too much for the tactic. The proof that a call
- * meets its condition is left to the tactic alone, so what a condition mentions
- * stays open.
- */
-function closedSpecs(ir: IrModule): ReadonlySet<IrDef> {
-  if (!ir.structural) return new Set();
-  const open = calledDefs([...preconditions(ir).values()].map((c) => c.body), ir);
-  return new Set(ir.defs.filter((d) => !open.has(d)));
-}
-
 function calledDefs(node: unknown, ir: IrModule, found: Set<IrDef> = new Set()): Set<IrDef> {
   if (typeof node !== "object" || node === null) return found;
   const e = node as IrExpr;
@@ -982,25 +932,25 @@ function canReturn(e: IrExpr, ir: IrModule): boolean {
 const clauseName = (law: IrLaw) => law.clauseName ?? law.shortName;
 const moduleName = (law: IrLaw) => law.rustName ?? toSnakeIdent(law.shortName);
 
-function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningResult): string {
+function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningResult, { steps, closed }: SpecPlan): string {
   const lines: string[] = [];
   lines.push("from RattleGenerated.Prelude use ThisTarget");
   lines.push("mod proofs ⦃this_target : ThisTarget⦄ where");
   lines.push("");
-  lines.push("pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic");
+  lines.push(steps.size ? "from Rattle.core.specs.Lemmas.Auto use with_elements"
+    : "pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic");
   lines.push("");
   if (ir.structural) {
     const bits = collectUsedPrims(ir).has("F32.bits");
     lines.push(`use Rattle.${crateName}.crate.needs as needs`, `use Rattle.${crateName}.specs as specs`);
-    if (bits) {
-      const helper = floatBits(ir.support!.bits);
-      lines.push(...helper.proofImports, "", helper.proof);
-    }
+    const helper = bits && floatBits(ir.support!.bits);
+    if (helper) lines.push(...helper.proofImports);
+    if (steps.size) lines.push("", `pub ruleset default_tactic = (with_elements, ${[...steps].map((d) => `specs.${d.anttName}-step`).join(", ")})`);
+    if (helper) lines.push("", helper.proof);
     lines.push("");
     const prove = (name: string, opened: readonly IrDef[]) => lines.push(
       `pub ${name} {𝓁} : needs.${name}-goal {𝓁}`, `unfolding ${opened.map((d) => `specs.${d.anttName}`).join(" ")}`,
       `${name} known = grind (default_tactic)`, "");
-    const closed = closedSpecs(ir);
     // A function and its definition have the same shape, so one step into the
     // definition is enough. A law can need all that it mentions.
     for (const def of closed) if (canReturn(def.body, ir)) prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def]);
@@ -1839,7 +1789,7 @@ function emitListGetHelpers(ir: IrModule): string[] {
   return lines;
 }
 
-function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
+function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: SpecPlan): string {
   const lines: string[] = [];
   if (ir.adts.some((a) => a.empty)) lines.push("use core::convert::Infallible;");
   if (ir.adts.length > 0) lines.push("use core::marker::Model;");
@@ -1887,7 +1837,6 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
   lines.push(...emitListGetHelpers(ir));
   if (collectUsedPrims(ir).has("F32.bits")) lines.push(floatBits(ir.support!.bits).rust);
 
-  const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
   for (const def of ir.defs) {
     const owned = ir.ownedMode;
     const needsLt =
@@ -1958,7 +1907,7 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
   lines.push("from RattleGenerated.Prelude use ThisTarget");
   lines.push("mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where");
   lines.push(`use Rattle.${crateName}.crate.given {𝓁} as given`);
-  if (ir.trees) lines.push(`use Rattle.${crateName}.specs as specs`);
+  if (ir.trees || ir.defs.some((d) => d.decreasing === "lexicographic")) lines.push(`use Rattle.${crateName}.specs as specs`);
   lines.push("from native.List use length");
   if (ir.structural) lines.push("from RattleGenerated.Prelude use ℕ", "from RattleOwnership.References use RefValue");
   lines.push("");
@@ -1974,9 +1923,12 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
   }
   for (const def of ir.defs) {
     if (!def.recursive) continue;
-    const first = def.params[def.decreasing ?? 0]!;
+    const params = def.params.map((p) => p.rustName).join(" ");
+    const first = def.params[typeof def.decreasing === "number" ? def.decreasing : 0]!;
     let measure: string;
-    if (first.type.kind === "Nat") {
+    if (def.decreasing === "lexicographic") {
+      measure = `specs.${def.anttName}-calls ${params}`;
+    } else if (first.type.kind === "Nat") {
       measure = first.rustName;
     } else if (first.type.kind === "List") {
       measure = `length ${first.rustName}.now`;
@@ -1988,7 +1940,6 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
         `recursion on ${first.type.kind} is outside the boot subset (recurse on Nat or List first parameters)`,
       );
     }
-    const params = def.params.map((p) => p.rustName).join(" ");
     lines.push(`abbrev pub kernel-${def.rustName}-size : given.kernel-${def.rustName}-size-type`);
     lines.push(`kernel-${def.rustName}-size ${params} = ${measure}`);
     lines.push("");
@@ -2018,15 +1969,16 @@ export function emitRattleCrate(
     : `load("//bazel:rules.bzl", "rattle_library")\n\nrattle_library(\n    name = "${opts.crateName}",${needsStd ? '\n    deps = ["//library/std"],' : ""}\n)\n`;
 
   files.push({ relPath: "BUILD.bazel", content: buildBazel });
-  files.push({ relPath: "specs/Lib.antt", content: emitSpecsLibAntt(ir) });
-  files.push({ relPath: "proofs/Lib.antt", content: emitProofsLibAntt(ir, opts.crateName, plan) });
+  const specs = specPlan(ir);
+  files.push({ relPath: "specs/Lib.antt", content: emitSpecsLibAntt(ir, specs) });
+  files.push({ relPath: "proofs/Lib.antt", content: emitProofsLibAntt(ir, opts.crateName, plan, specs) });
   if (ir.defs.some((d) => d.recursive) || (ir.structural && ir.trees)) {
     files.push({
       relPath: "proofs/Invariants.antt",
       content: emitInvariantsAntt(ir, opts.crateName),
     });
   }
-  files.push({ relPath: "src/kernel.rt", content: emitKernelRt(ir, plan) });
+  files.push({ relPath: "src/kernel.rt", content: emitKernelRt(ir, plan, specs) });
   if (opts.lawsSource !== undefined) {
     files.push({
       relPath: "src/laws.rt",

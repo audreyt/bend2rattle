@@ -4,7 +4,7 @@ import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
 import { spelling } from "./names.ts";
-import { fromWord, toWord, WORD_DEFINITIONS } from "./words.ts";
+import { fromWord, match, toWord, WORD_DEFINITIONS } from "./words.ts";
 import { apply, hasVariable, isNative, StructuralTypes, substitute, telescope, unapply } from "./structural.ts";
 
 export interface Definition {
@@ -20,6 +20,13 @@ export interface Definition {
 interface Suspension {
   readonly term: LTerm;
   readonly scope: ReadonlyMap<number, Suspension>;
+}
+
+/** What follows an IO program: `last`, as a function of the variable `i`. */
+interface Rest {
+  readonly rest: LTerm;
+  readonly last: LTerm;
+  readonly i: number;
 }
 
 function app(f: LTerm, x: LTerm): LTerm {
@@ -40,6 +47,8 @@ function signature(type: LTerm): { readonly arity: number; readonly open: boolea
 
 /** Marks an IO program that is a value, for the host to run. */
 export const PROGRAM = "IO program";
+/** Marks branches that go on in the same way: the type of the answer, what follows it, and the branches. */
+export const JOIN = "IO join";
 
 // What an IO(A) is applied to when nothing follows it: give the result.
 function finish(result: LTerm): Suspension[] {
@@ -52,7 +61,10 @@ function suspend(term: LTerm): Suspension {
 
 // No generated target function accepts a function pointer. A callback must
 // reduce at a concrete use site; a residual open argument is an error.
+
+/** Enough for any program that a person writes, and a stop for one that never ends. */
 const LIMIT = 100_000;
+const DEPTH = 2_048;
 
 class Specializer {
   private readonly used = new Set<string>();
@@ -68,6 +80,10 @@ class Specializer {
   /** The types of variables that hold a function or an IO program. */
   private readonly functions = new Map<number, LTerm>();
   private sequenced = false;
+  /** The variables that stand for what follows a branch. */
+  private readonly joins = new Set<number>();
+  /** How many requests come before what is being expanded. */
+  private asked = 0;
   /** The source name of each opened definition, and of the one being entered. */
   private readonly origin = new Map<string, string>();
   private readonly references = new Map<string, ReadonlySet<string>>();
@@ -135,8 +151,17 @@ class Specializer {
   }
 
   private reduce(node: Suspension, args: readonly Suspension[], depth: number): LTerm {
-    if (--this.remaining < 0 || depth > 512) {
-      throw new Bend2RattleUnsupportedError("specialization", "expansion limit exceeded");
+    // The head of a term needs no level of its own, which a long program would run out of.
+    for (;;) {
+      const next = this.step(node, args, depth);
+      if ("$" in next) return next;
+      ({ node, args } = next);
+    }
+  }
+
+  private step(node: Suspension, args: readonly Suspension[], depth: number): LTerm | { readonly node: Suspension; readonly args: readonly Suspension[] } {
+    if (--this.remaining < 0 || depth > DEPTH) {
+      throw new Bend2RattleUnsupportedError(this.header || "specialization", `expansion limit exceeded: more than ${depth > DEPTH ? `${DEPTH} levels` : `${LIMIT} steps`}`);
     }
     const { term, scope } = node;
     const visit = (child: LTerm) => this.reduce({ term: child, scope }, [], depth + 1);
@@ -145,10 +170,11 @@ class Specializer {
     );
     switch (term.$) {
       case "App":
-        return this.reduce({ term: term.f, scope }, [{ term: term.x, scope }, ...args], depth + 1);
+        // Hand on what a variable stands for. A chain of them would grow with the program.
+        return { node: { term: term.f, scope }, args: [(term.x.$ === "Var" && scope.get(term.x.i)) || { term: term.x, scope }, ...args] };
       case "Var": {
         const bound = scope.get(term.i);
-        if (bound) return this.reduce(bound, args, depth + 1);
+        if (bound) return { node: bound, args };
         const type = this.functions.get(term.i);
         const known = type && telescope(type);
         if (known && this.structural!.program(known.result) && args.length === known.binders.length + 2) return this.request(term, args, depth);
@@ -169,16 +195,23 @@ class Specializer {
         const generic = this.structural && this.callable(term.k);
         if (generic) return this.open(generic, args, depth);
         if (!this.structural && isTemplateHelper(term.k)) {
-          return this.reduce(suspend(templateHelper(this.bundle, term.k)), args, depth + 1);
+          return { node: suspend(templateHelper(this.bundle, term.k)), args };
         }
         const helper = this.helpers.get(term.k) ?? this.curried.get(term.k);
         if (helper) {
           this.used.add(term.k);
-          return this.reduce(suspend(helper.body), args, depth + 1);
+          return { node: suspend(helper.body), args };
         }
         const [domain, cond, yes, no, ...tail] = args;
         if (term.k === "Bool.pick" && domain && cond && yes && no && tail.length) {
           let result = this.reduce(domain, [], depth + 1);
+          const answer = this.structural?.program(result);
+          const [outer, next] = tail;
+          if (answer && outer && next) {
+            return this.goOn(answer, this.rest(next, depth), depth, (rest) => app(
+              match([["True", this.reduce(yes, [outer, rest], depth + 1)], ["False", this.reduce(no, [outer, rest], depth + 1)]]),
+              this.reduce(cond, [], depth + 1)));
+          }
           for (const _arg of tail) {
             if (result.$ !== "All") {
               throw new Bend2RattleUnsupportedError(term.k, "unknown callback result type");
@@ -192,7 +225,7 @@ class Specializer {
       }
       case "Ann":
         return args.length || term.T.$ === "All"
-          ? this.reduce({ term: term.x, scope }, args, depth + 1)
+          ? { node: { term: term.x, scope }, args }
           : { ...term, T: visit(term.T), x: visit(term.x) };
       case "Let": {
         if (this.structural) return this.shareLet(term, scope, args, depth);
@@ -202,14 +235,14 @@ class Specializer {
           if (index === undefined) throw new TypeError("missing let binder");
           inner.set(index, { term: x, scope });
         }
-        return this.reduce({ term: term.f, scope: inner }, args, depth + 1);
+        return { node: { term: term.f, scope: inner }, args };
       }
       case "Lam":
       case "All": {
         const inner = new Map(scope);
         if (term.$ === "Lam" && args[0]) {
           inner.set(term.i, args[0]);
-          return this.reduce({ term: term.f, scope: inner }, args.slice(1), depth + 1);
+          return { node: { term: term.f, scope: inner }, args: args.slice(1) };
         }
         // Fresh levels and distinct printed pattern names avoid both kinds
         // of capture, even if a helper and its caller both bind `x`.
@@ -217,6 +250,7 @@ class Specializer {
         const i = binder.i;
         const k = term.$ === "Lam" ? binder.k : term.k;
         inner.set(term.i, suspend({ $: "Var", k, i }));
+        if (this.joins.has(term.i)) this.joins.add(i);
         if (term.$ === "All") {
           return { ...term, k, i, A: visit(term.A), B: this.reduce({ term: term.B, scope: inner }, [], depth + 1) };
         }
@@ -245,6 +279,7 @@ class Specializer {
         return proceed({ ...term, h: visit(term.h), m: visit(term.m) });
       case "ADT":
       case "Ctr": {
+        if (this.isLiteral(term)) return term;
         const built = { ...term, x: term.x.map(visit) };
         if (this.structural && built.$ === "Ctr" && (built.k === "U32" || built.k === "F32") && decodeU32Lit(built, built.k) === null) {
           return this.reduce(suspend(fromWord(built.k, built.x[0]!)), args, depth + 1);
@@ -259,7 +294,7 @@ class Specializer {
         return proceed(term);
       case "Rwt":
         // A rewrite changes the type of its body, not the value.
-        if (this.structural) return this.reduce({ term: term.f, scope }, args, depth + 1);
+        if (this.structural) return { node: { term: term.f, scope }, args };
         throw new Bend2RattleUnsupportedError("specialization", `cannot specialize ${term.$}`);
       case "Rfl":
       case "Typ":
@@ -274,7 +309,9 @@ class Specializer {
   // Name the answer, so that the rest of the program is a function of it.
   private request(action: LTerm, args: readonly Suspension[], depth: number): LTerm {
     const { i, k } = this.fresh();
+    this.asked++;
     const rest = this.reduce(args.at(-1)!, [suspend({ $: "Var", k, i })], depth + 1);
+    this.asked--;
     let type = action.$ === "Ref" ? this.structural!.effect(action.k) : undefined;
     const values = args.slice(0, -1).map((arg) => {
       const value = this.reduce(arg, [], depth + 1);
@@ -289,6 +326,15 @@ class Specializer {
     return app(apply(action, values), { $: "Lam", k, i, f: rest });
   }
 
+  // One number is a word of 32 bits, so a program can hold very many of these.
+  private readonly literals = new WeakMap<LTerm, boolean>();
+  private isLiteral(term: LTerm): boolean {
+    if (term.$ !== "Ctr") return false;
+    let known = this.literals.get(term);
+    if (known === undefined) this.literals.set(term, known = term.x.every((x) => this.isLiteral(x)));
+    return known;
+  }
+
   private noteFunction(i: number, type: LTerm | undefined): void {
     if (type && this.structural && (type.$ === "All" || this.structural.program(type) || this.structural.isFunction(type))) this.functions.set(i, type);
   }
@@ -298,6 +344,7 @@ class Specializer {
   private sequence(term: LTerm, then: (value: LTerm) => LTerm): LTerm {
     if (!this.callsGiven(term)) return then(term);
     const { head, args } = unapply(term);
+    if (head.$ === "Var" && (this.joins.has(head.i) || head.i === this.frame?.under.i)) return this.each(args, (values) => then(apply(head, values)));
     if (args.length > 0 && head.$ === "Var") {
       const type = this.functions.get(head.i);
       if (!type) throw new Bend2RattleUnsupportedError("call", "function value of unknown type");
@@ -324,6 +371,9 @@ class Specializer {
     if (head.$ === "Ref" && head.k === "Bool.pick") {
       const [type, cond, yes, no] = args;
       return this.sequence(cond!, (c) => apply(head, [type!, c, this.settle(yes!), this.settle(no!)]));
+    }
+    if (head.$ === "Ref" && head.k === JOIN) {
+      return apply(head, args.map((arg) => (arg.$ === "Lam" ? { ...arg, f: this.settle(arg.f) } : arg)));
     }
     if (term.$ === "Let") return this.each(term.v, (v) => ({ ...term, v, f: this.settle(term.f) }));
     const rest = args.at(-1);
@@ -375,20 +425,22 @@ class Specializer {
     };
     // What comes after is not known yet. Decide when this is reduced again.
     if (args.length < binders.length + 2) return call(args);
-    const { i, k } = this.fresh();
-    const last = this.reduce(args.at(-1)!, [suspend({ $: "Var", k, i })], depth + 1);
+    const next = this.rest(args.at(-1)!, depth);
+    const { rest, last, i } = next;
+    const ready = [...args.slice(0, -1), suspend(rest)];
     const answer = last.$ === "Ctr" && last.k === "Emit" ? last.x[0] : undefined;
     if (answer?.$ !== "Var" || answer.i !== i) {
       let head = last;
       while (head.$ === "App") head = head.f;
       const returns = head.$ === "Var" && head.i === this.frame?.under.i;
-      if (last.$ === "App" && head.$ === "Var" && !returns) return call(args);
+      const known = head.$ === "Var" && (returns || this.joins.has(head.i) || this.functions.has(head.i));
+      if (last.$ === "App" && head.$ === "Var" && !known) return call(ready);
       // A tail call passes the stack on. Otherwise the lambda makes a frame.
       const tail = returns && last.$ === "App" && last.f === head && last.x.$ === "Var" && last.x.i === i;
       if (tail || this.reaches(name, name)) {
         const outer = this.reduce(args.at(-2)!, [], depth + 1);
         // Inside a still open bind, neither the result nor the rest is fixed.
-        if (outer.$ === "Var") return call(args);
+        if (outer.$ === "Var") return call(ready);
         const resultName = this.structural.name(outer, name);
         const worker = this.structural.names.generated(`worker ${name} ${resultName}`, `${name}.into.${resultName}`);
         if (!this.workers.has(worker)) {
@@ -399,9 +451,10 @@ class Specializer {
           this.pending.add({ ...def, name: worker, frame });
         }
         const inputs = args.slice(0, -2).map((a) => this.reduce(a, [], depth + 1));
-        return apply({ $: "Ref", k: worker }, [...inputs, tail ? head : { $: "Lam", k, i, f: last }]);
+        return apply({ $: "Ref", k: worker }, [...inputs, tail ? head : rest]);
       }
-      return instance ? this.inline(def, binders, args, depth) : undefined;
+      if (!instance) this.used.add(name);
+      return this.inline(def, binders, args, depth, next);
     }
     return call(args.slice(0, -2));
   }
@@ -504,16 +557,57 @@ class Specializer {
     return live.reduce<LTerm>((f, x) => app(f, this.reduce(x, [], depth + 1)), { $: "Ref", k: label });
   }
 
-  // Bind each argument that is not trivial, so that it is computed once.
+  /** What follows an IO program, as a function of its answer. */
+  private rest(next: Suspension, depth: number): Rest {
+    const { i, k } = this.fresh();
+    const last = this.reduce(next, [suspend({ $: "Var", k, i })], depth + 1);
+    return { rest: { $: "Lam", k, i, f: last }, last, i };
+  }
+
+  // Every branch of an IO program goes on with what follows it. If that has
+  // branches of its own, a copy in each would double the output at every step.
+  // Then keep one copy, and let the branches refer to it.
+  private goOn(answer: LTerm, { rest, last }: Rest, depth: number, program: (rest: Suspension) => LTerm): LTerm {
+    // Two functions that call each other would have no argument that gets smaller.
+    const loops = this.asked === 0 && [...namesIn(last)].some((name) => this.source(name) === this.header || this.reaches(this.source(name), this.header));
+    if (!branches(last) || loops || this.structural!.isFunction(answer)) return program(suspend(rest));
+    const { i, k } = this.fresh();
+    this.joins.add(i);
+    const body = program(suspend({ $: "Var", k, i }));
+    if (uses(body, i) > 1) return apply({ $: "Ref", k: JOIN }, [answer, rest, { $: "Lam", k, i, f: body }]);
+    return this.reduce({ term: body, scope: new Map([[i, suspend(rest)]]) }, [], depth + 1);
+  }
+
   private inline(
+    def: Definition, binders: readonly Extract<LTerm, { $: "All" }>[], args: readonly Suspension[], depth: number, next?: Rest,
+  ): LTerm {
+    const answer = args.length === binders.length + 2 && this.structural!.program(this.resultOf(def, args, depth));
+    if (!answer) return this.expand(def, binders, args, depth);
+    return this.goOn(answer, next ?? this.rest(args.at(-1)!, depth), depth, (rest) => this.expand(def, binders, [...args.slice(0, -1), rest], depth));
+  }
+
+  /** The type of a call, once its erased arguments are known. */
+  private resultOf(def: Definition, args: readonly Suspension[], depth: number): LTerm {
+    let type = def.type;
+    for (let n = 0; type.$ === "All"; n++) type = type.q.$ === "None" ? substitute(type.B, type.i, this.reduce(args[n]!, [], depth + 1)) : type.B;
+    return type;
+  }
+
+  // Bind each argument that is not trivial, so that it is computed once.
+  private expand(
     def: Definition, binders: readonly Extract<LTerm, { $: "All" }>[], args: readonly Suspension[], depth: number,
   ): LTerm {
     const kept: { readonly k: string; readonly i: number; readonly v: LTerm }[] = [];
     let type = def.type;
     const actual = args.map((arg, n): Suspension => {
       const binder = binders[n];
-      const v = this.reduce(arg, [], depth + 1);
       const expected = type.$ === "All" ? type.A : undefined;
+      // Expand a function where it is called.
+      if (!expected || (binder?.q.$ !== "None" && this.structural!.isFunction(expected))) {
+        if (type.$ === "All") type = type.B;
+        return arg;
+      }
+      const v = this.reduce(arg, [], depth + 1);
       if (type.$ === "All") type = type.q.$ === "None" ? substitute(type.B, type.i, v) : type.B;
       if (!binder || binder.q.$ === "None" || v.$ === "Var" || isConstant(v) || this.isFunctionValue(v)) return suspend(v);
       const { i, k } = this.fresh();
@@ -551,9 +645,8 @@ class Specializer {
   private callees(name: string): ReadonlySet<string> {
     const known = this.references.get(name);
     if (known) return known;
-    const found = new Set<string>();
     const def = this.definition(name);
-    if (def?.v && !isNative(name)) collectNames(this.bundle.bend.term_lower(def.v, 0), found);
+    const found = namesIn(def?.v && !isNative(name) ? this.bundle.bend.term_lower(def.v, 0) : undefined);
     this.references.set(name, found);
     return found;
   }
@@ -565,6 +658,11 @@ class Specializer {
     const inner = new Map(scope);
     const kept: { readonly k: string; readonly i: number; readonly q: (typeof term.q)[number]; readonly v: LTerm }[] = [];
     for (const [j, x] of term.v.entries()) {
+      // Nothing at run time uses an erased let. Its value may not even end.
+      if (term.q[j]!.$ === "None") {
+        inner.set(term.i[j]!, { term: x, scope });
+        continue;
+      }
       const v = this.reduce({ term: x, scope }, [], depth + 1);
       if (isConstant(v) || this.isFunctionValue(v) || this.isProofValue(v)) {
         inner.set(term.i[j]!, suspend(v));
@@ -590,7 +688,7 @@ class Specializer {
   }
 
   private isFunctionValue(term: LTerm): boolean {
-    if (term.$ === "Lam" || term.$ === "Mat") return true;
+    if (term.$ === "Lam" || term.$ === "Mat" || term.$ === "Efq") return true;
     let head: LTerm = term;
     let count = 0;
     while (head.$ === "App") {
@@ -690,11 +788,25 @@ function isConstant(term: LTerm): boolean {
   return term.$ === "Ref" || (term.$ === "Ctr" && term.x.every(isConstant));
 }
 
-function collectNames(term: unknown, found: Set<string>): void {
-  if (Array.isArray(term)) return term.forEach((t) => collectNames(t, found));
-  if (typeof term !== "object" || term === null) return;
+function namesIn(term: unknown, found = new Set<string>()): Set<string> {
+  if (typeof term !== "object" || term === null) return found;
   if ("$" in term && term.$ === "Ref" && "k" in term && typeof term.k === "string") found.add(term.k);
-  Object.values(term).forEach((t) => collectNames(t, found));
+  Object.values(term).forEach((t) => namesIn(t, found));
+  return found;
+}
+
+/** Whether a program can go one of several ways here. */
+function branches(term: unknown): boolean {
+  if (typeof term !== "object" || term === null) return false;
+  const t = term as LTerm;
+  return (t.$ === "Mat" && t.m.$ !== "Efq") || Object.values(term).some(branches);
+}
+
+/** How often a term uses a variable. */
+function uses(term: unknown, i: number): number {
+  if (typeof term !== "object" || term === null) return 0;
+  const t = term as LTerm;
+  return t.$ === "Var" ? Number(t.i === i) : Object.values(term).reduce<number>((n, x) => n + uses(x, i), 0);
 }
 
 export function prepareDefinitions(

@@ -13,7 +13,7 @@ const ctr = (k: string, ...x: LTerm[]): LTerm => ({ $: "Ctr", k, x });
 const lam = (k: string, i: number, f: LTerm): LTerm => ({ $: "Lam", k, i, f });
 const call = (f: LTerm, ...args: LTerm[]): LTerm => args.reduce<LTerm>((g, x) => ({ $: "App", f: g, x }), f);
 const all = (k: string, i: number, A: LTerm, B: LTerm): LTerm => ({ $: "All", q: many, k, i, A, B });
-const match = (cases: readonly (readonly [string, LTerm])[]): LTerm =>
+export const match = (cases: readonly (readonly [string, LTerm])[]): LTerm =>
   cases.reduceRight<LTerm>((m, [k, h]) => ({ $: "Mat", k, h, m }), { $: "Efq" });
 
 const bit = (value: boolean): LTerm => ctr(value ? "True" : "False");

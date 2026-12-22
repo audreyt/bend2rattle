@@ -759,4 +759,268 @@ def probe() -> IO(U32):
     a : U32 <- b2r.continue()
     b : U32 <- B2rContinue()
     IO.pure(U32, U32.add(a, b))`,
+  "Ackermann": `def probe(+m: Nat, n: Nat) -> Nat:
+  match m n:
+    case 0n n:
+      1n+n
+    case 1n+p 0n:
+      probe(p, 1n)
+    case 1n+p 1n+q:
+      probe(p, probe(1n+p, q))`,
+  "merge two lists": `def choose(b: Bool, f: Unit -> List<&2, Nat>, g: Unit -> List<&2, Nat>) -> List<&2, Nat>:
+  match b:
+    case True{}:
+      f(Unit{})
+    case False{}:
+      g(Unit{})
+def probe(+xs: List<&2, Nat>, +ys: List<&2, Nat>) -> List<&2, Nat>:
+  match xs ys:
+    case Nil{} bs:
+      bs
+    case a <> as Nil{}:
+      a <> as
+    case a <> as b <> bs:
+      choose(Nat.is_le(a, b), u => a <> probe(as, b <> bs), u => b <> probe(a <> as, bs))`,
+  "sum rows": `def probe(rows: List<List<Nat>>, row: List<Nat>) -> Nat:
+  match rows row:
+    case Nil{} Nil{}:
+      0n
+    case Nil{} x <> xs:
+      Nat.add(x, probe([], xs))
+    case h <> t Nil{}:
+      probe(t, h)
+    case h <> t x <> xs:
+      Nat.add(x, probe(h <> t, xs))`,
+  "refill steps from fuel": `def probe(fuel: Nat, steps: Nat, total: Nat) -> Nat:
+  match fuel steps:
+    case 0n _:
+      total
+    case 1n+p 0n:
+      probe(p, 3n, total)
+    case 1n+p 1n+q:
+      probe(1n+p, q, 1n+total)`,
+  "three counters": `def probe(a: Nat, b: Nat, c: Nat) -> Nat:
+  match a b c:
+    case 0n x y:
+      Nat.add(x, y)
+    case 1n+p 0n _:
+      probe(p, 2n, 1n)
+    case 1n+p 1n+q 0n:
+      probe(1n+p, q, 2n)
+    case 1n+p 1n+q 1n+r:
+      1n+probe(1n+p, 1n+q, r)`,
+  "refill text": `def probe(s: String, t: String) -> String:
+  match s t:
+    case SNil{} rest:
+      rest
+    case SCon{a, xs} SNil{}:
+      SCon{a, probe(xs, "ab")}
+    case SCon{a, xs} SCon{b, ys}:
+      SCon{b, probe(SCon{a, xs}, ys)}`,
+  "two trees": `type Tree is Data:
+  Leaf{}
+  Node{l: Tree, r: Tree}
+def probe(t: Tree, u: Tree) -> Nat:
+  match t u:
+    case Leaf{} _:
+      0n
+    case Node{l, r} Leaf{}:
+      probe(l, r)
+    case Node{l, r} Node{x, y}:
+      1n+probe(Node{l, r}, y)`,
+  "bump a recursive result": `def bump(n: Nat) -> Nat:
+  1n+n
+def probe(m: Nat, n: Nat) -> Nat:
+  match m n:
+    case 0n x:
+      x
+    case 1n+p 0n:
+      bump(probe(p, 2n))
+    case 1n+p 1n+q:
+      bump(probe(1n+p, q))`,
+  "rebuilt predecessor": `def probe(m: Nat, n: Nat) -> Nat:
+  match m n:
+    case 0n x:
+      x
+    case 1n 0n:
+      probe(0n, 2n)
+    case 1n 1n+q:
+      probe(1n, q)
+    case 2n+p x:
+      probe(1n+p, x)`,
+  "let-bound prefix": `def probe(m: Nat, n: Nat) -> Nat:
+  match m n:
+    case 0n x:
+      x
+    case 1n+p 0n:
+      probe(p, 1n)
+    case 1n+p 1n+q:
+      a = {1n+p : Nat}
+      probe(a, q)`,
+  "checks in a row": `def report(r: Result<&1, &1, U32 & String, File>) -> IO(Nat):
+  match r:
+    case Done{f}:
+      do IO<Nat>:
+        u : Unit <- File.close(f)
+        IO.pure(Nat, 1n)
+    case Fail{e}:
+      (code, message) = e
+      do IO<Nat>:
+        u : Unit <- IO.print(message)
+        IO.pure(Nat, 0n)
+def probe(+name: String) -> IO(Nat):
+  do IO<Nat>:
+    r : Result<&1, &1, U32 & String, File> <- File.open(name, "r")
+    a : Nat <- report(r)
+    r : Result<&1, &1, U32 & String, File> <- File.open(name, "w")
+    b : Nat <- report(r)
+    r : Result<&1, &1, U32 & String, File> <- File.open(name, "a")
+    c : Nat <- report(r)
+    IO.pure(Nat, (a + b * 2n + c * 4n : Nat))`,
+  "branches without a request": `def pick(b: Bool, s: String) -> IO(String):
+  match b:
+    case True{}:
+      IO.pure(String, s)
+    case False{}:
+      do IO<String>:
+        u : Unit <- IO.print(s)
+        IO.pure(String, "printed")
+def probe(+a: Bool, b: Bool, +s: String) -> IO(String):
+  do IO<String>:
+    x : String <- pick(a, s)
+    y : String <- pick(b, x)
+    z : String <- pick(Bool.not(a), y)
+    IO.pure(String, String.append(s, z))`,
+  "a choice of programs and more work": `def probe(+a: Bool, b: Bool) -> IO(Nat):
+  do IO<Nat>:
+    x : Nat <- Bool.pick(IO(Nat), a, IO.pure(Nat, 1n), IO.pure(Nat, 2n))
+    u : Unit <- Bool.pick(IO(Unit), b, IO.print("yes"), IO.print("no"))
+    y : Nat <- Bool.pick(IO(Nat), a, IO.pure(Nat, 3n), IO.pure(Nat, 4n))
+    IO.pure(Nat, Nat.add(x, y))`,
+  "a loop with checks": `def note(b: Bool, n: Nat) -> IO(Nat):
+  match b:
+    case True{}:
+      do IO<Nat>:
+        u : Unit <- IO.print("small")
+        IO.pure(Nat, n)
+    case False{}:
+      IO.pure(Nat, 0n)
+def probe(xs: List<&2, Nat>) -> IO(Unit):
+  match xs:
+    case Nil{}:
+      IO.print("end")
+    case +x <> rest:
+      do IO<Unit>:
+        +a : Nat <- note(Nat.is_lt(x, 3n), x)
+        b : Nat <- note(Nat.is_lt(a, 2n), a)
+        u : Unit <- IO.print(Nat.show(b))
+        probe(rest)`,
+  "a loop that asks before its checks": `def note(b: Bool, n: Nat) -> IO(Nat):
+  match b:
+    case True{}:
+      do IO<Nat>:
+        u : Unit <- IO.print("small")
+        IO.pure(Nat, n)
+    case False{}:
+      IO.pure(Nat, 0n)
+def probe(xs: List<&2, Nat>) -> IO(Unit):
+  match xs:
+    case Nil{}:
+      IO.print("end")
+    case +x <> rest:
+      do IO<Unit>:
+        u : Unit <- IO.print("next")
+        +a : Nat <- note(Nat.is_lt(x, 3n), x)
+        b : Nat <- note(Nat.is_lt(a, 2n), a)
+        c : Nat <- note(Nat.is_lt(b, 1n), 7n)
+        probe(rest)`,
+  "checks between two walks": `type Tree is Data:
+  Tip{n: Nat}
+  Node{l: Tree, r: Tree}
+def note(b: Bool, n: Nat) -> IO(Nat):
+  match b:
+    case True{}:
+      do IO<Nat>:
+        u : Unit <- IO.print("small")
+        IO.pure(Nat, n)
+    case False{}:
+      IO.pure(Nat, 0n)
+def probe(t: Tree) -> IO(Nat):
+  match t:
+    case Tip{n}:
+      IO.pure(Nat, n)
+    case Node{l, r}:
+      do IO<Nat>:
+        +a : Nat <- probe(l)
+        +b : Nat <- note(Nat.is_lt(a, 3n), a)
+        c : Nat <- note(Nat.is_lt(b, 1n), 5n)
+        d : Nat <- probe(r)
+        IO.pure(Nat, Nat.max(b, Nat.max(c, d)))`,
+  "checks in a program for the host": `def note(b: Bool) -> IO(Unit):
+  match b:
+    case True{}:
+      IO.print("yes")
+    case False{}:
+      IO.pure(Unit, Unit{})
+def both(a: Bool, b: Bool) -> IO(Bool):
+  do IO<Bool>:
+    u : Unit <- note(a)
+    u : Unit <- note(b)
+    IO.pure(Bool, True{})
+def probe(+a: Bool, b: Bool) -> IO(Unit):
+  do IO<Unit>:
+    u : Unit <- IO.spawn(Bool, both(a, b))
+    u : Unit <- note(a)
+    IO.print("end")`,
+  "a function from outside after checks": `def note(b: Bool) -> IO(Unit):
+  match b:
+    case True{}:
+      IO.print("yes")
+    case False{}:
+      IO.print("no")
+def probe(f: Nat -> IO(Nat), g: Nat -> Nat, +a: Bool, +n: Nat) -> IO(Nat):
+  do IO<Nat>:
+    u : Unit <- note(a)
+    x : Nat <- f(n)
+    u : Unit <- note(Nat.is_lt(g(x), 3n))
+    u : Unit <- note(a)
+    IO.pure(Nat, n)`,
+  "a choice of programs at the end": `def probe(b: Bool, s: String) -> IO(Unit):
+  Bool.pick(IO(Unit), b, IO.print(s), IO.pure(Unit, Unit{}))`,
+  "a variable named like the rest": `def note(b: Bool) -> IO(Unit):
+  match b:
+    case True{}:
+      IO.print("yes")
+    case False{}:
+      IO.print("no")
+def probe(probe_then: Bool, +a: Bool) -> IO(Bool):
+  do IO<Bool>:
+    u : Unit <- note(a)
+    u : Unit <- note(a)
+    u : Unit <- note(a)
+    IO.pure(Bool, probe_then)`,
+  "the matched variable in its cases": `type Item is Data:
+  Item{open: Bool, n: Nat, tag: Maybe<&2, Nat>}
+def size(x: Item) -> Nat:
+  match x:
+    case Item{o, n, t}:
+      Nat.add(n, Maybe.default(&2, Nat, t, 7n))
+def probe(+x: Item, +n: Nat, +b: Bool) -> Nat & Bool:
+  match x:
+    case Item{+o, m, +t}:
+      match o:
+        case True{}:
+          match t:
+            case Some{k}:
+              (Nat.add(size(x), size(Item{o, k, t})), o)
+            case _:
+              (size(x), Bool.and(o, b))
+        case False{}:
+          match n b:
+            case 0n True{}:
+              (size(x), Bool.or(b, Nat.is_eq(n, 1n)))
+            case 1n+p _:
+              (Nat.add(n, p), b)
+            case _ _:
+              (n, o)`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));

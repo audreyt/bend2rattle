@@ -71,9 +71,19 @@ the host calls is described [below](#functions-from-outside).
 
 Of functions that call each other, the one that takes an argument apart stands
 for the recursion, and the others are folded into it. Used on its own, such a
-helper is a function without recursion that calls the first one. The translator
-then looks for one parameter that every recursive call replaces by a strict part
-of itself, and refuses the definition if there is none.
+helper is a function without recursion that calls the first one.
+
+The translator first looks for one parameter that gets smaller in every
+recursive call. If there is none, it reads each call from left to right.
+The arguments must stay the same until one becomes a strict part of its
+original value. Later arguments can change freely. This is lexicographic
+order. For example, a merge can take the tail of either list. If neither
+test works, the translator refuses the function, even with `@unsafe`.
+
+AnTT checks this order on the patterns in the equations. Rattle needs a
+single number. For lexicographic recursion the specs count one for the
+current call plus the counts of all its recursive calls, including calls
+inside arguments. Rust never computes this count.
 
 The operations that Bend's compiler runs on machine words use the matching
 Rust operation: wrapping `U32` arithmetic, shifts, comparisons, and `Nat`
@@ -115,6 +125,11 @@ do not open a file or a window.
 
 A program that ends by calling itself or another, as `List.for_each` does, goes
 back to the start of that one. It adds no step and no stack frame.
+
+What follows a branch is the same for each way to go. If it has branches of its
+own, it becomes a function that each of them calls. So `probe_then` is what
+`probe` does after its first such branch, and `probe_then_2` what it does after
+the second. Without that, every check in a program would double the output.
 
 If work remains after a recursive call, a frame holds what the caller needs.
 On return the program takes the top frame off the stack and uses the answer.
@@ -184,7 +199,7 @@ operations only as a part of them. For these, Bend's checker confirms each
 answer. `bun scripts/survey.ts OUT` writes the same probes as Rattle libraries,
 to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 645 of 645 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 666 of 666 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
@@ -194,11 +209,12 @@ program is. What a precondition mentions stays open, because the tactic has to
 look into it. The proof for a law opens all that the law mentions. A program that
 uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 25 of the libraries got one false equation in `specs/`.
-They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs,
-functions from outside, functions that call each other, types that contain each
+As a negative control, 29 of the libraries got one false equation in `specs/`.
+They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs
+and the parts that their branches share, functions from outside, functions that
+call each other, recursion over several arguments, types that contain each
 other, types chosen by a value, empty types and names that would clash. Two programs with laws got one
-false law, each in both forms. Rattle rejected all 29, and proved each original.
+false law, each in both forms. Rattle rejected all 33, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,
