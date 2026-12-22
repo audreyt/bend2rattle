@@ -11,25 +11,25 @@ alone means that a crate was produced, but not compared. Neither is a proof;
 see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 
-**403 of 494 tested or proof only, 415 accepted.**
+**453 of 494 tested or proof only, 465 accepted.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 44 | 46 of 51 |
+| [syntax](#syntax) | 45 | 47 of 51 |
 | [type](#type) | 20 | 20 of 22 |
 | [Word](#word) | 25 | 25 of 25 |
-| [File](#file) | 0 | 0 of 9 |
-| [Socket](#socket) | 0 | 0 of 2 |
-| [Listener](#listener) | 0 | 0 of 2 |
-| [Window](#window) | 0 | 0 of 5 |
-| [Audio](#audio) | 0 | 0 of 4 |
-| [Chan](#chan) | 0 | 0 of 5 |
+| [File](#file) | 9 | 9 of 9 |
+| [Socket](#socket) | 2 | 2 of 2 |
+| [Listener](#listener) | 2 | 2 of 2 |
+| [Window](#window) | 5 | 5 of 5 |
+| [Audio](#audio) | 4 | 4 of 4 |
+| [Chan](#chan) | 5 | 5 of 5 |
 | [Pair](#pair) | 3 | 3 of 3 |
-| [IO](#io) | 0 | 0 of 19 |
+| [IO](#io) | 13 | 13 of 19 |
 | [Exists](#exists) | 1 | 1 of 1 |
 | [Or](#or) | 1 | 1 of 1 |
-| [TCP](#tcp) | 0 | 0 of 5 |
-| [UDP](#udp) | 0 | 0 of 4 |
+| [TCP](#tcp) | 5 | 5 of 5 |
+| [UDP](#udp) | 4 | 4 of 4 |
 | [Equal](#equal) | 3 | 3 of 3 |
 | [Empty](#empty) | 0 | 0 of 1 |
 | [Bool](#bool) | 9 | 9 of 9 |
@@ -98,7 +98,7 @@ runtime content: Bend checks it and the translator erases it.
 | match on several values | tested on 48 inputs |
 | nested pattern and wildcard | tested on 7 inputs |
 | string pattern | tested on 9 inputs |
-| do block over IO | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| do block over IO | tested on 1 input |
 | do block over Maybe | tested on 7 inputs |
 | recursion on Nat | tested on 8 inputs |
 | recursion with an accumulator | tested on 48 inputs |
@@ -165,58 +165,58 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| File | **refused**: probe(x): no target type for 'File' |
-| File.open | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), File> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| File.read | **refused**: probe(x0): no target type for 'File' |
-| File.read_bytes | **refused**: probe(x0): no target type for 'File' |
-| File.read_at | **refused**: probe(x0): no target type for 'File' |
-| File.size | **refused**: probe(x0): no target type for 'File' |
-| File.write | **refused**: probe(x0): no target type for 'File' |
-| File.write_bytes | **refused**: probe(x0): no target type for 'File' |
-| File.close | **refused**: probe(x0): no target type for 'File' |
+| File | tested on 3 inputs |
+| File.open | tested on 48 inputs |
+| File.read | tested on 30 inputs |
+| File.read_bytes | tested on 30 inputs |
+| File.read_at | tested on 48 inputs |
+| File.size | tested on 3 inputs |
+| File.write | tested on 27 inputs |
+| File.write_bytes | tested on 21 inputs |
+| File.close | tested on 3 inputs |
 
 ## Socket
 
 | Entry | Result |
 | --- | --- |
-| Socket | **refused**: probe(x): no target type for 'Socket' |
-| Socket.close | **refused**: probe(x0): no target type for 'Socket' |
+| Socket | tested on 3 inputs |
+| Socket.close | tested on 3 inputs |
 
 ## Listener
 
 | Entry | Result |
 | --- | --- |
-| Listener | **refused**: probe(x): no target type for 'Listener' |
-| Listener.close | **refused**: probe(x0): no target type for 'Listener' |
+| Listener | tested on 3 inputs |
+| Listener.close | tested on 3 inputs |
 
 ## Window
 
 | Entry | Result |
 | --- | --- |
-| Window | **refused**: probe(x): no target type for 'Window' |
-| Window.open | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), Window> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| Window.frame | **refused**: probe(x0): no target type for 'Window' |
-| Window.set_title | **refused**: probe(x0): no target type for 'Window' |
-| Window.close | **refused**: probe(x0): no target type for 'Window' |
+| Window | tested on 3 inputs |
+| Window.open | tested on 48 inputs |
+| Window.frame | tested on 36 inputs |
+| Window.set_title | tested on 27 inputs |
+| Window.close | tested on 3 inputs |
 
 ## Audio
 
 | Entry | Result |
 | --- | --- |
-| Audio | **refused**: probe(x): no target type for 'Audio' |
-| Audio.open | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), Audio> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| Audio.write | **refused**: probe(x0): no target type for 'Audio' |
-| Audio.close | **refused**: probe(x0): no target type for 'Audio' |
+| Audio | tested on 3 inputs |
+| Audio.open | tested on 10 inputs |
+| Audio.write | tested on 21 inputs |
+| Audio.close | tested on 3 inputs |
 
 ## Chan
 
 | Entry | Result |
 | --- | --- |
-| Chan | **refused**: probe(x): no target type for 'Chan(Nat)' |
-| Chan.new | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Chan(Nat) -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| Chan.send | **refused**: probe(x0): no target type for 'Chan(Nat)' |
-| Chan.recv | **refused**: probe(x0): no target type for 'Chan(Nat)' |
-| Chan.close | **refused**: probe(x0): no target type for 'Chan(Nat)' |
+| Chan | tested on 3 inputs |
+| Chan.new | tested on 10 inputs |
+| Chan.send | tested on 24 inputs |
+| Chan.recv | tested on 3 inputs |
+| Chan.close | tested on 3 inputs |
 
 ## Pair
 
@@ -231,24 +231,24 @@ runtime content: Bend checks it and the translator erases it.
 | Entry | Result |
 | --- | --- |
 | IO | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| IO.pure | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO.pure | tested on 8 inputs |
 | IO.bind | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| IO.print | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.write | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.print_err | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.get_env | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), String> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.args | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:List&lt;&1, String> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.die | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.pass | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO.print | tested on 9 inputs |
+| IO.write | tested on 9 inputs |
+| IO.print_err | tested on 9 inputs |
+| IO.get_env | tested on 9 inputs |
+| IO.args | tested on 1 input |
+| IO.die | tested on 48 inputs |
+| IO.pass | tested on 12 inputs |
 | IO.try | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| IO.random_u32 | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), U32> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO.random_u32 | tested on 1 input |
 | IO.spawn | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| IO.sleep | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.now | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO.sleep | tested on 10 inputs |
+| IO.now | tested on 1 input |
 | IO.fork.go | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | IO.fork | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| IO.join.go | **refused**: probe(x0): no target type for 'Chan(Nat)' |
-| IO.join | **refused**: probe(x0): no target type for 'Chan(Nat)' |
+| IO.join.go | tested on 21 inputs |
+| IO.join | tested on 3 inputs |
 
 ## Exists
 
@@ -266,20 +266,20 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| TCP.listen | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), Listener> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| TCP.accept | **refused**: probe(x0): no target type for 'Listener' |
-| TCP.connect | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), Socket> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| TCP.send | **refused**: probe(x0): no target type for 'Socket' |
-| TCP.recv | **refused**: probe(x0): no target type for 'Socket' |
+| TCP.listen | tested on 10 inputs |
+| TCP.accept | tested on 3 inputs |
+| TCP.connect | tested on 48 inputs |
+| TCP.send | tested on 27 inputs |
+| TCP.recv | tested on 30 inputs |
 
 ## UDP
 
 | Entry | Result |
 | --- | --- |
-| UDP.bind | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), Socket> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| UDP.send_to | **refused**: probe(x0): no target type for 'Socket' |
-| UDP.recv_from | **refused**: probe(x0): no target type for 'Socket' |
-| UDP.poll | **refused**: probe(x0): no target type for 'Socket' |
+| UDP.bind | tested on 10 inputs |
+| UDP.send_to | tested on 48 inputs |
+| UDP.recv_from | tested on 30 inputs |
+| UDP.poll | tested on 30 inputs |
 
 ## Equal
 
@@ -415,7 +415,7 @@ runtime content: Bend checks it and the translator erases it.
 | List.sort.pass | tested on 48 inputs |
 | List.sort.go | tested on 48 inputs |
 | List.sort | tested on 7 inputs |
-| List.for_each | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| List.for_each | **refused**: probe: partial/over-application of 'List.for_each~0' (3 vs 1 args) |
 | List.show.go | tested on 7 inputs |
 | List.show | tested on 7 inputs |
 
@@ -698,6 +698,6 @@ runtime content: Bend checks it and the translator erases it.
 | App.step | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | App.more | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | App.fold | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.loop | **refused**: IO.bind: no target type for 'Window' |
-| App.run | **refused**: IO.bind: no target type for 'Window' |
+| App.loop | **refused**: App.loop~0: partial template prefix |
+| App.run | **refused**: App.loop~0: partial template prefix |
 | App.play | **refused**: App.play~0: partial template prefix |

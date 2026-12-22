@@ -72,6 +72,22 @@ describe("structural mode", () => {
     expect(ir.defByName.get("probe")!.params.map((p) => p.type)).toEqual([{ kind: "Adt", name: "Word" }, { kind: "Nat" }]);
   });
 
+  test("turns an IO program into steps that carry what they still need", async () => {
+    const { ir, kernel } = await translate(
+      "def probe(s: String, n: Nat) -> IO(Nat):\n  do IO<Nat>:\n    IO.print(s)\n    t : Nat <- IO.now()\n    IO.pure(Nat, Nat.max(t, n))");
+    expect(ir.adtByName.get("StepNat")!.ctors.map((c) => c.fullName)).toEqual(["Emit", "Halt", "IO.now", "IO.print"]);
+    expect(ir.programs).toEqual([{ step: "StepNat", requests: [
+      { ctor: "IONowNat", action: "IO.now", answer: { kind: "Nat" }, resume: "resume.AfterNatInNat" },
+      { ctor: "IOPrintNat", action: "IO.print", answer: { kind: "Adt", name: "Unit" }, resume: "resume.AfterUnitInNat" },
+    ] }]);
+    expect(kernel).toContain("StepNat::IOPrintNat(s, AfterUnitInNat::AfterUnitInNat0(n))");
+  });
+
+  test("keeps a name that the target reserves out of the target", async () => {
+    const { ir } = await translate("def probe(data: Nat, zero: Nat, unsafe: Nat) -> Nat:\n  zero");
+    expect(ir.defByName.get("probe")!.params.map((p) => p.rustName)).toEqual(["b_data", "b_zero", "b_unsafe"]);
+  });
+
   test("refuses recursion with no single smaller parameter", async () => {
     // Bend accepts this lexicographic order.
     const ackermann = "def probe(+m: Nat, n: Nat) -> Nat:\n  match m n:\n    case 0n n:\n      1n+n\n" +

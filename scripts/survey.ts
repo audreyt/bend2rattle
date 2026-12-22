@@ -9,14 +9,14 @@ import { dirname, join } from "node:path";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
-import { allProbes, lock } from "./coverage-probes.ts";
+import { allProbes, lock, programProbes } from "./coverage-probes.ts";
 
 const [out, ...only] = process.argv.slice(2);
 if (!out) throw new TypeError("usage: bun scripts/survey.ts OUT [NAME...]");
 const scratch = mkdtempSync(join(tmpdir(), "b2r-survey-"));
 const index: [string, string][] = [];
 try {
-  for (const { name, source } of await allProbes()) {
+  for (const { name, source } of [...await allProbes(), ...programProbes]) {
     if (source === null || (only.length > 0 && !only.includes(name))) continue;
     const kernelPath = join(scratch, "probe.bend");
     writeFileSync(kernelPath, `import Base\n\n${source}\n`);

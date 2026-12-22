@@ -7,13 +7,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
-import { extractIrModule, type IrModule, type IrType } from "../src/ir.ts";
+import { extractIrModule, type IrAdt, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
-import { telescope } from "../src/structural.ts";
-import { allProbes, compilerDir, lock } from "./coverage-probes.ts";
+import { telescope, unapply } from "../src/structural.ts";
+import { allProbes, compilerDir, lock, programProbes } from "./coverage-probes.ts";
 import { plainRust } from "./plain-rust.ts";
 
 const CASES = 48;
+/** An IO program is stopped after this many requests. */
+const STEPS = 12;
 
 // These take a depth: their work doubles, or quadruples, with every step.
 const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow"]);
@@ -62,6 +64,7 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
     case "Char": return ["a", "Z", "0", "9", " ", "\n", "é", "水", "🦀"].map((c) => ({ js: JSON.stringify(c), rust: `${c.codePointAt(0)}u32` }));
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
+      if (adt.handle) return [1, 2, 3].map((id) => ({ js: `${id}`, rust: `${adt.shortName} { id: ${id}u64 }` }));
       if (adt.fullName === "String") return ["", "a", "ab", "ba", "0", "12", " a b ", "水🦀", "aaa"].map((s) => text(s, ir));
       if (adt.fullName === "Word") {
         // The type fixes the length, and the target only answers for that one.
@@ -103,6 +106,9 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
   }
 }
 
+/** What the scripted host answers, in turn. */
+const answersFor = (type: IrType, ir: IrModule): Value[] => samples(type, ir, 2, [0, 1, 2, 5]).slice(0, 7);
+
 // Both printers write constructors as Name(field, ...), scalars as numbers.
 function rustPrinters(ir: IrModule): string {
   const call = (t: IrType, x: string): string =>
@@ -123,6 +129,7 @@ function jsPrinter(type: IrType, ir: IrModule): string {
   const table = Object.fromEntries(ir.adts.map((adt) => [adt.shortName, {
     text: adt.fullName === "String",
     array: adt.fullName === "Array",
+    handle: adt.handle === true,
     ctors: Object.fromEntries(adt.ctors.map((c) => [c.fullName, c.fields.map((f) => [f.name, f.type.kind, f.type.kind === "Adt" ? f.type.name : ""])])),
   }]));
   return `((v) => show(${JSON.stringify(table)}, ${JSON.stringify([type.kind, type.kind === "Adt" ? type.name : ""])}, v))`;
@@ -136,6 +143,7 @@ function show(table, [kind, name], v) {
   if (kind !== "Adt") return String(v);
   const adt = table[name];
   if (adt.text) return [...v].map((c) => "SCon(" + c.codePointAt(0) + ",").join("") + "SNil()" + ",)".repeat([...v].length);
+  if (adt.handle) return Object.keys(adt.ctors)[0] + "(" + v + ",)";
   if (adt.array && Array.isArray(v)) {
     const half = v.length / 2;
     return v.length === 1 ? show(table, [kind, name], { $: "ALeaf", [adt.ctors.ALeaf[0][0]]: v[0] })
@@ -146,6 +154,70 @@ function show(table, [kind, name], v) {
   return v.$ + "(" + fields.map(([f, k, n]) => show(table, [k, n], v[f]) + ",").join("") + ")";
 }
 `;
+
+// Run an IO program in Bend. The script plays the host: it answers each request
+// with the next sample of the answer's type, and writes down what was asked.
+const JS_DRIVE = `
+function drive(program, requests, print) {
+  const seen = [];
+  let op = program((value) => ({ $: "Emit", value }));
+  for (let step = 0; ; step++) {
+    while (op !== null && typeof op === "object" && op.$ === "$JMP") op = op.f(...op.x);
+    if (op.$ === "Emit") return [...seen, "Emit(" + print(op.value) + ",)"].join(" ; ");
+    if (op.$ === "Halt") return [...seen, "Halt(" + op.code + "," + JSON.stringify([...op.message].map((c) => c.codePointAt(0))) + ",)"].join(" ; ");
+    if (op.$ !== "$FFI") throw new TypeError("unknown step " + op.$);
+    if (step === ${STEPS}) return [...seen, "more"].join(" ; ");
+    const request = requests[op.run.name];
+    if (!request) throw new TypeError("unknown action " + op.run.name);
+    if (op.args.length !== request.args.length) throw new TypeError("wrong number of arguments for " + request.action);
+    seen.push(request.action + "(" + op.args.map((a, n) => request.args[n](a) + ",").join("") + ")");
+    op = op.kont(request.answers[step % request.answers.length]);
+  }
+}
+`;
+
+function jsRequests(ir: IrModule, program: IrProgram): string {
+  const step = ir.adtByName.get(program.step)!;
+  return `{${program.requests.map((r) => {
+    const args = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1).map((f) => jsPrinter(f.type, ir));
+    const answers = answersFor(r.answer, ir).map((v) => v.js);
+    return `${r.action.toLowerCase().replaceAll(".", "_")}: {action: "${r.action}", args: [${args.join(", ")}], answers: [${answers.join(", ")}]}`;
+  }).join(", ")}}`;
+}
+
+/** The same script for the translation. */
+function rustDriver(ir: IrModule, step: IrAdt, program: IrProgram | undefined): string {
+  const show = (t: IrType, x: string) => t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "F32" ? `show_f32(${x})` : `(${x}).to_string()`;
+  const arms = (program?.requests ?? []).map((r) => {
+    const fields = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1);
+    const answers = answersFor(r.answer, ir).map((v) => v.rust);
+    const resume = ir.defByName.get(r.resume)!.rustName;
+    return `            ${step.shortName}::${r.ctor}(${[...fields.map((_, n) => `a${n}`), "next"].join(", ")}) => {
+                if count == ${STEPS} { seen.push("more".to_string()); return seen.join(" ; "); }
+                seen.push(["${r.action}(".to_string()${fields.map((f, n) => `, ${show(f.type, `&a${n}`)}, ",".to_string()`).join("")}, ")".to_string()].concat());
+                let answer = match count % ${answers.length} { ${answers.map((a, n) => `${n === answers.length - 1 ? "_" : n} => ${a}`).join(", ")} };
+                kernel::${resume}(next, answer)
+            }`;
+  });
+  const [emit, halt] = step.ctors;
+  return `fn text(t: &Text) -> String {
+    let (mut codes, mut rest) = (Vec::new(), t);
+    while let Text::SCon(c, tail) = rest { codes.push(c.to_string()); rest = tail; }
+    ["[".to_string(), codes.join(","), "]".to_string()].concat()
+}
+fn drive(mut step: ${step.shortName}) -> String {
+    let (mut seen, mut count) = (Vec::<String>::new(), 0);
+    loop {
+        step = match step {
+            ${step.shortName}::${emit!.shortName}(value) => { seen.push(["Emit(".to_string(), ${show(emit!.fields[0]!.type, "&value")}, ",)".to_string()].concat()); return seen.join(" ; "); }
+            ${step.shortName}::${halt!.shortName}(code, message) => { seen.push(["Halt(".to_string(), code.to_string(), ",".to_string(), text(&message), ",)".to_string()].concat()); return seen.join(" ; "); }
+${arms.join("\n")}
+        };
+        count += 1;
+    }
+}
+`;
+}
 
 export interface Outcome {
   readonly name: string;
@@ -162,7 +234,7 @@ async function run(cmd: string[], cwd: string): Promise<{ readonly ok: boolean; 
 }
 
 export async function differential(only: readonly string[] = []): Promise<Outcome[]> {
-  const probes = (await allProbes()).filter((p) => p.source !== null && (only.length === 0 || only.includes(p.name)));
+  const probes = [...await allProbes(), ...programProbes].filter((p) => p.source !== null && (only.length === 0 || only.includes(p.name)));
   const dir = mkdtempSync(join(tmpdir(), "b2r-differential-"));
   try {
     const jobs: { name: string; id: string; cases: number }[] = [];
@@ -177,21 +249,28 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       let arity = 0;
       let proofs: boolean[] = [];
       let widths: (number | undefined)[] = [];
+      let isProgram = false;
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
         ir = extractIrModule(bundle, { structural: true });
         const source = bundle.book.tlds.probe;
         if (source?.$ !== "Def") throw new TypeError("probe is not a definition");
         arity = source.n;
-        const { binders } = telescope(bundle.bend.term_lower(source.T, 0));
+        const { binders, result } = telescope(bundle.bend.term_lower(source.T, 0));
+        const { head } = unapply(result);
+        isProgram = head.$ === "Ref" && head.k === "IO";
         // Bend passes no argument for an erased parameter, and a filler for a proof.
         const live = binders.filter((b) => b.q.$ !== "None");
         arity -= binders.slice(0, arity).filter((b) => b.q.$ === "None").length;
         proofs = live.map((b) => b.A.$ === "Eql");
         widths = live.filter((_, i) => !proofs[i]).map((b) => wordWidth(b.A));
         kernel = emitRattleCrate(bundle, ir, { crateName: "probe" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
-      } catch {
-        continue; // Refused: coverage.ts reports these.
+      } catch (error) {
+        // coverage.ts reports what the inventory refuses. The longer programs must all pass.
+        if (programProbes.some((p) => p.name === name)) {
+          outcomes.push({ name, cases: 0, stopped: 0, problem: `refused: ${error instanceof Error ? error.message : String(error)}` });
+        }
+        continue;
       }
       const probe = ir.defByName.get("probe")!;
       const naturals = DEPTH.has(name) ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 5, 31, 32, 40];
@@ -211,9 +290,20 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         // Bend returns a function past the arity of the definition.
         const live = row.map((v) => v.js);
         const args = proofs.map((p) => (p ? "null" : live.shift()!));
+        // Bend exports no IO program without a parameter, so go through one.
+        if (isProgram && args.length === 0) return "run(() => K.b2r_start(0n));";
         return `run(() => K.probe(${args.slice(0, arity).join(", ")})${args.slice(arity).map((a) => `(${a})`).join("")});`;
       });
-      writeFileSync(join(dir, id, "oracle.mjs"), `import K from "./probe.bend";\n${JS_SHOW}const print = ${jsPrinter(probe.returnType, ir)};
+      const step = isProgram && probe.returnType.kind === "Adt" ? ir.adtByName.get(probe.returnType.name) : undefined;
+      const program = step && (ir.programs?.find((p) => p.step === step.shortName) ?? { step: step.shortName, requests: [] });
+      if (step && inputs.length === 0) {
+        const result = /^def probe\(\) -> (.+):$/m.exec(source!)![1]!;
+        writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n\ndef b2r_start(n: Nat) -> ${result}:\n  probe()\n`);
+      } else {
+        writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n`);
+      }
+      const printJs = step ? `(p) => drive(p, ${jsRequests(ir, program!)}, ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)})` : jsPrinter(probe.returnType, ir);
+      writeFileSync(join(dir, id, "oracle.mjs"), `import K from "./oracle.bend";\n${JS_SHOW}${JS_DRIVE}const print = ${printJs};
 // Bend stops at a Nat above 2^48-1 and at a code point that is not a character.
 function run(call) {
   let line;
@@ -222,10 +312,10 @@ function run(call) {
 }
 ${calls.join("\n")}
 `);
-      const show = probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : (x: string) => `(${x}).to_string()`;
+      const show = step ? (x: string) => `drive(${x})` : probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : (x: string) => `(${x}).to_string()`;
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
-      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\nfn main() {\n` +
+      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\n${step ? rustDriver(ir, step, program) : ""}fn main() {\n` +
         rows.map((row) => `    println!("{}", ${show(`kernel::probe(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + "\n}\n");
       writeFileSync(join(dir, id, "kernel.rs"), plainRust(kernel));
       jobs.push({ name, id, cases: rows.length });

@@ -169,3 +169,54 @@ export async function allProbes(): Promise<Probe[]> {
   }
   return probes;
 }
+
+/** Longer programs, tested like the rest but not part of the inventory. */
+export const programProbes: readonly Probe[] = Object.entries({
+  "answers kept across requests": `def probe(name: String, +n: Nat) -> IO(Nat):
+  do IO<Nat>:
+    IO.print(name)
+    t : Nat <- IO.now()
+    u : Nat <- IO.now()
+    IO.print_err(Nat.show(n))
+    IO.pure(Nat, Nat.add(Nat.mul(t, 10n), Nat.add(u, n)))`,
+  "requests in one branch only": `def probe(b: Bool, s: String) -> IO(Unit):
+  match b:
+    case True{}:
+      IO.print(s)
+    case False{}:
+      IO.pure(Unit, Unit{})`,
+  "a file that may not open": `def finish(done: File & Result<&1, &1, U32 & String, Unit>) -> IO(Unit):
+  (file, result) = done
+  do IO<Unit>:
+    File.close(file)
+    IO.pass(Unit, result)
+def probe(path: String, data: String) -> IO(Unit):
+  do IO<Unit>:
+    file : File <- IO.try(File, File.open(path, "w"))
+    done : File & Result<&1, &1, U32 & String, Unit> <- File.write(file, data)
+    finish(done)`,
+  "names that the target reserves": `type Option is Data:
+  Absent{}
+  Present{record: Nat}
+def count(zero: Nat, suc: Nat) -> Nat:
+  match zero:
+    case 0n:
+      suc
+    case 1n+open:
+      1n+count(open, suc)
+def probe(data: Nat, +module: Nat, unsafe: Option) -> Nat:
+  match unsafe:
+    case Absent{}:
+      count(data, module)
+    case Present{mutual}:
+      count(mutual, Nat.add(data, module))`,
+  "a program that calls another": `def ask(name: String) -> IO(Result<&1, &1, U32 & String, String>):
+  do IO<Result<&1, &1, U32 & String, String>>:
+    IO.write("> ")
+    IO.get_env(name)
+def probe(first: String, second: String) -> IO(String & String):
+  do IO<String & String>:
+    a : String <- IO.try(String, ask(first))
+    b : String <- IO.try(String, ask(second))
+    IO.pure(String & String, (a, b))`,
+}).map(([name, source]) => ({ group: "program", name, source }));

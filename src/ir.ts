@@ -48,6 +48,8 @@ export interface IrAdt {
   shortName: string;
   kind: "enum" | "struct";
   ctors: IrAdtCtor[];
+  /** Made only by the host, which the target sees as a number. */
+  handle?: boolean;
 }
 
 export interface IrParam {
@@ -161,7 +163,15 @@ export interface IrLaw {
   conclusion: IrProp;
 }
 
+/** An IO program's requests, and the function that goes on after each. */
+export interface IrProgram {
+  /** The datatype of what the program does next. */
+  readonly step: string;
+  readonly requests: readonly { readonly ctor: string; readonly action: string; readonly answer: IrType; readonly resume: string }[];
+}
+
 export interface IrModule {
+  readonly programs?: readonly IrProgram[];
   readonly trees?: TreeLayout;
   /** Every datatype is a target datatype, and subtraction stops at zero. */
   readonly structural?: boolean;
@@ -194,7 +204,20 @@ export function stripPrefix(fullName: string, ns: string): string {
   return fullName;
 }
 
+// AnTT's keywords, from antt/tools/words/words.json.
+const ANTT_KEYWORDS = [
+  "data", "record", "where", "module", "mutual", "deriving", "use", "mod",
+  "pub", "package", "unfoldable", "abbrev", "axiom", "unfold", "open", "unfolding",
+  "ruleset", "let", "in", "do", "elim", "as", "infix", "infixl",
+  "infixr", "Type", "coe", "fcoe", "tcoe", "hcom", "com",
+];
+
+// One name serves a variable in the Rust code, its contract and the specs. A
+// variable `zero` or `suc` would be a constructor on the left of an equation.
 const RUST_RESERVED = new Set([
+  ...ANTT_KEYWORDS, "zero", "suc",
+  "abstract", "become", "box", "break", "continue", "do", "extern", "final", "gen", "macro", "override", "priv",
+  "try", "typeof", "unsafe", "unsized", "virtual", "yield",
   "type",
   "match",
   "in",
@@ -258,6 +281,7 @@ export function toSnakeIdent(name: string): string {
 }
 
 const ANTT_RESERVED = new Set([
+  ...ANTT_KEYWORDS, "zero", "suc",
   "data",
   "record",
   "where",
@@ -459,6 +483,14 @@ function peelLambdas(
     }
   }
   return { binds, body: cur };
+}
+
+function variableNames(node: unknown, found = new Set<string>()): ReadonlySet<string> {
+  if (typeof node !== "object" || node === null) return found;
+  const expr = node as IrExpr;
+  if (expr.kind === "Var") found.add(expr.name);
+  for (const child of Object.values(node)) variableNames(child, found);
+  return found;
 }
 
 export function extractIrModule(
@@ -744,6 +776,60 @@ export function extractIrModule(
     })));
   };
 
+  // An IO program stops at each request. What is left to do becomes a value
+  // that holds the variables it needs, and a function that goes on from there.
+  interface Rest {
+    readonly adt: IrAdt;
+    readonly step: IrType;
+    readonly answer: IrType;
+    readonly arms: { pattern: IrPattern; body: IrExpr }[];
+    readonly calls: Set<string>;
+  }
+  const rests = new Map<string, Rest>();
+  const requests = new Map<string, { ctor: string; action: string; answer: IrType; resume: string }[]>();
+  const lowerRequest = (
+    action: string, args: readonly LTerm[], env: Map<number, string>, ctx: string, mode: "runtime" | "law", step: IrType | undefined,
+  ): IrExpr => {
+    const { label, params, answer, answerName, arity } = structural!.signature(action, args, ctx);
+    const next = args[arity + 1];
+    if (args.length !== arity + 2 || next?.$ !== "Lam" || step?.kind !== "Adt") {
+      throw new Bend2RattleUnsupportedError(ctx, `${action} without a known continuation`);
+    }
+    const name = `After${answerName}In${step.name.replace(/^Step/, "")}`;
+    let rest = rests.get(name);
+    if (!rest) rests.set(name, (rest = { adt: structural!.open(name, name, ctx), step, answer, arms: [], calls: new Set() }));
+    const inner = new Map(env);
+    const bind = localName(next.k, inner);
+    inner.set(next.i, bind);
+    variableTypes.set(next.i, answer);
+    const body = lowerExpr(next.f, inner, ctx, mode, rest.calls, step);
+    // Names are unique along a path, so a name in the body is that variable.
+    const used = variableNames(body);
+    const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
+    const state = structural!.claim(`${name}${rest.arms.length}`, ctx);
+    rest.adt.ctors.push({ fullName: state, shortName: state, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
+    rest.arms.push({
+      pattern: { kind: "Ctor", adt: name, ctor: state, binds: captured.map((c) => c.name) },
+      body: { kind: "Let", bindings: [{ name: bind, value: { kind: "Var", name: "b2r_answer" } }], body },
+    });
+    const stepAdt = structural!.adtByName.get(step.name)!;
+    const ctor = `${label}${step.name.replace(/^Step/, "")}`;
+    if (!stepAdt.ctors.some((c) => c.shortName === ctor)) {
+      stepAdt.ctors.push({
+        fullName: action, shortName: structural!.claim(ctor, ctx),
+        fields: [...params.map((p) => ({ name: p.name, rustName: toSnakeIdent(p.name), type: p.type })),
+          { name: "next", rustName: "next", type: { kind: "Adt", name } }],
+      });
+      const known = requests.get(step.name) ?? [];
+      requests.set(step.name, [...known, { ctor, action, answer, resume: `resume.${name}` }]);
+    }
+    return {
+      kind: "Ctor", adt: step.name, ctor,
+      args: [...params.map((p) => lowerExpr(p.value, env, ctx, mode, rest.calls, p.type)),
+        { kind: "Ctor", adt: name, ctor: state, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) }],
+    };
+  };
+
   const lowerStructuralCtor = (
     term: Extract<LTerm, { $: "Ctr" }>, env: Map<number, string>, ctx: string, mode: "runtime" | "law",
     callsOut: Set<string>, expected: IrType | undefined,
@@ -952,6 +1038,7 @@ export function extractIrModule(
           };
         }
         if (structural) {
+          if (structural.effect(fnName)) return lowerRequest(fnName, args, env, ctx, mode, expected);
           const native = NATIVE_OPERATIONS[fnName];
           if (native && args.length === native.args.length) {
             return prim(fnName as IrPrimitiveOp, ...args.map((a, n) => lowerExpr(a, env, ctx, mode, callsOut, native.args[n])));
@@ -1460,6 +1547,17 @@ export function extractIrModule(
     defs.push(def);
     defByName.set(def.shortName, def);
   }
+  for (const { adt, step, answer, arms, calls } of rests.values()) {
+    const shortName = `resume.${adt.shortName}`;
+    const param = (name: string, type: IrType): IrParam => ({ name, rustName: `b2r_${name}`, quant: "Many", type });
+    const def: IrDef = {
+      fullName: shortName, shortName, rustName: toSnakeIdent(shortName), anttName: toAnttIdent(shortName),
+      params: [param("next", { kind: "Adt", name: adt.shortName }), param("answer", answer)], returnType: step,
+      body: { kind: "Match", scrutinee: { kind: "Var", name: "b2r_next" }, arms }, calls, recursive: false,
+    };
+    defs.push(def);
+    defByName.set(shortName, def);
+  }
 
   // Strongly connected components (Tarjan) of the first-order call graph.
   // Any component with a self-loop or more than one member is a recursion group.
@@ -1605,6 +1703,7 @@ export function extractIrModule(
     adts: layout.adts,
     ...(layout.trees && { trees: layout.trees }),
     ...(structural && { structural: true }),
+    ...(requests.size > 0 && { programs: [...requests].map(([step, r]) => ({ step, requests: r })) }),
     adtByName,
     ctorToAdt,
     defs: dependencyOrder(defs),

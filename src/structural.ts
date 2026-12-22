@@ -10,7 +10,11 @@ import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
 const NATIVE: Readonly<Record<string, IrType>> = {
   Bool: { kind: "Bool" }, Nat: { kind: "Nat" }, U32: { kind: "U32" }, Char: { kind: "Char" }, F32: { kind: "F32" },
 };
-const NAMES: Readonly<Record<string, string>> = { Sigma: "Pair", String: "Text" };
+const NAMES: Readonly<Record<string, string>> = { Sigma: "Pair", String: "Text", "IO.OP": "Step" };
+
+/** Names that every spec file imports, so that a type or constructor of the source needs another. */
+const IMPORTED = new Set(["Bool", "List", "Option", "None", "Some", "Type"]);
+const rename = (name: string) => (IMPORTED.has(name) ? `Own${name}` : name);
 
 const bool: IrType = { kind: "Bool" };
 const nat: IrType = { kind: "Nat" };
@@ -167,15 +171,40 @@ export class StructuralTypes {
     return this.normalize(type).$ === "All";
   }
 
+  /** The A of an IO(A). */
+  program(type: LTerm): LTerm | undefined {
+    const { head, args } = unapply(type.$ === "Ann" ? type.x : type);
+    return head.$ === "Ref" && head.k === "IO" && args.length === 1 ? args[0] : undefined;
+  }
+
+  /** The type of an IO action that Bend's runtime performs, not one that Base defines. */
+  effect(name: string): LTerm | undefined {
+    const def = this.bundle.book.tlds[name];
+    return def?.$ === "Def" && def.i && this.bundle.baseNames.has(name) ? this.bundle.bend.term_lower(def.T, 0) : undefined;
+  }
+
+  // Base declares File, Socket and the like with no constructor. Only the
+  // runtime makes them, so the target holds a number that the host chose.
+  private handle(type: LTerm): { readonly k: string; readonly args: readonly LTerm[] } | undefined {
+    const { head, args } = unapply(type);
+    if (head.$ !== "Ref" || !this.bundle.baseNames.has(head.k)) return;
+    const def = this.bundle.book.tlds[head.k];
+    return def?.$ === "Def" && !def.v && !def.i && this.isTypeLevel(head.k) ? { k: head.k, args } : undefined;
+  }
+
   /** A name that is the same for equal closed types, and readable. */
   name(term: LTerm, ctx: string): string {
+    const result = this.program(term);
+    if (result) return `Step${this.name(result, ctx)}`;
     const type = this.normalize(term);
+    const handle = this.handle(type);
+    if (handle) return this.localName(handle.k) + handle.args.map((a) => this.name(a, ctx)).join("");
     const family = this.family(type);
-    if (family) return this.localName(family);
+    if (family) return rename(this.localName(family));
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return type.k;
     const base = this.localName(type.k);
-    return base + this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
+    return rename(base + this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join(""));
   }
 
   private localName(fullName: string): string {
@@ -185,15 +214,66 @@ export class StructuralTypes {
   }
 
   resolve(term: LTerm, ctx: string): IrType {
+    // An IO program runs until it is done, halts, or needs something done.
+    const result = this.program(term);
+    if (result) return this.resolve({ $: "ADT", k: "IO.OP", x: [result], r: [] }, ctx);
     const type = this.normalize(term);
+    const handle = this.handle(type);
+    if (handle) {
+      const name = this.name(type, ctx);
+      if (!this.adtByName.has(name)) {
+        const adt = this.open(name, handle.k, ctx);
+        adt.kind = "struct";
+        adt.handle = true;
+        adt.ctors.push({ fullName: handle.k, shortName: this.claim(`${name}Handle`, ctx), fields: [{ name: "id", rustName: "id", type: { kind: "Nat" } }] });
+      }
+      return { kind: "Adt", name };
+    }
     const family = this.family(type);
     if (family) {
-      return this.register(family, this.localName(family), "", this.families.get(family)!.map((k) => ({ k })), ctx);
+      return this.register(family, this.name(type, ctx), "", this.families.get(family)!.map((k) => ({ k })), ctx);
     }
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return NATIVE[type.k]!;
     const suffix = this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
     return this.register(type.k, this.name(type, ctx), suffix, [type], ctx);
+  }
+
+  /** A new datatype whose constructors the caller adds. */
+  open(name: string, fullName: string, ctx: string): IrAdt {
+    if (this.adtByName.has(name) || this.ctorNames.has(name)) throw new Unsupported(ctx, `type name collision: ${name}`);
+    const adt: IrAdt = { fullName, shortName: name, kind: "enum", ctors: [] };
+    this.adtByName.set(name, adt);
+    return adt;
+  }
+
+  /** Reserve the name of a constructor. */
+  claim(name: string, ctx: string): string {
+    if (this.adtByName.has(name) || this.ctorNames.has(name)) throw new Unsupported(ctx, `constructor name collision: ${name}`);
+    this.ctorNames.add(name);
+    return name;
+  }
+
+  /** The types of an action's live arguments and of its answer, for these arguments. */
+  signature(name: string, args: readonly LTerm[], ctx: string) {
+    let type = this.effect(name)!;
+    let label = name.split(".").map((part) => part[0]!.toUpperCase() + part.slice(1)).join("").replaceAll("_", "");
+    const params: { readonly name: string; readonly type: IrType; readonly value: LTerm }[] = [];
+    let n = 0;
+    for (; type.$ === "All"; n++) {
+      const value = args[n];
+      if (!value) throw new Unsupported(ctx, `${name} without all of its arguments`);
+      if (type.q.$ === "None") {
+        label += this.name(value, ctx);
+        type = substitute(type.B, type.i, value);
+      } else {
+        params.push({ name: type.k, type: this.resolve(type.A, ctx), value });
+        type = type.B;
+      }
+    }
+    const answer = this.program(type);
+    if (!answer) throw new Unsupported(ctx, `${name} is not an IO action`);
+    return { label, params, answer: this.resolve(answer, ctx), answerName: this.name(answer, ctx), arity: n };
   }
 
   /** One datatype with the constructors of each source, whose arguments are left open if none are given. */
@@ -233,7 +313,7 @@ export class StructuralTypes {
       }
       const local = ctor.k.slice(ctor.k.lastIndexOf(".") + 1);
       // Types and constructors share one namespace in the specs.
-      const plain = local + suffix;
+      const plain = rename(local + suffix);
       const shortName = this.adtByName.has(plain) || this.ctorNames.has(plain) ? `Mk${plain}` : plain;
       if (this.adtByName.has(shortName) || this.ctorNames.has(shortName)) {
         throw new Unsupported(ctx, `constructor name collision: ${plain}`);

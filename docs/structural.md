@@ -56,6 +56,32 @@ and that no such branch is taken. A caller has to prove it. In the specs, a
 ruled-out branch has an arbitrary value, which the precondition keeps out of
 reach.
 
+## IO programs
+
+Rattle does not let a function that is proved to end do IO by itself. So an
+`IO(A)` becomes a datatype `StepA` that says what comes next:
+
+* `EmitA(value)`: the program is done.
+* `HaltA(code, message)`: it stopped, as with `IO.die`.
+* One constructor for each action that Bend's runtime performs, such as
+  `IOPrintA(text, next)`. The host performs it and calls
+  `resume_after_...(next, answer)` for the following step.
+
+`next` holds the variables that the rest of the program still needs, and
+nothing else. A `File`, `Socket`, `Window`, `Audio` or `Chan` is a number that
+the host chose; the target only passes it on. Each step is an ordinary function
+with the same contract as any other.
+
+The host is yours to write, and trusted. It has to answer each request once,
+in order, and to meet the precondition of `resume_after_...` if there is one.
+Bend's own actions are not part of this translation: the tests compare what is
+asked for, with which arguments, and what the program does with an answer. They
+do not open a file or a window.
+
+A program whose continuation is not known where it is translated is refused:
+one that takes an IO program or a function as an argument, or that recurses
+between actions, as `List.for_each` does.
+
 ## Where the two can differ
 
 * Functions such as `F32.sin` have no exact definition in Bend: its answer comes
@@ -76,14 +102,14 @@ reach.
 to 48 generated inputs each. `bun scripts/survey.ts OUT` writes the same probes
 as Rattle libraries, to see how many a real Rattle proves without help.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 404 of 406 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 459 of 461 such libraries as
 generated, with no axioms and no written proofs. The default tactic does not
 finish two: `Nat.read.if`, which follows the digits of a number, and
 `F32.bits`, which needs a fact about turning bits into a float and back.
-As a negative control, seven of the libraries got one false equation in
-`specs/`: for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add`,
-`F32.sin` and `Word.not`. Rattle rejected all seven, each at the contract that
-ties the code to that equation.
+As a negative control, ten of the libraries got one false equation in `specs/`:
+for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add`, `F32.sin`,
+`Word.not`, `IO.die`, `TCP.send` and one step of a longer IO program. Rattle
+rejected all ten, each at the contract that ties the code to that equation.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

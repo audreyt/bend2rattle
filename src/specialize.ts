@@ -48,6 +48,8 @@ class Specializer {
   private readonly reserved = new Set<string>();
   readonly pending = new Set<Definition>();
   private readonly opened = new Map<string, Definition>();
+  /** Kernel functions that return an IO program, which each caller continues in its own way. */
+  readonly programs = new Map<string, Definition>();
   /** The source name of each opened definition, and of the one being entered. */
   private readonly origin = new Map<string, string>();
   private readonly references = new Map<string, ReadonlySet<string>>();
@@ -133,6 +135,13 @@ class Specializer {
           return args.slice(instance.erased).reduce<LTerm>(
             (fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), term,
           );
+        }
+        const effect = this.structural?.effect(term.k);
+        if (effect && args.length === telescope(effect).binders.length + 2) {
+          // Name the answer, so that the rest of the program is a function of it.
+          const { i, k } = this.fresh();
+          const rest = this.reduce(args.at(-1)!, [suspend({ $: "Var", k, i })], depth + 1);
+          return app(args.slice(0, -1).reduce<LTerm>((fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), term), { $: "Lam", k, i, f: rest });
         }
         const generic = this.structural && this.callable(term.k);
         if (generic) return this.open(generic, args, depth);
@@ -233,7 +242,7 @@ class Specializer {
   private callable(name: string): Definition | undefined {
     const word = WORD_DEFINITIONS.find((d) => d.name === name);
     if (word) return word;
-    const helper = this.helpers.get(name);
+    const helper = this.helpers.get(name) ?? this.programs.get(name);
     if (helper) return helper;
     if (!this.bundle.baseNames.has(name) || isNative(name)) return;
     const def = this.bundle.book.tlds[name];
@@ -306,12 +315,16 @@ class Specializer {
     def: Definition, binders: readonly Extract<LTerm, { $: "All" }>[], args: readonly Suspension[], depth: number,
   ): LTerm {
     const kept: { readonly k: string; readonly i: number; readonly v: LTerm }[] = [];
+    let type = def.type;
     const actual = args.map((arg, n): Suspension => {
       const binder = binders[n];
       const v = this.reduce(arg, [], depth + 1);
+      const expected = type.$ === "All" ? type.A : undefined;
+      if (type.$ === "All") type = type.q.$ === "None" ? substitute(type.B, type.i, v) : type.B;
       if (!binder || binder.q.$ === "None" || v.$ === "Var" || isConstant(v) || this.isFunctionValue(v)) return suspend(v);
       const { i, k } = this.fresh();
-      kept.push({ k, i, v });
+      // A constructor alone does not say which copy of its datatype it builds.
+      kept.push({ k, i, v: v.$ === "Ctr" && expected ? { $: "Ann", x: v, T: expected } : v });
       return suspend({ $: "Var", k, i });
     });
     const f = this.reduce(suspend(def.body), actual, depth + 1);
@@ -380,7 +393,9 @@ class Specializer {
     }
     if (head.$ !== "Ref") return false;
     const type = this.opened.get(head.k)?.type ?? this.templates.get(head.k)?.type ?? this.typeOf(head.k);
-    return type !== undefined && telescope(type).binders.length > count;
+    if (!type) return false;
+    const { binders, result } = telescope(type);
+    return binders.length > count || (this.structural !== undefined && binders.length === count && this.structural.isFunction(result));
   }
 
   private typeOf(name: string): LTerm | undefined {
@@ -408,7 +423,11 @@ class Specializer {
       args.push(suspend({ $: "Var", k: type.k, i: type.i }));
       type = type.B;
     }
-    const result = this.reduce(suspend(def.body), args, 0);
+    // Run an IO program with a last step that only gives its result.
+    const value = this.structural?.program(type);
+    const finish: Suspension[] = value
+      ? [suspend(value), suspend({ $: "Lam", k: "value", i: 0, f: { $: "Ctr", k: "Emit", x: [{ $: "Var", k: "value", i: 0 }] } })] : [];
+    const result = this.reduce(suspend(def.body), [...args, ...finish], 0);
     return args.reduceRight<LTerm>((f, { term }) => {
       if (term.$ !== "Var") throw new TypeError("invalid parameter");
       return { $: "Lam", k: term.k, i: term.i, f };
@@ -466,6 +485,7 @@ export function prepareDefinitions(
     }
   }
   const pass = new Specializer(helpers, curried, bundle, structural, expanded);
+  for (const def of roots) if (structural?.program(telescope(def.type).result)) pass.programs.set(def.name, def);
   const definitions = roots.map(d => ({ ...d, body: pass.entry(d) }));
   // Iterating the set visits newly discovered instances once, even when
   // an instance references itself or another instance.
