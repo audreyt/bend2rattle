@@ -42,6 +42,7 @@ bash examples/press/compare.sh "$native"
 bash examples/press/negative.sh "$native"
 emit probe --kernel examples/probe.bend
 if [[ $mode == --rattle ]]; then bash scripts/prove.sh "$pkg/probe" probe; fi
+bash scripts/transfer.sh "$mode"
 bash scripts/prefix.sh "$mode"
 bash scripts/checkin.sh "$mode"
 bun scripts/coverage.ts --check

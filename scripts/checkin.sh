@@ -23,11 +23,7 @@ args=(--kernel "$src/kernel.bend" --laws "$src/LAWS.bend" --proof "$src/PROOF.be
 awk '/^law / {sub(/:$/, "", $2); print $2}' "$src/LAWS.bend" > "$work/laws"
 awk '/^pub fn / {sub(/\(\)$/, "", $3); print $3}' "$work/checkin/src/laws.rt" > "$work/targets"
 diff -u "$work/laws" "$work/targets"
-# The README quotes one law as it is generated.
-bun -e 'const [readme, laws] = await Promise.all(process.argv.slice(1).map((f) => Bun.file(f).text()));
-  const quoted = [...readme.matchAll(/```rust\n([\s\S]*?)```/g)].map((m) => m[1]).filter((q) => q.includes("#[total]"));
-  if (quoted.length !== 1 || !laws.includes(quoted[0])) throw new Error("README quotes a law that is no longer generated");' \
-  README.md "$work/checkin/src/laws.rt"
+bun scripts/readme.ts checkin "$work/checkin"
 
 compiler=$(bun -e 'import {resolveCompilerCache} from "./src/loader.ts";
   console.log(resolveCompilerCache("bend-compiler.lock.json").compilerDir)')

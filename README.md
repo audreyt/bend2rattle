@@ -1,89 +1,153 @@
 # bend2rattle
 
-Translate the full [Bend 2](https://github.com/bendlang/bend) language into
-[Rattle](https://github.com/anthropics/rattle) code and AnTT specifications.
-Give the translator a Bend module and, if you have them, laws with their proofs.
-You get a Rattle library: ordinary functions, a contract for each that says what
-it computes, the proofs, and a manifest that maps each law to its target.
+Write a program in [Bend 2](https://github.com/bendlang/bend) and prove a law
+about it. Get [Rattle](https://github.com/anthropics/rattle) code, and Rattle
+proves the same law again.
 
-[`--structural`](docs/structural.md) mode takes every form in the syntax
-reference of `bend guide` and every definition in Base. The
-[coverage list](docs/coverage.md) has a measured result for each. The mode also
-translates 1,372 of the 1,388 programs in Bend's own repository that have
-something to run. The [other 16](docs/official.md#not-translated) cannot be shown
-to end, or need endlessly many types.
+Laws are short in Bend 2, and a proof is an ordinary recursive function, so you or
+a model can write one. Rattle is close to Rust, and its proofs reach down to the
+bytes of an x86-64 executable. bend2rattle translates
+[the whole of Bend 2](#how-much-of-bend-works) into Rattle, laws included.
 
-The [Bend emission core](boot/backend.bend) can regenerate its own Rattle
-functions, eight named contracts and AnTT definitions from flat instructions.
-The TypeScript frontend uses the Bend checker, specializes callbacks and
-prepares those instructions. During bootstrap, Bend checks that each of the
-seven runtime functions agrees with its first-order IR projection. The
-[bootstrap notes](docs/BOOTSTRAP.md) distinguish a byte-for-byte fixed point
-from a proof of semantic preservation. A second [compiler written in Bend](boot/source/compiler.bend)
-reads its own `.bend` source, compiles the emission core and reproduces
-the same outputs through a separate path.
+## What goes in, what comes out
 
-## Run locally
+[`examples/transfer`](examples/transfer) moves money between two accounts:
 
-Use Bun 1.4.4, Bash, `tar`, `rustc` with edition 2021 support, `timeout`,
-`realpath`, and the usual Unix text tools. Run from the repository root.
-Setup downloads the pinned Bend sources on a cold cache. Check the
-[compiler lock](bend-compiler.lock.json) before trusting them.
+<!-- from examples/transfer/kernel.bend -->
+```python
+# Move money from one account to another, if there is enough.
+def transfer(+amount: Nat, +payer: Nat, +payee: Nat) -> Nat & Nat:
+  Bool.pick(Nat & Nat, Nat.is_le(amount, payer),
+    (Nat.sub(payer, amount), Nat.add(payee, amount)),
+    (payer, payee))
+
+def sum(accounts: Nat & Nat) -> Nat:
+  (a, b) = accounts
+  Nat.add(a, b)
+```
+
+The `+` allows more than one use of a value. This law has
+[a proof](examples/transfer/PROOF.bend) in Bend, where `K` is the module above:
+
+<!-- from examples/transfer/LAWS.bend -->
+```python
+# A transfer neither makes money nor loses any.
+law transfer_keeps_total:
+  for +amount: Nat
+  for +payer: Nat
+  for +payee: Nat
+  {K.sum(K.transfer(amount, payer, payee)) == Nat.add(payer, payee) : Nat}
+```
+
+bend2rattle writes each function in Rattle:
+
+<!-- from transfer/src/kernel.rt -->
+```rust
+#[total]
+pub fn transfer(amount: u64, payer: u64, payee: u64) -> PairNatNat
+    requires fits { specs.transfer_fits (amount) (payer) (payee) ≡ true }
+    ensures def_eq { result ≡ specs.transfer (amount) (payer) (payee) }
+{
+    if amount <= payer {
+        PairNatNat { fst: payer.saturating_sub(amount), snd: payee + amount }
+    } else {
+        PairNatNat { fst: payer, snd: payee }
+    }
+}
+```
+
+and the law, with its comment:
+
+<!-- from transfer/src/laws.rt -->
+```rust
+// A transfer neither makes money nor loses any.
+#[total]
+pub fn transfer_keeps_total()
+    ensures {
+        (amount payer payee : ℕ) →
+        sum (transfer amount payer payee) ≡ (payer + payee)
+    }
+{}
+```
+
+* **You write no proof for Rattle here.** Its tactic finds one by itself. That works
+  for a law that follows by cases and arithmetic. A law that needs induction mostly
+  needs [a proof by hand](docs/structural.md#laws) in Rattle too.
+* **The translator adds `fits`.** A `Nat` in Bend has no upper limit, and a `u64`
+  has one. `fits` says when nothing overflows, and every caller has to show it.
+* **A false law stops here.** Take the balance check out of `transfer`. The law is
+  false now, Bend accepts no proof of it, and you get no Rattle code. Change the law
+  in `laws.rt` to a false one, and Rattle rejects it.
+
+## How much of Bend works?
+
+| Tried with Bend 2.0.41 on 2026-12-22 | Result |
+| --- | --- |
+| [Every form in Bend's syntax reference and every definition in its library](docs/coverage.md), 629 in all | None is refused. 618 give the same answers as Bend, 10 hold only proofs, and 1 is an unfinished program that Bend refuses to run too |
+| [Every program in Bend's own repository](docs/official.md) that has something to run, 1,388 in all | 1,372 are translated. The other 16 cannot be shown to terminate, or need endlessly many types |
+| The 1,089 of these that have a plain `main` | 1,036 gave the same answer as Bend, and none gave another. 53 could not be compared |
+| Rattle on Linux, with 778 small test libraries | It proved all of them, with no axioms |
+| Rattle on Linux, with 1,362 libraries made from Bend's programs | It proved 1,349. For 13 its tactic finds no proof |
+| 49 libraries with one false equation or law | Rattle rejected all of them |
+
+## Who checks the translator?
+
+The translator itself has no proof. Three checks cover what it writes:
+
+| Question | Answer |
+| --- | --- |
+| Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
+| Does that definition say the same as your program? | [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions, and Bend proves them |
+| Do both give the same answers? | [Tests](docs/verification.md) against Bend's own runtime |
+
+For `sum`, the reader writes this law, about each pair of accounts:
+
+<!-- from transfer/roundtrip/Back.bend -->
+```python
+law back_sum_1:
+  for v0: Nat
+  for v1: Nat
+  {K.sum(Tuple{v0, v1}) == Nat.add(v0, v1) : Nat}
+```
+
+Bend proves all such laws for 732 of the 778 small libraries and 1,028 of the 1,372
+programs. [The others](docs/roundtrip.md#results) rely on the tests. You still
+trust the reader, Bend's checker, and
+[what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+
+## Try it
+
+You need [Bun](https://bun.sh) 1.4.4 and Bash. This takes a few seconds, and does not
+need Rattle:
 
 ```sh
+git clone https://github.com/audreyt/bend2rattle
+cd bend2rattle
 bun install --frozen-lockfile
 bun run setup
-bun run check
-bun run verify:local
+bash scripts/transfer.sh
 ```
 
-To run just the bootstrap after setup, use `bun run bootstrap`.
-Look for `FIXED_POINT stage0=stage1`, `FIXED_POINT stage0=stage2` and
-`SOURCE_CROSS_MATCH kernel.rt+Lib.antt` and `SOURCE_BOOTSTRAP PASS`. Inspect the files under the
-printed `Artifacts:` directories. Local verification uses Rust projections;
-it does **not** check Rattle contracts.
-
-## Any Bend program
-
-Use [`--structural`](docs/structural.md) for ordinary Bend code. It gives every
-type a target datatype and translates Base from its own source, so lists,
-strings, maps, generic functions and `U32` work together. [Coverage](docs/coverage.md)
-lists every syntax form and Base definition with the measured result.
-[Bend's own programs](docs/official.md) does the same for every program in
-Bend's repository.
-
-## Read a translation back
-
-| Question | Who checks it? |
-| --- | --- |
-| Does the generated function end and meet its AnTT definition under its precondition? | Rattle, through `def_eq` |
-| Do those equations hold for the original functions? | Bend checks the laws in `roundtrip/Back.bend` |
-| Do the proofs also pass the kernel proved in Lean? | BendTT, with `--verdict` |
-
-Run `bun scripts/readback.ts --sample --mutate` for a small set of programs
-and negative controls. [The round trip](docs/roundtrip.md) shows one law
-and explains what you still have to trust.
-
-## Laws you can read
-
-Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 31
-annotated promises about a reminder that asks two people, three times a day,
-to say they are safe. A language model reads their messages; the laws limit
-what its answer can do. A clear report counts, for one slot on one day. Doubt
-never cancels a reminder. Nobody answers for somebody else, with one named exception.
+It prints a directory. Look at `transfer/src/laws.rt` and
+`transfer/roundtrip/Back.bend` there. For a program of your own:
 
 ```sh
-bash scripts/checkin.sh
+bun src/cli.ts --structural --compiler-lock bend-compiler.lock.json \
+  --kernel kernel.bend --crate-name example --out out/example
 ```
 
-The script proves the laws, translates them, compares 51,508 decisions and
-checks that eight plausible mistakes are each rejected by the law that names
-them. The laws do not say that the model reads a message correctly.
+If you have laws, add `--laws LAWS.bend --proof PROOF.bend --laws-module`. To run
+the proofs you need x86-64 Linux and [a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification).
 
-By default each law becomes a contract, on the function it is about or on a
-small one made for it. Add `--laws-module` to get them all in one Rattle file,
-`src/laws.rt`, with the comments and order of `LAWS.bend`:
+## Laws for a language model
 
+A reminder asks two people, three times a day, to say that they are safe. A
+language model reads their messages, and [31 laws](examples/checkin/LAWS.bend)
+limit what its answer can do. A clear report counts, for one slot on one day.
+Doubt never cancels a reminder. Nobody answers for somebody else, with one named
+exception:
+
+<!-- from checkin/src/laws.rt -->
 ```rust
 // The exception: the helper may vouch for the first person only.
 #[total]
@@ -95,114 +159,34 @@ pub fn helper_cannot_answer_for_second()
 {}
 ```
 
-These laws speak about `specs/`. The `def_eq` contract on each kernel function
-ties the running code to them. Callers no longer see the laws on the functions
-themselves.
-
-## Higher-order programs
-
-For example, the [higher-order fixture](examples/higher/kernel.bend)
-passes a function that itself accepts a function:
-
-```python
-def via(h: (Bool -> Bool) -> Bool -> Bool, f: Bool -> Bool, x: Bool) -> Bool:
-  h(f, x)
-
-def nested(x: Bool, y: Bool) -> Bool:
-  op = compose(Bool.not, conditioned(x))
-  via(apply_once, op, y)
-```
-
-Run `bash scripts/higher.sh`. In the printed directory, compare
-`higher/src/kernel.rt` with `higher/validation/equivalence.bend`.
-For `nested`, the compiler resolves the callback chain to `!(x && y)`.
-For a choice that depends on input, it keeps the choice at runtime.
-The fixture also exercises user templates and `List.map`, `filter`,
-`foldl`, `foldr`, `any` and `all`. See [verification](docs/verification.md)
-for the tests and the boundaries of the proof.
-
-## Choose the translation boundary
-
-The default compiler specializes closed higher-order calls. The following
-opt-in modes change the target ABI. Pick one per compilation. The commands
-below build and exercise complete examples after setup.
-
-| Mode | Example | What to inspect |
-| --- | --- | --- |
-| [Recursive trees](docs/recursive.md) `--recursive` | `bash scripts/recursive.sh` | Recursive enums, owned subtrees, node counts and structural descent |
-| [Runtime closures](docs/closures.md) `--closures` | `bash scripts/closures.sh` | Move-only environment tags, `apply` dispatch and external `fn` arguments with per-call checks |
-| [Dependent boundaries](docs/dependent.md) `--dependent` | `bash scripts/dependent.sh` | Length-indexed vectors, bounded indices, dependent pairs and checked alternatives to a reference function |
-| [Independent checker](docs/certificates.md) | `bash scripts/certificates.sh` | Reconstruct scalar obligations from the target and recheck them against the original source |
-
-For example, generate an interface for a foreign implementation of
-`lookup(n, Vector<n>, Fin<n>)`:
-
-```sh
-bun src/cli.ts --dependent --implementation lookup \
-  --compiler-lock bend-compiler.lock.json \
-  --kernel examples/dependent/kernel.bend --crate-name dependent \
-  --out out/dependent
-```
-
-The wrapper rejects invalid inputs before calling the pointer. It checks
-the answer against the translated reference on every call. This costs a
-reference evaluation and does not establish purity or termination.
-
-## Translate a module
-
-```sh
-bun src/cli.ts --compiler-lock bend-compiler.lock.json \
-  --kernel examples/probe.bend --crate-name probe --out out/probe
-```
-
-Start with a fresh output directory. Repeat with `--check` to compare each
-expected file with the bytes on disk. That check does not remove or detect
-unrelated files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt`
-and `out/probe/bend2rattle.manifest.json` together.
-
-For `String.starts_with(s, p)`, either `String` operand can be a parameter
-or a literal. Run `bash scripts/prefix.sh --rust` to check the
-[prefix example](examples/prefix/kernel.bend) against pinned Bend, including
-Unicode, newlines and embedded NULs. See [proof scope](docs/verification.md#string-prefixes).
-
-For a binary with 98 source laws, run:
-
-```sh
-bun src/cli.ts --compiler-lock bend-compiler.lock.json \
-  --kernel examples/press/press_kernel.bend \
-  --laws examples/press/LAWS.bend --proof examples/press/PROOF.bend \
-  --wire examples/press/wire.rt --crate-name press_gen --out out/press_gen
-```
-
-The [press example](examples/press) decides when to accept, repair or
-reject work. It uses synthetic inputs and performs no delivery. The local
-suite compares 60,438 answers with the Bend-generated JavaScript runtime.
-For the separate Linux proof path, see [Rattle verification](docs/BOOTSTRAP.md#rattle-verification).
+`bash scripts/checkin.sh` proves the laws, translates them, compares 51,508
+decisions and checks that each of eight plausible mistakes is rejected by the law
+that names it. The laws do not say that the model reads a message correctly.
 
 ## Limits
 
-* Rattle proves that every function ends. So `--structural` refuses one that it
-  cannot show to end, even with `@unsafe`, and a generic function that calls
-  itself at ever larger types.
-* The result runs on one CPU thread. A parallel call, or one for the GPU with
-  `!`, becomes an ordinary call. Programs that share an array run in a
+* **One CPU thread.** A parallel call, or one for the GPU with `!`, becomes an
+  ordinary call. Programs that share an array run in a
   [fixed order](docs/structural.md#shared-arrays).
-* [Some answers can differ](docs/structural.md#where-the-two-can-differ), such as
-  the last digit of `F32.sin`.
-* Without `--structural`, the default frontend supports selected operations on `Bool`, `Nat`, strings,
-  lists, options and nonrecursive data types, plus selected structural
-  recursion. See [the probe](examples/probe.bend) for examples. The target
-  ABI in that mode is first order. The extensions above do not cover
-  mutually recursive types, unrestricted dynamic environments, arbitrary
-  indexed inductive families, or general universe polymorphism.
-* Treat inputs as trusted source code. The compiler lock selects executable
-  code. `--wire` adds handwritten target code. Use an isolated build directory.
-* `--allow-unproved-laws` permits open law headers for exploration in
-  the default mode. A manifest
-  with `bend_proof_verified: true` records a Bend check, not a Rattle verdict.
-* The target uses `u64` and UTF-8 bytes. The example wire accepts natural
-  numbers up to `2^53 - 1`. That input bound alone does not establish that
-  intermediate arithmetic fits or that subtraction is safe.
+* **Everything has to terminate.** Rattle proves that each function does, so the
+  translator refuses one that it cannot show to terminate, even with `@unsafe`.
+* **IO is left to a host.** A program in `IO` becomes a list of requests. A host
+  carries them out, and no proof covers the host.
+* **[Some answers can differ](docs/structural.md#where-the-two-can-differ)**, such
+  as the last digit of `F32.sin`.
+* **Only for source code that you trust.** Setup downloads the Bend compiler that
+  the [lock](bend-compiler.lock.json) names, and runs it.
+
+## Read on
+
+* [Structural mode](docs/structural.md): how types, functions, closures, IO and
+  arrays look in Rattle.
+* [Verification](docs/verification.md): every test, what it covers and what not.
+* [The round trip](docs/roundtrip.md): from a definition back to a law in Bend.
+* [Other modes](docs/modes.md): smaller translators for special cases, from before
+  `--structural`, and certificates that a separate checker replays.
+* [Bootstrap](docs/BOOTSTRAP.md): a core written in Bend that writes its own
+  Rattle code again, byte for byte.
 
 ## License
 

@@ -174,6 +174,28 @@ and that no such branch is taken. A caller has to prove it. In the specs, a
 ruled-out branch has an arbitrary value, which the precondition keeps out of
 reach.
 
+## Laws
+
+Add `--laws LAWS.bend --proof PROOF.bend`. Bend has to accept every proof before
+anything is translated.
+
+With `--laws-module`, all laws go to one file, `src/laws.rt`, with the comments and
+the order of `LAWS.bend`. They speak about the definitions in `specs/`, and the
+`def_eq` contract of each function ties the running code to those. So such a law
+needs no precondition, even where the code has one.
+
+Without `--laws-module`, the laws are in `src/kernel.rt`. A law about one call of a
+function becomes one more `ensures` of that function. Each other law speaks about
+`specs/` too, in a function of its own with an empty body.
+
+Rattle does not see the proof in Bend. The translator hands each law to Rattle's
+tactic, which opens the definitions and looks for a proof by cases and arithmetic. So
+you can leave out the proof in Bend: replace `--proof` by `--allow-unproved-laws`,
+and the manifest says that Bend did not check the laws. In a small test without
+proofs, Rattle proved all four laws of that kind, and rejected a false one. Of seven
+laws that need induction, such as the length of two lists put together, it proved
+one. For the others, write the proof in `proofs/Lib.antt`.
+
 ## Shared arrays
 
 `Array.fork(a)` gives two names for the same array. A write through either
@@ -330,9 +352,9 @@ has the result, with a reason for each program that is left out.
 
 On 2026-12-22 a bootstrapped Linux Rattle proved 778 of 778 such libraries as
 generated, with no axioms. Of the libraries made from the programs in Bend's
-repository it proved 1,348 of 1,361. For the other 13, among them a 3D game and
+repository it proved 1,349 of 1,362. For the other 13, among them a 3D game and
 two ray tracers, its tactic finds no proof, and a checked build then fails.
-Eleven were not tried, nine of them for their size.
+Ten were not tried, nine of them for their size.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. The proof for a
 function usually opens just its own definition in `specs/` and calls Rattle's
