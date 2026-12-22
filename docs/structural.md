@@ -205,8 +205,10 @@ With `--read-back`, Bend proves that each translated law and yours
 [follow from each other](roundtrip.md#read-the-laws-back).
 
 You can prove the laws in Bend. With `--proof PROOF.bend`, Bend has to accept every
-proof before anything is translated. Rattle never sees that proof. With
-`--allow-unproved-laws` you leave it out, and the manifest says so.
+proof before anything is translated. A proof that relies on `@unsafe` does not count,
+as in Bend's own verdict. Rattle never sees that proof. With `--allow-unproved-laws` you
+leave it out, and the manifest says so. Then the translator refuses a law that would
+[say less in Rattle](roundtrip.md#read-the-laws-back), such as one about every function.
 
 Either way, Rattle has to prove each law again. The translator writes that proof in
 `proofs/Lib.antt`:

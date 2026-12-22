@@ -53,6 +53,9 @@ export function action(reader: Reader, h: string, xs: Expr[], scope: Scope): [st
     fixed.set(p.name, t);
     suffix = suffix.slice(label(t).length);
   }
+  // What is left is the answer of the program, as in StepNat, and a number if the name was taken.
+  const [emit] = reader.c.data.get(reader.c.byCtor.get(h) ?? "")?.keys() ?? [];
+  if (!emit?.startsWith("Emit") || !new RegExp(`^${emit.slice(4)}\\d*$`).test(suffix)) reject(`unknown action ${h}`);
   const specialized = specialize(sig, fixed);
   const answer = io(specialized.result) ?? reject(`not IO: ${key}`);
   let i = 0;

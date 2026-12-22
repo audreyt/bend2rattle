@@ -18,9 +18,20 @@ def pick(b: Bool, n: Nat) -> Nat:
 const spec = `unfoldable pub pick : Bool → ℕ → ℕ
 pick true n = n
 pick false n = 0`;
-const contract = `pub fn pick(b: bool, n: u64) -> u64
-    ensures def_eq { result ≡ specs.pick (b) (n) }`;
-const link = { bend_name: "pick", antt_name: "pick", rust_name: "pick" };
+const contract = `#[total]
+pub fn pick(b: bool, n: u64) -> u64
+    ensures def_eq { result ≡ specs.pick (b) (n) }
+{
+    if b { n } else { 0 }
+}
+`;
+const row = (name: string) => ({ bend_name: name, antt_name: name, rust_name: name });
+const link = row("pick");
+const signature = (name: string, params: readonly string[]) => `#[total]
+pub fn ${name}(${params.map((x) => `${x}: T`).join(", ")}) -> T
+    ensures def_eq { result ≡ specs.${name}${params.map((x) => ` (${x})`).join("")} }
+{ todo!() }
+`;
 
 async function check(equations: string, kernel = source, rt = contract, links = [link], lawsSource?: string, statements: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "b2r-rt-test-"));
@@ -31,9 +42,10 @@ async function check(equations: string, kernel = source, rt = contract, links = 
     writeFileSync(join(dir, "src/kernel.rt"), rt);
     writeFileSync(join(dir, "specs/Lib.antt"), equations);
     writeFileSync(join(dir, "src/lib.rt"), "pub mod kernel;\npub mod laws;\n");
+    writeFileSync(join(dir, "BUILD.bazel"), 'rattle_library(\n    name = "x",\n)\n');
     writeFileSync(join(dir, "src/laws.rt"), Object.entries(statements).map(([name, text]) => `#[total]\npub fn ${name}()\n    ensures {\n        ${text}\n    }\n{}\n`).join("\n"));
     const laws = Object.keys(statements).map((name) => ({ name, placement: "laws_module", rattle_fn: `laws::${name}` }));
-    writeFileSync(join(dir, "bend2rattle.manifest.json"), JSON.stringify({ runtime_defs: links, laws }));
+    writeFileSync(join(dir, "bend2rattle.manifest.json"), JSON.stringify({ crate_name: "x", runtime_defs: links, laws }));
     const lawsPath = lawsSource && join(dir, "LAWS.bend");
     if (lawsPath) writeFileSync(lawsPath, lawsSource);
     const report = await roundtrip(engine, path, dir, { laws: lawsPath });
@@ -43,8 +55,8 @@ async function check(equations: string, kernel = source, rt = contract, links = 
   }
 }
 
-test("checks both branches across comments and line breaks", async () => {
-  const { report, back } = await check(spec.replace("= n", "= -- answer\n  n"));
+test("checks both branches across line breaks", async () => {
+  const { report, back } = await check(spec.replace("= n", "=\n  n"));
   expect(report).toEqual({ functions: 1, equations: 2, confirmed: 2, unread: [], outside: [] });
   expect(back).toContain("K.pick(False{}, n) == 0n");
 });
@@ -68,6 +80,9 @@ for (const [problem, cases] of [
 test("notices a definition omitted from both target and manifest", async () => {
   const { report } = await check(spec, source + "\ndef forgotten() -> Nat:\n  8n\n");
   expect(report.unread.map((p) => p.name)).toEqual(["K.forgotten"]);
+  // Even if a function that is there mentions it.
+  const mentioned = source.replace("True{}: n", "True{}:\n      asked = ask()\n      n").replace("def pick", "def ask() -> IO(Nat):\n  IO.pure(Nat, 8n)\n\ndef pick");
+  expect((await check(spec, mentioned)).report.unread.map((p) => p.name)).toEqual(["K.ask"]);
 });
 
 test("checks the actual argument order in the contract", async () => {
@@ -79,7 +94,7 @@ test("a definition cannot use a name of its caller", async () => {
   const { report } = await check(`abbrev pub lit_n : ℕ\nlit_n = n\n${spec.replace("true n = n", "true n = lit_n")}`);
   expect(report.unread[0]?.reason).toContain("unbound name n");
   const both = await check(`abbrev pub n : ℕ\nn = 0\n${spec}`);
-  expect(both.report.unread[0]?.reason).toContain("n is bound and defined");
+  expect(both.report.unread[0]?.reason).toContain("n has two meanings");
 });
 
 test("a division needs its zero case", async () => {
@@ -117,18 +132,16 @@ abbrev pub pick : Bool → Word → ℕ → Bool
 pick b w zero = true
 pick b w (suc p) = (elim (keep w b) [ WNil ↦ false | WCon c r ↦ ${answer} ])`;
   const names = { keep: ["w", "b"], low: ["w"], pick: ["b", "w", "n"] };
-  const rt = Object.entries(names).map(([name, xs]) =>
-    `pub fn ${name}(${xs.map((x) => `${x}: T`).join(", ")}) -> T ensures def_eq { result ≡ specs.${name} ${xs.map((x) => `(${x})`).join(" ")} }`).join("\n");
-  const rows = Object.keys(names).map((name) => ({ bend_name: name, antt_name: name, rust_name: name }));
+  const rt = Object.entries(names).map(([name, xs]) => signature(name, xs)).join("\n");
+  const rows = Object.keys(names).map(row);
   expect((await check(equations("c"), kernel, rt, rows)).report.unread).toEqual([]);
   expect((await check(equations("true"), kernel, rt, rows)).report.unread.map((p) => p.name)).toEqual(["back_pick_2"]);
 });
 
 test("a function of LAWS.bend has to say the same too", async () => {
   const laws = "import Base\nimport ./input.bend as K\n\ndef none(b: Bool) -> Nat:\n  K.pick(b, 0n)\n\nlaw open:\n  for b: Bool\n  {none(b) == 0n : Nat}\n";
-  const none = { bend_name: "none", antt_name: "none", rust_name: "none" };
-  const rt = `${contract}\npub fn none(b: bool) -> u64 ensures def_eq { result ≡ specs.none (b) }`;
-  const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, none], laws, { open: "(b : Bool) → specs.none b ≡ 0" });
+  const rt = `${contract}\n${signature("none", ["b"])}`;
+  const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, row("none")], laws, { open: "(b : Bool) → specs.none b ≡ 0" });
   const { report, back } = await read(0);
   expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, laws: 1, unread: [], outside: [] });
   expect(back).toContain("{L.none(b) == K.pick(b, 0n) : Nat}");
@@ -225,11 +238,74 @@ def deep(n):
   }
 });
 
-test("a nested let cannot capture a free argument", async () => {
-  const body = "(let x = n in (let n = 1 in x))";
-  const { report } = await check(spec.replace("= n", `= ${body}`));
-  expect(report.confirmed).toBe(2);
-  expect(report.unread).toEqual([]);
+// The translator writes none of these, and the reader could take each for the right spec.
+const limited = (guard: string) => `${spec}\nabbrev pub pick_fits : Bool → ℕ → Bool\npick_fits b n = ${guard}`;
+const requires = (guard: string) => contract.replace("ensures", `requires fits { ${guard} ≡ true }\n    ensures`);
+for (const [what, reason, equations, rt] of [
+  ["an import under another name", 'cannot read "from Prim', `from Prim.Native.Nat use ◌*◌ as ◌+◌\n${spec}`],
+  ["a definition that is not public", 'cannot read "abbrev min', `abbrev min : ℕ → ℕ → ℕ\nmin a b = a\n${spec}`],
+  ["a new meaning for an import", "duplicate declaration min", `abbrev pub min : ℕ → ℕ → ℕ\nmin a b = a\n${spec}`],
+  ["a comment", "a comment or a brace", spec.replace("= n", "= {- 0 -} n")],
+  ["an operator inside a name", "expected a name", spec.replace("= n", "= n+0")],
+  ["a let that takes what follows", "a let without parentheses", spec.replace("= n", "= (2 * let x = n in x + 1)")],
+  ["a second meaning for a name", "n has two meanings", spec.replace("= n", "= (let x = n in (let n = 1 in x))")],
+  ["a contract in a block comment", "a block comment", spec, `/* ${contract} */`],
+  ["a function that may not end", "cannot read", spec, contract.replace("#[total]\n", "")],
+  ["a condition that never holds", "cannot read the contract", spec, requires("false")],
+  ["a guard that never holds", "rules out a case that can happen", limited("false"), requires("specs.pick_fits (b) (n)")],
+  ["a guard with a smaller limit", "asks for more than the function needs", limited("ltb n 10"), requires("specs.pick_fits (b) (n)")],
+] as const) {
+  test(`refuses ${what}`, async () => {
+    const { report } = await check(equations, source, rt ?? contract);
+    expect(report.unread[0]?.reason).toContain(reason);
+  });
+}
+
+test("a guard can rule out an input that no value has", async () => {
+  const kernel = `import Base
+
+def pick(e: Empty, b: Bool) -> Nat:
+  match b:
+    case True{}: 1n
+    case False{}: Empty.absurd(Nat, e)
+`;
+  const equations = `pub data Empty : Type 0 where
+  EmptyNever : Empty
+unfoldable pub pick : Empty → Bool → ℕ
+pick e b = (elim b [ true ↦ 1 | false ↦ 0 ])
+abbrev pub pick_fits : Empty → Bool → Bool
+pick_fits e b = (elim b [ true ↦ true | false ↦ false ])`;
+  const rt = signature("pick", ["e", "b"]).replace("ensures", "requires fits { specs.pick_fits (e) (b) ≡ true }\n    ensures");
+  expect((await check(equations, kernel, rt)).report).toMatchObject({ confirmed: 2, unread: [] });
+});
+
+test("a function of the kernel cannot be a guard", async () => {
+  const kernel = `${source}\ndef pick_fits(b: Bool, n: Nat) -> Bool:\n  False{}\n`;
+  const rt = `${requires("specs.pick_fits (b) (n)")}\n${signature("pick_fits", ["b", "n"])}`;
+  const { report } = await check(limited("false"), kernel, rt, [link, row("pick_fits")]);
+  expect(report.unread).toEqual([{ name: "pick_fits", reason: "it is a function, and no guard" }]);
+});
+
+test("says so if Rattle's law is about less than the one in LAWS.bend", async () => {
+  const kernel = `import Base
+
+type Box is Data:
+  Box{n: Nat, -secret: Bool}
+
+def get(b: Box) -> Nat:
+  match b:
+    case Box{n, secret}: n
+`;
+  const laws = "import Base\nimport ./input.bend as K\n\nlaw same:\n  for a: K.Box\n  for b: K.Box\n  for h: {K.get(a) == K.get(b) : Nat}\n  {a == b : K.Box}\n";
+  const { report } = await check("pub data Box : Type 0 where\n  MkBox : ℕ → Box\nunfoldable pub get : Box → ℕ\nget (MkBox n) = n", kernel, signature("get", ["b"]), [row("get")],
+    laws, { same: "(a b : specs.Box) → specs.get a ≡ specs.get b → a ≡ b" });
+  expect(report).toMatchObject({ confirmed: 1, laws: 0, unread: [], outside: [{ name: "law same", reason: "Rattle does not have secret, which is a part of K.Box" }] });
+});
+
+test("operators group as in AnTT", () => {
+  for (const [text, grouped] of [["8 - 4 - 2", "(8 - 4) - 2"], ["2 ^ 3 ^ n", "2 ^ (3 ^ n)"], ["a + b * c", "a + (b * c)"], ["a % b * c", "(a % b) * c"]] as const) {
+    expect(parseExpr(text)).toEqual(parseExpr(grouped));
+  }
 });
 
 test("a typed let keeps the condition and both arms", () => {

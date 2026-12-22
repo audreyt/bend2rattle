@@ -7,7 +7,8 @@ import { compiler, Source, type Engine } from "./book.ts";
 import { Catalog, message, type Function, type Problem } from "./catalog.ts";
 import { file } from "./check.ts";
 import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
-import { lawStatements, links } from "./contracts.ts";
+import { crateName, lawStatements, links } from "./contracts.ts";
+import { checkGuards } from "./guards.ts";
 import { readLaw } from "./laws.ts";
 import { Reader } from "./reader.ts";
 import { NaNPayload, table } from "./tables.ts";
@@ -145,17 +146,20 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
   return reject(`Bend rejected ${name}: ${why}`);
 }
 
-export async function roundtrip(engine: Engine, kernel: string, out: string, { laws, progress }: { laws?: string; progress?: (phase: string) => void } = {}): Promise<Report> {
+export async function roundtrip(engine: Engine, kernel: string, out: string, { laws, proved, progress }: { laws?: string; proved?: boolean; progress?: (phase: string) => void } = {}): Promise<Report> {
   const report: Report = { functions: 0, equations: 0, confirmed: 0, unread: [], outside: [] };
   const back = join(out, "roundtrip/Back.bend");
   const read = (path: string) => file(join(out, path)).toString("utf8");
   const lines: string[] = [];
   mkdirSync(dirname(back), { recursive: true });
   try {
-    const rows = links(read("bend2rattle.manifest.json"), read("src/kernel.rt"));
+    const manifest = read("bend2rattle.manifest.json");
+    crateName(manifest, read);
+    const rows = links(manifest, read("src/kernel.rt"));
     const text = read("specs/Lib.antt");
     if (text.length > 5_000_000) reject("specification exceeds reader limit");
     const spec = parseSpecs(text, new Set(rows.rows.map((r) => r.antt_name)));
+    rows.check(spec.data);
     const source = new Source(engine, kernel, laws);
     await source.load(back);
     const c = new Catalog(source, spec, rows);
@@ -208,7 +212,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       if (report.confirmed > before && report.unread.length === failures) checked.add(fn.key);
       else incomplete.add(fn.key);
     }
-    const statements = lawStatements(read("bend2rattle.manifest.json"), spec, read);
+    const statements = lawStatements(manifest, spec, read);
     if (statements.size) report.laws = 0;
     if (statements.size && !laws) report.unread.push({ name: "laws", reason: "needs --laws LAWS.bend" });
     else for (const [name, statement] of statements) {
@@ -217,7 +221,8 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         const law = readLaw(c, name, statement);
         lines.push(law.text);
         for (const helper of law.used) used.add(helper);
-        report.laws!++;
+        if (law.less && !proved) report.outside.push({ name: `law ${name}`, reason: law.less });
+        else report.laws!++;
       } catch (e) { report.unread.push({ name: `law ${name}`, reason: source.explain(e) }); }
     }
     for (const [key, d] of Object.entries(source.book.tlds)) {
@@ -225,6 +230,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);
+    report.unread.push(...checkGuards(c, rows.guarded.values()));
     // Unfolding one continuation is not evidence for its siblings.
     for (const [name, origin] of c.generated) {
       if (!/^(resume|apply|start)\./.test(origin) || !used.has(name)) continue;

@@ -158,8 +158,9 @@ export class Catalog extends Types {
     for (const key of required) {
       const sig = source.signature(source.book.tlds[key]!.T);
       const generic = sig.params.some((p) => typeLevel(p.type) || p.type === "Quant");
-      if (generic || sig.params.some((p) => p.type.startsWith("@")) || io(sig.result) ||
-          this.normalize(sig.result, sig.params.map((p) => p.name)).startsWith("@")) {
+      const names = sig.params.map((p) => p.name);
+      const takesCode = () => sig.params.some((p) => this.inside(p.type, names).some((f) => f.type.startsWith("@") || io(f.type)));
+      if (generic || takesCode() || this.normalize(sig.result, names).startsWith("@")) {
         this.omitted.set(key, generic);
       } else this.errors.push({ name: source.name(key), reason: "no matching definition" });
     }

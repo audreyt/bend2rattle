@@ -2368,6 +2368,10 @@ function lowerModule(
     def.recursive = true;
   }
 
+  const sayable = (type: IrType, equation: boolean, ctx: string): void => {
+    const missing = bundle.lawsProved ? undefined : structural?.lacks(type, equation);
+    if (missing) throw new Bend2RattleUnsupportedError(ctx, `Rattle does not have ${missing}, so the law would say less there; prove it in Bend first`);
+  };
   const lowerProp = (
     term: LTerm,
     env: Map<number, string>,
@@ -2378,6 +2382,7 @@ function lowerModule(
     if (term.$ === "All" && differs(term)) return { ...lowerProp(term.A, env, ctx, callsOut), differs: true } as IrProp;
     if (term.$ === "Eql") {
       const eqType = structural ? structural.resolve(term.T, ctx) : parseIrType(term.T, `${ctx} eq type`, kernelNamespace, knownAdts);
+      sayable(eqType, true, ctx);
       const lhs = lowerExpr(term.a, env, ctx, "law", callsOut, eqType);
       const rhs = lowerExpr(term.b, env, ctx, "law", callsOut, eqType);
       return { kind: "Eq", lhs, rhs, eqType };
@@ -2421,6 +2426,7 @@ function lowerModule(
           if (structural?.isProposition(cur.A)) {
             throw new Bend2RattleUnsupportedError(`law ${shortName}`, `cannot state the condition ${cur.k}; use equations, and join them with Or or &`);
           }
+          sayable(bType, false, `law ${shortName} binder ${cur.k}`);
           const safeName = structural?.names.locals(env.values()).claim(toAnttIdent(cur.k)) ?? toAnttIdent(cur.k);
           binders.push({ name: safeName, type: bType });
           env.set(cur.i, safeName);

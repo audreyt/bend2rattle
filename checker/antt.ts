@@ -9,7 +9,9 @@ export type Specs = { readonly data: Data; readonly defs: Map<string, Definition
 
 type Token = string | { readonly open: string; readonly items: Token[] };
 function groups(text: string): Token[] {
-  const tokens = text.replace(/--[^\n]*/g, "").match(/[\w.]+(?:-[a-zA-Z_]\w*)*|&&|\|\||\S/gu) ?? [];
+  // A name in AnTT goes on until a space or a bracket: x+1 is a name, and so is x--.
+  if (/[{}\t]|--/.test(text)) reject("a comment or a brace in AnTT");
+  const tokens = text.match(/[()[\],]|[^\s()[\],]+/gu) ?? [];
   let at = 0;
   function group(end = ""): Token[] {
     const items: Token[] = [];
@@ -25,7 +27,9 @@ function groups(text: string): Token[] {
   return group();
 }
 
-const word = (t: Token | undefined) => typeof t === "string" && /^[\w.ℕ-]+$/u.test(t) ? t : reject("expected a name");
+// A number has one spelling, and the words of AnTT are no names.
+const word = (t: Token | undefined) => typeof t === "string" && !/^(?:let|in|elim)$/.test(t) &&
+  /^(?:0|[1-9]\d*|[a-zA-Z_ℕ][\w.]*(?:-[a-zA-Z_]\w*)*)$/u.test(t) ? t : reject("expected a name");
 function atom(t: Token): Expr {
   if (typeof t === "string") return expr(word(t));
   if (t.open === "(") return expression(t.items);
@@ -63,11 +67,13 @@ function expression(ts: Token[]): Expr {
     }
     return expr("elim", atom(x), ...arms);
   }
+  // It would take all that follows, so `2 * let x = n in x + 1` is not a sum.
+  if (ts.includes("let")) reject("a let without parentheses");
   for (const ops of [["||"], ["&&"], ["+", "-"], ["*", "/", "%"], ["^"]]) {
-    for (let i = ts.length - 1; i >= 0; i--) {
-      const op = ts[i];
-      if (typeof op === "string" && ops.includes(op)) return expr(op, expression(ts.slice(0, i)), expression(ts.slice(i + 1)));
-    }
+    const isOne = (t: Token) => typeof t === "string" && ops.includes(t);
+    // The others group to the left.
+    const i = ops[0] === "^" ? ts.findIndex(isOne) : ts.findLastIndex(isOne);
+    if (i >= 0) return expr(ts[i] as string, expression(ts.slice(0, i)), expression(ts.slice(i + 1)));
   }
   if (ts.length === 1) return atom(h);
   return expr(word(h), ...ts.slice(1).map(atom));
@@ -132,42 +138,78 @@ function definition(name: string, ts: Token[]): Definition {
 }
 
 // The reader opens some definitions in place. So a name in an equation has to be
-// bound there or known in the whole file, and never both. Otherwise it could be
-// taken for a variable of the caller.
-function scoped(e: Expr, bound: ReadonlySet<string>, known: ReadonlySet<string>, tags: ReadonlySet<string>): void {
+// bound there or known in the whole file, and never both, or twice. Otherwise it
+// could be taken for another variable.
+function scoped(e: Expr, bound: ReadonlySet<string>, known: ReadonlySet<string>, tags: ReadonlySet<string>, again = false): void {
   const binds = (p: Expr): string[] => p.args.length || tags.has(p.head) ? p.args.flatMap(binds) : [p.head];
   if (e.head === "let" || e.head === "arm") {
     const [pattern, ...rest] = e.args;
-    const names = e.head === "let" ? [pattern!.head] : binds(pattern!);
-    const taken = names.find((n) => known.has(n));
-    if (taken) reject(`${taken} is bound and defined`);
-    if (e.head === "let") scoped(rest.shift()!, bound, known, tags);
-    for (const x of rest) scoped(x, new Set([...bound, ...names]), known, tags);
+    const names = (e.head === "let" ? [pattern!.head] : binds(pattern!)).filter((n) => n !== "_");
+    const taken = names.find((n, i) => known.has(n) || (!again && bound.has(n)) || names.indexOf(n) !== i);
+    if (taken) reject(`${taken} has two meanings`);
+    if (e.head === "let") scoped(rest.shift()!, bound, known, tags, again);
+    for (const x of rest) scoped(x, new Set([...bound, ...names]), known, tags, again);
     return;
   }
   if (e.head !== "elim" && /^[a-zA-Z_]\w*$/.test(e.head) && !bound.has(e.head) && !known.has(e.head)) reject(`unbound name ${e.head}`);
-  for (const x of e.args) scoped(x, bound, known, tags);
+  if (e.args.length && bound.has(e.head)) reject(`the variable ${e.head} has arguments`);
+  for (const x of e.args) scoped(x, bound, known, tags, again);
+}
+
+// What a specification can import. A name means here what it means in its module, so none
+// can get another name, and nothing else in the file can give one a meaning.
+const IMPORTS: Readonly<Record<string, string>> = {
+  "RattleGenerated.Prelude": "Bool List None Option Some cond eqb false leb ltb max min not true ℕ [] ◌&&◌ ◌+◌ ◌∷◌ ◌||◌ ◌*◌ ◌/◌ ◌%◌ ◌^◌ bit_and bit_or bit_xor",
+  "Rattle.core.specs.Traits.Cmp": "text_eq",
+  "Prim.Native.Nat": "zero suc ◌-◌",
+  "std.Path": "refl ◌≡◌",
+};
+const MODULES: Readonly<Record<string, string>> = {
+  b2r_arith: "RattleIeee.Arithmetic", b2r_bits: "RattleIeee.Bits", b2r_compare: "RattleIeee.Compare", b2r_convert: "RattleIeee.Convert",
+  b2r_float: "RattleIeee.Float", b2r_integer: "RattleIntegers.Integer", b2r_numbers: "Rattle.core.specs.Numbers.Int.Conversions", b2r_core: "Rattle.core.specs",
+};
+export function isImport(line: string): boolean {
+  const [, from, names] = /^from (\S+) use (.+)$/.exec(line) ?? [];
+  const [, module, as] = /^use (\S+) as (\w+)$/.exec(line) ?? [];
+  return names ? names.split(", ").every((n) => IMPORTS[from!]?.split(" ").includes(n)) : as !== undefined && MODULES[as] === module;
+}
+
+/**
+ * The declarations of a file, each with the lines that belong to it. No other line can be
+ * there. A line that starts with a space goes on with the one before.
+ */
+function declarations(text: string) {
+  const found: { name: string; isType: boolean; lines: string[] }[] = [];
+  let indent = "";
+  for (const line of text.split("\n")) {
+    if (/^(?:(?:abbrev|unfoldable) )?mutual$/.test(line)) indent = "  ";
+    else if (line) {
+      if (!line.startsWith(indent)) indent = "";
+      const l = line.slice(indent.length);
+      const last = found.at(-1);
+      const [, type, name, rest] = /^(?:(?:abbrev|unfoldable) )?pub (data )?([\w-]+) : (.+)$/.exec(l) ?? [];
+      if (name) found.push({ name, isType: type !== undefined, lines: [rest!] });
+      else if (last?.isType ? /^ {2}\w+ : /.test(l) : last && [`${last.name} `, "unfolding ", "  "].some((x) => l.startsWith(x))) last!.lines.push(l);
+      else if (last || !isImport(l)) reject(`cannot read "${l.slice(0, 60)}" in the specs`);
+    }
+  }
+  return found;
 }
 
 export function parseSpecs(text: string, runtime: ReadonlySet<string>): Specs {
   const data: Data = new Map();
   const defs = new Map<string, Definition>();
   const guards = new Map<string, Definition>();
-  const names = new Set<string>();
-  const ts = groups(text);
-  for (let i = ts.indexOf("pub"); i >= 0;) {
-    const next = ts.indexOf("pub", i + 1);
-    let end = next < 0 ? ts.length : next;
-    while (["mutual", "unfoldable", "abbrev"].some((x) => ts[end - 1] === x)) end--;
-    const isType = ts[i + 1] === "data";
-    const at = i + (isType ? 2 : 1);
-    const name = word(ts[at]);
-    if (names.has(name) || ts[at + 1] !== ":") reject(`duplicate or invalid declaration ${name}`);
+  const imported = Object.values(IMPORTS).flatMap((x) => x.split(" "));
+  const names = new Set(imported);
+  for (const { name, isType, lines } of declarations(text)) {
+    const ts = groups(lines.join("\n"));
+    if (names.has(name)) reject(`duplicate declaration ${name}`);
     names.add(name);
     if (isType) {
       const cs = new Map<string, string[]>();
-      if (ts[at + 2] !== "Type" || ts[at + 3] !== "0" || ts[at + 4] !== "where") reject(`bad datatype ${name}`);
-      for (let j = at + 5; j < end;) {
+      if (lines[0] !== "Type 0 where") reject(`bad datatype ${name}`);
+      for (let j = 3; j < ts.length;) {
         const c = word(ts[j++]);
         if (names.has(c) || ts[j++] !== ":") reject(`invalid constructor ${c}`);
         names.add(c);
@@ -181,20 +223,24 @@ export function parseSpecs(text: string, runtime: ReadonlySet<string>): Specs {
       }
       if (!cs.size) reject(`no constructors for ${name}`);
       data.set(name, cs);
-    } else if (!runtime.has(name) && /^start_IO\w+_fits$/.test(name)) {
-      guards.set(name, definition(name, ts.slice(at + 2, end)));
-    } else if (runtime.has(name) || !/^(?:b2r_(?:size_|any_)|str_)|(?:_fits(?:_here)*|-calls|-step)$/.test(name)) {
-      defs.set(name, definition(name, ts.slice(at + 2, end)));
+    } else if (!runtime.has(name) && /_fits(?:_here)*$/.test(name)) {
+      guards.set(name, definition(name, ts));
+    } else if (runtime.has(name) || !/^(?:b2r_(?:size_|any_)|str_)|-(?:calls|step)$/.test(name)) {
+      defs.set(name, definition(name, ts));
     }
-    i = next;
   }
   data.set("Bool", new Map([["true", []], ["false", []]]));
   data.set("ℕ", new Map([["zero", []], ["suc", ["ℕ"]]]));
   for (const name of runtime) if (!defs.has(name)) reject(`missing definition ${name}`);
-  // Everything before the first declaration is an import.
+  // A definition that was not read has no name here, so nothing that was read can use it.
   const tags = new Set([...data.values()].flatMap((cs) => [...cs.keys()]));
-  const known = new Set([...names, ...tags, ...ts.slice(0, ts.indexOf("pub")).filter((t) => typeof t === "string")]);
-  for (const { clauses } of defs.values()) for (const { patterns, body } of clauses) scoped(expr("arm", expr("_", ...patterns), body), new Set(), known, tags);
+  const known = new Set([...defs.keys(), ...data.keys(), ...tags, ...imported]);
+  const check = (found: typeof defs, known: ReadonlySet<string>, again: boolean) => {
+    for (const { clauses } of found.values()) for (const { patterns, body } of clauses) scoped(expr("arm", expr("_", ...patterns), body), new Set(), known, tags, again);
+  };
+  check(defs, known, false);
+  // A guard is never opened inside another equation, so an inner name can be one from outside.
+  check(guards, new Set([...known, ...guards.keys()]), true);
   return { data, defs, guards };
 }
 

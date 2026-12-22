@@ -3,6 +3,7 @@ import type { Catalog } from "./catalog.ts";
 import { app, type Scope } from "./clauses.ts";
 import { Reader } from "./reader.ts";
 import { reject } from "./source.ts";
+import { io } from "./types.ts";
 
 // Under a binder, Bend's terms are functions. Open them with variables.
 type Open = { $: string; k: string; q: { $: string }; A: Open; B: (v: object) => Open; T: Open; x: Open[]; f: (v: object) => Open };
@@ -16,7 +17,7 @@ const QUANTITY: Record<string, string> = { None: "-", Many: "+", Lone: "" };
  * prove that the two follow from each other. They need not look the same: Rattle has a
  * condition for each part of `P & Q`, and the fields of a record with a proof in it.
  */
-export function readLaw(c: Catalog, name: string, { given, says }: Statement): { text: string; used: Set<string> } {
+export function readLaw(c: Catalog, name: string, { given, says }: Statement): { text: string; used: Set<string>; less?: string | undefined } {
   const { bend, book } = c.source;
   const decl = book.tlds[`L:${name}`];
   if (decl?.$ !== "Def") reject("LAWS.bend does not have it");
@@ -41,6 +42,18 @@ export function readLaw(c: Catalog, name: string, { given, says }: Statement): {
     return { term: { $: "Var", k: text, i: names.push(text) - 1 }, text };
   };
 
+  // Rattle has only the functions and programs that the kernel makes, one NaN, and no field
+  // that Bend erases. So something can hold there for every value, or two values can be the
+  // same, when it is not so in Bend.
+  let less: string | undefined;
+  const compare = (type: string, equation: boolean) => {
+    for (const f of c.inside(type, names)) {
+      if (f.type.startsWith("@") || io(f.type)) less ??= `Rattle does not have every ${f.type}`;
+      else if (equation && f.type === "F32") less ??= "Rattle has one NaN, and Bend has many";
+      else if (equation && f.erased && !f.proof) less ??= `Rattle does not have ${f.name}, which is a part of ${type}`;
+    }
+  };
+
   // `{a != b : T}` is a function from the equation to Empty.
   const denied = (t: Open) => {
     if (t.$ !== "All") return;
@@ -59,6 +72,7 @@ export function readLaw(c: Catalog, name: string, { given, says }: Statement): {
     }
     if (equation.$ !== "Eql" || (claim.op === "≢") !== (equation !== t)) reject(`${claim.op} does not fit ${show(t)}`);
     const type = show(equation.T);
+    compare(type, true);
     const [a, b] = claim.sides.map((e) => reader.read(e, type, scope));
     return `{${a} ${claim.op === "≢" ? "!=" : "=="} ${b} : ${type}}`;
   };
@@ -103,6 +117,8 @@ export function readLaw(c: Catalog, name: string, { given, says }: Statement): {
     }
     const next = values[value];
     if (next && next.type === c.target(shown)) {
+      if (t.$ === "ADT") c.register(shown, next.type);
+      compare(shown, false);
       value++;
       const v = add(next.at, next.name, shown, q);
       scope.set(`law.${next.name}`, { text: v.text, type: shown });
@@ -126,7 +142,7 @@ export function readLaw(c: Catalog, name: string, { given, says }: Statement): {
   if (condition < claims.length) reject(`it has ${claims.length} conditions, and LAWS.bend has ${condition}`);
   const conclusion = settle(rest, says);
 
-  return { text: proofs(c, name, decl.T as Open, taken, vars, conclusion, fresh), used };
+  return { text: proofs(c, name, decl.T as Open, taken, vars, conclusion, fresh), used, less };
 }
 
 type Taken = { readonly base: string; readonly q: string; readonly value: Value };

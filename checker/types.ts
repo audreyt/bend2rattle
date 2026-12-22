@@ -137,16 +137,42 @@ export class Types {
     if (adt?.$ !== "ADT") reject(`type family ${t}`);
     if (adt.c.length !== schema.size || xs.length !== adt.n) reject(`datatype shape ${t}`);
     const tags = [...schema.keys()];
+    // What follows the name is the same for all of them, such as Nat in NilNat and ConNat. With
+    // Foo and FooBar in Bend, FooBar and FooBar2 would otherwise pass for them.
+    const endings = adt.c.map((c, i) => ["", "Mk", "Own"].map((s) => s + c.k.split(/[.:]/).at(-1)!)
+      .filter((s) => tags[i]!.startsWith(s)).map((s) => tags[i]!.slice(s.length)));
+    if (endings.length && !endings[0]!.some((e) => endings.every((xs) => xs.includes(e)))) reject(`wrong constructors ${tags.join(", ")} for ${t}`);
     return adt.c.map((c, i) => {
       const tag = tags[i]!;
-      const local = c.k.split(/[.:]/).at(-1)!;
-      if (![local, `Mk${local}`, `Own${local}`].some((s) => tag.startsWith(s))) reject(`wrong constructor ${tag} for ${c.k}`);
       const tel = this.source.signature(c.T);
       const bindings = new Map(tel.params.slice(0, adt.n).map((p, n) => [p.name, xs[n]!]));
       const fields = specialize(tel, bindings).params.slice(adt.n);
       if (fields.filter(live).length !== schema.get(tag)!.length) reject(`wrong fields of ${tag}`);
       return { key: this.source.name(c.k), tag, fields };
     });
+  }
+
+  /** The value itself, and each field that it can have in it at any depth, as Bend declares them. */
+  inside(t: string, bound: string[]): Field[] {
+    const found = new Map<string, Field>();
+    const visit = (field: Field, names: string[]) => {
+      const type = this.normalize(field.type, names);
+      const f = { ...field, type, proof: field.proof || type.startsWith("{") };
+      const key = `${f.erased ?? false} ${type}`;
+      if (found.has(key)) return;
+      found.set(key, f);
+      if (f.erased || f.proof || type.startsWith("@") || io(type) || ["U32", "Char", "F32", "Word"].includes(root(type))) return;
+      const exists = /^&\w+:(.+?) -> (.+)$/.exec(type);
+      for (const x of exists?.slice(1) ?? args(type)) visit({ name: "it", type: x.replace(/^\w+ => /, "") }, names);
+      const adt = this.source.book.tlds[this.byName.get(root(type)) ?? ""];
+      if (adt?.$ !== "ADT") return;
+      for (const c of adt.c) {
+        const { params } = this.source.signature(c.T);
+        for (const x of params.slice(adt.n)) visit(x, params.map((p) => p.name));
+      }
+    };
+    visit({ name: "it", type: t }, bound);
+    return [...found.values()];
   }
 
   variant(t: string, tag: string): Variant {

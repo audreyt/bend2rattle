@@ -124,7 +124,7 @@ program. You do not have to trust it, because each translation can be checked:
 | --- | --- |
 | Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
 | Does that definition say the same as your program? | Bend proves it. [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions |
-| Do the laws in `laws.rt` say the same as yours? | The same reader [compares them](docs/roundtrip.md#read-the-laws-back), and Bend proves that each follows from the other |
+| Do the laws in `laws.rt` say the same as yours? | The same reader compares them, and Bend proves that each follows from the other, apart from [three differences](docs/roundtrip.md#read-the-laws-back) |
 
 With `--read-back`, Bend's proofs come before you get anything. If one is missing, the
 translator writes no file. This is what the reader makes of `sum`, for each pair of

@@ -70,6 +70,7 @@ export function table(c: Catalog, goal: ReturnType<typeof obligation>, body: Exp
         for (const b of s.binders) {
           if ([...scope.values()].some((p) => p.text === b.text)) reject("table binder collision");
           fields.set(b.text, b);
+          inner.set(b.text, b);
         }
         inner.set(first.x, { text: s.value, type: param.type });
         visit(bodies[s.index ?? -1] ?? rest, lhs.replace(ref, () => s.value), inner, fields, level + 1);

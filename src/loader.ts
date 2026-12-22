@@ -118,6 +118,13 @@ export interface BendModule {
   err_show(error: unknown): string;
 }
 
+/** Every definition and datatype that a term mentions. */
+function mentioned(term: LTerm): string[] {
+  const terms = new Set<object>([term]);
+  for (const t of terms) for (const x of Object.values(t)) if (typeof x === "object" && x !== null) terms.add(x);
+  return [...terms].flatMap((t) => "$" in t && (t.$ === "Ref" || t.$ === "ADT") && "k" in t && typeof t.k === "string" ? [t.k] : []);
+}
+
 /** A number or a text that Bend keeps in one node. An F32 is its bits. */
 type Literal = { $: "Lit"; k: "Nat" | "U32" | "F32"; v: number } | { $: "Lit"; k: "String"; v: string };
 
@@ -302,6 +309,8 @@ export interface LoadedBendBundle {
   lawsNamespace: string | null;
   inputHashes: Record<string, string>;
   proofVerified: boolean;
+  /** Whether Bend has a proof of every law, in PROOF.bend or in LAWS.bend itself. */
+  lawsProved: boolean;
 }
 
 export function sha256Hex(bytes: string | Uint8Array): string {
@@ -591,8 +600,20 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     const lawsNamespace = absLaws ? computeNs(absLaws) : null;
     const states = (type: LTerm): boolean => (type.$ === "All" ? states(type.B) : type.$ === "Eql");
     const isLaw = (tld: BendTLD) => tld.$ === "Def" && (tld.l === true || states(bend.term_lower(tld.T)));
+    // As in Bend's own verdict, a proof that relies on @unsafe does not count, because it may never end.
+    const moduleOf = (name: string) => name.slice(0, Math.max(0, name.lastIndexOf(":")));
+    const relied = new Set(Object.keys(book.tlds).filter((name) => !baseNames.has(name) && moduleOf(name) === lawsNamespace && isLaw(book.tlds[name]!)));
+    for (const name of relied) {
+      const tld = book.tlds[name];
+      const terms = tld?.$ === "Def" ? [tld.T, tld.v] : tld?.c.map((c) => c.T) ?? [];
+      for (const term of terms) if (term) for (const k of mentioned(bend.term_lower(term))) relied.add(k);
+    }
+    const unsafe = [...relied].filter((name) => { const tld = book.tlds[name]; return tld?.$ === "Def" && tld.u; });
+    if (open === 0 && unsafe.length > 0 && !opts.allowUnprovedLaws) {
+      throw new Error(`Bend proof relies on @unsafe: ${unsafe.join(", ")} (pass --allow-unproved-laws to translate unproved law headers only)`);
+    }
     const libraryNames = new Set(Object.entries(book.tlds).filter(([name, tld]) => {
-      const module = name.slice(0, Math.max(0, name.lastIndexOf(":")));
+      const module = moduleOf(name);
       return baseNames.has(name) || imported.has(module) || (module === lawsNamespace && !isLaw(tld));
     }).map(([name]) => name));
 
@@ -608,7 +629,8 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       kernelNamespace: computeNs(absKernel),
       lawsNamespace,
       inputHashes,
-      proofVerified,
+      proofVerified: proofVerified && unsafe.length === 0,
+      lawsProved: open === 0 && unsafe.length === 0,
     };
   } finally {
     if (!scratch.startsWith(temporary + sep)) {

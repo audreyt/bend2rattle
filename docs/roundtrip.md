@@ -82,11 +82,18 @@ successful round trip.
   is an optional map from a request tag to a foreign declaration. Different
   module names can give the same tag stem. The reader checks the declaration
   and uses the resulting call in the law.
-* `checker/antt.ts` groups tokens, not lines. It checks constructor coverage
-  and rejects missing or overlapping clauses. The reader splits matches on
+* `checker/antt.ts` and `checker/contracts.ts` read all of `specs/Lib.antt`,
+  `src/kernel.rt` and `src/laws.rt`. They refuse a line, an import or a comment that
+  the translator would not write, and a second meaning for a name. They check
+  constructor coverage, and reject missing or overlapping clauses. The reader splits matches on
   inputs, substitutes lets, opens known closures and continuations and checks
   for unread helpers. A recursive call becomes a call to the original Bend
   function, not a recursive expansion of its body.
+* A contract says nothing about an input that its `requires` rules out. So
+  `checker/guards.ts` checks each of them. It may ask only that a sum or a
+  product that the function computes fits in a `u64`, and that a call meets the
+  condition of the function it calls. It may rule out a case only if the types in
+  Bend make it impossible.
 * Some target expressions have several readings. For example `x * 2` may
   come from `Nat.mul` or `Nat.double`. Bend must accept the chosen reading.
   A literal table needs a proof for the default too. For a word, the first
@@ -133,10 +140,17 @@ But any two true laws follow from each other, if Bend can compute that they are 
 the reader also compares each condition and the conclusion with yours, and computes
 nothing for that. They have to call the same functions with the same arguments.
 
-In one way, Rattle's law can still say more than yours, but never less. It has one type,
-`ℕ`, for `Nat`, `U32` and `Char`, so a law about each `U32` is about larger numbers too.
-And a proof deeper inside a value, such as in the items of a list, is gone. The reader
-takes these types for the ones in `LAWS.bend`.
+Rattle's law can still say more than yours. It has one type, `ℕ`, for `Nat`, `U32` and
+`Char`, so a law about each `U32` is about larger numbers too. And a proof deeper inside a
+value, such as in the items of a list, is gone. The reader takes these types for the ones
+in `LAWS.bend`.
+
+It can also say less, in three ways. Rattle has only the functions and IO programs that
+your kernel makes, so there a law about every function is about those. It has one NaN.
+And it does not have a field that Bend erases, so values that differ only there are equal.
+If Bend has proved your law, nothing false comes of it. Without a proof, Rattle could prove
+a law that is false in Bend. So the translator refuses such a law then, and the reader on
+its own reports it as `outside`.
 
 ## Run a survey
 

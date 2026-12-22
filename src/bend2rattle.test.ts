@@ -170,6 +170,23 @@ describe("Bend2Rattle compiler", () => {
     });
   });
 
+  test("does not count a proof that relies on @unsafe", async () => {
+    await withTempDir(async (dir) => {
+      const write = (name: string, text: string) => {
+        writeFileSync(join(dir, name), `import Base\nimport ./kernel.bend as K\n${text}`);
+        return join(dir, name);
+      };
+      const kernelPath = join(dir, "kernel.bend");
+      writeFileSync(kernelPath, "import Base\ndef twice(+n: Nat) -> Nat:\n  Nat.add(n, n)\n");
+      const lawsPath = write("LAWS.bend", "law wrong:\n  for +n: Nat\n  {K.twice(n) == n : Nat}\n");
+      const proofPath = write("PROOF.bend", "import ./LAWS.bend as L\n@unsafe def lie(+n: Nat) -> {K.twice(n) == n : Nat}:\n  lie(n)\ndef L.wrong(n):\n  lie(n)\n");
+      const load = (allowUnprovedLaws: boolean) =>
+        loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath, lawsPath, proofPath, structural: true, allowUnprovedLaws });
+      await expect(load(false)).rejects.toThrow("relies on @unsafe");
+      expect(await load(true)).toMatchObject({ proofVerified: false, lawsProved: false });
+    });
+  });
+
   test("fails closed on Bend holes", async () => {
     await withTempDir(async (dir) => {
       const kPath = join(dir, "bad_hole.bend");

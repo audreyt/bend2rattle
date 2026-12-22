@@ -51,17 +51,21 @@ function match(c: Catalog, p: Expr, x: Expr, env: Map<string, Expr>): boolean {
   return true;
 }
 
-export function select(c: Catalog, d: Definition, xs: Expr[], used?: Set<string>) {
-  const values = xs.map((x) => x.head === "let" ? reduce(c, x) : x);
+/** The body of a definition for these arguments, as it is written. */
+export function instance(c: Catalog, d: Pick<Definition, "name" | "clauses">, xs: Expr[], used?: Set<string>): Expr {
   for (const row of d.clauses) {
     const env = new Map<string, Expr>();
-    if (row.patterns.length === values.length && row.patterns.every((p, i) => match(c, p, values[i]!, env))) {
+    if (row.patterns.length === xs.length && row.patterns.every((p, i) => match(c, p, xs[i]!, env))) {
       used?.add(d.name);
-      if (values[0]) used?.add(`${d.name}:${values[0].head}`);
-      return reduce(c, replace(row.body, env, c.byCtor));
+      if (xs[0]) used?.add(`${d.name}:${xs[0].head}`);
+      return replace(row.body, env, c.byCtor);
     }
   }
   return reject(`no static case for ${d.name}`);
+}
+
+export function select(c: Catalog, d: Definition, xs: Expr[], used?: Set<string>) {
+  return reduce(c, instance(c, d, xs.map((x) => x.head === "let" ? reduce(c, x) : x), used));
 }
 
 export function arms(spec: Specs, e: Expr) {

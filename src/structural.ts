@@ -105,6 +105,8 @@ export function collectNames(term: unknown, found = new Set<string>()): Set<stri
 }
 
 export interface StructuralCtor extends IrAdtCtor {
+  /** An erased field with data in it, which two values can differ in. */
+  readonly lost?: string | undefined;
   /** For each source field, whether the target has no such field. */
   readonly erased: readonly boolean[];
 }
@@ -555,6 +557,27 @@ export class StructuralTypes {
     return this.register(type.k, this.name(type, ctx), suffix, [type], ctx);
   }
 
+  /**
+   * What Rattle lacks of a type: the functions and programs that the kernel does not make and,
+   * for an equation, all NaNs but one and the erased fields. Without them a law can hold for
+   * every value there and still be false in Bend.
+   */
+  lacks(type: IrType, equation: boolean, seen = new Set<string>()): string | undefined {
+    if (equation && type.kind === "F32") return "every NaN";
+    if (type.kind !== "Adt" || seen.has(type.name)) return;
+    seen.add(type.name);
+    const given = this.functionTypes.get(type.name);
+    if (given) return `every value of ${this.show(given)}`;
+    const ctors: readonly StructuralCtor[] = (this.adtByName.get(type.name)?.ctors ?? []) as StructuralCtor[];
+    for (const { fullName, lost, fields } of ctors) {
+      if (equation && lost) return `the erased field ${lost} of ${fullName}`;
+      for (const field of fields) {
+        const found = this.lacks(field.type, equation, seen);
+        if (found) return found;
+      }
+    }
+  }
+
   /** What an IO(A) does next: it is done, halts, or needs something done. */
   step(term: LTerm, ctx: string): IrType {
     return this.resolve({ $: "ADT", k: "IO.OP", x: [this.program(term)!], r: [] }, ctx);
@@ -643,6 +666,7 @@ export class StructuralTypes {
       this.checkGrowth(fullName, ctor, args.length, ctx);
       const fields: IrAdtCtor["fields"] = [];
       const fieldScope = fieldNames();
+      let lost: string | undefined;
       const erased: boolean[] = [];
       const hidden = new Map<number, number>();
       const binders = this.fields(ctor, args);
@@ -652,14 +676,16 @@ export class StructuralTypes {
         return type;
       };
       for (const [n, field] of binders.entries()) {
-        const gone = field.q.$ === "None" || isStatic(field.A) || this.isProof(field.A);
+        const noData = isStatic(field.A) || this.isProof(field.A);
+        const gone = field.q.$ === "None" || noData;
+        if (gone && !noData) lost ??= field.k;
         erased.push(gone);
         if (gone && field.A.$ === "Typ") hidden.set(field.i, n);
         if (gone) continue;
         fields.push({ name: field.k, rustName: fieldScope.claim(toSnakeIdent(field.k)), type: this.resolve(replace(field.A), `${name}.${ctor.k}.${field.k}`) });
       }
       const shortName = this.names.ctor(name, ctor.k, suffix);
-      const entry = { fullName: ctor.k, shortName, fields, erased };
+      const entry = { fullName: ctor.k, shortName, fields, erased, lost };
       if (hidden.size) this.packed.set(entry, (values) =>
         binders.flatMap((b, n) => erased[n] ? [] : [this.resolve(replace(b.A, values), ctx)]));
       ctors.push(entry);

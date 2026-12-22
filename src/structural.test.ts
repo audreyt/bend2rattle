@@ -421,7 +421,35 @@ describe("structural mode", () => {
     await expect(law("law all:\n  for n: Nat\n  for every: @m: Nat -> {Nat.add(m, n) == m : Nat}\n  {n == 0n : Nat}")).rejects.toThrow("condition every");
     await expect(law("law both:\n  for n: Nat\n  {n == n : Nat} & {K.next(n) == 1n+n : Nat}")).rejects.toThrow("a law of its own");
     await expect(law("law some:\n  for n: Nat\n  exs m: Nat\n  {K.next(n) == m : Nat}")).rejects.toThrow("a value exists");
-    await expect(law("law any:\n  for f: Nat -> Nat\n  for n: Nat\n  {f(n) == f(n) : Nat}")).rejects.toThrow("no function of the kernel takes");
+    await expect(law("law any:\n  for f: Nat -> Nat\n  for n: Nat\n  {f(n) == f(n) : Nat}")).rejects.toThrow("every value of");
+  });
+
+  test("refuses a law that would say less than in Bend, unless Bend has proved it", async () => {
+    const law = (text: string, proof = "") => translate(`type Box is Data:
+  Box{n: Nat, -secret: Bool}
+
+type Point is Data:
+  Point{x: F32}
+
+def get(b: Box) -> Nat:
+  match b:
+    case Box{n, secret}:
+      n
+
+def turn(p: Point) -> Point:
+  p
+
+def apply(f: Nat -> Nat, n: Nat) -> Nat:
+  f(n)
+
+def use(n: Nat) -> Nat:
+  apply(x => x, n)`, `law less:\n${text}\n${proof}`);
+    await expect(law("  for f: Nat -> Nat\n  {K.apply(f, 0n) == 0n : Nat}")).rejects.toThrow("every value of");
+    await expect(law("  for a: K.Box\n  for b: K.Box\n  for h: {K.get(a) == K.get(b) : Nat}\n  {a == b : K.Box}")).rejects.toThrow("the erased field secret");
+    const point = "  for p: K.Point\n  {K.turn(p) == p : K.Point}";
+    await expect(law(point)).rejects.toThrow("every NaN");
+    await expect(law(point, "@unsafe def less(p):\n  less(p)")).rejects.toThrow("every NaN");
+    expect((await law(point, "def less(p):\n  {==}")).manifest.laws).toHaveLength(1);
   });
 
   test("names laws consistently in contracts, modules and proofs", async () => {
