@@ -194,6 +194,30 @@ def one_slot(p, d, x, s, q, c, t, u):
             case K.Outside{}:
               {==}
 
+# The table of slots, by its four questions, and one fact about their order: a
+# minute that is not below a border is not below an earlier one either.
+def table(a: Bool, b: Bool, c: Bool, d: Bool) -> K.Slot:
+  Bool.pick(K.Slot, a, K.Outside{}, Bool.pick(K.Slot, b, K.Morning{},
+    Bool.pick(K.Slot, c, K.Noon{}, Bool.pick(K.Slot, d, K.Evening{}, K.Outside{}))))
+
+law not_below_smaller:
+  for +n: Nat
+  for +a: Nat
+  for k: Nat
+  for e: {Nat.is_lt(n, Nat.add(a, k)) == False{} : Bool}
+  {Nat.is_lt(n, a) == False{} : Bool}
+
+def not_below_smaller(n, a, k, e):
+  match n a:
+    case 0n 0n:
+      {==}
+    case 0n 1n+b:
+      e
+    case 1n+m 0n:
+      {==}
+    case 1n+m 1n+b:
+      not_below_smaller(m, b, k, e)
+
 def L.one_report_one_slot(r, a, p, sent, minute, s, t, today, now, other_day, later):
   one_slot(Bool.and(K.is_safe(r), K.may_speak(a, p)), Nat.is_eq(sent, today),
     K.slot_of(minute), s, Nat.is_le(minute, now),
@@ -375,14 +399,45 @@ def L.impossible_probability_is_unclear(answered, n, e):
         Bool.and(Nat.is_le(800n, n), _), K.Safe{}, K.Unclear{}) == K.Unclear{} : K.Reading}
       unclear_unless_both(Nat.is_le(800n, n))
 
-def L.morning_starts_at_0100():
+def L.after_midnight_has_no_slot(minute, slot, e):
+  %Equal.sym(Bool, Nat.is_lt(minute, 60n), True{}, e) : {K.same_slot(table(_, Nat.is_lt(minute, 540n),
+    Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), slot) == False{} : Bool}
   {==}
 
-def L.noon_starts_at_0900():
+def L.morning_is_0100_to_0859(minute, e1, e2):
+  %Equal.sym(Bool, Nat.is_lt(minute, 60n), False{}, e1) : {K.same_slot(table(_, Nat.is_lt(minute, 540n),
+    Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), K.Morning{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 540n), True{}, e2) : {K.same_slot(table(False{}, _,
+    Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), K.Morning{}) == True{} : Bool}
   {==}
 
-def L.evening_starts_at_1600():
+def L.noon_is_0900_to_1559(minute, e1, e2):
+  %Equal.sym(Bool, Nat.is_lt(minute, 60n), False{}, not_below_smaller(minute, 60n, 480n, e1)) : {K.same_slot(
+    table(_, Nat.is_lt(minute, 540n), Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), K.Noon{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 540n), False{}, e1) : {K.same_slot(
+    table(False{}, _, Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), K.Noon{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 960n), True{}, e2) : {K.same_slot(
+    table(False{}, False{}, _, Nat.is_lt(minute, 1440n)), K.Noon{}) == True{} : Bool}
   {==}
 
-def L.evening_ends_at_midnight():
+def L.evening_is_1600_to_2359(minute, e1, e2):
+  %Equal.sym(Bool, Nat.is_lt(minute, 60n), False{}, not_below_smaller(minute, 60n, 900n, e1)) : {K.same_slot(
+    table(_, Nat.is_lt(minute, 540n), Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), K.Evening{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 540n), False{}, not_below_smaller(minute, 540n, 420n, e1)) : {K.same_slot(
+    table(False{}, _, Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), K.Evening{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 960n), False{}, e1) : {K.same_slot(
+    table(False{}, False{}, _, Nat.is_lt(minute, 1440n)), K.Evening{}) == True{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 1440n), True{}, e2) : {K.same_slot(
+    table(False{}, False{}, False{}, _), K.Evening{}) == True{} : Bool}
+  {==}
+
+def L.impossible_time_has_no_slot(minute, slot, e):
+  %Equal.sym(Bool, Nat.is_lt(minute, 60n), False{}, not_below_smaller(minute, 60n, 1380n, e)) : {K.same_slot(
+    table(_, Nat.is_lt(minute, 540n), Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), slot) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 540n), False{}, not_below_smaller(minute, 540n, 900n, e)) : {K.same_slot(
+    table(False{}, _, Nat.is_lt(minute, 960n), Nat.is_lt(minute, 1440n)), slot) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 960n), False{}, not_below_smaller(minute, 960n, 480n, e)) : {K.same_slot(
+    table(False{}, False{}, _, Nat.is_lt(minute, 1440n)), slot) == False{} : Bool}
+  %Equal.sym(Bool, Nat.is_lt(minute, 1440n), False{}, e) : {K.same_slot(
+    table(False{}, False{}, False{}, _), slot) == False{} : Bool}
   {==}

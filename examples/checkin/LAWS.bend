@@ -9,6 +9,10 @@
 # message and asks at the right time of day, or that a sent reminder arrives.
 # Tests and logs cover those.
 #
+# By choice, bad news does not take back an earlier report. Somebody who says
+# at 16:05 that all is well, and at 19:30 that it is not, still counts as safe
+# at 20:00. Nothing here notices that. The people who read the chat have to.
+#
 # Times are minutes since midnight: 720 is 12:00.
 
 import Base
@@ -79,19 +83,38 @@ law evening_report_counts:
 # 2. One report answers one slot, on one day.
 # ---------------------------------------------------------------------------
 
-# Where one slot ends and the next begins: the last minute before each border
-# and the first minute after it. From 00:00 to 00:59 no slot is open.
-law morning_starts_at_0100:
-  {Bool.and(Bool.not(K.same_slot(K.slot_of(59n), K.Morning{})), K.same_slot(K.slot_of(60n), K.Morning{})) == True{} : Bool}
+# Every minute has exactly the slot named here, with no gap in between.
+# From 00:00 to 00:59 a message answers nothing, not even the evening before.
+law after_midnight_has_no_slot:
+  for +minute: Nat
+  for slot: K.Slot
+  for before_0100: {Nat.is_lt(minute, 60n) == True{} : Bool}
+  {K.same_slot(K.slot_of(minute), slot) == False{} : Bool}
 
-law noon_starts_at_0900:
-  {Bool.and(K.same_slot(K.slot_of(539n), K.Morning{}), K.same_slot(K.slot_of(540n), K.Noon{})) == True{} : Bool}
+law morning_is_0100_to_0859:
+  for +minute: Nat
+  for from_0100: {Nat.is_lt(minute, 60n) == False{} : Bool}
+  for before_0900: {Nat.is_lt(minute, 540n) == True{} : Bool}
+  {K.same_slot(K.slot_of(minute), K.Morning{}) == True{} : Bool}
 
-law evening_starts_at_1600:
-  {Bool.and(K.same_slot(K.slot_of(959n), K.Noon{}), K.same_slot(K.slot_of(960n), K.Evening{})) == True{} : Bool}
+law noon_is_0900_to_1559:
+  for +minute: Nat
+  for +from_0900: {Nat.is_lt(minute, 540n) == False{} : Bool}
+  for before_1600: {Nat.is_lt(minute, 960n) == True{} : Bool}
+  {K.same_slot(K.slot_of(minute), K.Noon{}) == True{} : Bool}
 
-law evening_ends_at_midnight:
-  {Bool.and(K.same_slot(K.slot_of(1439n), K.Evening{}), Bool.not(K.same_slot(K.slot_of(1440n), K.Evening{}))) == True{} : Bool}
+law evening_is_1600_to_2359:
+  for +minute: Nat
+  for +from_1600: {Nat.is_lt(minute, 960n) == False{} : Bool}
+  for before_2400: {Nat.is_lt(minute, 1440n) == True{} : Bool}
+  {K.same_slot(K.slot_of(minute), K.Evening{}) == True{} : Bool}
+
+# No day has a minute 1440. Such a time is a fault, and answers nothing.
+law impossible_time_has_no_slot:
+  for +minute: Nat
+  for slot: K.Slot
+  for +too_late: {Nat.is_lt(minute, 1440n) == False{} : Bool}
+  {K.same_slot(K.slot_of(minute), slot) == False{} : Bool}
 
 # If one message counts for two slots, they are the same slot. Without this,
 # a reply to the noon reminder would silently cancel the evening one.
@@ -164,18 +187,18 @@ law no_answer_is_unclear:
   for thousandths: Nat
   {K.read(False{}, thousandths) == K.Unclear{} : K.Reading}
 
-# A probability above 1.000 is a fault, not a strong yes.
-law impossible_probability_is_unclear:
-  for answered: Bool
-  for +thousandths: Nat
-  for too_high: {Nat.is_le(thousandths, 1000n) == False{} : Bool}
-  {K.read(answered, thousandths) == K.Unclear{} : K.Reading}
-
 # So is any answer below 0.800. An answer of 0.050 is a firm "not safe".
 law low_confidence_is_unclear:
   for answered: Bool
   for +thousandths: Nat
   for too_low: {Nat.is_le(800n, thousandths) == False{} : Bool}
+  {K.read(answered, thousandths) == K.Unclear{} : K.Reading}
+
+# A probability above 1.000 is a fault, not a strong yes.
+law impossible_probability_is_unclear:
+  for answered: Bool
+  for +thousandths: Nat
+  for too_high: {Nat.is_le(thousandths, 1000n) == False{} : Bool}
   {K.read(answered, thousandths) == K.Unclear{} : K.Reading}
 
 # ---------------------------------------------------------------------------

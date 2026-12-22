@@ -45,7 +45,7 @@ lists every syntax form and Base definition with the measured result.
 
 ## Laws you can read
 
-Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 30
+Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 31
 annotated promises about a reminder that asks two people, three times a day,
 to say they are safe. A language model reads their messages; the laws limit
 what its answer can do. A clear report counts, for one slot on one day. Doubt
@@ -56,8 +56,8 @@ bash scripts/checkin.sh
 ```
 
 The script proves the laws, translates them, compares 51,508 decisions and
-checks that six plausible mistakes are each rejected by the law that names them. The laws do not say that
-the model reads a message correctly.
+checks that eight plausible mistakes are each rejected by the law that names
+them. The laws do not say that the model reads a message correctly.
 
 By default each law becomes a contract on the function it is about. Add
 `--laws-module` to get them all in one Rattle file, `src/laws.rt`, with the
