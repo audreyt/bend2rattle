@@ -55,9 +55,10 @@ proved that it does the same as Bend's runtime. The tests compare the two.
 
 ## Functions
 
-A generic function becomes one ordinary function per choice of types. A
-function that takes or returns another function is expanded where it is called;
-one that only the host calls is described [below](#functions-from-outside).
+A generic function becomes one ordinary function per choice of types. If nothing
+uses it at a type, it is left out, and the translator says so. A function that
+takes or returns another function is expanded where it is called; one that only
+the host calls is described [below](#functions-from-outside).
 
 Of functions that call each other, the one that takes an argument apart stands
 for the recursion, and the others are folded into it. Used on its own, such a
@@ -132,6 +133,12 @@ own. If not, `start_iobool(program)` gives its first step.
 Inside the kernel, a function that takes or returns another is still expanded
 where it is called, so nothing of this shows. A lambda that is stored in a
 datatype and returned to the host is refused.
+
+## Modules without Base
+
+A module that does not import Base can define any of its names, such as a `Nat`
+or a `Nat.add` of its own. Those are translated from their own definitions, like
+any other type or function.
 
 ## Other files
 

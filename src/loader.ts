@@ -97,6 +97,8 @@ export interface BendModule {
     seen: Map<string, string | null>,
   ): Promise<void>;
   book_valid(book: BendBook, done?: number): void;
+  /** The same book, with a namespace for every name that has none. */
+  book_within(book: BendBook, ns: string): BendBook;
   term_lower(term: unknown, dep?: number): LTerm;
   term_show(term: LTerm): string;
   err_show(error: unknown): string;
@@ -115,6 +117,14 @@ function writeOut({ k, v }: Literal): LTerm {
   return Array.from({ length: v }).reduce<LTerm>((n) => ctr("Succ", n), ctr("Zero"));
 }
 
+/** What the names in a term mean depends on the book that it comes from. */
+interface Origin {
+  readonly templates: Map<string, { readonly parameters: number; readonly instances: ReadonlyMap<string, string> }>;
+  rename: (name: string) => string;
+}
+/** The terms whose `k` is the name of a definition, a type or a constructor. */
+const GLOBAL: ReadonlySet<string> = new Set(["Ref", "ADT", "Ctr", "Mat"]);
+
 /**
  * Bend's checker, but a term has no source positions and no Lit nodes, a call
  * of a template names the instance, and a body comes as it was checked.
@@ -122,48 +132,69 @@ function writeOut({ k, v }: Literal): LTerm {
 export async function importBend(compilerDir: string): Promise<BendModule> {
   const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
   const checked = new WeakMap<object, LTerm>();
-  const templates = new Map<string, { readonly parameters: number; readonly instances: ReadonlyMap<string, string> }>();
+  const books = new WeakMap<object, Origin>();
+  const origins = new WeakMap<object, Origin>();
+  const unknown: Origin = { templates: new Map(), rename: (name) => name };
   // The checker notes the type of each part. Unlike a type that the source
   // gives, it is still a closure, to be read under the binders around it.
   const isNoted = (t: LTerm): t is Extract<LTerm, { $: "Ann" }> => t.$ === "Ann" && t.T.$ === "Var" && t.T.i < 0;
-  const plain = (term: unknown, scope: number): unknown => {
-    if (Array.isArray(term)) return term.map((t) => plain(t, scope));
+  const plain = (term: unknown, scope: number, origin: Origin): unknown => {
+    if (Array.isArray(term)) return term.map((t) => plain(t, scope, origin));
     if (typeof term !== "object" || term === null) return term;
     const t = term as LTerm | Literal;
-    if (t.$ === "Lit") return writeOut(t);
-    if (isNoted(t)) return plain(t.x, scope);
+    if (t.$ === "Lit") return plain(writeOut(t), scope, origin);
+    if (isNoted(t)) return plain(t.x, scope, origin);
     if (t.$ === "App") {
       const args: LTerm[] = [];
       let head: LTerm = t;
       for (; head.$ === "App"; head = head.f) args.unshift(head.x);
-      const template = head.$ === "Ref" ? templates.get(head.k) : undefined;
+      const template = head.$ === "Ref" ? origin.templates.get(head.k) : undefined;
       const instance = template?.instances.get(args.slice(0, template.parameters).map((x) => closedKey(x, scope)).join("\n"));
       if (template && instance) {
-        return args.slice(template.parameters).reduce<LTerm>((f, x) => ({ $: "App", f, x: plain(x, scope) as LTerm }), { $: "Ref", k: instance });
+        return args.slice(template.parameters).reduce<LTerm>((f, x) => ({ $: "App", f, x: plain(x, scope, origin) as LTerm }), { $: "Ref", k: origin.rename(instance) });
       }
     }
     const inner = scope + (t.$ === "Lam" || t.$ === "All" ? 1 : t.$ === "Let" ? t.k.length : 0);
     return Object.fromEntries(Object.entries(t).filter(([k]) => k !== "s").map(([k, v]) =>
-      [k, t.$ === "Let" && k === "v" ? t.v.map((x) => named(x, scope)) : plain(v, k === "f" || k === "B" ? inner : scope)]));
+      [k, t.$ === "Let" && k === "v" ? t.v.map((x) => named(x, scope, origin))
+        : k === "k" && GLOBAL.has(t.$) ? origin.rename(v as string)
+        : k === "r" ? (v as string[]).map(origin.rename)
+        : plain(v, k === "f" || k === "B" ? inner : scope, origin)]));
   };
   // How Bend writes a closed argument down, for which no binder counts.
   const closedKey = (term: LTerm, scope: number): string => JSON.stringify(term, (k, v: unknown) =>
     k === "s" ? undefined : k !== "i" ? v : Array.isArray(v) ? v.map((i) => i - scope) : (v as number) - scope);
   // A let does not say the type of its value. Keep the note if the value does not either.
-  const named = (x: LTerm, scope: number): unknown => {
-    const value = plain(x, scope) as LTerm;
+  const named = (x: LTerm, scope: number, origin: Origin): unknown => {
+    const value = plain(x, scope, origin) as LTerm;
     if (!isNoted(x) || (value.$ !== "Ctr" && value.$ !== "Lam" && value.$ !== "Mat")) return value;
-    const T = plain(bend.term_lower(x.T, scope), scope) as LTerm;
+    const T = plain(bend.term_lower(x.T, scope), scope, origin) as LTerm;
     return value.$ === "Ctr" && (T.$ !== "ADT" || T.x.length === 0) ? value : { $: "Ann", x: value, T };
   };
   return {
     ...bend,
     book_valid(book, done) {
       bend.book_valid(book, done);
-      for (const def of Object.values(book.tlds)) if (def.$ === "Def" && def.v && def.e) checked.set(def.v, def.e);
-      for (const [name, instances] of Object.entries(book.tmps)) templates.set(name, { parameters: (book.tlds[name] as BendDef).x, instances });
+      const origin: Origin = { templates: new Map(), rename: (name) => name };
+      books.set(book, origin);
+      for (const [name, instances] of Object.entries(book.tmps)) origin.templates.set(name, { parameters: (book.tlds[name] as BendDef).x, instances });
+      for (const tld of Object.values(book.tlds)) {
+        for (const term of tld.$ === "Def" ? [tld.T, tld.v] : [tld.T, ...tld.c.map((c) => c.T)]) if (term) origins.set(term, origin);
+        if (tld.$ === "Def" && tld.v && tld.e) checked.set(tld.v, tld.e);
+      }
     },
-    term_lower: (term, scope = 0) => plain(checked.get(term as object) ?? bend.term_lower(term, scope), scope) as LTerm,
+    book_within(book, ns) {
+      const within = (name: string) => (name.includes(":") ? name : `${ns}:${name}`);
+      books.get(book)!.rename = within;
+      const table = <T>(entries: Record<string, T>, change = (x: T) => x) => Object.fromEntries(Object.entries(entries).map(([k, v]) => [within(k), change(v)]));
+      const ctr = (c: BendCtr) => ({ ...c, k: within(c.k) });
+      return {
+        ...book, order: book.order.map(within), ctrs: table(book.ctrs, ctr),
+        tmps: table(book.tmps, (instances) => new Map([...instances].map(([k, name]) => [k, within(name)]))),
+        tlds: table(book.tlds, (tld) => (tld.$ === "ADT" ? { ...tld, c: tld.c.map(ctr) } : tld)),
+      };
+    },
+    term_lower: (term, scope = 0) => plain(checked.get(term as object) ?? bend.term_lower(term, scope), scope, origins.get(term as object) ?? unknown) as LTerm,
   };
 }
 
@@ -410,7 +441,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     const entryRel = rawInputs.get(entryAbs)!.rel;
     const entryScratch = resolve(scratch, entryRel);
 
-    const book = bend.book_nil();
+    let book = bend.book_nil();
     const seen = new Map<string, string | null>();
     try {
       await bend.book_load(book, entryScratch, "", seen);
@@ -432,6 +463,21 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       if (!seen.has(realpathSync(declared))) {
         throw new TypeError(`Missing declared Bend input in import graph: ${relative(scratch, declared)}`);
       }
+    }
+
+    // A module that does not import Base can have a Nat of its own, or a Nat.add
+    // that does not add. Everything after this goes by names, so give such a
+    // module a namespace, and put Base beside it.
+    const own = seen.has(baseBendPath) ? "" : stripBendExt(basename(entryRel));
+    if (own) {
+      const base = bend.book_nil();
+      await bend.book_load(base, baseBendPath, "", new Map());
+      bend.book_valid(base);
+      const module = bend.book_within(book, own);
+      book = {
+        hols: module.hols, order: [...base.order, ...module.order], tlds: { ...base.tlds, ...module.tlds },
+        ctrs: { ...base.ctrs, ...module.ctrs }, tmps: { ...base.tmps, ...module.tmps },
+      };
     }
 
     const open = Object.values(book.tlds).filter((t) => t.$ === "Def" && !t.b && t.v === null && t.i === undefined).length;
@@ -460,7 +506,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
 
     const entryDir = dirname(entryScratch);
     const computeNs = (absTarget: string): string => {
-      if (absTarget === entryAbs) return "";
+      if (absTarget === entryAbs) return own;
       const targetScratch = resolve(scratch, rawInputs.get(absTarget)!.rel);
       const relFromEntry = relative(entryDir, targetScratch);
       return stripBendExt(relFromEntry);

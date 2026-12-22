@@ -8,12 +8,12 @@ import { loadVerifiedBendBundle } from "./loader.ts";
 
 const compilerLockPath = join(import.meta.dir, "../bend-compiler.lock.json");
 
-async function translate(source: string, laws?: string, beside: Readonly<Record<string, string>> = {}) {
+async function translate(source: string, laws?: string, beside: Readonly<Record<string, string>> = {}, head = "import Base") {
   const dir = mkdtempSync(join(tmpdir(), "b2r-structural-"));
   try {
     const kernelPath = join(dir, "kernel.bend");
     const lawsPath = join(dir, "LAWS.bend");
-    writeFileSync(kernelPath, `import Base\n\n${source}\n`);
+    writeFileSync(kernelPath, `${head}\n\n${source}\n`);
     for (const [name, text] of Object.entries(beside)) writeFileSync(join(dir, name), text);
     if (laws) writeFileSync(lawsPath, `import Base\nimport ./kernel.bend as K\n\n${laws}\n`);
     const bundle = await loadVerifiedBendBundle({
@@ -36,6 +36,13 @@ describe("structural mode", () => {
     expect(ir.adts.map((a) => a.shortName).sort()).toEqual(["ListBool", "ListNat"]);
     expect(ir.defs.map((d) => d.shortName).sort()).toEqual(["List.take.Bool", "List.take.Nat", "f", "g"]);
     expect(kernel).toContain("ConNat(u64, Box<ListNat>)");
+  });
+
+  test("leaves out a generic function that nothing uses at a type, and says so", async () => {
+    const same = "def same(-A: Type, x: A) -> A:\n  x\ndef twice(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))";
+    const { ir } = await translate(`${same}\ndef probe(n: Nat) -> Nat:\n  n`);
+    expect([ir.defs.map((d) => d.shortName), ir.uncalled]).toEqual([["probe"], ["twice", "same"]]);
+    await expect(translate(same)).rejects.toThrow("nothing uses it at a type");
   });
 
   test("gives constructors the same names when laws are in a file of their own", async () => {
@@ -153,6 +160,13 @@ describe("structural mode", () => {
       { ctor: "ContinueNatInNat", action: "b2r.continue", answer: { kind: "Nat" }, resume: "resume.FramesNatInNat" },
     ] }]);
     expect(ir.recursiveGroups.filter((group) => group.length > 1)).toEqual([]);
+  });
+
+  test("keeps the definitions of a module without Base apart from Base's", async () => {
+    const own = "type Nat is Data:\n  Zero{}\n  Succ{pred: Nat}\ndef Nat.add(a: Nat, b: Nat) -> Nat:\n  a\ndef probe(a: Nat, b: Nat) -> Nat:\n  Nat.add(a, b)";
+    const { ir, specs } = await translate(own, undefined, {}, "");
+    expect(ir.adts.map((a) => [a.shortName, a.ctors.map((c) => c.shortName)])).toEqual([["Nat", ["Zero", "Succ"]]]);
+    expect(specs).toContain("Nat_add a b = a");
   });
 
   test("keeps a name that the target reserves out of the target", async () => {

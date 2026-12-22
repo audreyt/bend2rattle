@@ -62,6 +62,7 @@ export interface Bend2RattleManifest {
   }[];
   erased_type_defs: string[];
   specialized_defs: readonly string[];
+  uncalled_generic_defs?: readonly string[];
   runtime_primitives_used: string[];
   laws: {
     name: string;
@@ -2065,6 +2066,7 @@ export function emitRattleCrate(
     })),
     erased_type_defs: [...ir.erasedTypeDefs],
     specialized_defs: ir.specialized,
+    ...(ir.uncalled && { uncalled_generic_defs: ir.uncalled }),
     runtime_primitives_used: runtimePrimitivesUsed,
     laws: opts.lawsSource !== undefined
       ? ir.laws.map((l) => ({

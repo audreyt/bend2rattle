@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
-import { CONTINUE, extractIrModule, type IrAdt, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
+import { CONTINUE, extractIrModule, qualifyPrefix, type IrAdt, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { childField } from "../src/recursive.ts";
 import { telescope, unapply } from "../src/structural.ts";
@@ -437,7 +437,7 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
         ir = extractIrModule(bundle, { structural: true });
-        const source = bundle.book.tlds.probe;
+        const source = bundle.book.tlds[`${qualifyPrefix(bundle.kernelNamespace)}probe`];
         if (source?.$ !== "Def") throw new TypeError("probe is not a definition");
         arity = source.n;
         const { binders, result } = telescope(bundle.bend.term_lower(source.T, 0));

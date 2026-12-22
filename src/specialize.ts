@@ -51,6 +51,8 @@ function suspend(term: LTerm): Suspension {
 
 // No generated target function accepts a function pointer. A callback must
 // reduce at a concrete use site; a residual open argument is an error.
+const LIMIT = 100_000;
+
 class Specializer {
   private readonly used = new Set<string>();
   private readonly templates;
@@ -71,7 +73,8 @@ class Specializer {
   /** The functions that have others folded into them. */
   readonly folds = new Set<string>();
   private header = "";
-  private remaining = 100_000;
+  /** How many steps are left to expand the definition being entered. */
+  private remaining = LIMIT;
   private next = 0;
 
   constructor(
@@ -613,6 +616,7 @@ class Specializer {
 
   /** The definition with everything expanded. If it calls a function from outside, it becomes an IO program. */
   enter(def: Definition): Definition {
+    this.remaining = LIMIT;
     this.functions.clear();
     this.sequenced = false;
     const body = this.entry(def);
@@ -664,11 +668,15 @@ class Specializer {
     return this.origin.get(name) ?? name;
   }
 
+  /** The open definitions that no caller closes. */
+  uncalled(): string[] {
+    return [...this.helpers.keys()].filter((name) => !this.used.has(name));
+  }
+
   finish(): readonly string[] {
-    for (const name of this.helpers.keys()) {
-      if (!this.used.has(name)) {
-        throw new Bend2RattleUnsupportedError(name, "open higher-order or generic definition has no concrete caller");
-      }
+    const [name] = this.uncalled();
+    if (name && !this.structural) {
+      throw new Bend2RattleUnsupportedError(name, "open higher-order or generic definition has no concrete caller");
     }
     return [...this.used].sort();
   }
@@ -730,6 +738,7 @@ export function prepareDefinitions(
     definitions,
     normalize: (term: LTerm) => pass.normalize(term),
     finish: () => pass.finish(),
+    uncalled: () => pass.uncalled(),
     /** The Base or kernel definition behind a generated name. */
     source: (name: string) => pass.source(name),
     folds: (source: string) => pass.folds.has(source),

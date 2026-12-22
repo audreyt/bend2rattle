@@ -92,7 +92,7 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 66 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 68 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
 | `bun scripts/differential.ts` | 627 modules in `--structural` mode, 21,771 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
 | `bun scripts/survey.ts OUT`, then Rattle | 627 of 627 of the same modules proved as generated. Twenty-seven copies with a false equation or law were rejected; see [structural mode](structural.md) |

@@ -202,6 +202,8 @@ export interface IrModule {
   defByName: Map<string, IrDef>;
   erasedTypeDefs: string[];
   specialized: readonly string[];
+  /** Generic definitions that nothing uses at a type, so that there is none to translate them for. */
+  uncalled?: readonly string[];
   laws: IrLaw[];
   stringLiterals: Map<string, string>;
   usesListLastStr: boolean;
@@ -621,13 +623,18 @@ export function extractIrModule(
 
   const rawDefs: [string, BendDef][] = [];
   const erasedTypeDefs: string[] = [];
+  const uncalled: string[] = [];
   const erasedTypeFullNames = new Set<string>();
 
   for (const name of orderedNames) {
     if (!isKernelSymbol(name)) continue;
     const tld = book.tlds[name];
-    // Only the instances of a template are definitions.
-    if (!tld || tld.$ !== "Def" || tld.x > 0) continue;
+    if (!tld || tld.$ !== "Def") continue;
+    if (tld.x > 0) {
+      // Only the instances of a template are definitions.
+      if (!book.tmps[name]) uncalled.push(stripPrefix(name, kernelNamespace));
+      continue;
+    }
     if (tld.u && !structural) {
       throw new Bend2RattleUnsupportedError(name, "@unsafe definition is forbidden");
     }
@@ -1875,8 +1882,13 @@ export function extractIrModule(
       return extractIrModule(bundle, options, new Set([...relays, name]));
     }
   }
+  uncalled.push(...prepared.uncalled().map((name) => stripPrefix(name, kernelNamespace)));
+  if (structural && defs.length === 0 && uncalled.length > 0) {
+    throw new Bend2RattleUnsupportedError(uncalled.join(", "), "generic, and nothing uses it at a type");
+  }
   const ir: IrModule = {
     adts: layout.adts,
+    ...(structural && uncalled.length > 0 && { uncalled }),
     ...(layout.trees && { trees: layout.trees }),
     ...(structural && { structural: true }),
     ...(requests.size > 0 && { programs: [...requests].map(([step, r]) => ({ step, requests: r })) }),

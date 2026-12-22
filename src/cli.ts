@@ -101,6 +101,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     lawCount: emitted.manifest.laws.length,
     defCount: emitted.manifest.runtime_defs.length,
     adtCount: emitted.manifest.adts.length,
+    uncalled: emitted.manifest.uncalled_generic_defs,
   } };
 }
 
@@ -156,6 +157,7 @@ if (import.meta.main) {
     const counts = summary.defCount === undefined ? "" :
       ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;
     console.log(`Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount}${counts}`);
+    if (summary.uncalled) console.log(`LEFT OUT ${summary.uncalled.join(", ")}: generic, and nothing uses it at a type`);
   })().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
