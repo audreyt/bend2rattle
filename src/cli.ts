@@ -118,14 +118,14 @@ function write(files: readonly OutputFile[], dir: string): void {
   }
 }
 
-/** Let the reader turn the specs back into laws about the kernel. Return them, if Bend proves them all. */
-async function readBack(files: readonly OutputFile[], kernel: string): Promise<OutputFile[]> {
+/** Let the reader turn the specs back into laws about the source. Return them, if Bend proves them all. */
+async function readBack(files: readonly OutputFile[], kernel: string, laws?: string): Promise<OutputFile[]> {
   const { compiler } = await import("../checker/book.ts");
   const { roundtrip, summary } = await import("../checker/roundtrip.ts");
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
   try {
     write(files, dir);
-    const report = await roundtrip(await compiler(), kernel, dir);
+    const report = await roundtrip(await compiler(), kernel, dir, { laws });
     const open = [...report.unread, ...report.outside];
     if (open.length || report.confirmed !== report.equations) {
       throw new Error(["--read-back wrote nothing. Bend did not confirm:", ...open.map((p) => `  ${p.name}: ${p.reason.replace(/\s+/g, " ").slice(0, 300)}`)].join("\n"));
@@ -163,7 +163,7 @@ export async function runBend2Rattle(args: CliArgs) {
   });
   const wire = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
   const emitted = await lower(args, bundle, wire);
-  const files = args.readBack ? [...emitted.files, ...await readBack(emitted.files, args.kernel)] : emitted.files;
+  const files = args.readBack ? [...emitted.files, ...await readBack(emitted.files, args.kernel, args.laws)] : emitted.files;
   const outDir = resolve(args.out);
   if (args.check) {
     for (const file of files) {

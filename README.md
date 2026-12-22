@@ -117,14 +117,14 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 
 ## Who checks the translator?
 
-You do not have to trust it. The translator is written in TypeScript, and no proof
-says that it is right for every program. Each translation gets two proofs of its own
-instead:
+The translator is written in TypeScript, and no proof says that it is right for every
+program. You do not have to trust it, because each translation can be checked:
 
-| Question | Who proves it? |
+| Question | Who checks it? |
 | --- | --- |
-| Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle, for every input that meets `requires` |
-| Does that definition say the same as your program? | Bend. [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions |
+| Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
+| Does that definition say the same as your program? | Bend proves it. [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions |
+| Do the laws in `laws.rt` say the same as yours? | You do. They keep your order and your comments, so that you can compare them |
 
 With `--read-back`, the second proof comes before you get anything. Unless Bend proves
 every one of these laws, the translator writes no file. This is the law for `sum`,

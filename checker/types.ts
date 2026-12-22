@@ -36,11 +36,11 @@ export function label(type: string): string {
     const { inputs, result } = arrow(type);
     return `Fn${inputs.map(label).join("")}To${label(result)}`;
   }
-  const base = root(type).replace(/^K\./, "");
+  const base = root(type).replace(/^[KL]\./, "");
   if (base === "Sigma") return "Pair" + args(type).slice(-2).map((x) => label(x.replace(/^_ => /, ""))).join("");
   const name = base === "String" ? "Text" : base === "Sigma" ? "Pair" : base === "IO.OP" ? "Step" : base.replaceAll(".", "_");
   const params = args(type).filter((x) => !x.startsWith("&") && !/^\d/.test(x) && !/^(?:True|False)\{\}$/.test(x));
-  if (type.startsWith("K.") && type.includes("(")) return base;
+  if (/^[KL]\./.test(type) && type.includes("(")) return base;
   return name + (base === "Word" ? "" : params.map(label).join(""));
 }
 export type Field = { name: string; type: string; erased?: boolean; proof?: boolean };
@@ -60,7 +60,7 @@ export class Types {
   normalize(t: string, bound: string[]): string {
     const name = this.byName.get(root(t));
     const d = name && this.source.book.tlds[name];
-    if (!d || d.$ !== "Def" || !d.v || !name || !name.startsWith("K:") || d.u) return t;
+    if (!d || d.$ !== "Def" || !d.v || !name || !/^[KL]:/.test(name) || d.u) return t;
     return this.source.normalize(t, bound);
   }
 
@@ -69,7 +69,7 @@ export class Types {
     const normalized = this.normalize(t, bound);
     if (normalized === t || tag === "true" || tag === "false" || tag === "suc" || tag === "zero") return;
     const target = this.byCtor.get(tag);
-    if (!target || (target.replace(/\d+$/, "") !== root(t).replace(/^K\./, "") && root(this.byTarget.get(target) ?? "") !== root(t))) return;
+    if (!target || (target.replace(/\d+$/, "") !== root(t).replace(/^[KL]\./, "") && root(this.byTarget.get(target) ?? "") !== root(t))) return;
     const fields = this.data.get(target)!;
     const choice = target + label(normalized);
     if (fields.get(choice)?.length === 1) return { choice, normalized };

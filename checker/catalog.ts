@@ -12,7 +12,7 @@ export type Function = Signature & {
 export type Problem = { name: string; reason: string };
 export const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 export const typeLevel = (t: string) => /^(Data$|Type$|Kind\()/.test(t);
-const simple = (name: string) => name.replace(/^K:|^(?:\.\.\/)+|^0x[0-9a-f]+\//, "");
+const simple = (name: string) => name.replace(/^[KL]:|^(?:\.\.\/)+|^0x[0-9a-f]+\//, "");
 const stem = (name: string) => simple(name).replace(/\W/g, "_");
 const matches = (key: string, name: string) => {
   const plain = stem(key);
@@ -23,8 +23,9 @@ const matches = (key: string, name: string) => {
 // terms from a manifest into a law.
 function calls(source: Source, callers: Map<string, Set<string>>) {
   const found = new Map<string, Term[][]>();
-  let caller = "";
+  let caller: string | undefined;
   function reference(key: string) {
+    if (!caller) return;
     const users = callers.get(key) ?? new Set<string>();
     users.add(caller);
     callers.set(key, users);
@@ -49,9 +50,12 @@ function calls(source: Source, callers: Map<string, Set<string>>) {
     } else Object.values(node).forEach(visit);
   }
   for (const [key, d] of Object.entries(source.book.tlds)) {
-    if (!key.startsWith("K:") || d.$ !== "Def" || !d.v) continue;
-    caller = key;
-    visit(JSON.parse(source.bend.term_key(source.bend.term_lower(d.v))));
+    if (!/^[KL]:/.test(key) || d.$ !== "Def") continue;
+    // A law shows type arguments too, but it proves nothing about what it calls.
+    const law = key.startsWith("L:") && d.l;
+    caller = law ? undefined : key;
+    const term = law ? d.T : d.v;
+    if (term) visit(JSON.parse(source.bend.term_key(source.bend.term_lower(term))));
   }
   return found;
 }
@@ -164,6 +168,7 @@ export class Catalog extends Types {
   private resolve(name: string, def: Definition): Function | undefined {
     const book = this.source.book;
     const base = name.replace(/ \d+$/, "");
+    if (book.tlds[`K:${name}`] && book.tlds[`L:${name}`]) reject(`the kernel and LAWS.bend both define ${name}`);
     const keys = [`K:${name}`, name, ...Object.keys(book.tlds).filter((k) => k.includes(":") && simple(k) === name)];
     let key = keys.find((k) => book.tlds[k]?.$ === "Def");
     const fixed = new Map<string, string>();
@@ -171,7 +176,7 @@ export class Catalog extends Types {
       // A suffix on an instance records the type parameters but not quantities.
       for (let cut = base.lastIndexOf("."); cut > 0; cut = base.lastIndexOf(".", cut - 1)) {
         const head = base.slice(0, cut);
-        const k = [`K:${head}`, head].find((x) => book.tlds[x]?.$ === "Def");
+        const k = [`K:${head}`, `L:${head}`, head].find((x) => book.tlds[x]?.$ === "Def");
         if (!k) continue;
         const sig = this.source.signature(book.tlds[k]!.T);
         const types = sig.params.filter((p) => typeLevel(p.type));
@@ -192,6 +197,7 @@ export class Catalog extends Types {
             sig.params.forEach((v, n) => { if ((typeLevel(v.type) || v.type === "Quant") && args[n]) fixed.set(v.name, this.source.argument(args[n]!)); });
           } else if (this.byName.has(want)) fixed.set(p.name, want);
           else if (this.byName.has(`K.${want}`)) fixed.set(p.name, `K.${want}`);
+          else if (this.byName.has(`L.${want}`)) fixed.set(p.name, `L.${want}`);
           else fixed.set(p.name, this.arguments.get(want) ?? reject(`unknown instance argument ${want}`));
         }
         for (const p of sig.params) if (p.type === "Quant" && !fixed.has(p.name)) fixed.set(p.name, "&2");

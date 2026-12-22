@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
@@ -284,6 +284,23 @@ describe("Bend2Rattle compiler", () => {
       // Bend declares F32.show and has no definition to compare with.
       await expect(translate("shown", "def text(x: F32) -> String:\n  F32.show(x)")).rejects.toThrow("F32.show");
       expect(existsSync(join(dir, "shown"))).toBe(false);
+    });
+  });
+
+  test("--read-back covers the functions of LAWS.bend", async () => {
+    await withTempDir(async (dir) => {
+      const write = (folder: string, name: string, source: string) => {
+        mkdirSync(join(dir, folder), { recursive: true });
+        writeFileSync(join(dir, folder, name), `import Base\n${source}`);
+        return join(dir, folder, name);
+      };
+      write("src", "part.bend", "\ndef more(n: Nat) -> Nat:\n  1n+n\n");
+      const kernel = write("src", "kernel.bend", "import ./part.bend as P\n\ndef two_more(n: Nat) -> Nat:\n  P.more(P.more(n))\n");
+      const laws = write("laws", "LAWS.bend", "import ../src/kernel.bend as K\n\ndef add_two(n: Nat) -> Nat:\n  2n+n\n\n" +
+        "law same:\n  for n: Nat\n  {K.two_more(n) == add_two(n) : Nat}\n");
+      await runBend2Rattle({ compilerLock: COMPILER_LOCK, kernel, laws, out: join(dir, "out"), crateName: "tiny",
+        allowUnprovedLaws: true, check: false, structural: true, readBack: true });
+      expect(readFileSync(join(dir, "out/roundtrip/Back.bend"), "utf8")).toContain("{L.add_two(n) == ");
     });
   });
 

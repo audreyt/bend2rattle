@@ -92,14 +92,14 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 103 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 106 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
 | `bun scripts/differential.ts` | 778 modules in `--structural` mode, 24,540 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
 | `bun scripts/official.ts` | Every program in Bend's own repository, translated and, if it has a `main`, run in both. It downloads the repository, so CI does not run it; see [the result](official.md) |
 | `bun scripts/survey.ts OUT`, then Rattle | 778 of 778 of the same modules proved as generated. Forty-nine copies with a false equation or law were rejected; see [structural mode](structural.md) |
 | `bun scripts/readback.ts --mutate` | The specs of 732 of the same modules, read back in full: Bend proved every equation about the original functions, and rejected a changed copy of each; see [the round trip](roundtrip.md#results) |
 | `bash scripts/transfer.sh` | The example in the README, translated and read back. Each block of code in the README is compared with the output. Without its balance check, Bend rejects the law |
-| `bash scripts/lists.sh` | 13 laws about lists and trees that have no proof in Bend. The 23 equations of the specs are read back in full. With `--rattle`, Rattle proves all 13 laws and rejects a copy with one false law |
+| `bash scripts/laws.sh` | 18 laws that have no proof in Bend: 13 about lists and trees, and 5 that show [what a law can say](../examples/laws/LAWS.bend). The equations of the specs are read back in full. With `--rattle`, Rattle proves all 18 laws and rejects two copies with one false law each |
 | `bash scripts/checkin.sh` | 31 laws in one generated file; 51,508 matching values from Bend, native code and independent JavaScript expectations; eight mutated kernels, each rejected by one named law that accepts the original. Pointwise validation is off: nested matches are outside it |
 | `bash scripts/higher.sh` | 13 pointwise proofs; 2,201 matching values from Bend, native code and independent JavaScript expectations |
 | `bun run bootstrap` | 7/7 backend definitions checked, 47 forms, 8 named contracts; identical Rattle and AnTT output at stages 0, 1 and 2 |

@@ -389,6 +389,41 @@ describe("structural mode", () => {
     expect(ir.defs.map((d) => d.shortName)).toContain("List.length.Nat");
   });
 
+  test("a law says what its conditions stand for", async () => {
+    const many = (x: string, open = "(", name = "twice") => `${name}${open}`.repeat(7) + name + (open === "(" ? `(${x})` : ` ${x}`) + ")".repeat(7);
+    const { ir, module } = await translate(
+      "def next(n: Nat) -> Nat:\n  1n+n",
+      "# Not a law.\ndef twice(n: Nat) -> Nat:\n  K.next(K.next(n))\n\ndef unused(n: Nat) -> Nat:\n  n\n\n" +
+      "def Small(n: Nat) -> Type:\n  {Nat.is_lt(n, 10n) == True{} : Bool}\n\n" +
+      "type Digit is Data:\n  Digit{value: Nat, -small: Small(value)}\n\n" +
+      "def get(digit: Digit) -> Nat:\n  match digit:\n    case Digit{value, small}:\n      value\n\n" +
+      "law named:\n  for n: Nat\n  for m: Nat\n  for small: Small(n) & Small(m)\n  Small(twice(n))\n\n" +
+      "law apart:\n  for n: Nat\n  for other: {n != 0n : Nat} | {n == 1n : Nat}\n  {K.next(n) != n : Nat}\n\n" +
+      "law inside:\n  for digit: Digit\n  {get(digit) == 3n : Nat}\n\n" +
+      "law where_small:\n  for n: Nat where Small(n)\n  for m: Nat\n  {K.next(m) == m : Nat}\n\n" +
+      "law pairs:\n  for p: &x: Nat -> &y: Nat -> {Nat.is_lt(x, y) == True{} : Bool}\n  {K.next(1n) == 2n : Nat}\n\n" +
+      `law long:\n  for n: Nat\n  for m: Nat\n  for same: {${many("n")} == ${many("m")} : Nat}\n  {n == m : Nat}`);
+    expect(ir.defs.map((d) => d.shortName)).toEqual(["next", "twice", "get"]);
+    const laws = module().files.find((f) => f.relPath === "src/laws.rt")!.content;
+    expect(laws).not.toContain("Not a law");
+    for (const [name, ...lines] of [
+      ["named", "(n m : ℕ) →", "ltb n 10 ≡ true →", "ltb m 10 ≡ true →", "ltb (twice n) 10 ≡ true"],
+      ["apart", "(n : ℕ) →", "n ≢ 0 ⊎ n ≡ 1 →", "next n ≢ n"],
+      ["inside", "(digit_value : ℕ) →", "ltb digit_value 10 ≡ true →", "get (MkDigit digit_value) ≡ 3"],
+      ["where_small", "(n m : ℕ) →", "ltb n 10 ≡ true →", "next m ≡ m"],
+      ["pairs", "(p p_2 : ℕ) →", "ltb p p_2 ≡ true →", "next 1 ≡ 2"],
+      ["long", "(n m : ℕ) →", many("n", " ("), `≡ ${many("m", " (")} →`, "n ≡ m"],
+    ]) expect(laws).toContain(`pub fn ${name}()\n    ensures {\n${lines.map((line) => `        ${line}\n`).join("")}    }`);
+  });
+
+  test("refuses a law that it cannot state", async () => {
+    const law = (text: string) => translate("def next(n: Nat) -> Nat:\n  1n+n", text);
+    await expect(law("law all:\n  for n: Nat\n  for every: @m: Nat -> {Nat.add(m, n) == m : Nat}\n  {n == 0n : Nat}")).rejects.toThrow("condition every");
+    await expect(law("law both:\n  for n: Nat\n  {n == n : Nat} & {K.next(n) == 1n+n : Nat}")).rejects.toThrow("a law of its own");
+    await expect(law("law some:\n  for n: Nat\n  exs m: Nat\n  {K.next(n) == m : Nat}")).rejects.toThrow("a value exists");
+    await expect(law("law any:\n  for f: Nat -> Nat\n  for n: Nat\n  {f(n) == f(n) : Nat}")).rejects.toThrow("no function of the kernel takes");
+  });
+
   test("names laws consistently in contracts, modules and proofs", async () => {
     const { manifest, module } = await translate("def id(n: Nat) -> Nat:\n  n",
       "law a.b:\n  for n: Nat\n  {K.id(n) == n : Nat}\n" +

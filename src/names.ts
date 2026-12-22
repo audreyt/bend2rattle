@@ -126,19 +126,17 @@ export class StructuralNames {
   readonly rust = new Names(RATTLE);
   readonly specs: Names;
   private readonly internal: Names;
-  private readonly namespace: string;
   private readonly ambiguous = new Set<string>();
   readonly renamed = new Map<string, string>();
 
-  constructor(bundle: LoadedBendBundle, kernel: (name: string) => boolean, boxed: boolean) {
+  constructor(private readonly bundle: LoadedBendBundle, kernel: (name: string) => boolean, boxed: boolean) {
     this.specs = new Names([...RATTLE, ...IMPORTS, "Self", "Model", "Clone", "Copy", "Drop", "Infallible",
       "MaybeNan", "FloatCast", "bool", "u32", "u64", "f32", "f64", ...(boxed ? ["Box"] : [])]);
     const names = [...new Set(bundle.book.order)].filter((name) =>
       kernel(name) || (bundle.libraryNames.has(name) && !bundle.baseNames.has(name)));
-    this.namespace = bundle.kernelNamespace;
     const locals = new Set<string>();
     for (const name of names) {
-      const local = stripPrefix(name, this.namespace);
+      const local = this.local(name);
       if (locals.has(local)) this.ambiguous.add(local);
       locals.add(local);
     }
@@ -146,7 +144,7 @@ export class StructuralNames {
     // Reserve source declarations before specialization or dependency sorting.
     for (const name of names) {
       const def = bundle.book.tlds[name];
-      const local = stripPrefix(name, bundle.kernelNamespace);
+      const local = this.local(name);
       if (!def || name.includes("~") || (def.$ === "Def" && def.i)) continue;
       let t = bundle.bend.term_lower(def.T);
       let generic = false;
@@ -168,15 +166,21 @@ export class StructuralNames {
     }
   }
 
+  /** The name without its module, if that is the kernel or LAWS.bend. */
+  local(name: string): string {
+    const { kernelNamespace, lawsNamespace } = this.bundle;
+    return stripPrefix(name, lawsNamespace && name.startsWith(qualifyPrefix(lawsNamespace)) ? lawsNamespace : kernelNamespace);
+  }
+
   // Two packages can export the same path. Keep the whole Bend name in the
   // call graph and manifest, but never put a package digest in a target name.
   sourceName(name: string): string {
-    const local = stripPrefix(name, this.namespace);
+    const local = this.local(name);
     return this.ambiguous.has(local) ? name : local;
   }
 
   generated(key: string, base: string): string {
-    const local = stripPrefix(base, this.namespace);
+    const local = this.local(base);
     return base.slice(0, base.length - local.length) + this.internal.name(key, local, " ");
   }
 
@@ -199,7 +203,7 @@ export class StructuralNames {
     const plain = this.data(base + args.join(""));
     // Rust lets a type and a function share a name, but Rattle then renames one.
     const name = this.specs.name(JSON.stringify([source, ...args]), plain, "", this.rust);
-    if (name !== plain || this.ambiguous.has(stripPrefix(source, this.namespace))) {
+    if (name !== plain || this.ambiguous.has(this.local(source))) {
       this.renamed.set(name, source.includes(" ") ? plain : this.sourceName(source));
     }
     return name;
@@ -215,7 +219,7 @@ export class StructuralNames {
     // Rattle's Model calls the type of the specs Value, next to the constructors.
     const base = this.specs.taken.has(plain) || plain === "Value" ? `Mk${plain}` : plain;
     const name = this.specs.name(`ctor ${type} ${source}`, base, "");
-    const local = stripPrefix(source, this.namespace);
+    const local = this.local(source);
     if (name !== plain && (name !== `Mk${plain}` || local.includes(":"))) {
       this.renamed.set(name, local.includes(":") ? source : local);
     }

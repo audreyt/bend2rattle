@@ -359,6 +359,37 @@ export class StructuralTypes {
     return { kind: "Ctor", adt: adt.shortName, ctor: adt.ctors[0]!.shortName, args: [] };
   }
 
+  /** Whether a type only says that something holds, so that a value of it has no data. */
+  isProposition(type: LTerm): boolean {
+    return this.content(type, new Set()) === "proof";
+  }
+
+  private content(type: LTerm, seen: Set<string>): "proof" | "data" | "nothing" {
+    const normal = this.normalize(type);
+    if (normal.$ === "Eql") return "proof";
+    if (normal.$ === "All") {
+      // A function to Empty denies something.
+      const { result } = telescope(normal);
+      const end = this.normalize(result);
+      return end.$ === "ADT" && end.k === "Empty" ? "proof" : this.content(result, seen);
+    }
+    let parts: Iterable<LTerm>;
+    if (normal.$ === "ADT") {
+      if (normal.k === "Unit" || normal.k === "Empty") return "nothing";
+      if (normal.k !== "Sigma" && normal.k !== "Either") return "data";
+      parts = normal.x.slice(-2).map((t) => (t.$ === "Lam" ? t.f : t));
+    } else {
+      const { head, args } = unapply(normal);
+      const def = head.$ === "Ref" && this.isTypeLevel(head.k) ? this.bundle.book.tlds[head.k] : undefined;
+      if (head.$ !== "Ref" || def?.$ !== "Def" || !def.v) return "data";
+      if (seen.has(head.k)) return "nothing";
+      seen.add(head.k);
+      parts = this.choices(apply(this.bundle.bend.term_lower(def.v, 0), args));
+    }
+    const found = new Set([...parts].map((t) => this.content(t, seen)));
+    return found.has("data") ? "data" : found.has("proof") ? "proof" : "nothing";
+  }
+
   isFunction(type: LTerm): boolean {
     return this.normalize(type).$ === "All";
   }
@@ -459,7 +490,7 @@ export class StructuralTypes {
   }
 
   private localName(fullName: string): string {
-    return Object.hasOwn(NAMES, fullName) ? NAMES[fullName]! : stripPrefix(fullName, this.bundle.kernelNamespace);
+    return Object.hasOwn(NAMES, fullName) ? NAMES[fullName]! : this.names.local(fullName);
   }
 
   resolve(term: LTerm, ctx: string): IrType {

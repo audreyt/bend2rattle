@@ -22,7 +22,7 @@ const contract = `pub fn pick(b: bool, n: u64) -> u64
     ensures def_eq { result ≡ specs.pick (b) (n) }`;
 const link = { bend_name: "pick", antt_name: "pick", rust_name: "pick" };
 
-async function check(equations: string, kernel = source, rt = contract, links = [link]) {
+async function check(equations: string, kernel = source, rt = contract, links = [link], lawsSource?: string) {
   const dir = mkdtempSync(join(tmpdir(), "b2r-rt-test-"));
   try {
     const path = join(dir, "input.bend");
@@ -31,7 +31,9 @@ async function check(equations: string, kernel = source, rt = contract, links = 
     writeFileSync(join(dir, "src/kernel.rt"), rt);
     writeFileSync(join(dir, "specs/Lib.antt"), equations);
     writeFileSync(join(dir, "bend2rattle.manifest.json"), JSON.stringify({ runtime_defs: links }));
-    const report = await roundtrip(engine, path, dir);
+    const laws = lawsSource && join(dir, "LAWS.bend");
+    if (laws) writeFileSync(laws, lawsSource);
+    const report = await roundtrip(engine, path, dir, { laws });
     return { report, back: readFileSync(join(dir, "roundtrip/Back.bend"), "utf8") };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -117,6 +119,17 @@ pick b w (suc p) = (elim (keep w b) [ WNil ↦ false | WCon c r ↦ ${answer} ])
   const rows = Object.keys(names).map((name) => ({ bend_name: name, antt_name: name, rust_name: name }));
   expect((await check(equations("c"), kernel, rt, rows)).report.unread).toEqual([]);
   expect((await check(equations("true"), kernel, rt, rows)).report.unread.map((p) => p.name)).toEqual(["back_pick_2"]);
+});
+
+test("a function of LAWS.bend has to say the same too", async () => {
+  const laws = "import Base\nimport ./input.bend as K\n\ndef none(b: Bool) -> Nat:\n  K.pick(b, 0n)\n\nlaw open:\n  for b: Bool\n  {none(b) == 0n : Nat}\n";
+  const none = { bend_name: "none", antt_name: "none", rust_name: "none" };
+  const rt = `${contract}\npub fn none(b: bool) -> u64 ensures def_eq { result ≡ specs.none (b) }`;
+  const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, none], laws);
+  const { report, back } = await read(0);
+  expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, unread: [], outside: [] });
+  expect(back).toContain("{L.none(b) == K.pick(b, 0n) : Nat}");
+  expect((await read(1)).report.unread.map((p) => p.name)).toEqual(["back_none_1"]);
 });
 
 test("a nested let cannot capture a free argument", async () => {

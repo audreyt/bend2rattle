@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
+import { parseArgs } from "node:util";
 import { cover, expr, parseSpecs, type Clause } from "./antt.ts";
 import { compiler, Source, type Engine } from "./book.ts";
 import { Catalog, message, type Function, type Problem } from "./catalog.ts";
@@ -20,6 +21,7 @@ export function summary(r: Report) {
 // An inlined function has no independent contract. Follow every use back to
 // a proved caller, without mistaking a recursive cycle for a caller.
 function account(c: Catalog, report: Report, checked: Set<string>) {
+  const translated = new Set([...c.functions.values()].map((fn) => fn.key));
   for (const [key, generic] of c.omitted) {
     const name = c.source.name(key);
     const seen = new Set([key]);
@@ -27,7 +29,8 @@ function account(c: Catalog, report: Report, checked: Set<string>) {
     for (const k of seen) {
       for (const caller of c.callers.get(k) ?? []) {
         if (c.omitted.has(caller)) seen.add(caller);
-        else roots.add(caller);
+        // A function of LAWS.bend is there only if a law uses it.
+        else if (caller.startsWith("K:") || translated.has(caller)) roots.add(caller);
       }
     }
     const callers = [...roots];
@@ -131,7 +134,7 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
   return reject(`Bend rejected ${name}: ${why}`);
 }
 
-export async function roundtrip(engine: Engine, kernel: string, out: string, progress?: (phase: string) => void): Promise<Report> {
+export async function roundtrip(engine: Engine, kernel: string, out: string, { laws, progress }: { laws?: string; progress?: (phase: string) => void } = {}): Promise<Report> {
   const report: Report = { functions: 0, equations: 0, confirmed: 0, unread: [], outside: [] };
   const back = join(out, "roundtrip/Back.bend");
   const read = (path: string) => file(join(out, path)).toString("utf8");
@@ -142,7 +145,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, pro
     const text = read("specs/Lib.antt");
     if (text.length > 5_000_000) reject("specification exceeds reader limit");
     const spec = parseSpecs(text, new Set(rows.rows.map((r) => r.antt_name)));
-    const source = new Source(engine, kernel);
+    const source = new Source(engine, kernel, laws);
     await source.load(back);
     const c = new Catalog(source, spec, rows);
     const used = new Set<string>();
@@ -240,15 +243,11 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, pro
 }
 
 if (import.meta.main) {
-  const argv = process.argv.slice(2);
-  const usage = "usage: bun checker/roundtrip.ts --kernel K.bend --out CRATE";
-  const arg = (flag: string) => {
-    const i = argv.indexOf(flag);
-    if (i < 0 || !argv[i + 1] || argv.length !== 4) reject(usage);
-    return resolve(argv[i + 1]!);
-  };
+  const path = { type: "string" } as const;
+  const { kernel, laws, out } = parseArgs({ options: { kernel: path, laws: path, out: path } }).values;
+  if (!kernel || !out) reject("usage: bun checker/roundtrip.ts --kernel K.bend [--laws LAWS.bend] --out CRATE");
   const progress = process.env.B2R_TRACE_CHECK ? (phase: string) => console.error(`CHECKING ${phase}`) : undefined;
-  const report = await roundtrip(await compiler(), arg("--kernel"), arg("--out"), progress);
+  const report = await roundtrip(await compiler(), kernel, out, { laws, progress });
   for (const { name, reason } of report.outside) console.error(`OUTSIDE ${name}: ${reason}`);
   for (const { name, reason } of report.expanded ?? []) console.error(`EXPANDED ${name}: ${reason}`);
   for (const { name, reason } of report.unread) console.error(`UNREAD ${name}: ${reason.replace(/\s+/g, " ").slice(0, 360)}`);

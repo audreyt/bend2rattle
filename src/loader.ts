@@ -82,6 +82,8 @@ export interface BendDef {
   b?: boolean;
   u?: boolean;
   i?: string[];
+  /** Declared with the word law. */
+  l?: boolean;
 }
 
 export type BendTLD = BendADT | BendDef;
@@ -292,7 +294,7 @@ export interface LoadedBendBundle {
   bend: BendModule;
   book: BendBook;
   baseNames: Set<string>;
-  /** What Base and imported modules define. It is translated where the kernel uses it. */
+  /** What Base and imported modules define, and LAWS.bend besides its laws. It is translated where the kernel or a law uses it. */
   libraryNames: ReadonlySet<string>;
   /** Bend definitions of functions that Base declares and the runtime computes, with their helpers. */
   implemented: ReadonlyMap<string, BendDef>;
@@ -579,8 +581,6 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
 
     const inputs = new Set(inputPaths.map((p) => realpathSync(resolve(scratch, rawInputs.get(p)!.rel))));
     const imported = new Set([...seen].filter(([file]) => file !== baseBendPath && !inputs.has(file)).map(([, ns]) => ns));
-    const libraryNames = new Set(Object.keys(book.tlds).filter((name) => baseNames.has(name) || imported.has(name.slice(0, name.lastIndexOf(":")))));
-
     const entryDir = dirname(entryScratch);
     const computeNs = (absTarget: string): string => {
       if (absTarget === entryAbs) return own;
@@ -588,6 +588,13 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       const relFromEntry = relative(entryDir, targetScratch);
       return stripBendExt(relFromEntry);
     };
+    const lawsNamespace = absLaws ? computeNs(absLaws) : null;
+    const states = (type: LTerm): boolean => (type.$ === "All" ? states(type.B) : type.$ === "Eql");
+    const isLaw = (tld: BendTLD) => tld.$ === "Def" && (tld.l === true || states(bend.term_lower(tld.T)));
+    const libraryNames = new Set(Object.entries(book.tlds).filter(([name, tld]) => {
+      const module = name.slice(0, Math.max(0, name.lastIndexOf(":")));
+      return baseNames.has(name) || imported.has(module) || (module === lawsNamespace && !isLaw(tld));
+    }).map(([name]) => name));
 
     return {
       lock,
@@ -599,7 +606,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       libraryNames,
       implemented,
       kernelNamespace: computeNs(absKernel),
-      lawsNamespace: absLaws ? computeNs(absLaws) : null,
+      lawsNamespace,
       inputHashes,
       proofVerified,
     };

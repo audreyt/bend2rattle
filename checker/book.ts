@@ -1,6 +1,6 @@
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cacheKey, file, pins, sha256 } from "./check.ts";
 import { reject } from "./source.ts";
@@ -11,7 +11,7 @@ export type Term =
   | { $: "App"; f: Term; x: Term }
   | { $: "Ref" | "Var"; k: string }
   | { $: "Typ" | "Eql" | "Qnt" | "Qua" | "Lit" | "Mat" | "Ctr" | "Lam" | "ADT" | "Let" | "Ann" | "Rwt" | "Rfl" | "Efq" | "Min" };
-export type Decl = { $: "Def"; T: unknown; v: unknown; n: number; x: number; i?: string[]; e?: unknown; u?: boolean }
+export type Decl = { $: "Def"; T: unknown; v: unknown; n: number; x: number; i?: string[]; e?: unknown; u?: boolean; l?: boolean }
   | { $: "ADT"; T: unknown; n: number; c: { k: string; n: number; T: unknown }[] };
 export interface Book {
   tlds: Record<string, Decl>;
@@ -25,7 +25,7 @@ export interface Compiler {
   term_wnf(book: Book, term: unknown): unknown;
   term_force(term: unknown): unknown;
   book_nil(): Book;
-  book_load(book: Book, path: string, ns: string, seen: Map<string, string | null>): Promise<number>;
+  book_load(book: Book, path: string, ns: string, seen: Map<string, string | null>, at?: undefined, root?: string): Promise<number>;
   book_valid(book: Book, done?: number): void;
   parse_book(book: Book, dir: string, text: string, ns: string, aliases: Record<string, string>): void;
   term_lower(t: unknown, depth?: number): Term;
@@ -88,6 +88,18 @@ function offline(path: string, seen: Imports): boolean {
   return base;
 }
 
+/** The functions and types of LAWS.bend. A law without its proof would leave a file unfinished. */
+function besideLaws(path: string): string {
+  const text = file(path).toString();
+  const laws = new Set([...text.matchAll(/^law\s+([^\s:]+)/gm)].map((m) => m[1]!));
+  let skip = false;
+  return text.split("\n").filter((line) => {
+    if (line.startsWith("#")) return false;
+    if (/^\S/.test(line)) skip = laws.has(/^(?:law|def)\s+([^\s:(]+)/.exec(line)?.[1] ?? "");
+    return !skip;
+  }).join("\n");
+}
+
 export type Param = { name: string; type: string; erased: boolean; proof: boolean };
 export type Signature = { params: Param[]; result: string };
 export function subst(text: string, bindings: ReadonlyMap<string, string>): string {
@@ -102,10 +114,13 @@ export class Source {
   readonly book: Book;
   readonly bend: Compiler;
   readonly kernel: string;
-  constructor(readonly engine: Engine, kernel: string) {
+  private readonly laws: string | undefined;
+  constructor(readonly engine: Engine, kernel: string, laws?: string) {
     this.bend = engine.bend;
     this.kernel = realpathSync(kernel);
-    this.base = offline(this.kernel, this.graph) ? engine.base : this.bend.book_nil();
+    this.laws = laws && realpathSync(laws);
+    const inputs = this.laws ? [this.kernel, this.laws] : [this.kernel];
+    this.base = inputs.map((path) => offline(path, this.graph)).includes(true) ? engine.base : this.bend.book_nil();
     if (this.base === engine.base) this.imports.push("import Base");
     this.book = fork(this.base);
   }
@@ -113,17 +128,23 @@ export class Source {
   async load(back: string) {
     const seen = new Map(this.engine.seen);
     try {
-      await this.bend.book_load(this.book, this.kernel, "K", seen);
+      // The translator names other modules by the way from the laws.
+      await this.bend.book_load(this.book, this.kernel, "K", seen, undefined, dirname(this.laws ?? this.kernel));
+      if (this.laws) await this.loadLaws(this.laws, seen);
       this.bend.book_valid(this.book, this.base.order.length);
     } catch (e) { reject(this.bend.err_show(e)); }
-    if (this.book.hols) reject("unfinished Bend source");
+    // The proof of a law can be missing, or in another file.
+    const open = Object.entries(this.book.tlds).filter(([k, d]) => k.startsWith("L:") && d.$ === "Def" && d.l && !d.v).length;
+    if (this.book.hols !== open) reject("unfinished Bend source");
     const folder = realpathSync(dirname(back));
     const files = new Map<string, string>();
+    let libraries = 0;
     for (const [path, ns] of seen) {
       if (!ns) continue;
-      const alias = ns === "K" ? "K" : `Lib${Object.keys(this.aliases).length}`;
+      const alias = ns === "K" || ns === "L" ? ns : `Lib${++libraries}`;
       this.aliases[alias] = ns;
-      const name = alias === "K" ? "Original.bend" : `${alias}.bend`;
+      if (path === this.laws && !/^(?!import\b)\S/m.test(besideLaws(path))) continue;
+      const name = alias === "K" ? "Original.bend" : alias === "L" ? "Laws.bend" : `${alias}.bend`;
       files.set(path, name);
       this.imports.push(`import ./${name} as ${alias}`);
     }
@@ -132,12 +153,30 @@ export class Source {
       const dest = join(folder, name);
       if (this.graph.has(dest)) reject("proof output would overwrite an input");
       const imports = this.graph.get(path);
-      const text = file(path).toString().replace(/^([ \t]*import[ \t]+)(\S+)(?=[ \t]+as\b)/gm, (_, prefix, spec) => {
+      const text = (path === this.laws ? besideLaws(path) : file(path).toString()).replace(/^([ \t]*import[ \t]+)(\S+)(?=[ \t]+as\b)/gm, (_, prefix, spec) => {
         const target = files.get(imports?.get(spec) ?? "") ?? reject(`unresolved import ${spec}`);
         return `${prefix}./${target}`;
       });
       writeFileSync(dest, text);
     }
+  }
+
+  // Bend names a module by the way to it, so an import of the kernel would not
+  // lead to K. Resolve the imports here instead.
+  private async loadLaws(path: string, seen: Map<string, string | null>) {
+    const text = file(path).toString();
+    const root = dirname(path);
+    const packages = process.env.BEND_LIB ?? join(homedir(), ".bend/lib");
+    const store = existsSync(packages) ? realpathSync(packages) : packages;
+    const aliases: Record<string, string> = {};
+    for (const [, spec, alias] of text.matchAll(/^import[ \t]+(\S+)[ \t]+as[ \t]+(\w+)/gm)) {
+      const target = this.graph.get(path)?.get(spec!) ?? reject(`unresolved import ${spec}`);
+      const name = relative(target.startsWith(store + sep) ? store : root, target).replace(/\.bend$/, "");
+      await this.bend.book_load(this.book, target, name, seen, undefined, root);
+      aliases[alias!] = seen.get(target)!;
+    }
+    this.bend.parse_book(this.book, root + sep, text.replace(/^import\b.*$/gm, ""), "L", aliases);
+    seen.set(path, "L");
   }
 
   explain(e: unknown) {
@@ -231,7 +270,7 @@ export class Source {
     try {
       this.bend.parse_book(b, "", text, "", this.aliases);
       this.bend.book_valid(b, done);
-      if (b.hols || b.order.length !== done + 2) return "incomplete law";
+      if (b.hols !== this.book.hols || b.order.length !== done + 2) return "incomplete law";
     } catch (e) { return this.explain(e); }
   }
 

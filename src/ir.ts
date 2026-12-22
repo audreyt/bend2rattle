@@ -9,7 +9,7 @@ import { mentions } from "./preconditions.ts";
 import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit, LiteralPool } from "./string-literals.ts";
-import { isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, type StructuralCtor } from "./structural.ts";
+import { freeVariables, isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, telescope, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
 
@@ -253,7 +253,8 @@ function proofParts(def: IrDef, names: StructuralNames): IrDef[] {
 }
 
 export type IrProp =
-  | { kind: "Eq"; lhs: IrExpr; rhs: IrExpr; eqType: IrType }
+  /** `differs` for a law that says `{a != b : T}`. */
+  | { kind: "Eq"; lhs: IrExpr; rhs: IrExpr; eqType: IrType; differs?: boolean }
   | { kind: "Or"; left: IrProp; right: IrProp };
 
 export interface IrLawBinder {
@@ -629,9 +630,70 @@ function lowerModule(
     rawDefs.push([name, tld]);
   }
 
+  /** What `{a != b : T}` stands for: a function from the equation to Empty. */
+  const differs = (type: LTerm) => type.$ === "All" && type.A.$ === "Eql" && type.B.$ === "ADT" && type.B.k === "Empty";
+  /** The equations, or choices of two, that a proposition is made of. Nothing for any other type. */
+  const conditions = (term: LTerm): LTerm[] | undefined => {
+    const type = structural!.normalize(term);
+    if (type.$ === "Eql") return [type];
+    if (type.$ === "All") {
+      const denied = { ...type, A: structural!.normalize(type.A), B: structural!.normalize(type.B) };
+      return differs(denied) ? [denied] : undefined;
+    }
+    if (type.$ !== "ADT") return;
+    if (type.k === "Either") {
+      const [a, b] = type.x.slice(-2).map(conditions);
+      if (a?.length !== 1 || b?.length !== 1) return;
+      return [{ $: "App", f: { $: "App", f: { $: "Ref", k: "Or" }, x: a[0]! }, x: b[0]! }];
+    }
+    const [left, right] = type.k === "Sigma" ? type.x.slice(-2) : [];
+    if (!left || right?.$ !== "Lam" || usesBinder(right.f, right.i)) return;
+    // The items of a list can end in Unit, which says nothing.
+    const parts = [left, right.f].map((t) => structural!.normalize(t)).map((t) => (t.$ === "ADT" && t.k === "Unit" ? [] : conditions(t)));
+    return parts.every((p) => p !== undefined) && parts.flat().length ? parts.flat() : undefined;
+  };
+  let levels = 2_000_000;
+  /** The fields of a record with proofs in it that a law can state, such as `for n: Nat where P(n)` gives. */
+  const provedFields = (type: LTerm): { readonly ctor: string; readonly fields: readonly Extract<LTerm, { $: "All" }>[] } | undefined => {
+    const record = structural!.normalize(type);
+    const source = record.$ === "ADT" ? book.tlds[record.k] : undefined;
+    if (record.$ !== "ADT" || source?.$ !== "ADT" || source.c.length !== 1) return;
+    const ctor = source.c[0]!;
+    // Levels of their own, because the arguments can mention the variables of the law.
+    const { binders } = telescope(bend.term_lower(ctor.T, (levels += 1000)));
+    const args = new Map(binders.slice(0, source.n).map((b, n) => [b.i, record.x[n]!]));
+    const fields = binders.slice(source.n).map((b) => ({ ...b, A: freeVariables(b.A, (i) => args.get(i)) }));
+    const proofs = fields.filter((f) => structural!.isProposition(f.A));
+    // A pair can hold another one, as in `&x: Nat -> &y: Nat -> P(x, y)`.
+    const deeper = record.k === "Sigma" && fields.some((f) => provedFields(f.A));
+    return (proofs.length > 0 || deeper) && proofs.every((f) => conditions(f.A)) ? { ctor: ctor.k, fields } : undefined;
+  };
+  // Say what a condition stands for. Proofs have no content in the target, so
+  // the name of a proposition would only say that there is a proof.
+  const clause = (binder: Extract<LTerm, { $: "All" }>, rest: LTerm, inside: readonly string[] = []): LTerm => {
+    const parts = conditions(binder.A);
+    if (parts) return parts.reduceRight<LTerm>((B, A) => ({ ...binder, A, B }), rest);
+    const record = provedFields(binder.A);
+    if (!record || inside.includes(record.ctor)) return { ...binder, B: rest };
+    const pair = record.ctor === "Tuple";
+    const value: LTerm = { $: "Ctr", k: record.ctor, x: record.fields.map((f) => (conditions(f.A) ? { $: "Rfl" } : { $: "Var", k: f.k, i: f.i })) };
+    bend.notes.set(value, () => binder.A);
+    const whole: LTerm = { $: "App", f: { $: "Lam", k: binder.k, i: binder.i, f: rest }, x: value };
+    return record.fields.reduceRight<LTerm>((B, f) => clause({ ...f, k: pair ? binder.k : `${binder.k}_${f.k}` }, B, pair ? inside : [...inside, record.ctor]), whole);
+  };
+  const spellOut = (type: LTerm, name: string): LTerm => {
+    const parts = conditions(type);
+    if (!parts && type.$ === "All") return clause(type, spellOut(type.B, name));
+    if (parts && parts.length > 1) throw new Bend2RattleUnsupportedError(name, "state each part of its conclusion as a law of its own");
+    const end = structural!.normalize(type);
+    if (!parts && end.$ === "ADT" && end.k === "Sigma") throw new Bend2RattleUnsupportedError(name, "it says that a value exists; say which one instead");
+    return parts?.[0] ?? type;
+  };
   const lawTypes = lawsNamespace === null ? [] : orderedNames.filter(isLawSymbol).flatMap((name) => {
     const tld = book.tlds[name];
-    return tld?.$ === "Def" ? [{ name, type: bend.term_lower(tld.T, 0) }] : [];
+    if (tld?.$ !== "Def") return [];
+    const type = bend.term_lower(tld.T, 0);
+    return [{ name, type: structural ? spellOut(type, `law ${stripPrefix(name, lawsNamespace)}`) : type }];
   });
   const prepared = prepareDefinitions(bundle, rawDefs, structural, relays, closures, structural && lawTypes);
   interface Rest {
@@ -669,7 +731,7 @@ function lowerModule(
   const proofs = new Map<string, readonly boolean[]>();
   // Allocate all callees before their parameters, including forward calls.
   const targets = new Map(prepared.definitions.map(({ name }) => {
-    const local = stripPrefix(name, kernelNamespace);
+    const local = structural?.names.local(name) ?? stripPrefix(name, kernelNamespace);
     return [name, structural?.names.fn(name, local) ?? { rustName: toSnakeIdent(local), anttName: toAnttIdent(local) }];
   }));
   // Captured variables and the inputs of a resume function share a scope.
@@ -1074,9 +1136,9 @@ function lowerModule(
     const fullName = structural!.names.generated(`join ${ctx} ${rest.i}`, `${ctx}.then`);
     // A variable can have the name already.
     const inScope = new Set(env.values());
-    let target = structural!.names.fn(fullName, stripPrefix(fullName, kernelNamespace));
+    let target = structural!.names.fn(fullName, structural!.names.local(fullName));
     for (let n = 2; inScope.has(target.rustName) || inScope.has(target.anttName); n++) {
-      target = structural!.names.fn(`${fullName} beside a variable ${n}`, stripPrefix(fullName, kernelNamespace));
+      target = structural!.names.fn(`${fullName} beside a variable ${n}`, structural!.names.local(fullName));
     }
     const answer = structural!.resolve(type, ctx);
     const inner = new Map(env);
@@ -2313,6 +2375,7 @@ function lowerModule(
     callsOut: Set<string>,
   ): IrProp => {
     if (term.$ === "Ann") return lowerProp(term.x, env, ctx, callsOut);
+    if (term.$ === "All" && differs(term)) return { ...lowerProp(term.A, env, ctx, callsOut), differs: true } as IrProp;
     if (term.$ === "Eql") {
       const eqType = structural ? structural.resolve(term.T, ctx) : parseIrType(term.T, `${ctx} eq type`, kernelNamespace, knownAdts);
       const lhs = lowerExpr(term.a, env, ctx, "law", callsOut, eqType);
@@ -2345,9 +2408,9 @@ function lowerModule(
       const callsOut = new Set<string>();
 
       let cur = loweredT;
-      while (cur.$ === "All") {
+      while (cur.$ === "All" && !differs(cur)) {
         if (
-          cur.A.$ === "Eql" ||
+          cur.A.$ === "Eql" || differs(cur.A) ||
           (cur.A.$ === "App" &&
             unapply(cur.A).head.$ === "Ref" &&
             (unapply(cur.A).head as { k: string }).k === "Or")
@@ -2355,6 +2418,9 @@ function lowerModule(
           hypotheses.push(lowerProp(cur.A, env, `law ${shortName} hyp ${cur.k}`, callsOut));
         } else {
           const bType = parseType(cur.A, `law ${shortName} binder ${cur.k}`);
+          if (structural?.isProposition(cur.A)) {
+            throw new Bend2RattleUnsupportedError(`law ${shortName}`, `cannot state the condition ${cur.k}; use equations, and join them with Or or &`);
+          }
           const safeName = structural?.names.locals(env.values()).claim(toAnttIdent(cur.k)) ?? toAnttIdent(cur.k);
           binders.push({ name: safeName, type: bType });
           env.set(cur.i, safeName);
@@ -2363,6 +2429,9 @@ function lowerModule(
         cur = cur.B;
       }
       const conclusion = lowerProp(cur, env, `law ${shortName} conclusion`, callsOut);
+      if (structural && [...callsOut].some((fn) => !defByName.has(fn) && !literals?.defines(fn))) {
+        throw new Bend2RattleUnsupportedError(`law ${shortName}`, "it calls a function of a type that no function of the kernel takes");
+      }
       laws.push({
         fullName: name,
         shortName,

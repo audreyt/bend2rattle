@@ -529,7 +529,7 @@ function emitAnttProp(
   if (prop.kind === "Eq") {
     const l = emitAnttExpr(prop.lhs, ir, env, true, replaceTarget);
     const r = emitAnttExpr(prop.rhs, ir, env, true, replaceTarget);
-    return `(${l} ≡ ${r})`;
+    return `(${l} ${prop.differs ? "≢" : "≡"} ${r})`;
   }
   const l = emitAnttProp(prop.left, ir, env, replaceTarget);
   const r = emitAnttProp(prop.right, ir, env, replaceTarget);
@@ -1063,7 +1063,7 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
     lines.push(`use Rattle.${crateName}.crate.needs as needs`, `use Rattle.${crateName}.specs as specs`);
     const helper = bits && floatBits(ir.support!.bits);
     if (helper) lines.push(...helper.proofImports);
-    if (ir.laws.length) lines.push(...specImports(ir), "from RattleGenerated.Prelude use \u25cc\u2261\u25cc, \u25cc\u228e\u25cc");
+    if (ir.laws.length) lines.push(...specImports(ir), "from RattleGenerated.Prelude use \u25cc\u2261\u25cc, \u25cc\u2262\u25cc, \u25cc\u228e\u25cc");
     if (steps.size) lines.push("", `pub ruleset default_tactic = (with_elements, ${[...steps].map((d) => `specs.${d.anttName}-step`).join(", ")})`);
     if (helper) lines.push("", helper.proof);
     lines.push("");

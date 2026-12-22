@@ -12,7 +12,7 @@ type Term = string | { readonly open: "(" | "["; readonly items: readonly Term[]
 
 const WIDTH = 84;
 const EQUALS = 3;
-const LEVEL: Record<string, number> = { ",": 0, "→": 1, "⊎": 2, "×": 2, "≡": 3, "&&": 4, "||": 4, "+": 4, "-": 4, "++": 4, "∷": 4 };
+const LEVEL: Record<string, number> = { ",": 0, "→": 1, "⊎": 2, "×": 2, "≡": 3, "≢": 3, "&&": 4, "||": 4, "+": 4, "-": 4, "++": 4, "∷": 4 };
 // These would change meaning, or clash with Rattle's prelude, without `specs.`.
 const PRELUDE = new Set(["Bool", "List", "None", "Option", "Some", "cond", "eqb", "false", "leb", "length",
   "ltb", "max", "min", "not", "true"]);
@@ -118,12 +118,11 @@ function binderGroups(binders: LawStatement["binders"]): string[] {
 
 function printLaw(law: LawStatement, short: (text: string) => string): string[] {
   const indent = "        ";
-  const body = [
-    ...wrap(binderGroups(law.binders).map(short), indent, " → "),
-    ...law.hypotheses.flatMap((h) => layout(simplify(parse(short(h))), indent)),
+  const leads = (lines: string[]) => lines.map((line, i) => (i === lines.length - 1 ? `${line} →` : line));
+  const premises = [
+    ...leads(wrap(binderGroups(law.binders).map(short), indent, " → ")),
+    ...law.hypotheses.flatMap((h) => leads(layout(simplify(parse(short(h))), indent))),
   ];
-  // Every binder line and hypothesis leads to the next line.
-  const premises = body.map((line) => (line.endsWith("→") ? line : `${line} →`));
   return [
     "#[total]",
     `pub fn ${law.name}()`,
@@ -147,24 +146,23 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
 
   const body: string[] = [];
   const printed = new Set<string>();
-  let inLaw = false;
   for (const line of source.split("\n")) {
-    const header = /^law ([^\s:]+):/.exec(line);
-    if (header) {
-      const law = laws.get(header[1]!);
-      if (!law) throw new Error(`law ${header[1]} is not in the translated module`);
-      printed.add(header[1]!);
+    const [, word, name = ""] = /^(law|def)\s+([^\s:(]+)/.exec(line) ?? [];
+    const law = printed.has(name) ? undefined : laws.get(name);
+    if (law) {
+      printed.add(name);
       body.push(...printLaw(law, short));
-      inLaw = true;
+    } else if (word === "law") {
+      throw new Error(`law ${name} is not in the translated module`);
     } else if (line.startsWith("#")) {
       body.push(`//${line.slice(1)}`);
-      inLaw = false;
-    } else if (line.trim() === "" && body.at(-1) !== "") {
-      body.push("");
-      inLaw = false;
-    } else if (!inLaw && line.trim() !== "" && !line.startsWith("import ")) {
-      throw new Error(`--laws-module expects only imports, comments and laws: ${line}`);
+    } else if (line.trim() === "") {
+      if (body.at(-1) !== "") body.push("");
+    } else if (/^\S/.test(line) && !line.startsWith("import ")) {
+      // A proof, or a function or type that the laws use. Its comment goes with it.
+      while (body.at(-1)?.startsWith("//")) body.pop();
     }
+    // An indented line belongs to the declaration above it.
   }
   const missing = [...laws.keys()].filter((name) => !printed.has(name));
   if (missing.length > 0) throw new Error(`laws without a header in the source: ${missing.join(", ")}`);
@@ -175,6 +173,7 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
   const legend = [
     ["→", "`(x : T) →` means for every x of type T. Any other `p →` means if p."],
     ["≡", "`a ≡ b` means a equals b."],
+    ["≢", "`a ≢ b` means a and b differ."],
     ["⊎", "`p ⊎ q` means p or q."],
     ["×", "`p × q` means p and q."],
     ["leb", "`leb a b` is true when a ≤ b."],
@@ -187,6 +186,6 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
     ...(first > 0 ? ["//", ...body.slice(0, first)] : []),
     "//", ...legend.map(([, meaning]) => `// ${meaning}`), "",
     ...models.map((line) => `ghost { ${line} };`), ...(models.length ? [""] : []), ...use,
-    ...body.slice(first + 1),
+    ...body.slice(first),
   ].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 }

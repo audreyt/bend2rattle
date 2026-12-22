@@ -99,6 +99,9 @@ successful round trip.
   a variable of its Bend function type. The reader follows the dispatch
   and resume equations. A host IO handle cannot enter `start` if its
   contract requires a condition that computes to false on that constructor.
+* With `--laws LAWS.bend`, the reader also covers the functions that this file
+  defines, if the crate has them. `roundtrip/Laws.bend` is a copy without the laws.
+  Nothing reads the laws themselves back. Compare `src/laws.rt` with `LAWS.bend`.
 * The reader checks each law and reloads the whole file. `functions` counts
   mapped definitions, not every generated helper. `equations` counts proof
   obligations after splitting. One input can have thousands. `unread` counts

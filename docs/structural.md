@@ -187,6 +187,20 @@ With `--laws-module`, all laws go to one file, `src/laws.rt`, with the comments 
 the order of `LAWS.bend`. Without it, they are functions with an empty body in
 `src/kernel.rt`.
 
+`LAWS.bend` can define functions and types of its own, and import other modules. They
+are translated if a law uses them.
+
+A law says that two things are equal, `{a == b : T}`, that they differ, `{a != b : T}`,
+or that one of two such statements holds, with `|`. It can have any number of
+conditions of the same kinds, and `&` makes one of two. A condition can have a name, as
+in `def Small(n: Nat) -> Type`. It can also be a proof in a record, or come from
+`for n: Nat where Small(n)`. The translated law spells it out.
+[`examples/laws`](../examples/laws/LAWS.bend) has most of these.
+
+The translator refuses a law with `exs`, and one with a condition that has a "for all"
+inside or is defined by recursion. A proof deeper inside a value, such as in the items
+of a list, is gone. A law about such a value has to hold without it.
+
 You can prove the laws in Bend. With `--proof PROOF.bend`, Bend has to accept every
 proof before anything is translated. Rattle never sees that proof. With
 `--allow-unproved-laws` you leave it out, and the manifest says so.
