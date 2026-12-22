@@ -1,12 +1,11 @@
 # bend2rattle
 
-Write a program in [Bend 2](https://github.com/bendlang/bend) and prove a law
-about it. Get [Rattle](https://github.com/anthropics/rattle) code, and Rattle
-proves the same law again.
+Write a program in [Bend 2](https://github.com/bendlang/bend) and state a law about
+it. Get [Rattle](https://github.com/anthropics/rattle) code, and Rattle proves the
+law, [often without any help](#leave-out-the-proof).
 
-Laws are short in Bend 2, and a proof is an ordinary recursive function, so you or
-a model can write one. Rattle is close to Rust, and its proofs reach down to the
-bytes of an x86-64 executable. bend2rattle translates
+Programs and laws are short in Bend 2. Rattle is close to Rust, and its proofs reach
+down to the bytes of an x86-64 executable. bend2rattle translates
 [the whole of Bend 2](#how-much-of-bend-works) into Rattle, laws included.
 
 ## What goes in, what comes out
@@ -26,8 +25,8 @@ def sum(accounts: Nat & Nat) -> Nat:
   Nat.add(a, b)
 ```
 
-The `+` allows more than one use of a value. This law has
-[a proof](examples/transfer/PROOF.bend) in Bend, where `K` is the module above:
+The `+` allows more than one use of a value. This is a law about it, where `K` is the
+module above:
 
 <!-- from examples/transfer/LAWS.bend -->
 ```python
@@ -70,14 +69,40 @@ pub fn transfer_keeps_total()
 {}
 ```
 
-* **You write no proof for Rattle here.** Its tactic finds one by itself. That works
-  for a law that follows by cases and arithmetic. A law that needs induction mostly
-  needs [a proof by hand](docs/structural.md#laws) in Rattle too.
+* **Rattle finds the proof by itself.** You can also [write one in
+  Bend](examples/transfer/PROOF.bend), and then Bend checks the law first.
 * **The translator adds `fits`.** A `Nat` in Bend has no upper limit, and a `u64`
   has one. `fits` says when nothing overflows, and every caller has to show it.
-* **A false law stops here.** Take the balance check out of `transfer`. The law is
-  false now, Bend accepts no proof of it, and you get no Rattle code. Change the law
-  in `laws.rt` to a false one, and Rattle rejects it.
+* **A false law stops here.** Take the balance check out of `transfer`, and Rattle
+  names a case in which money appears: `amount` = 1, `payer` = 0, `payee` = 0.
+
+## Leave out the proof
+
+[`examples/lists`](examples/lists) has an insertion sort and these two laws, among
+others:
+
+<!-- from examples/lists/LAWS.bend -->
+```python
+# So the list from sort is sorted.
+law sort_sorted:
+  for +xs: List<&2, Nat>
+  {K.sorted(K.sort(xs)) == True{} : Bool}
+```
+
+<!-- from examples/lists/LAWS.bend -->
+```python
+# And it has every number as often as before.
+law times_sort:
+  for +n: Nat
+  for +xs: List<&2, Nat>
+  {K.times(n, K.sort(xs)) == K.times(n, xs) : Nat}
+```
+
+Together they say that `sort` works. There is no proof of them, neither in Bend nor in
+Rattle. The translator sees on which argument the functions recurse and sets up the
+induction. Rattle's tactic does the rest, with the laws higher up in the file as
+lemmas. It proves all 13 laws of the example this way. If it finds no proof, state a
+step on the way as a law of its own, or [write the proof](docs/structural.md#laws).
 
 ## How much of Bend works?
 
@@ -161,7 +186,9 @@ pub fn helper_cannot_answer_for_second()
 
 `bash scripts/checkin.sh` proves the laws, translates them, compares 51,508
 decisions and checks that each of eight plausible mistakes is rejected by the law
-that names it. The laws do not say that the model reads a message correctly.
+that names it. With `--rattle`, Rattle proves the whole program and builds an
+executable, which makes the same decisions. The laws do not say that the model reads
+a message correctly.
 
 ## Limits
 

@@ -370,6 +370,25 @@ describe("structural mode", () => {
     expect(kernel).toContain("pub fn law_twice()\n");
   });
 
+  test("proves a law by cases on the argument that its functions take apart", async () => {
+    const { content } = await translate(
+      "def join(xs: List<&2, Nat>, ys: List<&2, Nat>) -> List<&2, Nat>:\n  match xs:\n    case Nil{}:\n      ys\n    case x <> rest:\n      x <> join(rest, ys)",
+      "law nothing:\n  for +xs: List<&2, Nat>\n  {K.join(xs, Nil{}) == xs : List<&2, Nat>}\n\n" +
+      "law back:\n  for +ys: List<&2, Nat>\n  for +xs: List<&2, Nat>\n  for same: {ys == Nil{} : List<&2, Nat>}\n  {K.join(xs, ys) == xs : List<&2, Nat>}");
+    const proofs = content("proofs/Lib.antt");
+    expect(proofs).toContain("law-nothing specs.NilNat = grind (default_tactic)\n");
+    expect(proofs).toContain("law-nothing (specs.ConNat xs_part xs_part_2) = grind (default_tactic, law-nothing xs_part_2)\n");
+    // The list that join takes apart comes first, and the law above can help.
+    expect(proofs).toContain("law-back (specs.ConNat xs_part xs_part_2) ys given = first_of (grind (default_tactic, law-back xs_part_2), grind (default_tactic, law-back xs_part_2, law-nothing))\n");
+    expect(proofs).toContain("known = λ ys xs. law-back xs ys\n");
+  });
+
+  test("translates a function that only a law mentions", async () => {
+    const { ir } = await translate("def two(n: Nat) -> List<&2, Nat>:\n  n <> n <> Nil{}".replace("(n", "(+n"),
+      "law long:\n  for +n: Nat\n  {List.length(&2, Nat, K.two(n)) == 2n : Nat}");
+    expect(ir.defs.map((d) => d.shortName)).toContain("List.length.Nat");
+  });
+
   test("names laws consistently in contracts, modules and proofs", async () => {
     const { manifest, module } = await translate("def id(n: Nat) -> Nat:\n  n",
       "law a.b:\n  for n: Nat\n  {K.id(n) == n : Nat}\n" +

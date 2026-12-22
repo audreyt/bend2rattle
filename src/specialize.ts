@@ -1048,6 +1048,7 @@ export function prepareDefinitions(
   structural?: StructuralTypes,
   relays?: ReadonlySet<string>,
   closures = false,
+  laws: readonly { readonly name: string; readonly type: LTerm }[] = [],
 ) {
   const roots: Definition[] = [];
   const helpers = new Map<string, Definition>();
@@ -1106,6 +1107,11 @@ export function prepareDefinitions(
       entries.add(name);
       definitions.push(pass.enter(def));
     }
+  }
+  // A law can be the only one to mention a function.
+  for (const { name, type } of laws) {
+    pass.scope({ name, type, body: type });
+    pass.normalize(type);
   }
   // Iterating the set visits newly discovered instances once, even when
   // an instance references itself or another instance.

@@ -629,7 +629,11 @@ function lowerModule(
     rawDefs.push([name, tld]);
   }
 
-  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays, closures);
+  const lawTypes = lawsNamespace === null ? [] : orderedNames.filter(isLawSymbol).flatMap((name) => {
+    const tld = book.tlds[name];
+    return tld?.$ === "Def" ? [{ name, type: bend.term_lower(tld.T, 0) }] : [];
+  });
+  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays, closures, structural && lawTypes);
   interface Rest {
     readonly resume: string;
     readonly suffix: string;
@@ -2332,12 +2336,9 @@ function lowerModule(
   if (lawsNamespace !== null) {
     const clauses = lawNames();
     const functions = lawNames();
-    for (const name of orderedNames) {
-      if (!isLawSymbol(name)) continue;
-      const tld = book.tlds[name];
-      if (!tld || tld.$ !== "Def") continue;
+    for (const { name, type } of lawTypes) {
       const shortName = stripPrefix(name, lawsNamespace);
-      const loweredT = prepared.normalize(bend.term_lower(tld.T, 0));
+      const loweredT = prepared.normalize(type);
       const env = new Map<number, string>();
       const binders: IrLawBinder[] = [];
       const hypotheses: IrProp[] = [];

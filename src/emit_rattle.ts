@@ -20,7 +20,7 @@ import { callCount, mentions, preconditions } from "./preconditions.ts";
 import { NATIVE_OPERATIONS } from "./structural.ts";
 import { Names } from "./names.ts";
 import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
-import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
+import { inductionBinder, type DirectLawAttachment, type LawPlanningResult, type WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, childField, sizeEquations } from "./recursive.ts";
 import { copiedArray, treeClones } from "./recursive_ownership.ts";
@@ -690,7 +690,8 @@ function specPlan(ir: IrModule) {
 
 type SpecPlan = ReturnType<typeof specPlan>;
 
-function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan): string {
+/** What the text of a definition or a law can mention. */
+function specImports(ir: IrModule): string[] {
   const lines: string[] = [];
   lines.push(
     "from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, leb, ltb, max, min, not, true, ℕ, [], ◌&&◌, ◌+◌, ◌∷◌, ◌||◌",
@@ -731,6 +732,12 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
   if (hasNatMatch(ir) || ir.defs.some((d) => d.recursive && d.decreasing !== "lexicographic" && d.params[d.decreasing ?? 0]?.type.kind === "Nat")) {
     lines.push("from Prim.Native.Nat use zero, suc");
   }
+  return lines;
+}
+
+function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan): string {
+  const lines = specImports(ir);
+  const usedPrims = collectUsedPrims(ir);
   if (steps.size) lines.push("from std.Path use refl, \u25cc\u2261\u25cc");
   lines.push("");
   const eq = ir.support?.eq ?? "str_eq";
@@ -1003,6 +1010,44 @@ function branchProof(def: IrDef): string | undefined {
   return `\n${lines.join("\n")}${" ]".repeat(lines.length)}`;
 }
 
+/**
+ * A proof of a law about specs/. If functions in it recurse on one of its
+ * arguments, take that apart: the law for the smaller parts is then known. The
+ * laws above it can help too.
+ */
+function lawProof(law: IrLaw, ir: IrModule, goal: string, opened: readonly IrDef[], above: readonly string[], limit: string): string[] {
+  const name = lemmaName(law);
+  const env = new Map(law.binders.map((b) => [b.name, b.name]));
+  const fresh = patternNames(ir, env);
+  const on = inductionBinder(law, ir);
+  const binders = on ? [on, ...law.binders.filter((b) => b !== on)] : law.binders;
+  const given = law.hypotheses.map(() => fresh.claim("given"));
+  const names = (bs: readonly IrLaw["binders"][number][]) => bs.map((b) => b.name).join(" ");
+  const grind = (known: readonly string[]) => `grind (${["default_tactic", ...known].join(", ")})${limit}`;
+  const prove = (known: readonly string[]) => above.length ? `first_of (${grind(known)}, ${grind([...known, ...above])})` : grind(known);
+  const rows = !on ? [{ pattern: "", smaller: [] }]
+    : on.type.kind === "Adt" ? ir.adtByName.get(on.type.name)!.ctors.map((ctor) => {
+      const fields = ctor.fields.map((f) => ({ name: fresh.claim(`${on.name}_part`), type: f.type }));
+      return { pattern: fields.length ? `(specs.${ctor.shortName} ${fields.map((f) => f.name).join(" ")})` : `specs.${ctor.shortName}`,
+        smaller: fields.filter((f) => f.type.kind === "Adt" && on.type.kind === "Adt" && f.type.name === on.type.name).map((f) => f.name) };
+    }) : ["zero", "suc"].map((ctor) => {
+      const less = fresh.claim(`${on.name}_less`);
+      return ctor === "zero" ? { pattern: ctor, smaller: [] } : { pattern: `(suc ${less})`, smaller: [less] };
+    });
+  return [
+    `${name} : ${[...binders.map((b) => `(${b.name} : ${anttType(b.type, true)})`), ...[...law.hypotheses, law.conclusion].map((p) => emitAnttProp(p, ir, env))].join(" → ")}`,
+    ...(opened.length ? [`unfolding ${opened.map((d) => `specs.${d.anttName}`).join(" ")}`] : []),
+    ...rows.map(({ pattern, smaller }) =>
+      `${[name, pattern, names(binders.slice(on ? 1 : 0)), ...given].filter(Boolean).join(" ")} = ${prove(smaller.map((x) => `${name} ${x}`))}`),
+    "",
+    `pub ${goal} {𝓁} : needs.${goal}-goal {𝓁}`,
+    `${goal} known = ${binders[0] === law.binders[0] ? name : `λ ${names(law.binders)}. ${name} ${names(binders)}`}`,
+    "",
+  ];
+}
+
+const lemmaName = (law: IrLaw) => `law-${moduleName(law)}`;
+
 function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningResult, { steps, closed }: SpecPlan): string {
   const lines: string[] = [];
   const branches = new Map(ir.structural ? ir.defs.map((d) => [d, branchProof(d)]) : []);
@@ -1018,6 +1063,7 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
     lines.push(`use Rattle.${crateName}.crate.needs as needs`, `use Rattle.${crateName}.specs as specs`);
     const helper = bits && floatBits(ir.support!.bits);
     if (helper) lines.push(...helper.proofImports);
+    if (ir.laws.length) lines.push(...specImports(ir), "from RattleGenerated.Prelude use \u25cc\u2261\u25cc, \u25cc\u228e\u25cc");
     if (steps.size) lines.push("", `pub ruleset default_tactic = (with_elements, ${[...steps].map((d) => `specs.${d.anttName}-step`).join(", ")})`);
     if (helper) lines.push("", helper.proof);
     lines.push("");
@@ -1031,15 +1077,28 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
     for (const def of ir.defs) if (closed.has(def) && canReturn(def.body, ir)) {
       prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def], branches.get(def));
     }
+    const proved: { readonly name: string; readonly about: ReadonlySet<IrDef> }[] = [];
     for (const law of ir.laws) {
-      const placed = plan.allPlans.find((p) => p.law === law);
-      const mentioned = calledDefs([law.hypotheses, law.conclusion], ir);
+      const about = calledDefs([law.hypotheses, law.conclusion], ir);
+      const mentioned = new Set(about);
       // Iterating a set also visits what is added on the way.
       for (const def of mentioned) calledDefs(def.body, ir, mentioned);
       const opened = [...mentioned].filter((d) => closed.has(d));
-      if (opened.length === 0) continue;
-      prove(!placed ? `laws-${moduleName(law)}-returns`
-        : `kernel-${placed.kind === "direct" ? placed.targetDef.rustName : placed.rustName}-returns-clause-${clauseName(law)}`, opened);
+      // A law about one of these functions can lead to another one, and so on.
+      const reached = new Set([...mentioned].filter((d) => d.recursive));
+      const above = new Set<string>();
+      for (let more = true; more;) {
+        more = false;
+        for (const p of proved) if (!above.has(p.name) && [...p.about].some((d) => reached.has(d))) {
+          above.add(p.name);
+          p.about.forEach((d) => reached.add(d));
+          more = true;
+        }
+      }
+      const placed = plan.witnesses.find((p) => p.law === law);
+      const goal = placed ? `kernel-${placed.rustName}-returns-clause-${clauseName(law)}` : `laws-${moduleName(law)}-returns`;
+      lines.push(...lawProof(law, ir, goal, opened, [...above], opened.some(wide) ? " steps 12800000" : ""));
+      proved.push({ name: lemmaName(law), about });
     }
   }
 
@@ -1592,8 +1651,7 @@ function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): strin
   for (const [lawVar, paramExpr] of plan.paramBindings.entries()) {
     env.set(lawVar, paramExpr);
   }
-  const taken = new Names(plan.targetDef.params.map((p) => p.rustName));
-  for (const q of plan.extraQuantifiers) env.set(q.name, ir.structural ? taken.claim(q.name) : q.name);
+  for (const q of plan.extraQuantifiers) env.set(q.name, q.name);
 
   const quantPrefix = plan.extraQuantifiers
     .map((q) => `(${env.get(q.name)} : ${anttType(q.type, true)}) → `)
@@ -1612,6 +1670,12 @@ function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): strin
   const concl = emitAnttProp(plan.law.conclusion, ir, env, replaceTarget);
   const body = premises.length === 0 ? concl : `${premises.join(" → ")} → ${concl}`;
   return `    ensures ${clauseName(plan.law)} { ${quantPrefix}${body} }`;
+}
+
+/** The float models that the text of a law mentions. A function's contract needs none. */
+function lawModels(ir: IrModule): string[] {
+  const text = JSON.stringify([...lawStatements(ir).values()]);
+  return F32_SPEC_IMPORTS.filter((line) => text.includes(`${line.split(" as ")[1]}.`));
 }
 
 function lawStatements(ir: IrModule): Map<string, LawStatement> {
@@ -1936,6 +2000,8 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
   if (ir.adts.length > 0) lines.push("use core::marker::Model;");
   if (usesF32(ir)) lines.push(...F32_KERNEL_IMPORTS);
   if (lines.length > 0) lines.push("");
+  const models = ir.structural && plan.witnesses.length ? lawModels(ir) : [];
+  if (models.length) lines.push(...models.map((line) => `ghost { ${line} };`), "");
 
   if (ir.listGetElems.size > 0) {
     lines.push("ghost { from native.List use get_elem? };");
@@ -2128,7 +2194,7 @@ export function emitRattleCrate(
   if (opts.lawsSource !== undefined) {
     files.push({
       relPath: "src/laws.rt",
-      content: printLawsModule(opts.crateName, lawStatements(ir), opts.lawsSource),
+      content: printLawsModule(opts.crateName, lawStatements(ir), opts.lawsSource, lawModels(ir)),
     });
   }
   const lawsMod = opts.lawsSource === undefined ? "" : "mod laws;\n";

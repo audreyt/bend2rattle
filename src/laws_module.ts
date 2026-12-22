@@ -135,7 +135,7 @@ function printLaw(law: LawStatement, short: (text: string) => string): string[] 
   ];
 }
 
-export function printLawsModule(crateName: string, laws: ReadonlyMap<string, LawStatement>, source: string): string {
+export function printLawsModule(crateName: string, laws: ReadonlyMap<string, LawStatement>, source: string, models: readonly string[]): string {
   const reserved = new Set([...PRELUDE, ...[...laws.values()].flatMap((l) => l.binders.map((b) => b.name))]);
   const imported = new Set<string>();
   const short = (text: string) =>
@@ -184,10 +184,9 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
   const use = imported.size === 0 ? [] : ["ghost {", `    from Rattle.${crateName}.specs use`, ...names, "};", ""];
   return [
     "// Generated from LAWS.bend by bend2rattle. Edit that file, not this one.",
-    "//",
-    ...body.slice(0, first),
+    ...(first > 0 ? ["//", ...body.slice(0, first)] : []),
     "//", ...legend.map(([, meaning]) => `// ${meaning}`), "",
-    ...use,
+    ...models.map((line) => `ghost { ${line} };`), ...(models.length ? [""] : []), ...use,
     ...body.slice(first + 1),
   ].join("\n").replace(/\n{3,}/g, "\n\n").trimEnd() + "\n";
 }

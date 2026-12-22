@@ -275,6 +275,17 @@ export function planLaws(ir: IrModule): LawPlanningResult {
   const usedWitnessNames = new Names(ir.defs.map((d) => d.rustName));
 
   for (const law of ir.laws) {
+    // Here a law speaks about specs/ alone, and `def_eq` ties the code to them.
+    // In a contract of the code it could need a precondition, and there would be
+    // no argument for induction to take apart.
+    if (ir.structural) {
+      const rustName = usedWitnessNames.claim(toSnakeIdent(`law_${law.shortName}`));
+      const plan: WitnessLawPlan = { kind: "witness", law, rustName, mode: "pure_lemma", params: [], returnType: null, bodyExpr: null };
+      witnesses.push(plan);
+      allPlans.push(plan);
+      continue;
+    }
+
     const occs: CallOccurrence[] = [];
     for (const h of law.hypotheses) collectCallsInProp(h, occs);
     collectCallsInProp(law.conclusion, occs);
@@ -355,10 +366,7 @@ export function planLaws(ir: IrModule): LawPlanningResult {
     let returnType: IrType | null = null;
     let params: { name: string; rustName: string; type: IrType }[] = [];
 
-    // In structural mode a call can have a precondition, and `def_eq` ties the
-    // code to specs/ already. There a law speaks about specs/ alone.
     if (
-      !ir.structural &&
       law.hypotheses.length === 0 &&
       law.conclusion.kind === "Eq" &&
       exprContainsCall(law.conclusion.lhs) &&
@@ -443,3 +451,21 @@ export function returnModelRef(type: IrType, owned = false): string {
 }
 
 export { exprEquals };
+
+/** The binder on which most functions in a law recurse, if it can be taken apart. */
+export function inductionBinder(law: IrLaw, ir: IrModule): IrLawBinder | undefined {
+  const votes = new Map<IrLawBinder, number>();
+  const visit = (node: unknown): void => {
+    if (typeof node !== "object" || node === null) return;
+    const e = node as IrExpr;
+    const def = e.kind === "Call" ? ir.defByName.get(e.fn) : undefined;
+    if (e.kind === "Call" && def?.recursive) {
+      const arg = e.args[typeof def.decreasing === "number" ? def.decreasing : 0];
+      const binder = arg?.kind === "Var" && law.binders.find((b) => b.name === arg.name);
+      if (binder) votes.set(binder, (votes.get(binder) ?? 0) + 1);
+    }
+    Object.values(node).forEach(visit);
+  };
+  visit([law.hypotheses, law.conclusion]);
+  return [...votes].sort(([, a], [, b]) => b - a)[0]?.[0];
+}

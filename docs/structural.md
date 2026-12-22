@@ -176,25 +176,43 @@ reach.
 
 ## Laws
 
-Add `--laws LAWS.bend --proof PROOF.bend`. Bend has to accept every proof before
-anything is translated.
+Add `--laws LAWS.bend`. A law here speaks about the definitions in `specs/`, and the
+`def_eq` contract of each function ties the running code to those. So a law needs no
+precondition, even where the code has one. If only a law mentions a function, that
+function is translated too.
 
 With `--laws-module`, all laws go to one file, `src/laws.rt`, with the comments and
-the order of `LAWS.bend`. They speak about the definitions in `specs/`, and the
-`def_eq` contract of each function ties the running code to those. So such a law
-needs no precondition, even where the code has one.
+the order of `LAWS.bend`. Without it, they are functions with an empty body in
+`src/kernel.rt`.
 
-Without `--laws-module`, the laws are in `src/kernel.rt`. A law about one call of a
-function becomes one more `ensures` of that function. Each other law speaks about
-`specs/` too, in a function of its own with an empty body.
+You can prove the laws in Bend. With `--proof PROOF.bend`, Bend has to accept every
+proof before anything is translated. Rattle never sees that proof. With
+`--allow-unproved-laws` you leave it out, and the manifest says so.
 
-Rattle does not see the proof in Bend. The translator hands each law to Rattle's
-tactic, which opens the definitions and looks for a proof by cases and arithmetic. So
-you can leave out the proof in Bend: replace `--proof` by `--allow-unproved-laws`,
-and the manifest says that Bend did not check the laws. In a small test without
-proofs, Rattle proved all four laws of that kind, and rejected a false one. Of seven
-laws that need induction, such as the length of two lists put together, it proved
-one. For the others, write the proof in `proofs/Lib.antt`.
+Either way, Rattle has to prove each law again. The translator writes that proof in
+`proofs/Lib.antt`:
+
+* If functions in the law recurse on one of its variables, the proof takes that
+  variable apart. The law is then known for the smaller parts.
+* The laws higher up in `LAWS.bend` can be used, if they lead from the functions of
+  this law to others.
+* Rattle's tactic opens the definitions and looks for the rest, by cases and
+  arithmetic.
+
+This is the proof that joining a list with the empty one changes nothing:
+
+```text
+law-join_nothing : (xs : specs.ListNat) → ((specs.join (xs) (specs.NilNat)) ≡ xs)
+unfolding specs.join
+law-join_nothing specs.NilNat = grind (default_tactic)
+law-join_nothing (specs.ConNat xs_part xs_part_2) = grind (default_tactic, law-join_nothing xs_part_2)
+```
+
+If the tactic finds no proof, the build stops and shows where. Then state a step on
+the way as a law of its own, above the other one. For example, a function with an
+accumulator needs a law for every value of that accumulator. The tactic knows little
+about bit operations and about the arithmetic of `F32`. For such a law, write the
+proof in `proofs/Lib.antt` by hand.
 
 ## Shared arrays
 
