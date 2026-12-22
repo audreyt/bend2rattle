@@ -1,4 +1,4 @@
-import { Bend2RattleUnsupportedError, type IrDef, type IrExpr, type IrModule } from "./ir.ts";
+import type { IrDef, IrExpr, IrModule } from "./ir.ts";
 
 // Two things hold in Bend that the target has to be told: a Nat has no upper
 // bound that a proof can see, while a u64 has one, and the index of a type can
@@ -16,7 +16,8 @@ const all = (conditions: readonly IrExpr[]): IrExpr =>
 
 const grows = (e: IrExpr) => e.kind === "Prim" && (e.op === "Nat.add" || e.op === "Nat.mul");
 
-function mentions(node: unknown, test: (e: IrExpr) => boolean): boolean {
+/** Whether some expression in it passes the test. */
+export function mentions(node: unknown, test: (e: IrExpr) => boolean): boolean {
   if (typeof node !== "object" || node === null) return false;
   return test(node as IrExpr) || Object.values(node).some((child) => mentions(child, test));
 }

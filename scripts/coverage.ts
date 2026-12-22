@@ -21,7 +21,7 @@ const report = join(root, "docs/coverage.md");
 
 type Status =
   /** `answers` counts the inputs on which Bend and the translation agreed. */
-  | { readonly kind: "translates"; readonly mode: string; readonly answers?: number; readonly untested?: string }
+  | { readonly kind: "translates"; readonly mode: string; readonly answers?: number; readonly checker?: true; readonly untested?: string }
   | { readonly kind: "proof" }
   | { readonly kind: "refused"; readonly reason: string }
   /** Bend refuses to run it too. */
@@ -82,7 +82,7 @@ export async function coverage(): Promise<Entry[]> {
       const status: Status = source === null ? { kind: "proof" } : await measure(dir, probe);
       const outcome = tested.get(name);
       const evidence = status.kind !== "translates" || !outcome ? {}
-        : outcome.problem === undefined ? { answers: outcome.cases } : { untested: outcome.problem };
+        : outcome.problem === undefined ? { answers: outcome.cases, ...(outcome.checker && { checker: true }) } : { untested: outcome.problem };
       entries.push({ group, name, probe: source ?? "", status: { ...status, ...evidence } as Status });
     }
     return entries;
@@ -123,7 +123,7 @@ function markdown(entries: readonly Entry[]): string {
     lines.push("", `## ${group}`, "", "| Entry | Result |", "| --- | --- |");
     for (const { name, status } of es) {
       const mode = status.kind === "translates" && status.mode !== "--structural" ? ` with \`${status.mode}\`` : "";
-      const result = status.kind === "translates" ? (status.answers ? `tested on ${status.answers} input${status.answers === 1 ? "" : "s"}`
+      const result = status.kind === "translates" ? (status.answers ? `tested on ${status.answers} input${status.answers === 1 ? "" : "s"}${status.checker ? ", in Bend's checker" : ""}`
           : `accepted${mode}, not compared${status.untested ? `: ${cell(status.untested)}` : ""}`)
         : status.kind === "proof" ? "proof only"
         : status.kind === "incomplete" ? `no program: Bend refuses to run it too, with "${cell(status.reason)}"`

@@ -104,8 +104,17 @@ asked for, with which arguments, and what the program does with an answer. They
 do not open a file or a window.
 
 A program that ends by calling itself or another, as `List.for_each` does, goes
-back to the start of that one. A recursive call with more to do after it is
-refused: that would need a stack of what is left.
+back to the start of that one. It adds no step and no stack frame.
+
+If work remains after a recursive call, a frame holds what the caller needs.
+On return the program takes the top frame off the stack and uses the answer.
+That can start another call, as when a tree walk moves from left to right.
+If this would make two functions call each other, the program returns a
+`ContinueAInB(value, next)` step instead. `A` is the type of the answer and
+`B` is the final result type. The host calls the matching `resume_frames_...`
+function at once, with `next` first and `value` second. For example,
+`ContinueNatInNat(n, next)` means `resume_frames_nat_in_nat(next, n)`.
+Meet its precondition as usual. Do not perform or count a request.
 
 ## Functions from outside
 
@@ -154,10 +163,12 @@ translator does not read the C or JavaScript.
 
 `bun scripts/differential.ts` runs every accepted probe in both runtimes, on up
 to 48 generated inputs each, and on every pair of samples if a function takes at
-most two plain numbers. `bun scripts/survey.ts OUT` writes the same probes
-as Rattle libraries, to see how many a real Rattle proves.
+most two plain numbers. Bend's compiler takes a few inner helpers of the array
+operations only as a part of them. For these, Bend's checker confirms each
+answer. `bun scripts/survey.ts OUT` writes the same probes as Rattle libraries,
+to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 622 of 622 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 627 of 627 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in

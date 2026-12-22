@@ -501,4 +501,76 @@ def probe(s: Shapes.Shape, name: String) -> IO(Nat):
   do IO<Nat>:
     n : Nat <- Units.ask(name)
     return Shapes.larger(n, Shapes.side(Shapes.Sum{s, Shapes.Square{Units.Size{1n}}}))`,
+  "count after printing": `def all(xs: List<String>) -> IO(Nat):
+  match xs:
+    case Nil{}:
+      IO.pure(Nat, 0n)
+    case x <> rest:
+      do IO<Nat>:
+        IO.print(x)
+        n : Nat <- all(rest)
+        IO.pure(Nat, 1n+n)
+def probe(xs: List<String>) -> IO(Nat):
+  all(xs)`,
+  "left then right": `type Tree is Data:
+  Tip{}
+  Leaf{x: String}
+  Node{left: Tree, right: Tree}
+def probe(t: Tree) -> IO(Nat):
+  match t:
+    case Tip{}:
+      IO.pure(Nat, 2n)
+    case Leaf{x}:
+      do IO<Nat>:
+        IO.print(x)
+        IO.now()
+    case Node{l, r}:
+      do IO<Nat>:
+        a : Nat <- probe(l)
+        b : Nat <- probe(r)
+        IO.pure(Nat, Nat.add(a, b))`,
+  "request from recursive answer": `def ask(b: Bool, x: String) -> IO(Bool):
+  match b:
+    case True{}:
+      do IO<Bool>:
+        IO.print(x)
+        IO.pure(Bool, False{})
+    case False{}:
+      do IO<Bool>:
+        IO.print_err(x)
+        IO.pure(Bool, True{})
+def probe(xs: List<String>) -> IO(Bool):
+  match xs:
+    case Nil{}:
+      IO.pure(Bool, True{})
+    case x <> rest:
+      do IO<Bool>:
+        b : Bool <- probe(rest)
+        ask(b, x)`,
+  "after a recursive program": `def walk(xs: List<String>) -> IO(Nat):
+  match xs:
+    case Nil{}:
+      IO.now()
+    case x <> rest:
+      do IO<Nat>:
+        IO.print(x)
+        n : Nat <- walk(rest)
+        IO.pure(Nat, 1n+n)
+def probe(xs: List<String>, b2r_answer: Nat) -> IO(Bool):
+  do IO<Bool>:
+    n : Nat <- walk(xs)
+    IO.write("done")
+    IO.pure(Bool, Nat.is_lt(b2r_answer, n))`,
+  "tail and nested calls": `def probe(xs: List<Bool>) -> IO(Nat):
+  match xs:
+    case Nil{}:
+      IO.pure(Nat, 0n)
+    case x <> rest:
+      match x:
+        case True{}:
+          probe(rest)
+        case False{}:
+          do IO<Nat>:
+            n : Nat <- probe(rest)
+            IO.pure(Nat, 1n+n)`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));

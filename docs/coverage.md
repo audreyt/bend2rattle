@@ -12,7 +12,7 @@ see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 **Refused** is what is left to do.
 
-**605 of 616 tested or proof only, 613 accepted, 2 refused.**
+**613 of 616 tested or proof only, 613 accepted, 2 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ runtime content: Bend checks it and the translator erases it.
 | [F32](#f32) | 52 | 52 of 52 |
 | [Char](#char) | 14 | 14 of 14 |
 | [String](#string) | 46 | 46 of 46 |
-| [Array](#array) | 29 | 37 of 39 |
+| [Array](#array) | 37 | 37 of 39 |
 | [Map](#map) | 53 | 53 of 53 |
 | [Set](#set) | 9 | 9 of 9 |
 | [Image](#image) | 4 | 4 of 4 |
@@ -696,14 +696,14 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| Array.size.node | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.size.node |
+| Array.size.node | tested on 24 inputs, in Bend's checker |
 | Array.size | tested on 4 inputs |
-| Array.swap.lo | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.swap.lo |
-| Array.swap.hi | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.swap.hi |
-| Array.swap.go | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.swap.go |
-| Array.swap.at | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.swap.go |
+| Array.swap.lo | tested on 24 inputs, in Bend's checker |
+| Array.swap.hi | tested on 24 inputs, in Bend's checker |
+| Array.swap.go | tested on 48 inputs, in Bend's checker |
+| Array.swap.at | tested on 48 inputs, in Bend's checker |
 | Array.swap | tested on 48 inputs |
-| Array.clone.node | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.clone.node |
+| Array.clone.node | tested on 16 inputs, in Bend's checker |
 | Array.clone | tested on 4 inputs |
 | Array.fork | **refused**: Array.fork: both arrays share their cells, so an answer can depend on which of two threads writes first |
 | Array.join | **refused**: Array.join: both arrays share their cells, so an answer can depend on which of two threads writes first |
@@ -719,8 +719,8 @@ runtime content: Bend checks it and the translator erases it.
 | Array.new | tested on 25 inputs |
 | Array.set.fin | tested on 6 inputs |
 | Array.set | tested on 48 inputs |
-| Array.get.go | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.get.go |
-| Array.get.at | accepted, not compared: Bend cannot run it: error: Error: an open Array element type in Array.get.go |
+| Array.get.go | tested on 48 inputs, in Bend's checker |
+| Array.get.at | tested on 48 inputs, in Bend's checker |
 | Array.get | tested on 40 inputs |
 | Array.get_unchecked | tested on 4 inputs |
 | Array.to_list.go | tested on 28 inputs |

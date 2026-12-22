@@ -10,6 +10,8 @@ export interface Definition {
   readonly name: string;
   readonly type: LTerm;
   readonly body: LTerm;
+  /** A copy that gives its answer to the caller instead of emitting it. */
+  readonly frame?: { readonly answer: LTerm; readonly result: LTerm; readonly under: Extract<LTerm, { $: "Var" }> };
 }
 
 // Indices from term_lower are lexical depths, not globally unique IDs.
@@ -56,6 +58,8 @@ class Specializer {
   private readonly reserved = new Set<string>();
   readonly pending = new Set<Definition>();
   private readonly opened = new Map<string, Definition>();
+  private readonly workers = new Set<string>();
+  private frame: Definition["frame"];
   /** Kernel functions that return an IO program, which each caller continues in its own way. */
   readonly programs = new Map<string, Definition>();
   /** The types of variables that hold a function or an IO program. */
@@ -351,7 +355,7 @@ class Specializer {
   }
 
   // An IO program that ends with a call of another, or of itself, goes on as
-  // that program does. Any other call has to be expanded, to continue after it.
+  // that program does. Expand other calls unless that would unfold a loop.
   private tailCall(ref: Extract<LTerm, { $: "Ref" }>, args: readonly Suspension[], depth: number): LTerm | undefined {
     if (!this.structural) return;
     const name = ref.k;
@@ -359,7 +363,8 @@ class Specializer {
     const def = instance ?? this.programs.get(name);
     if (!def) return;
     const { binders, result } = telescope(def.type);
-    if (!this.structural.program(result) || args.length > binders.length + 2) return;
+    const value = this.structural.program(result);
+    if (!value || args.length > binders.length + 2) return;
     const call = (given: readonly Suspension[]) => {
       if (instance) this.useInstance(instance);
       return given.reduce<LTerm>((fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), ref);
@@ -372,8 +377,26 @@ class Specializer {
     if (answer?.$ !== "Var" || answer.i !== i) {
       let head = last;
       while (head.$ === "App") head = head.f;
-      if (last.$ === "App" && head.$ === "Var") return call(args);
-      if (this.reaches(name, name)) throw new Bend2RattleUnsupportedError(name, "recursive IO program with more to do after the recursive call");
+      const returns = head.$ === "Var" && head.i === this.frame?.under.i;
+      if (last.$ === "App" && head.$ === "Var" && !returns) return call(args);
+      // A tail call passes the stack on. Otherwise the lambda makes a frame.
+      const tail = returns && last.$ === "App" && last.f === head && last.x.$ === "Var" && last.x.i === i;
+      if (tail || this.reaches(name, name)) {
+        const outer = this.reduce(args.at(-2)!, [], depth + 1);
+        // Inside a still open bind, neither the result nor the rest is fixed.
+        if (outer.$ === "Var") return call(args);
+        const worker = `${name}.into.${this.structural.name(outer, name)}`;
+        if (!this.workers.has(worker)) {
+          if (this.bundle.book.tlds[worker]) throw new Bend2RattleUnsupportedError(name, `IO worker name collision: ${worker}`);
+          const binder = this.fresh();
+          const frame = { answer: value, result: outer, under: { $: "Var", i: binder.i, k: binder.k } } as const;
+          this.workers.add(worker);
+          this.origin.set(worker, name);
+          this.pending.add({ ...def, name: worker, frame });
+        }
+        const inputs = args.slice(0, -2).map((a) => this.reduce(a, [], depth + 1));
+        return apply({ $: "Ref", k: worker }, [...inputs, tail ? head : { $: "Lam", k, i, f: last }]);
+      }
       return instance ? this.inline(def, binders, args, depth) : undefined;
     }
     return call(args.slice(0, -2));
@@ -608,6 +631,7 @@ class Specializer {
 
   entry(def: Definition): LTerm {
     this.header = this.structural ? this.origin.get(def.name) ?? def.name : "";
+    this.frame = def.frame;
     this.reserved.clear();
     for (let t = def.type; t.$ === "All"; t = t.B) {
       this.reserved.add(t.k.replaceAll("_", "").toLowerCase());
@@ -624,7 +648,8 @@ class Specializer {
     }
     // Run an IO program with a last step that only gives its result.
     const value = this.structural?.program(type);
-    let result = this.reduce(suspend(def.body), [...args, ...(value ? finish(value) : [])], 0);
+    const end = def.frame ? [suspend(def.frame.result), suspend(def.frame.under)] : value ? finish(value) : [];
+    let result = this.reduce(suspend(def.body), [...args, ...end], 0);
     if (this.structural && this.callsGiven(result)) {
       this.sequenced = !value;
       result = value ? this.settle(result) : this.sequence(result, (x) => ({ $: "Ctr", k: "Emit", x: [x] }));

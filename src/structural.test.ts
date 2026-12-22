@@ -134,12 +134,25 @@ describe("structural mode", () => {
     ] }]);
   });
 
-  test("goes back to the start for a last call, and refuses one with more to do after it", async () => {
+  test("goes back to the start for a last call and unwinds a stack for a pending sum", async () => {
     const loop = (last: string) => "def all(xs: List<String>) -> IO(Nat):\n  match xs:\n    case Nil{}:\n      IO.pure(Nat, 0n)\n    case x <> rest:\n" +
       `      do IO<Nat>:\n        IO.print(x)\n${last}\ndef probe(xs: List<String>) -> IO(Nat):\n  all(xs)`;
     const { ir } = await translate(loop("        all(rest)"));
     expect([...ir.defByName.get("resume.AfterUnitInNat")!.calls]).toEqual(["all"]);
-    await expect(translate(loop("        n : Nat <- all(rest)\n        IO.pure(Nat, 1n+n)"))).rejects.toThrow("more to do after the recursive call");
+    const { ir: count } = await translate(loop("        n : Nat <- all(rest)\n        IO.pure(Nat, 1n+n)"));
+    expect(count.programs?.flatMap((p) => p.requests.map((r) => r.action))).toEqual(["IO.print"]);
+    expect(count.defByName.get("resume.FramesNatInNat")).toMatchObject({ recursive: true, decreasing: 0 });
+  });
+
+  test("returns the answer to the host when a frame starts another descent", async () => {
+    const { ir } = await translate(
+      "type Tree is Data:\n  Tip{}\n  Node{l: Tree, r: Tree}\n" +
+      "def probe(t: Tree) -> IO(Nat):\n  match t:\n    case Tip{}:\n      IO.pure(Nat, 1n)\n    case Node{l, r}:\n" +
+      "      do IO<Nat>:\n        a : Nat <- probe(l)\n        b : Nat <- probe(r)\n        IO.pure(Nat, Nat.add(a, b))");
+    expect(ir.programs).toEqual([{ step: "StepNat", requests: [
+      { ctor: "ContinueNatInNat", action: "b2r.continue", answer: { kind: "Nat" }, resume: "resume.FramesNatInNat" },
+    ] }]);
+    expect(ir.recursiveGroups.filter((group) => group.length > 1)).toEqual([]);
   });
 
   test("keeps a name that the target reserves out of the target", async () => {
