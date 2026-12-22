@@ -117,15 +117,18 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 
 ## Who checks the translator?
 
-The translator itself has no proof. Three checks cover what it writes:
+You do not have to trust it. The translator is written in TypeScript, and no proof
+says that it is right for every program. Each translation gets two proofs of its own
+instead:
 
-| Question | Answer |
+| Question | Who proves it? |
 | --- | --- |
-| Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
-| Does that definition say the same as your program? | [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions, and Bend proves them |
-| Do both give the same answers? | [Tests](docs/verification.md) against Bend's own runtime |
+| Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle, for every input that meets `requires` |
+| Does that definition say the same as your program? | Bend. [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions |
 
-For `sum`, the reader writes this law, about each pair of accounts:
+With `--read-back`, the second proof comes before you get anything. Unless Bend proves
+every one of these laws, the translator writes no file. This is the law for `sum`,
+about each pair of accounts:
 
 <!-- from transfer/roundtrip/Back.bend -->
 ```python
@@ -135,9 +138,10 @@ law back_sum_1:
   {K.sum(Tuple{v0, v1}) == Nat.add(v0, v1) : Nat}
 ```
 
-Bend proves all such laws for 732 of the 778 small libraries and 1,028 of the 1,372
-programs. [The others](docs/roundtrip.md#results) rely on the tests. You still
-trust the reader, Bend's checker, and
+The option works for 732 of the 778 small libraries and 1,028 of the 1,372 programs.
+For [the others](docs/roundtrip.md#results), leave it out and rely on
+[the tests](docs/verification.md), which compare the answers with Bend's own runtime.
+You still trust the reader, Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 
 ## Try it
@@ -157,12 +161,12 @@ It prints a directory. Look at `transfer/src/laws.rt` and
 `transfer/roundtrip/Back.bend` there. For a program of your own:
 
 ```sh
-bun src/cli.ts --structural --compiler-lock bend-compiler.lock.json \
+bun src/cli.ts --structural --read-back --compiler-lock bend-compiler.lock.json \
   --kernel kernel.bend --crate-name example --out out/example
 ```
 
-If you have laws, add `--laws LAWS.bend --proof PROOF.bend --laws-module`. To run
-the proofs you need x86-64 Linux and [a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification).
+If you have laws, add `--laws LAWS.bend --laws-module`, and either
+`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and [a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification).
 
 ## Laws for a language model
 

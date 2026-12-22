@@ -15,11 +15,10 @@ esac
 echo "Artifacts: $work"
 src=examples/transfer
 translate() {
-  bun src/cli.ts --structural --laws-module --compiler-lock bend-compiler.lock.json --crate-name transfer \
+  bun src/cli.ts --structural --read-back --laws-module --compiler-lock bend-compiler.lock.json --crate-name transfer \
     --kernel "$1/kernel.bend" --laws "$1/LAWS.bend" --proof "$1/PROOF.bend" --out "$2"
 }
 translate "$src" "$work/transfer"
-bun checker/roundtrip.ts --kernel "$src/kernel.bend" --out "$work/transfer"
 bun scripts/readme.ts transfer "$work/transfer"
 if [[ $mode == --rattle ]]; then bash scripts/prove.sh "${work##*/}/transfer" transfer; fi
 

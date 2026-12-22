@@ -10,7 +10,9 @@ bun src/cli.ts --compiler-lock bend-compiler.lock.json --structural \
   --kernel kernel.bend --crate-name example --out out/example
 ```
 
-See [coverage](coverage.md) for what it accepts today.
+See [coverage](coverage.md) for what it accepts today. Add `--read-back` to get files
+only if Bend proves that the definitions in `specs/` say the same as your program; see
+[the round trip](roundtrip.md).
 
 ## Names
 

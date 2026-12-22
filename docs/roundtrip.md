@@ -5,6 +5,9 @@ translator. Here is a separate check: read the definition on disk, turn its
 cases into Bend equalities and ask Bend to prove each one against the original
 module. No code from `src/` is imported by the reader.
 
+With `--read-back`, the translator runs this check itself. If Bend does not prove
+every equation, it says why and writes no file.
+
 ## Try it
 
 After `bun run setup`, save this as `kernel.bend`:
@@ -22,9 +25,8 @@ def say(s: String) -> IO(Unit):
 Use a fresh directory. Keep the source and its imports in place.
 
 ```sh
-bun src/cli.ts --compiler-lock bend-compiler.lock.json --structural \
+bun src/cli.ts --compiler-lock bend-compiler.lock.json --structural --read-back \
   --kernel kernel.bend --crate-name example --out out
-bun checker/roundtrip.ts --kernel kernel.bend --out out
 ```
 
 In `out/specs/Lib.antt`, look for these three equations:
@@ -35,7 +37,7 @@ say s = (IOPrintUnit (s) (AfterUnitInUnit0))
 resume_AfterUnitInUnit b2r_next b2r_answer = (elim (b2r_next) [ AfterUnitInUnit0 ↦ (EmitUnit (b2r_answer)) ])
 ```
 
-The last command prints `ROUNDTRIP functions=2 equations=2 confirmed=2 outside=0 unread=0`.
+The command prints `ROUNDTRIP functions=2 equations=2 confirmed=2 outside=0 unread=0`.
 The reader copies the source beside `out/roundtrip/Back.bend`, giving each
 import a plain local name. You can move the whole `roundtrip/` directory.
 Here is `Back.bend`:
@@ -62,9 +64,11 @@ request to its `resume` case and binds the reply. It compares the next IO
 operation, including what to do with the reply. It never prints `s`.
 
 Change the `1` to `2` in the right side of `bump` in `out/specs/Lib.antt`.
-Run just the reader again. Bend rejects the new equation; the command exits
-nonzero. A file with `# Unread`, `# Outside` or `# Unconfirmed` is a diagnostic. Even if
-Bend accepts its remaining laws, it is not a successful round trip.
+Then run just the reader, with
+`bun checker/roundtrip.ts --kernel kernel.bend --out out`. Bend rejects the new
+equation, and the command exits nonzero. A file with `# Unread`, `# Outside` or
+`# Unconfirmed` is a diagnostic. Even if Bend accepts its remaining laws, it is not a
+successful round trip.
 
 ## What the reader checks
 

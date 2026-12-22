@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
@@ -24,9 +25,10 @@ interface CliArgs {
   implementation?: string;
   lawsModule?: boolean;
   structural?: boolean;
+  readBack?: boolean;
 }
 
-const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural"]);
+const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back"]);
 const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
 function parseArgs(argv: string[]): CliArgs {
@@ -68,6 +70,7 @@ function parseArgs(argv: string[]): CliArgs {
     implementation: map.get("--implementation"),
     lawsModule: flags.has("--laws-module"),
     structural: flags.has("--structural"),
+    readBack: flags.has("--read-back"),
   };
 }
 
@@ -105,7 +108,40 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
   } };
 }
 
+interface OutputFile { readonly relPath: string; readonly content: string }
+
+function write(files: readonly OutputFile[], dir: string): void {
+  for (const file of files) {
+    const target = join(dir, file.relPath);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, file.content, { mode: 0o644 });
+  }
+}
+
+/** Let the reader turn the specs back into laws about the kernel. Return them, if Bend proves them all. */
+async function readBack(files: readonly OutputFile[], kernel: string): Promise<OutputFile[]> {
+  const { compiler } = await import("../checker/book.ts");
+  const { roundtrip, summary } = await import("../checker/roundtrip.ts");
+  const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
+  try {
+    write(files, dir);
+    const report = await roundtrip(await compiler(), kernel, dir);
+    const open = [...report.unread, ...report.outside];
+    if (open.length || report.confirmed !== report.equations) {
+      throw new Error(["--read-back wrote nothing. Bend did not confirm:", ...open.map((p) => `  ${p.name}: ${p.reason.replace(/\s+/g, " ").slice(0, 300)}`)].join("\n"));
+    }
+    console.log(summary(report));
+    return readdirSync(join(dir, "roundtrip")).sort().map((name) => {
+      const relPath = join("roundtrip", name);
+      return { relPath, content: readFileSync(join(dir, relPath), "utf8") };
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function runBend2Rattle(args: CliArgs) {
+  if (args.readBack && !args.structural) throw new TypeError("--read-back requires --structural");
   if (args.implementation !== undefined && !args.dependent) {
     throw new TypeError("--implementation requires --dependent");
   }
@@ -127,9 +163,10 @@ export async function runBend2Rattle(args: CliArgs) {
   });
   const wire = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
   const emitted = await lower(args, bundle, wire);
+  const files = args.readBack ? [...emitted.files, ...await readBack(emitted.files, args.kernel)] : emitted.files;
   const outDir = resolve(args.out);
   if (args.check) {
-    for (const file of emitted.files) {
+    for (const file of files) {
       const target = join(outDir, file.relPath);
       if (!existsSync(target)) {
         throw new Error(`Generated file missing in --check mode: ${file.relPath}`);
@@ -140,14 +177,10 @@ export async function runBend2Rattle(args: CliArgs) {
       }
     }
   } else {
-    for (const file of emitted.files) {
-      const target = join(outDir, file.relPath);
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, file.content, { mode: 0o644 });
-    }
+    write(files, outDir);
   }
 
-  return { fileCount: emitted.files.length, ...emitted.counts };
+  return { fileCount: files.length, ...emitted.counts };
 }
 
 if (import.meta.main) {

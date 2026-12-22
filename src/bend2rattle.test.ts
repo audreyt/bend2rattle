@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
@@ -268,6 +268,22 @@ describe("Bend2Rattle compiler", () => {
       }
       await expect(lower("word.bend", ["def widen(n: U32) -> Nat:", "  U32.to_nat(n)"]))
         .rejects.toThrow(Bend2RattleUnsupportedError);
+    });
+  });
+
+  test("--read-back writes nothing unless Bend confirms the specs", async () => {
+    await withTempDir(async (dir) => {
+      const translate = async (name: string, source: string) => {
+        const kernel = join(dir, `${name}.bend`);
+        writeFileSync(kernel, `import Base\n\n${source}\n`);
+        await runBend2Rattle({ compilerLock: COMPILER_LOCK, kernel, out: join(dir, name), crateName: "tiny",
+          allowUnprovedLaws: false, check: false, structural: true, readBack: true });
+      };
+      await translate("plain", "def bump(n: Nat) -> Nat:\n  1n+n");
+      expect(readFileSync(join(dir, "plain/roundtrip/Back.bend"), "utf8")).toContain("law back_bump_1:");
+      // Bend declares F32.show and has no definition to compare with.
+      await expect(translate("shown", "def text(x: F32) -> String:\n  F32.show(x)")).rejects.toThrow("F32.show");
+      expect(existsSync(join(dir, "shown"))).toBe(false);
     });
   });
 
