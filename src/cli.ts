@@ -22,9 +22,10 @@ interface CliArgs {
   closures?: boolean;
   dependent?: boolean;
   implementation?: string;
+  lawsModule?: boolean;
 }
 
-const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent"]);
+const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module"]);
 const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
 function parseArgs(argv: string[]): CliArgs {
@@ -64,6 +65,7 @@ function parseArgs(argv: string[]): CliArgs {
     closures: flags.has("--closures"),
     dependent: flags.has("--dependent"),
     implementation: map.get("--implementation"),
+    lawsModule: flags.has("--laws-module"),
   };
 }
 
@@ -81,6 +83,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
   const emitted = emitRattleCrate(bundle, ir, {
     crateName: args.crateName,
     wireSource,
+    lawsSource: args.lawsModule && args.laws ? readFileSync(resolve(args.laws), "utf8") : undefined,
   });
   if (args.validateScalars) {
     const digest = bundle.inputHashes[basename(args.kernel)];
@@ -102,6 +105,9 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
 export async function runBend2Rattle(args: CliArgs) {
   if (args.implementation !== undefined && !args.dependent) {
     throw new TypeError("--implementation requires --dependent");
+  }
+  if (args.lawsModule && (!args.laws || args.closures || args.dependent)) {
+    throw new TypeError("--laws-module requires --laws, without --closures or --dependent");
   }
   if ([args.closures, args.dependent, args.recursive].filter(Boolean).length > 1) {
     throw new TypeError("Choose only one of --recursive, --closures, --dependent");

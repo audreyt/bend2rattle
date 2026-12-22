@@ -13,6 +13,7 @@ import {
   planLaws,
   returnModelRef,
 } from "./laws.ts";
+import { printLawsModule, type LawStatement } from "./laws_module.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, selfField, sizeEquations } from "./recursive.ts";
@@ -22,6 +23,8 @@ import { quoteString, utf8ByteList } from "./string-literals.ts";
 export interface EmitOptions {
   crateName: string;
   wireSource?: string;
+  /** Text of LAWS.bend: state all laws in src/laws.rt, with its comments. */
+  lawsSource?: string;
 }
 
 export interface GeneratedFile {
@@ -59,9 +62,9 @@ export interface Bend2RattleManifest {
   runtime_primitives_used: string[];
   laws: {
     name: string;
-    placement: "direct_ensures" | "executable_witness" | "pure_lemma_witness";
+    placement: "direct_ensures" | "executable_witness" | "pure_lemma_witness" | "laws_module";
     rattle_fn: string;
-    clause_name: string;
+    clause_name?: string;
   }[];
 }
 
@@ -1191,6 +1194,20 @@ function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): strin
   return `    ensures ${plan.law.shortName} { ${quantPrefix}${body} }`;
 }
 
+function lawStatements(ir: IrModule): Map<string, LawStatement> {
+  const statements = new Map<string, LawStatement>();
+  for (const law of ir.laws) {
+    const env = new Map(law.binders.map((b) => [b.name, b.name]));
+    statements.set(law.shortName, {
+      name: toSnakeIdent(law.shortName),
+      binders: law.binders.map((b) => ({ name: b.name, type: anttType(b.type, true) })),
+      hypotheses: law.hypotheses.map((h) => emitAnttProp(h, ir, env)),
+      conclusion: emitAnttProp(law.conclusion, ir, env),
+    });
+  }
+  return statements;
+}
+
 function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
   const lines: string[] = [];
   lines.push("#[total]");
@@ -1586,7 +1603,11 @@ export function emitRattleCrate(
   if (!/^[a-z][a-z0-9_]*$/.test(opts.crateName)) {
     throw new Error(`Invalid Rattle crate name: ${opts.crateName}`);
   }
-  const plan = planLaws(ir);
+  // A separate file states every law about the specs. Each kernel function keeps
+  // its def_eq contract, which ties the running code to those specs.
+  const plan = opts.lawsSource === undefined
+    ? planLaws(ir)
+    : { directByDef: new Map<string, DirectLawAttachment[]>(), witnesses: [], allPlans: [] };
   const files: GeneratedFile[] = [];
 
   const isBinary = Boolean(opts.wireSource);
@@ -1605,17 +1626,24 @@ export function emitRattleCrate(
     });
   }
   files.push({ relPath: "src/kernel.rt", content: emitKernelRt(ir, plan) });
+  if (opts.lawsSource !== undefined) {
+    files.push({
+      relPath: "src/laws.rt",
+      content: printLawsModule(opts.crateName, lawStatements(ir), opts.lawsSource),
+    });
+  }
+  const lawsMod = opts.lawsSource === undefined ? "" : "mod laws;\n";
 
   if (isBinary && opts.wireSource) {
     files.push({
       relPath: "src/main.rt",
-      content: `#![targets("x86_64-linux")]\n\nmod kernel;\nmod wire;\n\n#[unconfined]\nfn main() -> u8 {\n    wire::run()\n}\n`,
+      content: `#![targets("x86_64-linux")]\n\nmod kernel;\n${lawsMod}mod wire;\n\n#[unconfined]\nfn main() -> u8 {\n    wire::run()\n}\n`,
     });
     files.push({ relPath: "src/wire.rt", content: opts.wireSource });
   } else {
     files.push({
       relPath: "src/lib.rt",
-      content: "#![targets(\"x86_64-linux\")]\n\npub mod kernel;\n",
+      content: `#![targets("x86_64-linux")]\n\npub mod kernel;\n${lawsMod && `pub ${lawsMod}`}`,
     });
   }
 
@@ -1656,7 +1684,13 @@ export function emitRattleCrate(
     erased_type_defs: [...ir.erasedTypeDefs],
     specialized_defs: ir.specialized,
     runtime_primitives_used: runtimePrimitivesUsed,
-    laws: plan.allPlans.map((p) =>
+    laws: opts.lawsSource !== undefined
+      ? ir.laws.map((l) => ({
+        name: l.shortName,
+        placement: "laws_module" as const,
+        rattle_fn: `laws::${toSnakeIdent(l.shortName)}`,
+      }))
+      : plan.allPlans.map((p) =>
       p.kind === "direct"
         ? {
             name: p.law.shortName,

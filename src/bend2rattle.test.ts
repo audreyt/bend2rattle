@@ -271,6 +271,37 @@ describe("Bend2Rattle compiler", () => {
     });
   });
 
+  test("--laws-module keeps comments, order and meaning in one file", async () => {
+    await withTempDir(async (dir) => {
+      const write = (name: string, lines: string[]) => {
+        writeFileSync(join(dir, name), lines.join("\n") + "\n");
+        return join(dir, name);
+      };
+      const kernelPath = write("k.bend", ["import Base", "", "def pick(a: Bool, max: Bool) -> Bool:", "  Bool.and(a, max)"]);
+      const lawsPath = write("LAWS.bend", ["# About pick.", "", "import Base", "import ./k.bend as K", "",
+        "# Section.", "", "# Off means off.", "law off:", "  for max: Bool", "  {K.pick(False{}, max) == False{} : Bool}", "",
+        "law on:", "  {Bool.not(K.pick(True{}, True{})) == False{} : Bool}"]);
+      const proofPath = write("PROOF.bend", ["import Base", "import ./LAWS.bend as L", "", "def L.off(max):", "  {==}", "", "def L.on():", "  {==}"]);
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath, lawsPath, proofPath });
+      const ir = extractIrModule(bundle);
+      const source = readFileSync(lawsPath, "utf8");
+      const emitted = emitRattleCrate(bundle, ir, { crateName: "tiny", lawsSource: source });
+      const text = (path: string) => emitted.files.find((f) => f.relPath === path)!.content;
+      const laws = text("src/laws.rt");
+      expect(laws).toContain([
+        "// Section.", "", "// Off means off.", "#[total]", "pub fn off()", "    ensures {",
+        // The frontend renames binders that clash with a target builtin.
+        "        (k_max : Bool) →", "        pick false k_max ≡ false", "    }", "{}", "",
+        "#[total]", "pub fn on()", "    ensures {", "        not (pick true true) ≡ false",
+      ].join("\n"));
+      expect(text("src/kernel.rt")).toContain("ensures def_eq");
+      expect(text("src/kernel.rt")).not.toContain("ensures off");
+      expect(text("src/lib.rt")).toContain("pub mod laws;");
+      expect(emitted.manifest.laws.map((l) => [l.name, l.placement])).toEqual([["off", "laws_module"], ["on", "laws_module"]]);
+      expect(() => emitRattleCrate(bundle, ir, { crateName: "tiny", lawsSource: source.replace("law on:", "law gone:") })).toThrow("gone");
+    });
+  });
+
   test("fails closed on unsupported Nat.div in runtime functions", async () => {
     await withTempDir(async (dir) => {
       const kPath = join(dir, "bad_div.bend");
