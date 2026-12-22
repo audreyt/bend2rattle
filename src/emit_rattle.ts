@@ -1214,6 +1214,25 @@ function literalChain(expr: IrExpr) {
   return { rows, fallback };
 }
 
+// Drop parentheses around a whole condition, argument or body. The default mode
+// keeps them, because the emitter written in Bend has to give the same bytes.
+function bare(code: string, ir: IrModule): string {
+  if (!ir.structural || !code.startsWith("(") || code.includes("{")) return code;
+  let depth = 0;
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] === "(") depth++;
+    else if (code[i] === ")" && --depth === 0) return i === code.length - 1 ? code.slice(1, -1) : code;
+  }
+  return code;
+}
+
+// A name, a call and a chain of calls can take a method as they are.
+function receiver(code: string, ir: IrModule): string {
+  let rest = code;
+  for (let last = ""; rest !== last;) [last, rest] = [rest, rest.replace(/\([^()]*\)/g, "")];
+  return ir.structural && /^[\w.:]+$/.test(rest) ? code : `(${bare(code, ir)})`;
+}
+
 function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: ReturnOwnership = "borrow"): string {
   const { ir } = ctx;
   const pad = " ".repeat(indent);
@@ -1265,13 +1284,13 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         const args = expr.args.map((a, i) => {
           const value = emitRustExpr(a, ctx, indent);
           const field = ctor?.fields[i];
-          return field && childField(adt, field, ir.trees) ? `Box::new(${value})` : value;
+          return field && childField(adt, field, ir.trees) ? `Box::new(${bare(value, ir)})` : bare(value, ir);
         }).join(", ");
         return `${adt.shortName}::${expr.ctor}(${args})`;
       }
       const ctor = adt.ctors[0]!;
       const fields = ctor.fields
-        .map((f, i) => `${f.rustName}: ${emitRustExpr(expr.args[i]!, ctx, indent)}`)
+        .map((f, i) => `${f.rustName}: ${bare(emitRustExpr(expr.args[i]!, ctx, indent), ir)}`)
         .join(", ");
       return `${adt.shortName} { ${fields} }`;
     }
@@ -1306,7 +1325,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           return `(${a[0]} + ${a[1]})`;
         case "Nat.sub":
           // Bend's subtraction stops at zero.
-          if (ir.structural) return `{ let (x, y) = (${a[0]}, ${a[1]}); if x < y { 0u64 } else { x - y } }`;
+          if (ir.structural) return `${receiver(a[0]!, ir)}.saturating_sub(${bare(a[1]!, ir)})`;
           return `(${a[0]} - ${a[1]})`;
         case "Nat.mul":
           return `(${a[0]} * ${a[1]})`;
@@ -1315,11 +1334,11 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         case "Nat.mod":
           return `(${a[0]} % ${a[1]})`;
         case "U32.add":
-          return `(${a[0]}).wrapping_add(${a[1]})`;
+          return `${receiver(a[0]!, ir)}.wrapping_add(${bare(a[1]!, ir)})`;
         case "U32.sub":
-          return `(${a[0]}).wrapping_sub(${a[1]})`;
+          return `${receiver(a[0]!, ir)}.wrapping_sub(${bare(a[1]!, ir)})`;
         case "U32.mul":
-          return `(${a[0]}).wrapping_mul(${a[1]})`;
+          return `${receiver(a[0]!, ir)}.wrapping_mul(${bare(a[1]!, ir)})`;
         case "U32.div":
           if (isNonzero(expr.args[1])) return `(${a[0]} / ${a[1]})`;
           return `{ let (x, y) = (${a[0]}, ${a[1]}); if y == 0 { 0u32 } else { x / y } }`;
@@ -1335,9 +1354,9 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         case "U32.not":
           return `(!${a[0]})`;
         case "U32.inc":
-          return `(${a[0]}).wrapping_add(1u32)`;
+          return `${receiver(a[0]!, ir)}.wrapping_add(1u32)`;
         case "U32.shl":
-          return `(${a[0]}).wrapping_shl(1u32)`;
+          return `${receiver(a[0]!, ir)}.wrapping_shl(1u32)`;
         case "U32.shr":
           return `(${a[0]} >> 1u32)`;
         case "U32.shln":
@@ -1403,7 +1422,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
             if (arg.kind === "Var" && !ctx.borrowed.has(arg.name)) return `${arg.name}.clone()`;
             return emitRustExpr(arg, ctx, indent);
           }
-          return emitRustExpr(arg, ctx, indent);
+          return bare(emitRustExpr(arg, ctx, indent), ir);
         })
         .join(", ");
       return `${def.rustName}(${args})`;
@@ -1412,20 +1431,20 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       if (expr.literal) {
         const { rows, fallback } = literalChain(expr);
         const block = (x: IrExpr) => {
-          const body = emitRustExpr(x, ctx, indent + 4, ownership);
+          const body = bare(emitRustExpr(x, ctx, indent + 4, ownership), ir);
           return body.includes("\n") ? `{\n${pad}    ${body}\n${pad}}` : `{ ${body} }`;
         };
         const tests = rows.map(({ cond, thenBranch }) => {
           const args = equalityArgs(cond);
           const test = args ? args.map((arg) => arg.kind === "NatLit" || arg.kind === "U32Lit"
-            ? String(arg.value) : emitRustExpr(arg, ctx, indent)).join(" == ") : emitRustExpr(cond, ctx, indent);
+            ? String(arg.value) : emitRustExpr(arg, ctx, indent)).join(" == ") : bare(emitRustExpr(cond, ctx, indent), ir);
           return `if ${test} ${block(thenBranch)}`;
         });
         return [...tests, block(fallback)].join(`\n${pad}else `);
       }
-      const c = emitRustExpr(expr.cond, ctx, indent);
-      const t = emitRustExpr(expr.thenBranch, ctx, indent + 4, ownership);
-      const e = emitRustExpr(expr.elseBranch, ctx, indent + 4, ownership);
+      const c = bare(emitRustExpr(expr.cond, ctx, indent), ir);
+      const t = bare(emitRustExpr(expr.thenBranch, ctx, indent + 4, ownership), ir);
+      const e = bare(emitRustExpr(expr.elseBranch, ctx, indent + 4, ownership), ir);
       return `if ${c} {\n${pad}    ${t}\n${pad}} else {\n${pad}    ${e}\n${pad}}`;
     }
     case "Let": {
@@ -1435,10 +1454,10 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           const val = emitRustExpr(b.value, nextCtx, indent + 4);
           if (isOwnedStringExpr(b.value, nextCtx)) nextCtx.borrowed.delete(b.name);
           else nextCtx.borrowed.add(b.name);
-          return `${pad}    let ${b.name} = ${val};`;
+          return `${pad}    let ${b.name} = ${bare(val, ir)};`;
         })
         .join("\n");
-      const body = emitRustExpr(expr.body, nextCtx, indent + 4, ownership);
+      const body = bare(emitRustExpr(expr.body, nextCtx, indent + 4, ownership), ir);
       return `{\n${stmts}\n${pad}    ${body}\n${pad}}`;
     }
     case "Match": {
@@ -1455,7 +1474,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         const pat = emitRustPattern(arm.pattern, ir);
         const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed) };
         if (arm.pattern.kind === "Some" && !ir.ownedMode) armCtx.borrowed.add(arm.pattern.bind);
-        const body = emitRustExpr(arm.body, armCtx, indent + 8, ownership);
+        const body = bare(emitRustExpr(arm.body, armCtx, indent + 8, ownership), ir);
         if (arm.pattern.kind === "Ctor" && ir.trees?.sizes.has(arm.pattern.adt)) {
           const adt = ir.adtByName.get(arm.pattern.adt);
           if (!adt) throw new Bend2RattleUnsupportedError(arm.pattern.adt, "missing tree type");
@@ -2016,7 +2035,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
       def.returnType.kind === "String" ||
       (def.returnType.kind === "Maybe" && def.returnType.inner.kind === "String");
     const ownership = def.returnType.kind === "List" ? "list" : wantOwned ? "string" : "borrow";
-    lines.push(`    ${emitRustExpr(def.body, ctx, 4, ownership)}`);
+    lines.push(`    ${bare(emitRustExpr(def.body, ctx, 4, ownership), ir)}`);
     lines.push("}");
     lines.push("");
   }

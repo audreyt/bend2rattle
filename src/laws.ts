@@ -355,7 +355,10 @@ export function planLaws(ir: IrModule): LawPlanningResult {
     let returnType: IrType | null = null;
     let params: { name: string; rustName: string; type: IrType }[] = [];
 
+    // In structural mode a call can have a precondition, and `def_eq` ties the
+    // code to specs/ already. There a law speaks about specs/ alone.
     if (
+      !ir.structural &&
       law.hypotheses.length === 0 &&
       law.conclusion.kind === "Eq" &&
       exprContainsCall(law.conclusion.lhs) &&
@@ -370,10 +373,9 @@ export function planLaws(ir: IrModule): LawPlanningResult {
         executable = true;
         bodyExpr = law.conclusion.lhs;
         returnType = law.conclusion.eqType;
-        const taken = new Names(usedWitnessNames.taken);
         params = law.binders.map((b) => ({
           name: b.name,
-          rustName: ir.structural ? taken.claim(toSnakeIdent(b.name)) : toSnakeIdent(b.name),
+          rustName: toSnakeIdent(b.name),
           type: b.type,
         }));
       }

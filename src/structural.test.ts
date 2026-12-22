@@ -109,7 +109,7 @@ describe("structural mode", () => {
   test("prints word cases at one depth and checks only the chosen sum", async () => {
     const { kernel, specs } = await translate(
       "def probe(x: U32, n: Nat) -> Nat:\n  match x:\n    case 1: 1n+n\n    case 2: 20n\n    case _: n");
-    expect(kernel).toContain("    if x == 1 { (n + 1u64) }\n    else if x == 2 { 20u64 }\n    else { n }");
+    expect(kernel).toContain("    if x == 1 { n + 1u64 }\n    else if x == 2 { 20u64 }\n    else { n }");
     expect(kernel).not.toContain("u32_to_word");
     expect(specs).toContain("probe_fits x n = (cond (eqb x 1) ((ltb (((n) + (1))) (18446744073709551616)))\n  (true))");
   });
@@ -362,6 +362,12 @@ describe("structural mode", () => {
     expect(manifest.runtime_defs.map((d) => [d.bend_name, d.rust_name, d.antt_name])).toEqual([
       ["probe", "probe_2", "probe"], ["Probe", "probe", "Probe"],
     ]);
+  });
+
+  test("states a law about specs/, where no call has a precondition", async () => {
+    const { kernel } = await translate("def double(+n: Nat) -> Nat:\n  Nat.add(n, n)",
+      "law twice:\n  for +n: Nat\n  {K.double(K.double(n)) == Nat.mul(4n, n) : Nat}");
+    expect(kernel).toContain("pub fn law_twice()\n");
   });
 
   test("names laws consistently in contracts, modules and proofs", async () => {
