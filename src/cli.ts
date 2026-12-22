@@ -122,7 +122,7 @@ export async function runBend2Rattle(args: CliArgs) {
     lawsPath: args.laws,
     proofPath: args.proof,
     allowUnprovedLaws: args.allowUnprovedLaws,
-    allowUnsafe: args.structural,
+    structural: args.structural,
   });
   const wire = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
   const emitted = await lower(args, bundle, wire);

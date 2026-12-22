@@ -124,6 +124,22 @@ Inside the kernel, a function that takes or returns another is still expanded
 where it is called, so nothing of this shows. A lambda that is stored in a
 datatype and returned to the host is refused.
 
+## Other files
+
+`--kernel` names the main file. An `import ./lib/shapes.bend as Shapes` in it
+brings in another. What the program uses of that file is translated, as with a
+definition of Base, and the rest is left out. A name keeps the way to its module:
+`side` in `lib/shapes.bend` becomes `lib_shapes_side`. The manifest has the
+digest of every file that was read.
+
+An import of a published package works if Bend has downloaded the package
+before. The translator does not go online. The name of a package stands for a
+digest of its files, and the translator checks that they still have it.
+
+A definition with `import "./clock.c"` in place of a body is an effect of your
+own. It becomes a request, like `IO.now`, and your host performs it. The
+translator does not read the C or JavaScript.
+
 ## Where the two can differ
 
 * Functions such as `F32.sin` have no exact definition in Bend: its answer comes
@@ -141,7 +157,7 @@ to 48 generated inputs each, and on every pair of samples if a function takes at
 most two plain numbers. `bun scripts/survey.ts OUT` writes the same probes
 as Rattle libraries, to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 617 of 617 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 622 of 622 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in

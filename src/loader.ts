@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -173,8 +174,11 @@ export interface LoadOptions {
   lawsPath?: string;
   proofPath?: string;
   allowUnprovedLaws?: boolean;
-  /** Accept `@unsafe` definitions, for a mode that shows again that each function ends. */
-  allowUnsafe?: boolean;
+  /**
+   * For a mode that shows again that each function ends, and that translates
+   * what a program imports: accept `@unsafe`, other files and foreign effects.
+   */
+  structural?: boolean;
 }
 
 export interface LoadedBendBundle {
@@ -184,6 +188,8 @@ export interface LoadedBendBundle {
   bend: BendModule;
   book: BendBook;
   baseNames: Set<string>;
+  /** What Base and imported modules define. It is translated where the kernel uses it. */
+  libraryNames: ReadonlySet<string>;
   /** Bend definitions of functions that Base declares and the runtime computes, with their helpers. */
   implemented: ReadonlyMap<string, BendDef>;
   kernelNamespace: string;
@@ -290,6 +296,40 @@ function assertLocalImportsOnly(
   }
 }
 
+/** The paths that the lines at the top of a module import, as Bend reads them. */
+function importedPaths(source: string): string[] {
+  const paths: string[] = [];
+  for (const line of source.split("\n").map((l) => l.trim())) {
+    if (line === "" || line.startsWith("#")) continue;
+    const path = /^import\s+(\S+)/.exec(line)?.[1];
+    if (!path) break;
+    if (path !== "Base") paths.push(path);
+  }
+  return paths;
+}
+
+/**
+ * The file that an import of a published package means, or nothing if it is an
+ * import of a local file. The name of a package is a digest of its files. Bend
+ * checks it when it downloads one, but not again later, and nothing here downloads.
+ */
+function packageFile(path: string): string | undefined {
+  const [, name, file] = /^(0x[0-9a-f]+|[^/]*@[^/]*)\/(.+)$/.exec(path) ?? [];
+  if (!name || !file) return;
+  const store = resolve(process.env.BEND_LIB ?? join(homedir(), ".bend", "lib"));
+  const alias = join(store, "names", name);
+  const hash = name.startsWith("0x") ? name : existsSync(alias) ? readFileSync(alias, "utf8").trim() : "";
+  const dir = join(store, hash);
+  if (!/^0x[0-9a-f]{32,64}$/.test(hash) || !existsSync(dir)) {
+    throw new Error(`Package ${name} is not in ${store}. Check the program with Bend once to download it.`);
+  }
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => !entry.isDirectory()).map((entry) => relative(dir, join(entry.parentPath, entry.name))).sort();
+  const digest = sha256Hex(files.map((f) => `${sha256Hex(readFileSync(join(dir, f)))} ${f}\n`).join(""));
+  if (!digest.startsWith(hash.slice(2))) throw new Error(`Package ${name} in ${store} is not what was published`);
+  return join(dir, file);
+}
+
 function stripBendExt(relPath: string): string {
   return relPath.replace(/\.bend$/, "").split(sep).join("/");
 }
@@ -311,13 +351,28 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
   if (new Set(inputPaths).size !== inputPaths.length) {
     throw new TypeError("Kernel, laws, and proof must be distinct files");
   }
-  const baseRoot = commonAncestralDir(inputPaths);
+  // The inputs, and in structural mode every module that they lead to.
+  const modules = new Map<string, Buffer>();
+  const packaged = new Map<string, string>();
+  const queue = [...inputPaths];
+  for (const file of queue) {
+    if (modules.has(file)) continue;
+    const bytes = readFileSync(file);
+    modules.set(file, bytes);
+    if (!opts.structural) continue;
+    for (const path of importedPaths(bytes.toString("utf8"))) {
+      const target = packageFile(path) ?? resolve(dirname(file), path);
+      if (target !== resolve(dirname(file), path) || packaged.has(file)) packaged.set(target, path);
+      queue.push(target);
+    }
+  }
+  const local = [...modules.keys()].filter((file) => !packaged.has(file));
+  const baseRoot = commonAncestralDir(local);
   const rawInputs = new Map<string, { rel: string; bytes: Buffer }>();
   const inputHashes: Record<string, string> = {};
-  for (const absPath of inputPaths) {
-    const bytes = readFileSync(absPath);
-    const rel = relative(baseRoot, absPath) || basename(absPath);
-    rawInputs.set(absPath, { rel, bytes });
+  for (const [absPath, bytes] of modules) {
+    const rel = packaged.get(absPath) ?? (relative(baseRoot, absPath) || basename(absPath));
+    if (!packaged.has(absPath)) rawInputs.set(absPath, { rel, bytes });
     inputHashes[rel.split(sep).join("/")] = sha256Hex(bytes);
   }
 
@@ -331,7 +386,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     }
     for (const { rel, bytes } of rawInputs.values()) {
       const dst = resolve(scratch, rel);
-      assertLocalImportsOnly(rel, bytes.toString("utf8"), dst, allowedInScratch);
+      if (!opts.structural) assertLocalImportsOnly(rel, bytes.toString("utf8"), dst, allowedInScratch);
       mkdirSync(dirname(dst), { recursive: true });
       writeFileSync(dst, bytes);
     }
@@ -366,7 +421,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
 
     const allowedReal = new Set<string>([
       baseBendPath,
-      ...[...allowedInScratch].map((p) => realpathSync(p)),
+      ...[...allowedInScratch, ...packaged.keys()].map((p) => realpathSync(p)),
     ]);
     for (const loadedPath of seen.keys()) {
       if (!allowedReal.has(loadedPath)) {
@@ -394,10 +449,14 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     }
     for (const [name, tld] of Object.entries(book.tlds)) {
       if (!baseNames.has(name) && implemented.has(name)) throw new Error(`name is reserved: ${name}`);
-      if (tld.$ === "Def" && !baseNames.has(name) && ((tld.u && !opts.allowUnsafe) || tld.i !== undefined)) {
+      if (tld.$ === "Def" && !baseNames.has(name) && !opts.structural && (tld.u || tld.i !== undefined)) {
         throw new Error(`Disallowed @unsafe or foreign Bend definition: ${name}`);
       }
     }
+
+    const inputs = new Set(inputPaths.map((p) => realpathSync(resolve(scratch, rawInputs.get(p)!.rel))));
+    const imported = new Set([...seen].filter(([file]) => file !== baseBendPath && !inputs.has(file)).map(([, ns]) => ns));
+    const libraryNames = new Set(Object.keys(book.tlds).filter((name) => baseNames.has(name) || imported.has(name.slice(0, name.lastIndexOf(":")))));
 
     const entryDir = dirname(entryScratch);
     const computeNs = (absTarget: string): string => {
@@ -414,6 +473,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       bend,
       book,
       baseNames,
+      libraryNames,
       implemented,
       kernelNamespace: computeNs(absKernel),
       lawsNamespace: absLaws ? computeNs(absLaws) : null,

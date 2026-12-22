@@ -13,7 +13,7 @@ import { emitDependent } from "../src/dependent.ts";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
-import { allProbes, compilerDir, lock, pinned } from "./coverage-probes.ts";
+import { allProbes, compilerDir, lock, pinned, writeProbe, type Probe } from "./coverage-probes.ts";
 import { differential } from "./differential.ts";
 
 const root = join(import.meta.dir, "..");
@@ -47,13 +47,13 @@ type Bundle = Awaited<ReturnType<typeof loadVerifiedBendBundle>>;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
 
-async function measure(dir: string, source: string): Promise<Status> {
+async function measure(dir: string, probe: Probe): Promise<Status> {
   const kernelPath = join(dir, "probe.bend");
-  writeFileSync(kernelPath, `import Base\n\n${source}\n`);
+  writeProbe(kernelPath, probe);
   let reason = "";
   for (const [mode, emit] of Object.entries(modes)) {
     try {
-      await emit(await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, allowUnsafe: mode === "--structural" }));
+      await emit(await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: mode === "--structural" }));
       return { kind: "translates", mode };
     } catch (error) {
       // Structural mode covers the most, so its reason is the useful one.
@@ -77,8 +77,9 @@ export async function coverage(): Promise<Entry[]> {
   const dir = mkdtempSync(join(tmpdir(), "b2r-coverage-"));
   try {
     const entries: Entry[] = [];
-    for (const { group, name, source } of probes) {
-      const status: Status = source === null ? { kind: "proof" } : await measure(dir, source);
+    for (const probe of probes) {
+      const { group, name, source } = probe;
+      const status: Status = source === null ? { kind: "proof" } : await measure(dir, probe);
       const outcome = tested.get(name);
       const evidence = status.kind !== "translates" || !outcome ? {}
         : outcome.problem === undefined ? { answers: outcome.cases } : { untested: outcome.problem };

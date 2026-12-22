@@ -12,11 +12,11 @@ see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 **Refused** is what is left to do.
 
-**601 of 615 tested or proof only, 609 accepted, 5 refused.**
+**605 of 616 tested or proof only, 613 accepted, 2 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 89 | 89 of 93 |
+| [syntax](#syntax) | 93 | 93 of 94 |
 | [type](#type) | 24 | 24 of 24 |
 | [Word](#word) | 25 | 25 of 25 |
 | [File](#file) | 12 | 12 of 12 |
@@ -144,9 +144,10 @@ runtime content: Bend checks it and the translator erases it.
 | rewrite on one line | tested on 48 inputs |
 | statements in parentheses | tested on 8 inputs |
 | statements in a lambda | tested on 8 inputs |
-| foreign effect | **refused**: Disallowed nonlocal/hub/foreign Bend import in probe.bend: import "./clock.c" |
-| import of another file | **refused**: Bend import escapes declared input set in probe.bend: import ./other.bend as Other |
-| import of a published package | **refused**: Disallowed nonlocal/hub/foreign Bend import in probe.bend: import 0x0123456789abcdef0123456789abcdef/other.bend as Other |
+| foreign effect | tested on 1 input |
+| import of another file | tested on 8 inputs |
+| import of a published package | tested on 8 inputs |
+| import of a package by its name | tested on 8 inputs |
 
 ## type
 

@@ -396,8 +396,8 @@ class Specializer {
     if (word) return word;
     const helper = this.helpers.get(name) ?? this.programs.get(name);
     if (helper) return helper;
-    const inBase = this.bundle.baseNames.has(name) || this.bundle.implemented.has(name);
-    if (!(inBase || this.helps(name)) || isNative(name)) return;
+    const inLibrary = this.bundle.libraryNames.has(name) || this.bundle.implemented.has(name);
+    if (!(inLibrary || this.helps(name)) || isNative(name)) return;
     const def = this.definition(name);
     if (!def?.v || this.structural!.isTypeLevel(name)) return;
     if (name === "Array.fork" || name === "Array.join") {

@@ -268,10 +268,10 @@ export class StructuralTypes {
     return head.$ === "Ref" && head.k === "IO" && args.length === 1 ? args[0] : undefined;
   }
 
-  /** The type of an IO action that Bend's runtime performs, not one that Base defines. */
+  /** The type of an IO action that has no definition in Bend: Base's own ones, and foreign effects. */
   effect(name: string): LTerm | undefined {
     const def = this.bundle.book.tlds[name];
-    return def?.$ === "Def" && def.i && this.bundle.baseNames.has(name) ? this.bundle.bend.term_lower(def.T, 0) : undefined;
+    return def?.$ === "Def" && def.i ? this.bundle.bend.term_lower(def.T, 0) : undefined;
   }
 
   // Base declares File, Socket and the like with no constructor. Only the
@@ -411,7 +411,7 @@ export class StructuralTypes {
   /** The types of an action's live arguments and of its answer, for these arguments. */
   signature(name: string, args: readonly LTerm[], ctx: string) {
     let type = this.effect(name)!;
-    let label = name.split(".").map((part) => part[0]!.toUpperCase() + part.slice(1)).join("").replaceAll("_", "");
+    let label = stripPrefix(name, this.bundle.kernelNamespace).split(/[.:/]/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join("").replaceAll(/\W|_/g, "");
     const params: { readonly name: string; readonly type: IrType; readonly value: LTerm }[] = [];
     let n = 0;
     for (; type.$ === "All"; n++) {

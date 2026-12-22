@@ -8,15 +8,16 @@ import { loadVerifiedBendBundle } from "./loader.ts";
 
 const compilerLockPath = join(import.meta.dir, "../bend-compiler.lock.json");
 
-async function translate(source: string, laws?: string) {
+async function translate(source: string, laws?: string, beside: Readonly<Record<string, string>> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "b2r-structural-"));
   try {
     const kernelPath = join(dir, "kernel.bend");
     const lawsPath = join(dir, "LAWS.bend");
     writeFileSync(kernelPath, `import Base\n\n${source}\n`);
+    for (const [name, text] of Object.entries(beside)) writeFileSync(join(dir, name), text);
     if (laws) writeFileSync(lawsPath, `import Base\nimport ./kernel.bend as K\n\n${laws}\n`);
     const bundle = await loadVerifiedBendBundle({
-      compilerLockPath, kernelPath, allowUnsafe: true, ...(laws && { lawsPath, allowUnprovedLaws: true }),
+      compilerLockPath, kernelPath, structural: true, ...(laws && { lawsPath, allowUnprovedLaws: true }),
     });
     const ir = extractIrModule(bundle, { structural: true });
     const { files } = emitRattleCrate(bundle, ir, { crateName: "tiny" });
@@ -108,6 +109,21 @@ describe("structural mode", () => {
   test("declares what a request needs before the program that makes it", async () => {
     const { ir } = await translate("def probe(s: String) -> IO(Unit):\n  IO.print(String.append(s, \"!\"))");
     expect(ir.defs.map((d) => d.shortName)).toEqual(["String.append", "probe", "resume.AfterUnitInUnit"]);
+  });
+
+  test("translates only what a program uses of another file", async () => {
+    const { ir } = await translate("import ./more.bend as More\n\ndef probe(n: Nat) -> Nat:\n  More.f(n)", undefined, {
+      "more.bend": "import Base\n\ndef f(n: Nat) -> Nat:\n  Nat.max(n, 2n)\ndef unused(-A: Data, x: A) -> A:\n  x\n",
+    });
+    expect(ir.defs.map((d) => [d.shortName, d.rustName])).toEqual([["more:f", "more_f"], ["probe", "probe"]]);
+  });
+
+  test("asks the host for an effect that is written in another language", async () => {
+    const { ir } = await translate(
+      "def Clock.after(ms: U32) -> IO(U32):\n  import \"./clock.c\"\n  import \"./clock.js\"\ndef probe(ms: U32) -> IO(U32):\n  Clock.after(ms)");
+    expect(ir.programs).toEqual([{ step: "StepU32", requests: [
+      { ctor: "ClockAfterU32", action: "Clock.after", answer: { kind: "U32" }, resume: "resume.AfterU32InU32" },
+    ] }]);
   });
 
   test("asks the host to call a function from outside", async () => {

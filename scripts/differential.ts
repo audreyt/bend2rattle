@@ -11,7 +11,7 @@ import { extractIrModule, type IrAdt, type IrModule, type IrProgram, type IrType
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { childField } from "../src/recursive.ts";
 import { telescope, unapply } from "../src/structural.ts";
-import { allProbes, compilerDir, lock, programProbes } from "./coverage-probes.ts";
+import { allProbes, compilerDir, lock, programProbes, writeProbe } from "./coverage-probes.ts";
 import { plainRust } from "./plain-rust.ts";
 
 const CASES = 48;
@@ -22,6 +22,9 @@ const STEPS = 12;
 
 // These take a depth: their work doubles, or quadruples, with every step.
 const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow", "parallel let of recursive calls"]);
+
+/** How Bend's runtime marks a constructor: without the name of its module. */
+const tag = (name: string) => name.slice(name.indexOf(":") + 1);
 
 /** One value, written for both runtimes. */
 interface Value {
@@ -95,7 +98,7 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
         const count = Math.min(6, Math.max(1, ...fields.map((f) => f.length)));
         return Array.from({ length: count }, (_, i) => {
           const args = fields.map((f, j) => f[(i * (j + 1) + j) % f.length]!);
-          const js = `{${[`$: ${JSON.stringify(ctor.fullName)}`, ...args.map((a, j) => `${ctor.fields[j]!.name}: ${a.js}`)].join(", ")}}`;
+          const js = `{${[`$: ${JSON.stringify(tag(ctor.fullName))}`, ...args.map((a, j) => `${ctor.fields[j]!.name}: ${a.js}`)].join(", ")}}`;
           const boxed = args.map((a, j) => (childField(adt, ctor.fields[j]!, ir.trees) ? `Box::new(${a.rust})` : a.rust));
           const rust = adt.kind === "struct" ? `${adt.shortName} { ${boxed.map((a, j) => `${ctor.fields[j]!.rustName}: ${a}`).join(", ")} }`
             : boxed.length ? `${adt.shortName}::${ctor.shortName}(${boxed.join(", ")})` : `${adt.shortName}::${ctor.shortName}`;
@@ -139,7 +142,7 @@ function rustPrinters(ir: IrModule): string {
       const names = c.fields.map((_, i) => `f${i}`);
       const pattern = adt.kind === "struct" ? `${adt.shortName} { ${c.fields.map((f, i) => `${f.rustName}: f${i}`).join(", ")} }`
         : names.length ? `${adt.shortName}::${c.shortName}(${names.join(", ")})` : `${adt.shortName}::${c.shortName}`;
-      return `        ${pattern} => ["${c.fullName}(".to_string()${c.fields.map((f, i) => `, ${call(f.type, names[i]!)}, ",".to_string()`).join("")}, ")".to_string()].concat(),`;
+      return `        ${pattern} => ["${tag(c.fullName)}(".to_string()${c.fields.map((f, i) => `, ${call(f.type, names[i]!)}, ",".to_string()`).join("")}, ")".to_string()].concat(),`;
     });
     return `fn show_${adt.shortName.toLowerCase()}(x: &${adt.shortName}) -> String {\n    match x {\n${arms.join("\n")}\n    }\n}`;
   })].join("\n");
@@ -152,7 +155,7 @@ function jsPrinter(type: IrType, ir: IrModule): string {
     handle: adt.handle === true,
     step: adt.given?.program ? stepOf(adt) : "",
     union: adt.union ? adt.ctors.map((c) => c.fields[0]!.type).map((t) => [t.kind, t.kind === "Adt" ? t.name : ""]) : null,
-    ctors: Object.fromEntries(adt.ctors.map((c) => [c.fullName, c.fields.map((f) => [f.name, f.type.kind, f.type.kind === "Adt" ? f.type.name : ""])])),
+    ctors: Object.fromEntries(adt.ctors.map((c) => [tag(c.fullName), c.fields.map((f) => [f.name, f.type.kind, f.type.kind === "Adt" ? f.type.name : ""])])),
   }]));
   return `((v) => show(${JSON.stringify(table)}, ${JSON.stringify([type.kind, type.kind === "Adt" ? type.name : ""])}, v))`;
 }
@@ -367,7 +370,7 @@ export interface Outcome {
 }
 
 async function run(cmd: string[], cwd: string): Promise<{ readonly ok: boolean; readonly out: string }> {
-  const p = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+  const p = Bun.spawn(cmd, { cwd, env: process.env, stdout: "pipe", stderr: "pipe", timeout: 20_000 });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   return (await p.exited) === 0 ? { ok: true, out } : { ok: false, out: err };
 }
@@ -378,11 +381,12 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
   try {
     const jobs: { name: string; id: string; cases: number }[] = [];
     const outcomes: Outcome[] = [];
-    for (const [n, { name, source }] of probes.entries()) {
+    for (const [n, item] of probes.entries()) {
+      const { name, source } = item;
       const id = `p${n}`;
       mkdirSync(join(dir, id));
       const kernelPath = join(dir, id, "probe.bend");
-      writeFileSync(kernelPath, `import Base\n\n${source}\n`);
+      writeProbe(kernelPath, item);
       let ir: IrModule;
       let kernel: string;
       let arity = 0;
@@ -391,7 +395,7 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       let isProgram = false;
       let isStep = false;
       try {
-        const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, allowUnsafe: true });
+        const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
         ir = extractIrModule(bundle, { structural: true });
         const source = bundle.book.tlds.probe;
         if (source?.$ !== "Def") throw new TypeError("probe is not a definition");
@@ -446,10 +450,10 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       if (isProgram) {
         const [, params, result] = /^def probe\((.*)\) -> IO\((.+)\):$/m.exec(source!)!;
         const names = parameterNames(params!);
-        writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n\ndef b2r_start(${["b2r_n: Nat", ...(params ? [params] : [])].join(", ")}) -> IO.OP<(${result})>:\n` +
+        writeProbe(join(dir, id, "oracle.bend"), item, `\ndef b2r_start(${["b2r_n: Nat", ...(params ? [params] : [])].join(", ")}) -> IO.OP<(${result})>:\n` +
           `  probe(${[...names, result, "(b2r_x => Emit{b2r_x})"].join(", ")})\n`);
       } else {
-        writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n`);
+        writeProbe(join(dir, id, "oracle.bend"), item);
       }
       const printJs = !step ? jsPrinter(probe.returnType, ir) : isProgram ? `(p) => drive(p, "${step.shortName}")`
         : `(v) => "Emit(" + ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)}(v) + ",)"`;

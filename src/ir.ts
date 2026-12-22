@@ -217,7 +217,8 @@ export function qualifyPrefix(ns: string): string {
 export function stripPrefix(fullName: string, ns: string): string {
   const prefix = qualifyPrefix(ns);
   if (prefix && fullName.startsWith(prefix)) return fullName.slice(prefix.length);
-  return fullName;
+  // An imported module is named by the way to it. Leave out where that starts.
+  return fullName.replace(/^(\.\.\/)+|^0x[0-9a-f]+\//, "");
 }
 
 // AnTT's keywords, from antt/tools/words/words.json.
@@ -499,19 +500,19 @@ export function extractIrModule(
   options: { readonly recursive?: boolean; readonly structural?: boolean } = {},
   relays: ReadonlySet<string> = new Set(),
 ): IrModule {
-  const { book, bend, baseNames, kernelNamespace, lawsNamespace } = bundle;
+  const { book, bend, libraryNames, kernelNamespace, lawsNamespace } = bundle;
   const kPrefix = qualifyPrefix(kernelNamespace);
   const lPrefix = lawsNamespace !== null ? qualifyPrefix(lawsNamespace) : null;
 
   const isKernelSymbol = (name: string): boolean => {
-    if (baseNames.has(name)) return false;
+    if (libraryNames.has(name)) return false;
     if (lPrefix !== null && lPrefix !== "" && name.startsWith(lPrefix)) return false;
     if (kPrefix === "") return true;
     return name.startsWith(kPrefix);
   };
 
   const isLawSymbol = (name: string): boolean => {
-    if (baseNames.has(name) || lPrefix === null) return false;
+    if (libraryNames.has(name) || lPrefix === null) return false;
     if (lPrefix === "") return !isKernelSymbol(name);
     return name.startsWith(lPrefix);
   };
@@ -609,6 +610,7 @@ export function extractIrModule(
       throw new Bend2RattleUnsupportedError(name, "@unsafe definition is forbidden");
     }
     if (!tld.b && tld.i !== undefined) {
+      if (structural) continue; // The host performs it.
       throw new Bend2RattleUnsupportedError(name, "foreign imported definition is forbidden");
     }
     if (tld.v === null) {

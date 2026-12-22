@@ -1,10 +1,13 @@
 // Every syntax form and every Base definition, as one closed module each.
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { importBend, resolveCompilerCache, type LTerm } from "../src/loader.ts";
 
 export const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
 export const { compilerDir, lock: pinned } = resolveCompilerCache(lock);
+// Bend looks here for published packages, instead of among the user's own.
+process.env.BEND_LIB = join(import.meta.dir, "packages");
 const bend = await importBend(compilerDir);
 
 // Probes that cannot be derived from a signature.
@@ -103,7 +106,49 @@ export const syntaxProbes: Record<string, string> = {
   "statements in a lambda": "def twice(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))\ndef probe(a: Nat) -> Nat:\n  twice(~(x =>\n    y = Nat.add(x, 1n)\n    Nat.max(y, 3n)), a)",
   "foreign effect": "def Clock.now() -> IO(U32):\n  import \"./clock.c\"\n  import \"./clock.js\"\ndef probe() -> IO(U32):\n  Clock.now()",
   "import of another file": "import ./other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
-  "import of a published package": "import 0x0123456789abcdef0123456789abcdef/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
+  "import of a published package": "import 0x5e38b3ff933d6ffd03b7174387d6eaa5/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
+  "import of a package by its name": "import bigger@1.0.0.0/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
+};
+
+/** What a probe needs beside it, by file name. */
+const probeFiles: Record<string, Readonly<Record<string, string>>> = {
+  "foreign effect": { "clock.js": "io_eff(CID(Clock.now), () => 7);\n" },
+  "import of another file": { "other.bend": "import Base\n\ndef f(n: Nat) -> Nat:\n  Nat.max(n, 1n)\n" },
+  "a program in several files": {
+    "lib/shapes.bend": `import Base
+import ../units.bend as Units
+
+type Shape is Data:
+  Square{side: Units.Size}
+  Sum{a: Shape, b: Shape}
+
+# Not used by the program, so not translated.
+def pick(~A: Data, ~f: A -> A, x: A) -> A:
+  f(x)
+
+law larger:
+  for a: Nat
+  for b: Nat
+  Nat
+
+def side(s: Shape) -> Nat:
+  match s:
+    case Square{Units.Size{n}}:
+      n
+    case Sum{a, b}:
+      Nat.max(side(a), side(b))
+`,
+    "units.bend": `import Base
+
+type Size is Data:
+  Size{n: Nat}
+
+def ask(name: String) -> IO(Nat):
+  import "./units.c"
+  import "./units.js"
+`,
+    "units.js": "io_eff(CID(ask), () => 7n);\n",
+  },
 };
 
 /** Template functions of Base, each with closed arguments. */
@@ -209,13 +254,25 @@ export interface Probe {
   readonly group: string;
   readonly name: string;
   readonly source: string | null;
+  readonly files?: Readonly<Record<string, string>>;
 }
+
+/** Write a probe as a module, with the files that it needs. */
+export function writeProbe(path: string, { source, files = {} }: Probe, more = ""): void {
+  writeFileSync(path, `import Base\n\n${source}\n${more}`);
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dirname(path), name)), { recursive: true });
+    writeFileSync(join(dirname(path), name), text);
+  }
+}
+
+const withFiles = (probe: Probe): Probe => ({ ...probe, ...(probeFiles[probe.name] && { files: probeFiles[probe.name]! }) });
 
 export async function allProbes(): Promise<Probe[]> {
   const book = bend.book_nil();
   await bend.book_load(book, join(compilerDir, "bend2/base.bend"), "", new Map());
   const probes: Probe[] = [];
-  for (const [name, source] of Object.entries(syntaxProbes)) probes.push({ group: "syntax", name, source });
+  for (const [name, source] of Object.entries(syntaxProbes)) probes.push(withFiles({ group: "syntax", name, source }));
   for (const name of new Set(book.order)) {
     const tld = book.tlds[name];
     if (!tld || name.includes("~")) continue;
@@ -435,4 +492,13 @@ def walk.at(x: Nat, rest: List<&2, Nat>, stop: Bool) -> Nat:
 @unsafe
 def probe(x: Nat, rest: List<&2, Nat>, stop: Bool) -> Nat:
   walk.at(x, rest, stop)`,
-}).map(([name, source]) => ({ group: "program", name, source }));
+  "a program in several files": `import ./lib/shapes.bend as Shapes
+import ./units.bend as Units
+
+def Shapes.larger(a, b):
+  Nat.max(a, b)
+def probe(s: Shapes.Shape, name: String) -> IO(Nat):
+  do IO<Nat>:
+    n : Nat <- Units.ask(name)
+    return Shapes.larger(n, Shapes.side(Shapes.Sum{s, Shapes.Square{Units.Size{1n}}}))`,
+}).map(([name, source]) => withFiles({ group: "program", name, source }));
