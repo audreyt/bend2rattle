@@ -21,7 +21,8 @@ import ./kernel.bend as K
 # promise and go on reminding people who had answered.
 # ---------------------------------------------------------------------------
 
-# The model said "safe" with a probability from 0.800 to 1.000.
+# The model gave "this person says they are safe" a probability from 0.800 to
+# 1.000. That is not the same as how sure it is of its own answer.
 law confident_answer_is_safe:
   for +thousandths: Nat
   for high_enough: {Nat.is_le(800n, thousandths) == True{} : Bool}
@@ -30,43 +31,67 @@ law confident_answer_is_safe:
 
 # Both people can answer for themselves, at any time that belongs to the slot.
 law first_can_answer_for_themselves:
+  for +sent: Nat
   for +minute: Nat
   for +slot: K.Slot
+  for +today: Nat
   for +now: Nat
+  for same_day: {Nat.is_eq(sent, today) == True{} : Bool}
   for right_slot: {K.same_slot(K.slot_of(minute), slot) == True{} : Bool}
   for arrived: {Nat.is_le(minute, now) == True{} : Bool}
-  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, minute, slot, now) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, sent, minute, slot, today, now) == True{} : Bool}
 
 law second_can_answer_for_themselves:
+  for +sent: Nat
   for +minute: Nat
   for +slot: K.Slot
+  for +today: Nat
   for +now: Nat
+  for same_day: {Nat.is_eq(sent, today) == True{} : Bool}
   for right_slot: {K.same_slot(K.slot_of(minute), slot) == True{} : Bool}
   for arrived: {Nat.is_le(minute, now) == True{} : Bool}
-  {K.counts(K.Safe{}, K.BySecond{}, K.Second{}, minute, slot, now) == True{} : Bool}
+  {K.counts(K.Safe{}, K.BySecond{}, K.Second{}, sent, minute, slot, today, now) == True{} : Bool}
 
 # The helper can vouch for the first person.
 law helper_can_answer_for_first:
+  for +sent: Nat
   for +minute: Nat
   for +slot: K.Slot
+  for +today: Nat
   for +now: Nat
+  for same_day: {Nat.is_eq(sent, today) == True{} : Bool}
   for right_slot: {K.same_slot(K.slot_of(minute), slot) == True{} : Bool}
   for arrived: {Nat.is_le(minute, now) == True{} : Bool}
-  {K.counts(K.Safe{}, K.ByHelper{}, K.First{}, minute, slot, now) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByHelper{}, K.First{}, sent, minute, slot, today, now) == True{} : Bool}
 
 # Each slot can be answered before its reminder: at 05:50, 11:50 and 18:00.
+# Day 7 stands for any day.
 law morning_report_counts:
-  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 350n, K.Morning{}, 360n) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 7n, 350n, K.Morning{}, 7n, 360n) == True{} : Bool}
 
 law noon_report_counts:
-  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 710n, K.Noon{}, 720n) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 7n, 710n, K.Noon{}, 7n, 720n) == True{} : Bool}
 
 law evening_report_counts:
-  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 1080n, K.Evening{}, 1200n) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 7n, 1080n, K.Evening{}, 7n, 1200n) == True{} : Bool}
 
 # ---------------------------------------------------------------------------
-# 2. One report answers one slot.
+# 2. One report answers one slot, on one day.
 # ---------------------------------------------------------------------------
+
+# Where one slot ends and the next begins: the last minute before each border
+# and the first minute after it. From 00:00 to 00:59 no slot is open.
+law morning_starts_at_0100:
+  {Bool.and(Bool.not(K.same_slot(K.slot_of(59n), K.Morning{})), K.same_slot(K.slot_of(60n), K.Morning{})) == True{} : Bool}
+
+law noon_starts_at_0900:
+  {Bool.and(K.same_slot(K.slot_of(539n), K.Morning{}), K.same_slot(K.slot_of(540n), K.Noon{})) == True{} : Bool}
+
+law evening_starts_at_1600:
+  {Bool.and(K.same_slot(K.slot_of(959n), K.Noon{}), K.same_slot(K.slot_of(960n), K.Evening{})) == True{} : Bool}
+
+law evening_ends_at_midnight:
+  {Bool.and(K.same_slot(K.slot_of(1439n), K.Evening{}), Bool.not(K.same_slot(K.slot_of(1440n), K.Evening{}))) == True{} : Bool}
 
 # If one message counts for two slots, they are the same slot. Without this,
 # a reply to the noon reminder would silently cancel the evening one.
@@ -74,31 +99,49 @@ law one_report_one_slot:
   for reading: K.Reading
   for author: K.Author
   for person: K.Person
+  for +sent: Nat
   for +minute: Nat
   for +slot: K.Slot
   for +other: K.Slot
+  for today: Nat
   for now: Nat
+  for other_day: Nat
   for later: Nat
   {K.implies(
     Bool.and(
-      K.counts(reading, author, person, minute, slot, now),
-      K.counts(reading, author, person, minute, other, later)),
+      K.counts(reading, author, person, sent, minute, slot, today, now),
+      K.counts(reading, author, person, sent, minute, other, other_day, later)),
     K.same_slot(slot, other)) == True{} : Bool}
 
 # 12:10 is a noon reply. It does not answer 20:00.
 law noon_reply_leaves_evening_open:
-  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 730n, K.Evening{}, 1200n) == False{} : Bool}
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 7n, 730n, K.Evening{}, 7n, 1200n) == False{} : Bool}
+
+# Yesterday's report says nothing about today, at whatever hour it was sent.
+law report_from_another_day_never_counts:
+  for reading: K.Reading
+  for author: K.Author
+  for person: K.Person
+  for +sent: Nat
+  for +minute: Nat
+  for slot: K.Slot
+  for +today: Nat
+  for now: Nat
+  for another_day: {Nat.is_eq(sent, today) == False{} : Bool}
+  {K.counts(reading, author, person, sent, minute, slot, today, now) == False{} : Bool}
 
 # A message from after the moment of checking cannot be used.
 law future_report_never_counts:
   for reading: K.Reading
   for author: K.Author
   for person: K.Person
+  for sent: Nat
   for +minute: Nat
   for slot: K.Slot
+  for today: Nat
   for +now: Nat
   for from_later: {Nat.is_le(minute, now) == False{} : Bool}
-  {K.counts(reading, author, person, minute, slot, now) == False{} : Bool}
+  {K.counts(reading, author, person, sent, minute, slot, today, now) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
 # 3. Doubt never cancels a reminder.
@@ -109,17 +152,26 @@ law future_report_never_counts:
 law unclear_never_counts:
   for author: K.Author
   for person: K.Person
+  for sent: Nat
   for minute: Nat
   for slot: K.Slot
+  for today: Nat
   for now: Nat
-  {K.counts(K.Unclear{}, author, person, minute, slot, now) == False{} : Bool}
+  {K.counts(K.Unclear{}, author, person, sent, minute, slot, today, now) == False{} : Bool}
 
 # If the model is offline, late or malformed, the message is unclear.
 law no_answer_is_unclear:
   for thousandths: Nat
   {K.read(False{}, thousandths) == K.Unclear{} : K.Reading}
 
-# So is any answer below 0.800.
+# A probability above 1.000 is a fault, not a strong yes.
+law impossible_probability_is_unclear:
+  for answered: Bool
+  for +thousandths: Nat
+  for too_high: {Nat.is_le(thousandths, 1000n) == False{} : Bool}
+  {K.read(answered, thousandths) == K.Unclear{} : K.Reading}
+
+# So is any answer below 0.800. An answer of 0.050 is a firm "not safe".
 law low_confidence_is_unclear:
   for answered: Bool
   for +thousandths: Nat
@@ -132,33 +184,41 @@ law low_confidence_is_unclear:
 
 law first_cannot_answer_for_second:
   for reading: K.Reading
+  for sent: Nat
   for minute: Nat
   for slot: K.Slot
+  for today: Nat
   for now: Nat
-  {K.counts(reading, K.ByFirst{}, K.Second{}, minute, slot, now) == False{} : Bool}
+  {K.counts(reading, K.ByFirst{}, K.Second{}, sent, minute, slot, today, now) == False{} : Bool}
 
 law second_cannot_answer_for_first:
   for reading: K.Reading
+  for sent: Nat
   for minute: Nat
   for slot: K.Slot
+  for today: Nat
   for now: Nat
-  {K.counts(reading, K.BySecond{}, K.First{}, minute, slot, now) == False{} : Bool}
+  {K.counts(reading, K.BySecond{}, K.First{}, sent, minute, slot, today, now) == False{} : Bool}
 
 # The exception: the helper may vouch for the first person only.
 law helper_cannot_answer_for_second:
   for reading: K.Reading
+  for sent: Nat
   for minute: Nat
   for slot: K.Slot
+  for today: Nat
   for now: Nat
-  {K.counts(reading, K.ByHelper{}, K.Second{}, minute, slot, now) == False{} : Bool}
+  {K.counts(reading, K.ByHelper{}, K.Second{}, sent, minute, slot, today, now) == False{} : Bool}
 
 law stranger_never_counts:
   for reading: K.Reading
   for person: K.Person
+  for sent: Nat
   for minute: Nat
   for slot: K.Slot
+  for today: Nat
   for now: Nat
-  {K.counts(reading, K.ByOther{}, person, minute, slot, now) == False{} : Bool}
+  {K.counts(reading, K.ByOther{}, person, sent, minute, slot, today, now) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
 # 5. Ask exactly the people who have not answered.

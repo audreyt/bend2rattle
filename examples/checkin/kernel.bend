@@ -4,8 +4,13 @@ import Base
 # A language model reads each message. This module decides what follows.
 # It never sees text: only who wrote, when, and what the reader concluded.
 
-# The day is divided so that each report has one slot. A slot opens halfway
-# after the previous one: 01:00, 09:00, 16:00 for 06:00, 12:00, 20:00.
+# The day is divided so that each report has one slot:
+#   01:00-08:59 Morning, asked at 06:00
+#   09:00-15:59 Noon, asked at 12:00
+#   16:00-23:59 Evening, asked at 20:00
+#   00:00-00:59 Outside: too late for yesterday evening, too early for today
+# A reply sent after its reminder, say at 20:10, belongs to that same slot. It
+# does not count again for the next one.
 type Slot is Data:
   Morning{}
   Noon{}
@@ -77,7 +82,9 @@ def slot_of(+minute: Nat) -> Slot:
       Bool.pick(Slot, Nat.is_lt(minute, 960n), Noon{},
         Bool.pick(Slot, Nat.is_lt(minute, 1440n), Evening{}, Outside{}))))
 
-# The model answers with a probability, here in thousandths.
+# `thousandths` is the probability that the person is safe, as the model gave
+# it: 50 means "95% sure that this does not say so". It is not how sure the
+# model is of its own answer; passing that would read a firm "no" as Safe.
 def read(answered: Bool, +thousandths: Nat) -> Reading:
   Bool.pick(Reading,
     Bool.and(answered,
@@ -114,10 +121,12 @@ def may_speak(author: Author, person: Person) -> Bool:
     case ByOther{}:
       False{}
 
-# Does this message, seen at minute `now`, answer `slot` for `person`?
-def counts(reading: Reading, author: Author, person: Person, +minute: Nat, slot: Slot, now: Nat) -> Bool:
+# Does a message sent on day `sent` at `minute` answer `slot` for `person`,
+# when we look on day `today` at minute `now`? Days are whole numbers.
+def counts(reading: Reading, author: Author, person: Person, sent: Nat, +minute: Nat, slot: Slot, today: Nat, now: Nat) -> Bool:
   Bool.and(Bool.and(is_safe(reading), may_speak(author, person)),
-    Bool.and(same_slot(slot_of(minute), slot), Nat.is_le(minute, now)))
+    Bool.and(Nat.is_eq(sent, today),
+      Bool.and(same_slot(slot_of(minute), slot), Nat.is_le(minute, now))))
 
 def ask(first_ok: Bool, second_ok: Bool) -> Ask:
   match first_ok:

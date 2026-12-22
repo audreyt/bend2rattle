@@ -58,13 +58,15 @@ fn ask_tag(a: kernel::Ask) -> u64 {
 
 fn decide(x: &[&str]) -> Option<u64> {
     Some(match (x[0], x.len()) {
-        ("counts", 8) => bit(kernel::counts(
+        ("counts", 10) => bit(kernel::counts(
             kernel::read(flag(x[1])?, nat(x[2])?),
             author(x[3])?,
             person(x[4])?,
             nat(x[5])?,
-            slot(x[6])?,
-            nat(x[7])?,
+            nat(x[6])?,
+            slot(x[7])?,
+            nat(x[8])?,
+            nat(x[9])?,
         )),
         ("ask", 3) => ask_tag(kernel::ask(flag(x[1])?, flag(x[2])?)),
         ("send", 8) => bit(kernel::may_send(

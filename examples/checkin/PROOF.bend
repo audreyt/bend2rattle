@@ -2,14 +2,15 @@ import Base
 import ./kernel.bend as K
 import ./LAWS.bend as L
 
-# Two facts about `and`, and the case analysis behind the first law.
+# Small facts about `and`, and the case analysis behind one_report_one_slot.
 
-law and_last_false:
+law and_false_deep:
   for a: Bool
   for b: Bool
-  {Bool.and(a, Bool.and(b, False{})) == False{} : Bool}
+  for c: Bool
+  {Bool.and(a, Bool.and(b, Bool.and(c, False{}))) == False{} : Bool}
 
-def and_last_false(a, b):
+def and_false_deep(a, b, c):
   match a:
     case False{}:
       {==}
@@ -18,7 +19,33 @@ def and_last_false(a, b):
         case False{}:
           {==}
         case True{}:
-          {==}
+          match c:
+            case False{}:
+              {==}
+            case True{}:
+              {==}
+
+law and_false:
+  for a: Bool
+  {Bool.and(a, False{}) == False{} : Bool}
+
+def and_false(a):
+  match a:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+law unclear_unless_both:
+  for a: Bool
+  {Bool.pick(K.Reading, Bool.and(a, False{}), K.Safe{}, K.Unclear{}) == K.Unclear{} : K.Reading}
+
+def unclear_unless_both(a):
+  match a:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
 
 law and_middle_false:
   for a: Bool
@@ -54,104 +81,123 @@ def silence_needs_both(f, s):
 
 law one_slot:
   for +p: Bool
+  for d: Bool
   for +x: K.Slot
   for +s: K.Slot
   for q: Bool
+  for c: Bool
   for +t: K.Slot
   for u: Bool
-  {K.implies(Bool.and(Bool.and(p, Bool.and(K.same_slot(x, s), q)),
-    Bool.and(p, Bool.and(K.same_slot(x, t), u))), K.same_slot(s, t)) == True{} : Bool}
+  {K.implies(Bool.and(Bool.and(p, Bool.and(d, Bool.and(K.same_slot(x, s), q))),
+    Bool.and(p, Bool.and(c, Bool.and(K.same_slot(x, t), u)))), K.same_slot(s, t)) == True{} : Bool}
 
-def one_slot(p, x, s, q, t, u):
+def one_slot(p, d, x, s, q, c, t, u):
   match p:
     case False{}:
       {==}
     case True{}:
-      match x:
-        case K.Morning{}:
-          match s:
-            case K.Morning{}:
-              match q:
-                case False{}:
-                  {==}
-                case True{}:
-                  match t:
-                    case K.Morning{}:
-                      match u:
-                        case False{}:
-                          {==}
-                        case True{}:
-                          {==}
-                    case K.Noon{}:
-                      {==}
-                    case K.Evening{}:
-                      {==}
-                    case K.Outside{}:
-                      {==}
-            case K.Noon{}:
-              {==}
-            case K.Evening{}:
-              {==}
-            case K.Outside{}:
-              {==}
-        case K.Noon{}:
-          match s:
-            case K.Morning{}:
-              {==}
-            case K.Noon{}:
-              match q:
-                case False{}:
-                  {==}
-                case True{}:
-                  match t:
-                    case K.Morning{}:
-                      {==}
-                    case K.Noon{}:
-                      match u:
-                        case False{}:
-                          {==}
-                        case True{}:
-                          {==}
-                    case K.Evening{}:
-                      {==}
-                    case K.Outside{}:
-                      {==}
-            case K.Evening{}:
-              {==}
-            case K.Outside{}:
-              {==}
-        case K.Evening{}:
-          match s:
-            case K.Morning{}:
-              {==}
-            case K.Noon{}:
-              {==}
-            case K.Evening{}:
-              match q:
-                case False{}:
-                  {==}
-                case True{}:
-                  match t:
-                    case K.Morning{}:
-                      {==}
-                    case K.Noon{}:
-                      {==}
-                    case K.Evening{}:
-                      match u:
-                        case False{}:
-                          {==}
-                        case True{}:
-                          {==}
-                    case K.Outside{}:
-                      {==}
-            case K.Outside{}:
-              {==}
-        case K.Outside{}:
+      match d:
+        case False{}:
           {==}
+        case True{}:
+          match x:
+            case K.Morning{}:
+              match s:
+                case K.Morning{}:
+                  match q:
+                    case False{}:
+                      {==}
+                    case True{}:
+                      match c:
+                        case False{}:
+                          {==}
+                        case True{}:
+                          match t:
+                            case K.Morning{}:
+                              match u:
+                                case False{}:
+                                  {==}
+                                case True{}:
+                                  {==}
+                            case K.Noon{}:
+                              {==}
+                            case K.Evening{}:
+                              {==}
+                            case K.Outside{}:
+                              {==}
+                case K.Noon{}:
+                  {==}
+                case K.Evening{}:
+                  {==}
+                case K.Outside{}:
+                  {==}
+            case K.Noon{}:
+              match s:
+                case K.Morning{}:
+                  {==}
+                case K.Noon{}:
+                  match q:
+                    case False{}:
+                      {==}
+                    case True{}:
+                      match c:
+                        case False{}:
+                          {==}
+                        case True{}:
+                          match t:
+                            case K.Morning{}:
+                              {==}
+                            case K.Noon{}:
+                              match u:
+                                case False{}:
+                                  {==}
+                                case True{}:
+                                  {==}
+                            case K.Evening{}:
+                              {==}
+                            case K.Outside{}:
+                              {==}
+                case K.Evening{}:
+                  {==}
+                case K.Outside{}:
+                  {==}
+            case K.Evening{}:
+              match s:
+                case K.Morning{}:
+                  {==}
+                case K.Noon{}:
+                  {==}
+                case K.Evening{}:
+                  match q:
+                    case False{}:
+                      {==}
+                    case True{}:
+                      match c:
+                        case False{}:
+                          {==}
+                        case True{}:
+                          match t:
+                            case K.Morning{}:
+                              {==}
+                            case K.Noon{}:
+                              {==}
+                            case K.Evening{}:
+                              match u:
+                                case False{}:
+                                  {==}
+                                case True{}:
+                                  {==}
+                            case K.Outside{}:
+                              {==}
+                case K.Outside{}:
+                  {==}
+            case K.Outside{}:
+              {==}
 
-def L.one_report_one_slot(r, a, p, minute, s, t, now, later):
-  one_slot(Bool.and(K.is_safe(r), K.may_speak(a, p)), K.slot_of(minute), s,
-    Nat.is_le(minute, now), t, Nat.is_le(minute, later))
+def L.one_report_one_slot(r, a, p, sent, minute, s, t, today, now, other_day, later):
+  one_slot(Bool.and(K.is_safe(r), K.may_speak(a, p)), Nat.is_eq(sent, today),
+    K.slot_of(minute), s, Nat.is_le(minute, now),
+    Nat.is_eq(sent, other_day), t, Nat.is_le(minute, later))
 
 def L.noon_reply_leaves_evening_open():
   {==}
@@ -172,28 +218,34 @@ def L.confident_answer_is_safe(n, high_enough, possible):
     _, K.Safe{}, K.Unclear{}) == K.Safe{} : K.Reading}
   {==}
 
-def L.first_can_answer_for_themselves(minute, slot, now, right_slot, arrived):
+def L.first_can_answer_for_themselves(sent, minute, slot, today, now, same_day, right_slot, arrived):
+  %Equal.sym(Bool, Nat.is_eq(sent, today), True{}, same_day) : {Bool.and(_,
+    Bool.and(K.same_slot(K.slot_of(minute), slot), Nat.is_le(minute, now))) == True{} : Bool}
   %Equal.sym(Bool, K.same_slot(K.slot_of(minute), slot), True{}, right_slot) : {Bool.and(_,
     Nat.is_le(minute, now)) == True{} : Bool}
   arrived
 
-def L.second_can_answer_for_themselves(minute, slot, now, right_slot, arrived):
+def L.second_can_answer_for_themselves(sent, minute, slot, today, now, same_day, right_slot, arrived):
+  %Equal.sym(Bool, Nat.is_eq(sent, today), True{}, same_day) : {Bool.and(_,
+    Bool.and(K.same_slot(K.slot_of(minute), slot), Nat.is_le(minute, now))) == True{} : Bool}
   %Equal.sym(Bool, K.same_slot(K.slot_of(minute), slot), True{}, right_slot) : {Bool.and(_,
     Nat.is_le(minute, now)) == True{} : Bool}
   arrived
 
-def L.helper_can_answer_for_first(minute, slot, now, right_slot, arrived):
+def L.helper_can_answer_for_first(sent, minute, slot, today, now, same_day, right_slot, arrived):
+  %Equal.sym(Bool, Nat.is_eq(sent, today), True{}, same_day) : {Bool.and(_,
+    Bool.and(K.same_slot(K.slot_of(minute), slot), Nat.is_le(minute, now))) == True{} : Bool}
   %Equal.sym(Bool, K.same_slot(K.slot_of(minute), slot), True{}, right_slot) : {Bool.and(_,
     Nat.is_le(minute, now)) == True{} : Bool}
   arrived
 
-def L.future_report_never_counts(r, a, p, minute, s, now, e):
+def L.future_report_never_counts(r, a, p, sent, minute, s, today, now, e):
   %Equal.sym(Bool, Nat.is_le(minute, now), False{}, e) : {Bool.and(Bool.and(K.is_safe(r), K.may_speak(a, p)),
-    Bool.and(K.same_slot(K.slot_of(minute), s), _)) == False{} : Bool}
-  and_last_false(Bool.and(K.is_safe(r), K.may_speak(a, p)),
+    Bool.and(Nat.is_eq(sent, today), Bool.and(K.same_slot(K.slot_of(minute), s), _))) == False{} : Bool}
+  and_false_deep(Bool.and(K.is_safe(r), K.may_speak(a, p)), Nat.is_eq(sent, today),
     K.same_slot(K.slot_of(minute), s))
 
-def L.unclear_never_counts(a, p, minute, s, now):
+def L.unclear_never_counts(a, p, sent, minute, s, today, now):
   {==}
 
 def L.no_answer_is_unclear(n):
@@ -208,28 +260,28 @@ def L.low_confidence_is_unclear(answered, n, e):
         Bool.and(_, Nat.is_le(n, 1000n)), K.Safe{}, K.Unclear{}) == K.Unclear{} : K.Reading}
       {==}
 
-def L.first_cannot_answer_for_second(r, minute, s, now):
+def L.first_cannot_answer_for_second(r, sent, minute, s, today, now):
   match r:
     case K.Safe{}:
       {==}
     case K.Unclear{}:
       {==}
 
-def L.second_cannot_answer_for_first(r, minute, s, now):
+def L.second_cannot_answer_for_first(r, sent, minute, s, today, now):
   match r:
     case K.Safe{}:
       {==}
     case K.Unclear{}:
       {==}
 
-def L.helper_cannot_answer_for_second(r, minute, s, now):
+def L.helper_cannot_answer_for_second(r, sent, minute, s, today, now):
   match r:
     case K.Safe{}:
       {==}
     case K.Unclear{}:
       {==}
 
-def L.stranger_never_counts(r, p, minute, s, now):
+def L.stranger_never_counts(r, p, sent, minute, s, today, now):
   match r:
     case K.Safe{}:
       {==}
@@ -308,3 +360,29 @@ def L.missing_report_must_send(f, s, day, start, end, e1, e2):
   %Equal.sym(Bool, Nat.is_le(day, end), True{}, e2) : {Bool.and(_,
     K.needed(K.ask(f, s))) == Bool.not(Bool.and(f, s)) : Bool}
   silence_needs_both(f, s)
+
+def L.report_from_another_day_never_counts(r, a, p, sent, minute, s, today, now, e):
+  %Equal.sym(Bool, Nat.is_eq(sent, today), False{}, e) : {Bool.and(Bool.and(K.is_safe(r), K.may_speak(a, p)),
+    Bool.and(_, Bool.and(K.same_slot(K.slot_of(minute), s), Nat.is_le(minute, now)))) == False{} : Bool}
+  and_false(Bool.and(K.is_safe(r), K.may_speak(a, p)))
+
+def L.impossible_probability_is_unclear(answered, n, e):
+  match answered:
+    case False{}:
+      {==}
+    case True{}:
+      %Equal.sym(Bool, Nat.is_le(n, 1000n), False{}, e) : {Bool.pick(K.Reading,
+        Bool.and(Nat.is_le(800n, n), _), K.Safe{}, K.Unclear{}) == K.Unclear{} : K.Reading}
+      unclear_unless_both(Nat.is_le(800n, n))
+
+def L.morning_starts_at_0100():
+  {==}
+
+def L.noon_starts_at_0900():
+  {==}
+
+def L.evening_starts_at_1600():
+  {==}
+
+def L.evening_ends_at_midnight():
+  {==}

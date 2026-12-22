@@ -18,16 +18,18 @@ function row(words, actual, expected) {
   console.log(Number(actual));
 }
 
-function counts(answered, p, a, w, minute, s, now) {
+function counts(answered, p, a, w, minute, s, now, sent = 7, today = 7) {
   const allowed = [[0], [1], [0], []][a].includes(w);
-  row(["counts", Number(answered), p, a, w, minute, s, now],
-    K.counts(K.read(answered, BigInt(p)), tag(authors[a]), tag(people[w]), BigInt(minute), tag(slots[s]), BigInt(now)),
-    answered && p >= 800 && p <= 1000 && allowed && s < 3 && minute >= opens[s] && minute < closes[s] && minute <= now);
+  row(["counts", Number(answered), p, a, w, sent, minute, s, today, now],
+    K.counts(K.read(answered, BigInt(p)), tag(authors[a]), tag(people[w]), BigInt(sent), BigInt(minute), tag(slots[s]), BigInt(today), BigInt(now)),
+    answered && p >= 800 && p <= 1000 && allowed && sent === today && s < 3 && minute >= opens[s] && minute < closes[s] && minute <= now);
 }
 
 for (let a = 0; a < 4; a++) for (let w = 0; w < 2; w++) for (let s = 0; s < 4; s++) {
   for (let minute = 0; minute <= 1440; minute++) counts(true, 990, a, w, minute, s, 1440);
-  for (const p of [0, 500, 799, 800, 1000, 1001]) for (const answered of [false, true])
+  for (const [sent, today] of [[6, 7], [7, 6], [0, 7], [7, 7]])
+    for (const minute of [0, 59, 60, 539, 540, 959, 960, 1080, 1439]) counts(true, 990, a, w, minute, s, 1440, sent, today);
+  for (const p of [0, 50, 500, 799, 800, 1000, 1001]) for (const answered of [false, true])
     for (const [minute, now] of [[360, 361], [730, 1200], [1080, 1200], [1201, 1200], [1200, 1200]])
       counts(answered, p, a, w, minute, s, now);
 }

@@ -38,18 +38,18 @@ it does **not** check Rattle contracts.
 
 ## Laws you can read
 
-Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 24
+Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 30
 annotated promises about a reminder that asks two people, three times a day,
 to say they are safe. A language model reads their messages; the laws limit
-what its answer can do. A clear report counts, for one slot. Doubt never
-cancels a reminder. Nobody answers for somebody else, with one named exception.
+what its answer can do. A clear report counts, for one slot on one day. Doubt
+never cancels a reminder. Nobody answers for somebody else, with one named exception.
 
 ```sh
 bash scripts/checkin.sh
 ```
 
-The script proves the laws, translates them, compares 50,036 decisions and
-checks that four plausible mistakes are rejected. The laws do not say that
+The script proves the laws, translates them, compares 51,508 decisions and
+checks that six plausible mistakes are each rejected by the law that names them. The laws do not say that
 the model reads a message correctly.
 
 By default each law becomes a contract on the function it is about. Add
