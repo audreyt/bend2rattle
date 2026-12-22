@@ -299,9 +299,12 @@ describe("structural mode", () => {
     expect(ir.defs.filter((d) => d.shortName.startsWith("probe.then"))).toHaveLength(19);
   });
 
-  test("refuses to copy an array that two uses share", async () => {
+  test("copies only the handle when two uses share an array", async () => {
     const kept = "@unsafe\ndef probe(+a: Array<U32>) -> Array<U32> & Array<U32>:\n  (Array.set(U32, a, 0, 7), a)";
-    await expect(translate(kept)).rejects.toThrow("a holds an array and is used twice");
+    const { kernel, specs } = await translate(kept);
+    expect(kernel).toContain("pub fn probe(a: ArrayU32) -> PairArrayU32ArrayU32");
+    expect(kernel).not.toContain("a.clone()");
+    expect(specs).toContain("take_block_fits index NoCells = false");
   });
 
   test("refuses a self-call with no decrease, even with @unsafe", async () => {

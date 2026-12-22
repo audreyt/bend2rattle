@@ -576,9 +576,6 @@ class Specializer {
     if (!(inLibrary || this.helps(name)) || isNative(name)) return;
     const def = this.definition(name);
     if (!def?.v || this.structural!.isTypeLevel(name)) return;
-    if (name === "Array.fork" || name === "Array.join") {
-      throw new Bend2RattleUnsupportedError(name, "both arrays share their cells, so an answer can depend on which of two threads writes first");
-    }
     const { term_lower } = this.bundle.bend;
     const type = term_lower(def.T, 0);
     // Whatever holds a proof is dropped later, so it needs no definition.

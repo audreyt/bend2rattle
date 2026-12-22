@@ -1982,7 +1982,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
 
     lines.push("{");
     const clones = treeClones(ir, def.params, def.body);
-    const shared = copiedArray(ir, clones);
+    const shared = !ir.structural && copiedArray(ir, clones);
     if (shared) throw new Bend2RattleUnsupportedError(def.shortName, `${shared} holds an array and is used twice, so each use would see what the other writes`);
     const ctx: RustCtx = {
       ir,

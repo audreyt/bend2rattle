@@ -11,8 +11,10 @@ alone means that a crate was produced, but not compared. Neither is a proof;
 see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 **Refused** is what is left to do.
+For shared arrays the tests run the left lane first. Bend can give this
+answer, but a race on one cell can give another when the lanes run together.
 
-**613 of 616 tested or proof only, 613 accepted, 2 refused.**
+**628 of 629 tested or proof only, 628 accepted, 0 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
@@ -44,7 +46,7 @@ runtime content: Bend checks it and the translator erases it.
 | [F32](#f32) | 52 | 52 of 52 |
 | [Char](#char) | 14 | 14 of 14 |
 | [String](#string) | 46 | 46 of 46 |
-| [Array](#array) | 37 | 37 of 39 |
+| [Array](#array) | 52 | 52 of 52 |
 | [Map](#map) | 53 | 53 of 53 |
 | [Set](#set) | 9 | 9 of 9 |
 | [Image](#image) | 4 | 4 of 4 |
@@ -705,8 +707,8 @@ runtime content: Bend checks it and the translator erases it.
 | Array.swap | tested on 48 inputs |
 | Array.clone.node | tested on 16 inputs, in Bend's checker |
 | Array.clone | tested on 4 inputs |
-| Array.fork | **refused**: Array.fork: both arrays share their cells, so an answer can depend on which of two threads writes first |
-| Array.join | **refused**: Array.join: both arrays share their cells, so an answer can depend on which of two threads writes first |
+| Array.fork | tested on 4 inputs, in a fixed order |
+| Array.join | tested on 16 inputs, in a fixed order |
 | Array.atomic.add | tested on 48 inputs |
 | Array.atomic.min | tested on 48 inputs |
 | Array.atomic.max | tested on 48 inputs |
@@ -735,6 +737,19 @@ runtime content: Bend checks it and the translator erases it.
 | Array.map.at | tested on 40 inputs |
 | Array.map.seed | tested on 4 inputs |
 | Array.map | tested on 4 inputs |
+| write through the other handle | tested on 40 inputs, in a fixed order |
+| writes in either order | tested on 8 inputs, in a fixed order |
+| two atomic additions | tested on 4 inputs, in a fixed order |
+| clone and split | tested on 4 inputs, in a fixed order |
+| shared inside a record | tested on 4 inputs, in a fixed order |
+| tree of forks | tested on 10 inputs, in a fixed order |
+| shared across requests | tested on 4 inputs, in a fixed order |
+| unsafe reuse | tested on 4 inputs, in a fixed order |
+| unused write | tested on 4 inputs, in a fixed order |
+| write passed to join | tested on 4 inputs, in a fixed order |
+| write used in one arm | tested on 8 inputs, in a fixed order |
+| chain of unused writes | tested on 4 inputs, in a fixed order |
+| unused write in a call | tested on 4 inputs, in a fixed order |
 
 ## Map
 

@@ -13,7 +13,7 @@ import { emitDependent } from "../src/dependent.ts";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
-import { allProbes, compilerDir, lock, pinned, writeProbe, type Probe } from "./coverage-probes.ts";
+import { allProbes, compilerDir, fixedOrder, lock, pinned, programProbes, writeProbe, type Probe } from "./coverage-probes.ts";
 import { differential } from "./differential.ts";
 
 const root = join(import.meta.dir, "..");
@@ -72,7 +72,7 @@ async function measure(dir: string, probe: Probe): Promise<Status> {
 }
 
 export async function coverage(): Promise<Entry[]> {
-  const probes = await allProbes();
+  const probes = [...await allProbes(), ...programProbes.filter((p) => fixedOrder.has(p.name)).map((p) => ({ ...p, group: "Array" }))];
   const tested = new Map((await differential()).map((o) => [o.name, o]));
   const dir = mkdtempSync(join(tmpdir(), "b2r-coverage-"));
   try {
@@ -112,6 +112,8 @@ function markdown(entries: readonly Entry[]): string {
     "see [structural mode](structural.md) for that. A proof-only entry has no",
     "runtime content: Bend checks it and the translator erases it.",
     "**Refused** is what is left to do.",
+    "For shared arrays the tests run the left lane first. Bend can give this",
+    "answer, but a race on one cell can give another when the lanes run together.",
     "",
     `**${entries.filter(tested).length} of ${entries.length} tested or proof only, ${entries.filter(accepted).length} accepted, ${refused} refused.**`,
     "",
@@ -128,7 +130,8 @@ function markdown(entries: readonly Entry[]): string {
         : status.kind === "proof" ? "proof only"
         : status.kind === "incomplete" ? `no program: Bend refuses to run it too, with "${cell(status.reason)}"`
         : `**refused**: ${cell(status.reason)}`;
-      lines.push(`| ${cell(name)} | ${result} |`);
+      const order = fixedOrder.has(name) && status.kind === "translates" ? ", in a fixed order" : "";
+      lines.push(`| ${cell(name)} | ${result}${order} |`);
     }
   }
   return lines.join("\n") + "\n";

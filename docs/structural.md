@@ -146,11 +146,7 @@ inside arguments. Rust never computes this count.
 
 The operations that Bend's compiler runs on machine words use the matching
 Rust operation: wrapping `U32` arithmetic, shifts, comparisons, and `Nat`
-addition, multiplication and division. Everything else in Base is translated,
-except `Array.fork` and `Array.join`. Their two arrays share their cells, so an
-answer can depend on which of two threads writes first. A function here has one
-answer. `@unsafe` code can also use one array twice. In Bend each use then sees
-what the other writes, and a copy here would not, so that is refused too.
+addition, multiplication and division.
 
 A function that adds or multiplies `Nat`s or has a branch that an index rules
 out, itself or through a call, gets a precondition:
@@ -159,6 +155,44 @@ the body of `f`. It says that every sum and product on the way stays below 2^64
 and that no such branch is taken. A caller has to prove it. In the specs, a
 ruled-out branch has an arbitrary value, which the precondition keeps out of
 reach.
+
+## Shared arrays
+
+`Array.fork(a)` gives two names for the same array. A write through either
+name changes what the other reads. The same holds when an `@unsafe` function
+uses one array twice. `Array.join(a, b)` returns `a`, but the call that gives
+`b` runs too.
+
+The translation picks one order, that of Bend's single-threaded JavaScript
+runtime. Arguments and fields run from left to right. In `l r = f(a) g(a)`,
+`f` runs first. A match runs only the chosen arm. A `let` used in just one
+arm runs before the choice, even when the other arm wins. An unused `let`
+does not run. If it was the only use of another `let`, neither runs.
+
+This is one answer Bend can give. When two lanes race on a cell, running
+them together can give another. The proof is for the fixed order. It does
+not say that the lanes can run in any order.
+
+The host still passes and receives arrays by value. Each input array gets a
+fresh block. Inside a program that shares arrays, a number names a block in
+`cells`. A function takes `cells` and returns it with its answer. To update
+an array it takes out the block, runs the operation from Base on its tree
+and puts the tree back at the same index. A missing block or a block of the
+wrong type makes the function's `_fits` false.
+
+`Array.clone` makes one new block and keeps the original. Building an array
+makes a new block too. Matching a node copies the two halves; an array held
+inside a cell still has its old index. A function that recurses down the
+tree sees the tree itself, so the proof can use its size.
+
+An IO request shows the host the contents of an array. Its `next` keeps
+`cells` for the resume function. Pass it back unchanged.
+
+The translator refuses separate laws for shared arrays: a law has no place
+to pass `cells` between calls. It also refuses a suspended function that
+captures shared arrays, direct calls to inner tree helpers that need a tree
+instead of an index, and conversions or mixed uses of recursive subtrees
+for which it cannot show descent.
 
 ## IO programs
 
@@ -273,7 +307,7 @@ to see how many a real Rattle proves.
 nobody wrote with this translator in mind. [Bend's own programs](official.md)
 has the result, with a reason for each program that is left out.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 752 of 752 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 767 of 767 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. The proof for a
@@ -297,14 +331,14 @@ functions, each with its own definition, contract and proof. A record that owns
 a tree and is copied gets a written `Clone`, whose contract says that the whole
 copy equals the original.
 
-As a negative control, 40 of the libraries got one false equation in `specs/`.
+As a negative control, 43 of the libraries got one false equation in `specs/`.
 They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, literals, IO
 programs and the parts that their branches share, functions from outside,
 functions kept as data, functions that call each other, recursion over several
-arguments, types that contain each other, types chosen by a value, empty types,
-names that would clash, one step of a condition and one branch of a wide match.
-Two programs with laws got one false law, each in both forms. Rattle rejected
-all 44, and proved each original.
+arguments, shared arrays, types that contain each other, types chosen by a
+value, empty types, names that would clash, one step of a condition and one
+branch of a wide match. Two programs with laws got one false law, each in both
+forms. Rattle rejected all 47, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

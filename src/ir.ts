@@ -3,6 +3,7 @@ import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.t
 import { fieldNames, lawNames, literalName, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
+import { shareArrays } from "./cells.ts";
 import { sequenceCalls, waitingCalls } from "./applications.ts";
 import { mentions } from "./preconditions.ts";
 import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
@@ -2373,5 +2374,5 @@ function lowerModule(
       defs.some((d) => d.returnType.kind === "List"),
   };
   if (ir.trees && !structural) checkTreeRecursion(ir, ir.trees);
-  return ir;
+  return structural ? shareArrays(ir, structural, prepared) : ir;
 }

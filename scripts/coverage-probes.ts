@@ -138,6 +138,7 @@ def side(x: Shape) -> Nat:
     "second.js": "io_eff(CID(B2rContinue), () => 2);\n",
   },
   "foreign effect": { "clock.js": "io_eff(CID(Clock.now), () => 7);\n" },
+  "shared across requests": { "view.js": "io_eff(CID(view), () => 0);\n" },
   "import of another file": { "other.bend": "import Base\n\ndef f(n: Nat) -> Nat:\n  Nat.max(n, 1n)\n" },
   "a program in several files": {
     "lib/shapes.bend": `import Base
@@ -208,7 +209,8 @@ export const templateProbes: Record<string, string> = {
 const specialProbes: Record<string, string> = {
   // Outside of the array, Bend reads whatever is there.
   "Array.get_unchecked": "def probe(a: Array<U32>) -> Array<U32> & U32:\n  Array.get_unchecked(U32, a, 0)",
-  "Array.fork": "def probe(a: Array<U32>) -> Array<U32> & Array<U32>:\n  Array.fork(U32, a)",
+  "Array.fork": "def probe(buf: Array<U32>) -> Array<U32> & Array<U32>:\n  Array.fork(U32, buf)",
+  "Array.join": "def probe(left: Array<U32>, right: Array<U32>) -> Array<U32>:\n  Array.join(U32, left, right)",
   "Empty": "def probe(m: Maybe<&2, Empty>) -> Maybe<&2, Empty>:\n  m",
   "Empty.absurd": "def probe(m: Maybe<&2, Empty>) -> Nat:\n  match m:\n    case None{}:\n      7n\n    case Some{e}:\n      Empty.absurd(Nat, e)",
 };
@@ -321,6 +323,110 @@ export async function allProbes(): Promise<Probe[]> {
 // Spell the exact bits even for values with no decimal literal.
 const floatPattern = (bits: number) => `F32{${Array.from({ length: 32 }, (_, i) =>
   (bits >>> i) & 1 ? "True" : "False").reduceRight((tail, b) => `WCon{${b}{}, ${tail}}`, "WNil{}")}}`;
+const shared = {
+  "write through the other handle": `def value(p: Array<U32> & U32) -> U32:
+  (a, n) = p
+  n
+def change(p: Array<U32> & Array<U32>, v: U32) -> Array<U32> & U32:
+  (x, y) = p
+  (x[0] <- v, value(y[0]))
+def probe(a: Array<U32>, v: U32) -> Array<U32> & U32:
+  change(Array.fork(U32, a), v)`,
+  "writes in either order": `def write(p: Array<U32> & Array<U32>, b: Bool) -> Array<U32>:
+  (x, y) = p
+  match b:
+    case True{}:
+      Array.join(U32, x[0] <- 3, y[0] <- 8)
+    case False{}:
+      Array.join(U32, y[0] <- 8, x[0] <- 3)
+def probe(b: Bool, a: Array<U32>) -> Array<U32>:
+  write(Array.fork(U32, a), b)`,
+  "two atomic additions": `def add(p: Array<U32> & Array<U32>) -> (Array<U32> & U32) & (Array<U32> & U32):
+  (x, y) = p
+  l r = Array.atomic.add(x, 0, 2) Array.atomic.add(y, 0, 5)
+  (l, r)
+def probe(a: Array<U32>) -> (Array<U32> & U32) & (Array<U32> & U32):
+  add(Array.fork(U32, a))`,
+  "clone and split": `@unsafe
+def split(p: Array<U32> & Array<U32>, y: Array<U32>) -> Array<U32> & (Array<U32> & Array<U32>):
+  (z, copy) = p
+  match y:
+    case ALeaf{n}:
+      (z, (copy[0] <- 7, ALeaf{n}))
+    case ANode{+l, r}:
+      (z, (copy[0] <- 7, ANode{l[0] <- 9, l}))
+def separate(p: Array<U32> & Array<U32>) -> Array<U32> & (Array<U32> & Array<U32>):
+  (x, y) = p
+  split(Array.clone(U32, x), y)
+def probe(a: Array<U32>) -> Array<U32> & (Array<U32> & Array<U32>):
+  separate(Array.fork(U32, a))`,
+  "shared inside a record": `type Parcel is Type:
+  Wrap{items: Array<U32>}
+def open(a: Array<Parcel>) -> Array<U32>:
+  match a:
+    case ALeaf{Wrap{v}}: v
+    case ANode{l, r}: open(l)
+def change(p: Array<Parcel> & Array<Parcel>) -> Array<U32>:
+  (x, y) = p
+  Array.join(U32, open(x), Array.set(U32, open(y), 0, 11))
+def probe(a: Array<U32>) -> Array<U32>:
+  change(Array.fork(Parcel, ALeaf{Wrap{a}}))`,
+  "tree of forks": `def spread(+n: Nat, pair: Array<U32> & Array<U32>) -> Array<U32>:
+  match n:
+    case 0n:
+      (x, y) = pair
+      Array.join(U32, x, Array.set.fin(U32, Array.atomic.add(y, 0, 1)))
+    case 1n+p:
+      (x, y) = pair
+      l r = spread(p, Array.fork(U32, x)) spread(p, Array.fork(U32, y))
+      Array.join(U32, l, r)
+def probe(v: U32) -> Array<U32>:
+  spread(3n, Array.fork(U32, ALeaf{v}))`,
+  "shared across requests": `def view(a: Array<U32>) -> IO(U32):
+  import "./view.c"
+  import "./view.js"
+def send(p: Array<U32> & Array<U32>) -> IO(Array<U32>):
+  (x, y) = p
+  do IO<Array<U32>>:
+    v : U32 <- IO.pure(U32, 12)
+    IO.print("start")
+    n : U32 <- view(x[0] <- v)
+    IO.pure(Array<U32>, y)
+def probe(a: Array<U32>) -> IO(Array<U32>):
+  send(Array.fork(U32, a))`,
+  "unsafe reuse": `@unsafe
+def probe(+a: Array<U32>) -> Array<U32> & Array<U32>:
+  (a[0] <- 6, a)`,
+  "unused write": `@unsafe
+def probe(+a: Array<U32>) -> Array<U32>:
+  unused = a[0] <- 9
+  a`,
+  "write passed to join": `@unsafe
+def probe(+a: Array<U32>) -> Array<U32>:
+  used = a[0] <- 9
+  Array.join(U32, a, used)`,
+  "write used in one arm": `def choose(b: Bool, a: Array<U32>, saved: Array<U32>) -> Array<U32>:
+  match b:
+    case True{}: Array.join(U32, a, saved)
+    case False{}: a
+@unsafe
+def probe(+a: Array<U32>, b: Bool) -> Array<U32>:
+  saved = a[0] <- 9
+  choose(b, a, saved)`,
+  "chain of unused writes": `@unsafe
+def probe(+a: Array<U32>) -> Array<U32>:
+  first = a[0] <- 7
+  unused = first[0] <- 9
+  a`,
+  "unused write in a call": `def inspect(a: Array<U32>) -> U32:
+  unused = a[0] <- 9
+  3
+@unsafe
+def probe(+a: Array<U32>) -> U32 & Array<U32>:
+  (inspect(a), a)`,
+};
+
+export const fixedOrder = new Set(["Array.fork", "Array.join", ...Object.keys(shared)]);
 
 /** Longer programs, tested like the rest but not part of the inventory. */
 export const programProbes: readonly Probe[] = Object.entries({
@@ -1808,4 +1914,5 @@ def probe(x: U32) -> U32:
         F32.mul(f, 0.5), F32.mul(g, 0.5), F32.mul(h, 0.5), F32.mul(a, 0.5))
 def probe(x: F32) -> F32:
   halve(8n, x, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)`,
+  ...shared,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));
