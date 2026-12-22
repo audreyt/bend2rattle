@@ -36,6 +36,22 @@ Look for `FIXED_POINT stage0=stage1`, `FIXED_POINT stage0=stage2` and
 printed `Artifacts:` directories. Local verification uses Rust projections;
 it does **not** check Rattle contracts.
 
+## Laws you can read
+
+Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 18
+annotated promises about a reminder that asks two people, three times a day,
+to say they are safe. A language model reads their messages; the laws limit
+what its answer can do. One report answers one slot. Doubt never cancels a
+reminder. Nobody answers for somebody else, with one named exception.
+
+```sh
+bash scripts/checkin.sh
+```
+
+The script proves the laws, translates them, compares 50,036 decisions and
+checks that two plausible mistakes are rejected. The laws do not say that
+the model reads a message correctly.
+
 ## Higher-order programs
 
 For example, the [higher-order fixture](examples/higher/kernel.bend)

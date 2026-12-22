@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use crate::kernel;
+
+fn nat(s: &str) -> Option<u64> {
+    let n = s.parse::<u64>().ok()?;
+    if n <= 9007199254740991 { Some(n) } else { None }
+}
+
+fn flag(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn bit(value: bool) -> u64 {
+    if value { 1 } else { 0 }
+}
+
+fn person(s: &str) -> Option<kernel::Person> {
+    match s {
+        "0" => Some(kernel::Person::First),
+        "1" => Some(kernel::Person::Second),
+        _ => None,
+    }
+}
+
+fn author(s: &str) -> Option<kernel::Author> {
+    match s {
+        "0" => Some(kernel::Author::ByFirst),
+        "1" => Some(kernel::Author::BySecond),
+        "2" => Some(kernel::Author::ByHelper),
+        "3" => Some(kernel::Author::ByOther),
+        _ => None,
+    }
+}
+
+fn slot(s: &str) -> Option<kernel::Slot> {
+    match s {
+        "0" => Some(kernel::Slot::Morning),
+        "1" => Some(kernel::Slot::Noon),
+        "2" => Some(kernel::Slot::Evening),
+        "3" => Some(kernel::Slot::Outside),
+        _ => None,
+    }
+}
+
+fn ask_tag(a: kernel::Ask) -> u64 {
+    match a {
+        kernel::Ask::Nobody => 0,
+        kernel::Ask::OnlyFirst => 1,
+        kernel::Ask::OnlySecond => 2,
+        kernel::Ask::Both => 3,
+    }
+}
+
+fn decide(x: &[&str]) -> Option<u64> {
+    Some(match (x[0], x.len()) {
+        ("counts", 8) => bit(kernel::counts(
+            kernel::read(flag(x[1])?, nat(x[2])?),
+            author(x[3])?,
+            person(x[4])?,
+            nat(x[5])?,
+            slot(x[6])?,
+            nat(x[7])?,
+        )),
+        ("ask", 3) => ask_tag(kernel::ask(flag(x[1])?, flag(x[2])?)),
+        ("send", 8) => bit(kernel::may_send(
+            flag(x[1])?,
+            flag(x[2])?,
+            nat(x[3])?,
+            nat(x[4])?,
+            nat(x[5])?,
+            kernel::ask(flag(x[6])?, flag(x[7])?),
+        )),
+        _ => return None,
+    })
+}
+
+#[unconfined]
+pub fn run() -> u8 {
+    let mut count = 0u64;
+    for line in std::io::stdin().lines() {
+        let Ok(text) = line else { return 2 };
+        let fields: Vec<&str> = text.as_str().split(' ').collect();
+        let Some(answer) = decide(&fields) else { return 3 };
+        count += 1;
+        println!("{}", answer);
+    }
+    if count == 0 { 4 } else { 0 }
+}

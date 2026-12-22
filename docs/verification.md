@@ -92,8 +92,9 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 41 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 42 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
+| `bash scripts/checkin.sh` | 18 named contracts; 50,036 matching values from Bend, native code and independent JavaScript expectations; two mutated kernels rejected by their laws. Pointwise validation is off: nested matches are outside it |
 | `bash scripts/higher.sh` | 13 pointwise proofs; 2,201 matching values from Bend, native code and independent JavaScript expectations |
 | `bun run bootstrap` | 7/7 backend definitions checked, 47 forms, 8 named contracts; identical Rattle and AnTT output at stages 0, 1 and 2 |
 | Independent brackets module | 3/3 definitions checked, 2 contracts, 8 correct UTF-8 results from the second output |
