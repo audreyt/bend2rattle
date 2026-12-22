@@ -34,7 +34,7 @@ definitions, including the actual text emitter.
 
 ## Reproducing the source fixed point
 
-After [setup](../README.md#run-locally), run `bun run bootstrap`.
+After [setup](../README.md#try-it), run `bun run bootstrap`.
 
 1. `scripts/seed.ts` checks the Bend proof graph, validates all seven
    runtime definitions against the IR and produces two [FIR tapes](FIR.md).

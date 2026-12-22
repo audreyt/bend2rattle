@@ -9,7 +9,7 @@ that source and the two target files. No verify-and-accept-new-hash mode exists.
 ## Reproduce the checks
 
 Use the repository's Bun version and an already populated Bend cache (see
-[setup](../README.md#run-locally)). From the trusted repository root:
+[setup](../README.md#try-it)). From the trusted repository root:
 
 ```sh
 bun check --no-script checker
