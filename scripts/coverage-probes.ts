@@ -1915,4 +1915,125 @@ def probe(x: U32) -> U32:
 def probe(x: F32) -> F32:
   halve(8n, x, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)`,
   ...shared,
+  "indexed function cell": `def Pick(b: Bool) -> Type:
+  match b:
+    case False{}: Nat
+    case True{}: Nat -> Nat
+type Box<-b: Bool> is Type:
+  Put{x: Pick(b)}
+def make() -> Box<True{}>:
+  Put{x => 1n+x}
+def call(a: Box<False{}>, b: Box<True{}>) -> Nat:
+  Put{x} = a
+  Put{f} = b
+  f(x)
+def probe(n: Nat) -> Nat:
+  call(Put{n}, make())`,
+  "function in next link": `def Pick(b: Bool) -> Type:
+  match b:
+    case False{}: Nat
+    case True{}: Nat -> Nat
+type Chain<-b: Bool> is Type:
+  End{}
+  Next{item: Pick(b), tail: Chain<True{}>}
+def run(c: Chain<False{}>) -> Nat:
+  match c:
+    case End{}: 0n
+    case Next{x, End{}}: x
+    case Next{x, Next{f, rest}}: f(x)
+def probe(n: Nat) -> Nat:
+  run(Next{n, Next{x => 1n+x, End{}}})`,
+  "function in a type box": `type Ty is Type:
+  Ty{A: Type}
+def get(t: Ty) -> Type:
+  Ty{A} = t
+  A
+type Hold<t: Ty> is Type:
+  Hold{v: get(t)}
+def make() -> Hold<Ty{Nat -> Nat}>:
+  Hold{x => 1n+x}
+def call(a: Hold<Ty{Nat}>, b: Hold<Ty{Nat -> Nat}>) -> Nat:
+  Hold{x} = a
+  Hold{f} = b
+  f(x)
+def probe(n: Nat) -> Nat:
+  call(Hold{n}, make())`,
+  "callback in generic array": `def capture(n: U32, x: U32) -> U32:
+  (x + n : U32)
+def make(n: U32) -> Array<(U32 -> U32)>:
+  ALeaf{capture(n)}
+def run(-A: Type, a: Array<A>, f: A -> U32) -> U32:
+  match a:
+    case ALeaf{v}: f(v)
+    case ANode{l,r}: 0
+def probe(n: U32) -> U32:
+  run(U32 -> U32, make(n), g => g(2))`,
+  "project both choices": `def Pick(b: Bool) -> Data:
+  match b:
+    case False{}: Bool
+    case True{}: Nat
+def dup(-b: Bool, +x: Pick(b)) -> Pick(b) & Pick(b):
+  (x, x)
+def total(p: Nat & Nat) -> Nat:
+  (a, b) = p
+  Nat.add(a, b)
+def probe(n: Nat) -> Nat:
+  total(dup(True{}, n))`,
+  "recursive consumer pair": `def Packed() -> Type:
+  @-R: Type -> (Nat -> Nat -> R) -> R
+def build(n: Nat) -> Packed():
+  match n:
+    case 0n: R => use => use(1n, 2n)
+    case 1n+p:
+      build(p)(Packed(), x => y => R => use => use(y, 1n+x))
+def probe(n: Nat) -> Nat:
+  build(n)(Nat, Nat.add)`,
+  "closure before proof binder": `type Wrapped is Type:
+  Hold{f: Nat -> Nat}
+def probe(x: Nat) -> Wrapped:
+  Hold{y => Nat.add(x, y)}
+def last(e: {0n == 0n : Nat}) -> Nat:
+  0n`,
+  "stored function result alias": `def F() -> Type:
+  Nat -> Nat
+type Wrap is Type:
+  Wrap{f: F()}
+def make() -> Wrap:
+  Wrap{x => 1n+x}
+def get(w: Wrap) -> F():
+  Wrap{f} = w
+  f
+def probe(n: Nat) -> Nat:
+  get(make())(n)`,
+  "project closure after proof": `type ResultFn is Type:
+  Keep{f: {0n == 0n : Nat} -> Nat}
+def make(n: Nat) -> ResultFn:
+  Keep{e => 1n+n}
+def invoke(w: ResultFn) -> Nat:
+  Keep{f} = w
+  f({==})
+def probe(n: Nat) -> Nat:
+  invoke(make(n))`,
+  "recursive family in a pair": `type Key is Data:
+  Single{}
+  Double{k: Key}
+  Checked{k: Key}
+def T(k: Key) -> Type:
+  match k:
+    case Single{}: Nat
+    case Double{x}: T(x) & Nat
+    case Checked{x}: T(x) & {0n == 0n : Nat}
+def pack(n: Nat) -> T(Double{Double{Single{}}}):
+  ((n, 2n), 3n)
+def read(p: T(Double{Double{Single{}}})) -> Nat:
+  ((a, b), c) = p
+  Nat.add(a, Nat.add(b, c))
+def probe(n: Nat) -> Nat:
+  read(pack(n))`,
+  "text with characters that nobody sees": `def probe(b: Bool) -> String:
+  match b:
+    case True{}:
+      "a\\u{7f}\\u{200b}b"
+    case False{}:
+      "\\u{1}\\u{2028}!"`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));

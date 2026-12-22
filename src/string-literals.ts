@@ -59,10 +59,9 @@ export function quoteString(s: string): string {
       case "\n": escaped += "\\n"; break;
       case "\r": escaped += "\\r"; break;
       case "\t": escaped += "\\t"; break;
-      default: {
-        const unit = ch.charCodeAt(0);
-        escaped += unit < 32 ? `\\u{${unit.toString(16)}}` : ch;
-      }
+      default:
+        // Rattle takes no control characters, and nobody could see the others.
+        escaped += /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(ch) ? `\\u{${ch.codePointAt(0)!.toString(16)}}` : ch;
     }
   }
   return `"${escaped}"`;
@@ -160,7 +159,7 @@ export class LiteralPool {
     }
     for (const { key, type, term } of this.entries.values()) {
       const values = term.$ === "Text" ? [...term.value].map((c) => c.codePointAt(0)!) : term.values;
-      const base = names.claim(term.$ === "Text" ? literalName(term.value).slice(0, 36) : `lit_list_${term.element.toLowerCase()}`);
+      const base = names.claim(term.$ === "Text" ? literalName(term.value).replace("lit_empty", "lit_text").slice(0, 36) : `lit_list_${term.element.toLowerCase()}`);
       let next: string | undefined;
       for (let i = Math.floor((values.length - 1) / LITERAL_PART); i >= 0; i--) {
         const start = i * LITERAL_PART;
@@ -172,7 +171,6 @@ export class LiteralPool {
           fullName: shortName, shortName, rustName: name, anttName: name, params: [], returnType: type,
           body: this.chain(type, items, next), calls: new Set(next ? [next] : []), recursive: false,
           literal: term.$ === "Text" ? quoteString(String.fromCodePoint(...part) + (next ? "..." : ""))
-            .replace(/[\u0085\u2028-\u202e\u2066-\u2069]/gu, (c) => `\\u{${c.codePointAt(0)?.toString(16)}}`)
             : `[${part.join(", ")}${next ? ", ..." : ""}]`,
         });
         next = shortName;

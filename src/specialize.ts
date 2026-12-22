@@ -5,8 +5,10 @@ import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
 import { literalCases } from "./literal-patterns.ts";
 import { spelling } from "./names.ts";
+import { NAN_BITS } from "./f32.ts";
+import { components } from "./graph.ts";
 import { bits32, fromWord, match, toWord, WORD_DEFINITIONS } from "./words.ts";
-import { apply, collectNames, freeVariables, isNative, isStatic, StructuralTypes, substitute, telescope, unapply, witnesses } from "./structural.ts";
+import { apply, collectNames, freeVariables, isNative, isStatic, mentions, StructuralTypes, substitute, telescope, unapply, witnesses } from "./structural.ts";
 
 /** Retry without expanding higher-order calls. */
 export class NeedsClosures extends Bend2RattleUnsupportedError {}
@@ -92,6 +94,7 @@ class Specializer {
   /** The source name of each opened definition, and of the one being entered. */
   private readonly origin = new Map<string, string>();
   private readonly references = new Map<string, ReadonlySet<string>>();
+  private readonly groups = new Map<string, readonly string[]>();
   /** The functions that have others folded into them. */
   readonly folds = new Set<string>();
   private header = "";
@@ -118,6 +121,27 @@ class Specializer {
     const result = freshBinder(this.reserved, this.next);
     this.next = result.next;
     return result;
+  }
+
+  // A call can be folded back into its caller only inside one cycle.
+  // Walking the whole chain for each call would be quadratic.
+  indexCalls(sources: readonly { name: string; body: LTerm }[]): void {
+    for (const { name, body } of sources) this.references.set(name, collectNames(body));
+    this.index(this.references.keys());
+  }
+
+  // What was indexed before does not lead to a new name, or that would have been
+  // indexed with it. So a cycle through a new name has only new names.
+  private index(names: Iterable<string>): void {
+    for (const group of components(names, (name) => [...this.callees(name)].filter((c) => !this.groups.has(c)))) {
+      for (const name of group) this.groups.set(name, group);
+    }
+  }
+
+  /** The functions that call each other in a cycle through this one. */
+  private group(name: string): readonly string[] {
+    if (!this.groups.has(name)) this.index([name]);
+    return this.groups.get(name)!;
   }
 
   // A constructor or match can have the same spelling at several types.
@@ -323,6 +347,10 @@ class Specializer {
             const bindings = input === value ? [] : [{ i: index, k: label, v: input }];
             let subject: LTerm = value;
             if (term.k === "F32") {
+              for (const { value: bits } of cases.rows) {
+                if (typeof bits !== "number" || (bits & 0x7fffffff) <= 0x7f800000 || bits === NAN_BITS) continue;
+                throw new Bend2RattleUnsupportedError(this.header, `a case for the NaN 0x${bits.toString(16)}: the target has only 0x${NAN_BITS.toString(16)}`);
+              }
               const { i, k } = this.fresh();
               bindings.push({ i, k, v: app({ $: "Ref", k: "F32.bits" }, value) });
               subject = { $: "Var", i, k };
@@ -587,10 +615,15 @@ class Specializer {
   private open(def: Definition, args: readonly Suspension[], depth: number): LTerm {
     const types = this.structural!;
     const { binders, result } = telescope(def.type);
-    // A recursive program from another module needs the same tail calls
-    // and frame workers as a kernel program.
+    if (this.closures && result.$ === "Var" && this.reaches(def.name, def.name)) {
+      const product = this.product(def, binders, result.i, args, depth);
+      if (product) return product;
+    }
+    // An alias can expose a callback before the IO result. It needs the
+    // same tail calls and frame workers as other recursive programs.
     if (this.closures && !this.programs.has(def.name) && types.program(result) &&
-        this.bundle.libraryNames.has(def.name) && !binders.some((b) => b.q.$ === "None") && this.reaches(def.name, def.name)) {
+        !binders.some((b) => b.q.$ === "None" || isStatic(b.A)) && this.reaches(def.name, def.name)) {
+      this.used.add(def.name);
       this.programs.set(def.name, def);
       this.pending.add(def);
       const call = this.tailCall({ $: "Ref", k: def.name }, args, depth);
@@ -619,17 +652,27 @@ class Specializer {
       if (type.$ !== "All") throw new TypeError("telescope changed length");
       if (type.q.$ !== "None" && !isStatic(type.A)) {
         if (!keep && types.takesCallback(type.A)) return inline();
+        // A polymorphic consumer only has a calling convention at its
+        // use site. Expose the result type before building closures.
+        if (keep && !this.reaches(def.name, def.name)) {
+          const { result, binders } = telescope(types.arrows(type.A));
+          if (result.$ === "Var" && binders.some((b) => b.A.$ === "Typ" && b.i === result.i)) return inline();
+        }
         fixed.push(undefined);
         type = type.B;
         continue;
       }
       const arg = args[n];
       if (!arg) return inline();
+      // Check the self-call before replacing A by this instance's type.
+      if (this.header === def.name && type.A.$ === "Typ" && types.grows(arg.term, type.i)) {
+        throw new Bend2RattleUnsupportedError(def.name, `type argument ${type.k} grows in a recursive call; infinitely many specializations`);
+      }
       let value = this.reduce(arg, [], depth + 1);
       if (telescope(type.A).result.$ === "Typ") {
         // A value can choose between types, but the target type is the same for
         // every value. A variable that stands for a type itself has no name.
-        if (types.isOpen(value) && types.isFunction(value) && types.isProof(telescope(value).result)) return inline();
+        if (types.isOpen(value) && types.isFunction(value) && !this.reaches(def.name, def.name)) return inline();
         value = types.withoutValues(value, def.name);
         // Name a type family by its body: Sigma's second type, for example.
         const family = types.familyBody(type.A, value);
@@ -667,6 +710,48 @@ class Specializer {
     }
     const live = args.filter((_, n) => n >= binders.length || !fixed[n]);
     return live.reduce<LTerm>((f, x) => app(f, this.reduce(x, [], depth + 1)), { $: "Ref", k: label });
+  }
+
+  // A result of the form forall R. (A -> B -> ... -> R) -> R is a
+  // product. Recur at one layout rather than specializing on the type and
+  // continuation of each consumer. Only the indices may depend on a field.
+  private product(
+    def: Definition, binders: readonly Extract<LTerm, { $: "All" }>[], result: number,
+    args: readonly Suspension[], depth: number,
+  ): LTerm | undefined {
+    const r = binders.at(-2);
+    const k = binders.at(-1);
+    if (r?.A.$ !== "Typ" || r.i !== result || !k || !this.bundle.libraryNames.has("Pair")) return;
+    const { binders: fields, result: ret } = telescope(k.A);
+    if (ret.$ !== "Var" || ret.i !== result || fields.length < 2 ||
+        fields.some((b) => isStatic(b.A) || b.q.$ === "None" || mentions(b.A, result))) return;
+    const prefix = binders.slice(0, -2);
+    if (args.length < prefix.length) return;
+    const variable = ({ k, i }: { k: string; i: number }): LTerm => ({ $: "Var", k, i });
+    const params = fields.map(() => this.fresh());
+    const pair = (xs: LTerm[], type: boolean) => xs.reduceRight((tail, x): LTerm => type
+      ? app(app({ $: "Ref", k: "Pair" }, x), tail)
+      : { $: "Ctr", k: "Tuple", x: [x, tail] });
+    const layout = pair(fields.map((b) => b.A), true);
+    const pack = params.reduceRight<LTerm>((f, b) => ({ $: "Lam", ...b, f }), pair(params.map(variable), false));
+    const type = prefix.reduceRight<LTerm>((B, b) => ({ ...b, B }), layout);
+    const body = apply(def.body, [...prefix.map(variable), layout, pack]);
+    const packed = prefix.reduceRight<LTerm>((f, { k, i }) => ({ $: "Lam", k, i, f }), body);
+    // Reducing the consumer revisits the call. Give the packed producer
+    // its own name so it cannot be mistaken for the original helper.
+    const name = this.structural!.names.generated(`product ${def.name}`, `${spelling(def.name)}.product`);
+    this.used.add(def.name);
+    const value = this.open({ name, type, body: packed }, args.slice(0, prefix.length), depth + 1);
+    const consumer = this.fresh();
+    const unpack = (x: LTerm, n: number): LTerm => {
+      const last = n === params.length - 2;
+      const rest = last ? params[n + 1]! : this.fresh();
+      const f = last ? apply(variable(consumer), params.map(variable)) : unpack(variable(rest), n + 1);
+      const h: LTerm = { $: "Lam", ...params[n]!, f: { $: "Lam", ...rest, f } };
+      return app({ $: "Mat", k: "Tuple", h, m: { $: "Efq" } }, x);
+    };
+    const use: LTerm = { $: "Lam", ...this.fresh(), f: { $: "Lam", ...consumer, f: unpack(value, 0) } };
+    return this.reduce(suspend(use), args.slice(prefix.length), depth + 1);
   }
 
   /** What follows an IO program, as a function of its answer. */
@@ -739,11 +824,12 @@ class Specializer {
     // Folding a direct self-call into another definition expands it forever.
     if (this.closures && name !== this.header && this.callees(name).has(name)) return false;
     return this.header !== "" && name !== this.header && (this.relays.has(name) || !this.relays.has(this.header))
-      && this.reaches(name, this.header) && this.reaches(this.header, name);
+      && this.group(name) === this.group(this.header);
   }
 
   /** Whether a call of `from` can lead to a call of `to`. */
   private reaches(from: string, to: string): boolean {
+    if (from === to) return this.group(from).length > 1 || this.callees(from).has(from);
     const seen = new Set<string>();
     const queue = [from];
     for (let name = queue.pop(); name !== undefined; name = queue.pop()) {
@@ -841,12 +927,25 @@ class Specializer {
     return this.reduce(suspend(term), [], 0);
   }
 
-  /** The definition with everything expanded. If it calls a function from outside, it becomes an IO program. */
-  enter(def: Definition): Definition {
+  // Stored closures are opened later, after the last definition has been
+  // expanded. Lexical levels must still refer to their own parameters.
+  scope(def: Definition): void {
     this.remaining = LIMIT;
     this.copies.clear();
     this.functions.clear();
     this.proofs.clear();
+    this.header = this.structural ? this.source(def.name) : "";
+    this.frame = def.frame;
+    this.reserved.clear();
+    for (let t = def.type; t.$ === "All"; t = t.B) {
+      this.reserved.add(t.k.replaceAll("_", "").toLowerCase());
+      this.noteFunction(t.i, t.A);
+    }
+  }
+
+  /** The definition with everything expanded. If it calls a function from outside, it becomes an IO program. */
+  enter(def: Definition): Definition {
+    this.scope(def);
     this.sequenced = false;
     const body = this.entry(def);
     if (!this.sequenced) return { ...def, body };
@@ -863,12 +962,6 @@ class Specializer {
   }
 
   entry(def: Definition): LTerm {
-    this.header = this.structural ? this.origin.get(def.name) ?? def.name : "";
-    this.frame = def.frame;
-    this.reserved.clear();
-    for (let t = def.type; t.$ === "All"; t = t.B) {
-      this.reserved.add(t.k.replaceAll("_", "").toLowerCase());
-    }
     if (!this.structural && !this.curried.has(def.name)) return this.normalize(def.body);
     // Eta-expand a function-valued result even when a match or a partial
     // application, rather than a lambda, supplies the returned function.
@@ -876,7 +969,6 @@ class Specializer {
     let type = def.type;
     while (type.$ === "All") {
       args.push(suspend({ $: "Var", k: type.k, i: type.i }));
-      this.noteFunction(type.i, type.A);
       type = type.B;
     }
     // Run an IO program with a last step that only gives its result.
@@ -896,7 +988,7 @@ class Specializer {
   // The field type tells us how many arguments a stored value still needs.
   invoke(term: LTerm, type: LTerm) {
     const types = this.structural!;
-    const { binders, result } = telescope(types.program(type) ? type : types.normalize(type));
+    const { binders, result } = telescope(types.arrows(type));
     const args = binders.map((b) => {
       const { i, k } = this.fresh();
       this.noteFunction(i, b.A);
@@ -1002,6 +1094,7 @@ export function prepareDefinitions(
     }
   }
   const pass = new Specializer(helpers, curried, bundle, structural, relays, closures);
+  if (structural) pass.indexCalls(sources);
   for (const def of roots) if (structural?.program(telescope(def.type).result)) pass.programs.set(def.name, def);
   const definitions = roots.map(d => pass.enter(d));
   const entries = new Set(roots.map((d) => d.name));
@@ -1022,6 +1115,7 @@ export function prepareDefinitions(
   return {
     definitions,
     entries,
+    scope: (def: Definition) => pass.scope(def),
     invoke: (term: LTerm, type: LTerm) => pass.invoke(term, type),
     normalize: (term: LTerm) => pass.normalize(term),
     finish: () => pass.finish(),

@@ -405,7 +405,7 @@ function emitAnttExpr(
 
 // A wildcard expands into patterns whose fields must not capture the body.
 function patternNames(ir: IrModule, env: ReadonlyMap<string, string>): Names {
-  return ir.structural ? new Names([...env.keys(), ...ir.defs.map((d) => d.anttName)]) : new Names();
+  return ir.anttNames ? new Names(env.keys(), [ir.anttNames]) : new Names();
 }
 
 // AnTT does not let a case mention the variable that is matched. There it is
@@ -1721,7 +1721,23 @@ function cloneImpl(adt: IrAdt, ir: IrModule): string[] {
   ];
 }
 
-function emitAdtRust(adt: IrAdt, ir: IrModule): string {
+// A derived clone states a relation on the fields. A caller that passes
+// the copy to another function needs equality of the whole record.
+function copiedRecords(ir: IrModule): ReadonlySet<string> {
+  const copied = new Set<string>();
+  for (const def of ir.defs) {
+    const records = new Map(def.params.flatMap((p) => p.type.kind === "Adt" && ir.trees?.owned.has(p.type.name) &&
+      ir.adtByName.get(p.type.name)?.kind === "struct" ? [[p.rustName, p.type.name] as const] : []));
+    if (!records.size) continue;
+    for (const e of treeClones(ir, def.params, def.body)?.keys() ?? []) {
+      const record = e.kind === "Var" && records.get(e.name);
+      if (record) copied.add(record);
+    }
+  }
+  return copied;
+}
+
+function emitAdtRust(adt: IrAdt, ir: IrModule, copied: boolean): string {
   const lines: string[] = [];
   // Bend may drop any value; Rattle asks each type to say so.
   const drop = ir.structural ? ", Drop" : "";
@@ -1739,11 +1755,6 @@ impl Model for ${adt.shortName} {
 }`;
   }
   const cyclic = ir.trees?.cycles.has(adt.shortName) === true;
-  // A derived clone states a relation on the fields. A caller that passes
-  // the copy to another function needs equality of the whole record.
-  const copied = adt.kind === "struct" && ir.trees?.owned.has(adt.shortName) && ir.defs.some((def) =>
-    def.params.some((p) => p.type.kind === "Adt" && p.type.name === adt.shortName &&
-      [...treeClones(ir, def.params, def.body)?.keys() ?? []].some((e) => e.kind === "Var" && e.name === p.rustName)));
   const derive = cyclic || copied ? `#[derive(Drop)]${total}` : ir.trees?.owned.has(adt.shortName) ? `#[derive(Clone${drop})]${total}` : "#[derive(Clone, Copy)]";
   if (adt.kind === "enum") {
     lines.push(derive);
@@ -1911,8 +1922,9 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
     lines.push("");
   }
 
+  const copied = copiedRecords(ir);
   for (const adt of ir.adts) {
-    lines.push(emitAdtRust(adt, ir));
+    lines.push(emitAdtRust(adt, ir, copied.has(adt.shortName)));
     lines.push("");
   }
 

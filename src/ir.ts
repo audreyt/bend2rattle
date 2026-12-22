@@ -289,6 +289,7 @@ export interface IrModule {
   readonly trees?: TreeLayout;
   /** Every datatype is a target datatype, and subtraction stops at zero. */
   readonly structural?: boolean;
+  readonly anttNames?: ReadonlySet<string>;
   adts: IrAdt[];
   adtByName: Map<string, IrAdt>;
   ctorToAdt: Map<string, { adt: IrAdt; ctor: IrAdtCtor }>;
@@ -843,6 +844,28 @@ function lowerModule(
     if (into && put) return { kind: "Ctor", adt: into.shortName, ctor: put.shortName, args: [value] };
     const held = holds(from, expected);
     if (from && held) return openUnion(value, from, held, expected, ctx, (v) => v);
+    // A pair can carry two choices. Destructure it once, so neither
+    // projecting nor checking the fields repeats the original computation.
+    if (actual.kind === "Adt" && expected.kind === "Adt") {
+      const a = structural!.adtByName.get(actual.name);
+      const b = structural!.adtByName.get(expected.name);
+      const src = a?.ctors[0], dest = b?.ctors[0];
+      if (a?.kind === "struct" && b?.kind === "struct" && a.fullName === b.fullName &&
+          src && dest && src.fullName === "Tuple" && dest.fullName === src.fullName && src.fields.length === dest.fields.length) {
+        const binds = src.fields.map(() => temporaryNames!.claim(`b2r_value${temporaries++}`));
+        const args = src.fields.map((f, i) => convert(typed({ kind: "Var", name: binds[i]! }, f.type), dest.fields[i]!.type, ctx));
+        return typed({ kind: "Match", scrutinee: value, arms: [{
+          pattern: { kind: "Ctor", adt: a.shortName, ctor: src.shortName, binds },
+          body: { kind: "Ctor", adt: b.shortName, ctor: dest.shortName, args },
+        }] }, expected);
+      }
+    }
+    // An expanded callee can be the first place a callback becomes visible.
+    // Sequence its callers too, rather than treating the step as its answer.
+    const step = actual.kind === "Adt" && structural!.adtByName.get(actual.name);
+    if (!closures && step && step.fullName === "IO.OP" && step.ctors[0]?.fields[0] && sameType(step.ctors[0].fields[0].type, expected)) {
+      throw new NeedsClosures(ctx, "a caller must wait for a callback");
+    }
     const name = (t: IrType) => t.kind === "Adt" ? t.name : t.kind;
     throw new Bend2RattleUnsupportedError(ctx, `cannot convert ${name(actual)} to ${name(expected)}`);
   };
@@ -990,7 +1013,7 @@ function lowerModule(
     const given = adt.given;
     const type = structural?.functionTypes.get(adt.shortName);
     if (!structural || !given || !type) throw new Bend2RattleUnsupportedError(ctx, "function value of unknown type");
-    const result = given.program ?? splitAll(structural.normalize(type)).ret;
+    const result = splitAll(structural.arrows(type)).ret;
     const step = given.io ? structural.step(result, ctx) : given.answer;
     // An inner closure can capture an argument of the outer dispatcher.
     const args = given.params.map((t, i) => param(`arg${i}`, locals.claim(`b2r_arg${i}`), t));
@@ -1024,6 +1047,17 @@ function lowerModule(
     adt.kind = "enum";
     const value = capture(branches, lowerExpr(body, inner, ctx, "runtime", branches.calls, branches.step), scope);
     return aliases.length ? { kind: "Let", bindings: aliases, body: value } : value;
+  };
+
+  // A tagged field can be a function at one index and data at another.
+  // Never guess between two different calling conventions.
+  const functionChoice = (union: IrAdt, ctx: string) => {
+    const choices = union.ctors.filter((c) => {
+      const type = c.fields[0]!.type;
+      return type.kind === "Adt" && structural!.adtByName.get(type.name)?.given;
+    });
+    if (choices.length > 1) throw new Bend2RattleUnsupportedError(ctx, `ambiguous function type in ${union.shortName}`);
+    return choices[0];
   };
 
   // What several branches of an IO program go on with is a function of its own.
@@ -1116,6 +1150,14 @@ function lowerModule(
     term: LTerm, env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, expected?: IrType,
   ): IrExpr => {
     const adt = expected?.kind === "Adt" && structural?.adtByName.get(expected.name);
+    if (adt && adt.union && mode === "runtime") {
+      const { head, args } = unapply(term);
+      const arity = head.$ === "Ref" ? proofs.get(head.k)?.length ?? NATIVE_OPERATIONS[head.k]?.args?.length : undefined;
+      if (term.$ === "Lam" || term.$ === "Mat" || term.$ === "Efq" || (arity !== undefined && args.length < arity)) {
+        const choice = functionChoice(adt, ctx);
+        if (choice) return convert(lowerExpr(term, env, ctx, mode, callsOut, choice.fields[0]!.type), expected, ctx);
+      }
+    }
     if (closures && adt && adt.given && term.$ !== "Var" && term.$ !== "Let" && term.$ !== "Ann" && mode === "runtime") {
       const { head } = unapply(term);
       if (head.$ !== "Ref" || head.k !== PROGRAM) return lowerClosure(term, adt, env, ctx);
@@ -1335,7 +1377,12 @@ function lowerModule(
           ...join.captured, ...(join.answer ? [lowerExpr(args[0]!, env, ctx, mode, callsOut, join.answer)] : []),
         ] }, join.step);
       }
-      const type = head.$ === "Var" ? variableTypes.get(head.i) : undefined;
+      // A result behind a type alias can itself be a function. Separate
+      // the call's arguments from those supplied to its result.
+      const sig = head.$ === "Ref" && structural ? sigByFullName.get(head.k) : undefined;
+      const arity = sig && head.$ === "Ref" ? proofs.get(head.k)?.length ?? sig.params.length : 0;
+      const returned = sig && args.length > arity ? sig.returnType : undefined;
+      const type = head.$ === "Var" ? variableTypes.get(head.i) : returned;
       const frame = frames.get(ctx);
       if (frame && type?.kind === "Adt" && type.name === frame.adt.shortName && args.length === 1) {
         const fn = frame.resume;
@@ -1344,19 +1391,27 @@ function lowerModule(
           lowerExpr(head, env, ctx, mode, callsOut, type), lowerExpr(args[0]!, env, ctx, mode, callsOut, frame.answer),
         ] }, frame.step);
       }
-      const given = type?.kind === "Adt" ? structural?.adtByName.get(type.name)?.given : undefined;
-      const next = args.at(-1);
+      const union = type && structural?.unionOf(type);
+      const choice = union && functionChoice(union, ctx);
+      const callable = choice?.fields[0]?.type ?? type;
+      const given = callable?.kind === "Adt" ? structural?.adtByName.get(callable.name)?.given : undefined;
+      if (choice && !closures) throw new NeedsClosures(ctx, "application of a tagged function");
+      const supplied = returned ? args.slice(arity) : args;
+      const next = supplied.at(-1);
       const tail = next?.$ === "Lam" && next.f.$ === "Ctr" && next.f.k === "Emit" &&
         next.f.x[0]?.$ === "Var" && next.f.x[0].i === next.i;
-      if (type?.kind === "Adt" && given && (args.length === given.passed.length ||
-          (closures && given.io && args.length === given.passed.length + 2))) {
+      if (callable?.kind === "Adt" && given && (supplied.length === given.passed.length ||
+          (closures && given.io && supplied.length === given.passed.length + 2))) {
         if (!closures) throw new NeedsClosures(ctx, "indirect application");
-        const branches = application(structural!.adtByName.get(type.name)!, ctx);
+        const branches = application(structural!.adtByName.get(callable.name)!, ctx);
         const fn = dispatcher(branches.adt);
         callsOut.add(fn);
-        const values = args.filter((_, n) => given.passed[n] === "value");
-        const call = typed({ kind: "Call", fn, args: [lowerExpr(head, env, ctx, mode, callsOut),
+        const values = supplied.filter((_, n) => given.passed[n] === "value");
+        const invoke = (f: IrExpr) => typed({ kind: "Call", fn, args: [f,
           ...values.map((x, n) => lowerExpr(x, env, ctx, mode, callsOut, given.params[n]))] }, branches.step);
+        const value = returned && head.$ === "Ref" ? lowerCall(head.k, args.slice(0, arity), env, ctx, mode, callsOut)
+          : lowerExpr(head, env, ctx, mode, callsOut);
+        const call = union && choice ? openUnion(value, union, choice, branches.step, ctx, invoke) : invoke(value);
         if (!given.io || tail) return call;
         if (next?.$ !== "Lam" || expected?.kind !== "Adt" || branches.step.kind !== "Adt") {
           throw new Bend2RattleUnsupportedError(ctx, "stored IO call without a continuation");
@@ -1618,6 +1673,15 @@ function lowerModule(
         ctx,
         `partial/over-application of '${sig.shortName}' (${live.length} vs ${sig.params.length} args)`,
       );
+    }
+    // The index can make a tagged argument empty. Reject that branch in
+    // the caller's precondition; there is no Empty value to pass on.
+    if (structural && live.some((arg, n) => {
+      const type = arg.$ === "Var" && variableTypes.get(arg.i);
+      return type && structural.unionOf(type) && isEmpty(sig.params[n]!.type);
+    })) {
+      const value = structural.inhabitant(sig.returnType);
+      if (value) return { kind: "Impossible", value, resultType: sig.returnType };
     }
     callsOut.add(sig.shortName);
     const frame = frames.get(fnName);
@@ -1923,7 +1987,9 @@ function lowerModule(
   const defs: IrDef[] = [];
   const defByName = new Map<string, IrDef>();
 
-  for (const { name: fullName, body: loweredV, frame } of prepared.definitions) {
+  for (const definition of prepared.definitions) {
+    const { name: fullName, body: loweredV, frame } = definition;
+    if (closures) prepared.scope(definition);
     const sig = sigByFullName.get(fullName)!;
     const calls = new Set<string>();
     if (structural) variableTypes.clear();
@@ -2012,7 +2078,7 @@ function lowerModule(
       const type: IrType = { kind: "Adt", name };
       const fn = dispatcher(adt);
       const params = [param("fn", fnParam, type), ...args];
-      const result = given.program ?? splitAll(structural.normalize(structural.functionTypes.get(name)!)).ret;
+      const result = splitAll(structural.arrows(structural.functionTypes.get(name)!)).ret;
       results.set(fn, result);
       const shown = structural.shown(step);
       if (shown) {
@@ -2076,6 +2142,11 @@ function lowerModule(
         : { kind: "Ctor", adt: step.name, ctor: structural.adtByName.get(step.name)!.ctors[0]!.shortName, args: [value] };
       def.body = sequenceCalls({ ...original, params: def.params }, {
         adts: structural.adtByName, waiting, step, typeOf: (e) => typeOf(e, name),
+        impossible: () => {
+          const value = structural.inhabitant(step);
+          if (!value) throw new Bend2RattleUnsupportedError(name, "no witness for an impossible step");
+          return { kind: "Impossible", value, resultType: step };
+        },
         finish,
         call: (fn, args, env, then) => {
           const save = (rest: Rest): IrExpr => {
@@ -2350,7 +2421,7 @@ function lowerModule(
     ...(structural && uncalled.length > 0 && { uncalled }),
     ...(layout.trees && { trees: layout.trees }),
     ...(structural && {
-      structural: true, renamed: structural.names.renamed,
+      structural: true, renamed: structural.names.renamed, anttNames: new Set(defs.map((d) => d.anttName)),
       support: structural.names.support(defs.flatMap((d) => d.params.map((p) => p.rustName))),
     }),
     ...(continueAction && { continueAction }),

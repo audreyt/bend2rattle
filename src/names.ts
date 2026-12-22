@@ -63,13 +63,18 @@ export class Names {
   private readonly used: Set<string>;
   private readonly assigned = new Map<string, string>();
 
-  constructor(reserved: Iterable<string> = []) {
+  // Local scopes consult the module's names without copying them per binder.
+  constructor(reserved: Iterable<string> = [], private readonly outer: readonly ReadonlySet<string>[] = []) {
     this.used = new Set(reserved);
+  }
+
+  private has(name: string): boolean {
+    return this.used.has(name) || this.outer.some((scope) => scope.has(name));
   }
 
   claim(base: string, separator = "_", first = 2, beside?: Names): string {
     let name = base;
-    for (let n = first; this.used.has(name) || beside?.used.has(name); n++) name = `${base}${separator}${n}`;
+    for (let n = first; this.has(name) || beside?.has(name); n++) name = `${base}${separator}${n}`;
     this.used.add(name);
     beside?.used.add(name);
     return name;
@@ -87,7 +92,7 @@ export class Names {
   condition(base: string): string {
     // Preserve the existing escape for Base's Nat.read.fits.
     let name = `${base}_fits`;
-    while (this.used.has(name)) name += "_here";
+    while (this.has(name)) name += "_here";
     return this.claim(name);
   }
 
@@ -218,7 +223,7 @@ export class StructuralNames {
   }
 
   locals(extra: Iterable<string> = []): Names {
-    return new Names([...this.rust.taken, ...this.specs.taken, ...extra, "_", "from"]);
+    return new Names([...extra, "_", "from"], [this.rust.taken, this.specs.taken]);
   }
 
   support(params: Iterable<string>) {

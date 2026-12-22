@@ -11,21 +11,21 @@ benchmarks and a linter. The script tries `--structural` on each.
 | unfinished on purpose | 28 |
 | import a file that is not there | 14 |
 | only proofs and generic definitions, so nothing runs | 56 |
-| **translated** | **1346** |
-| not translated, [see below](#not-translated) | 42 |
+| **translated** | **1372** |
+| not translated, [see below](#not-translated) | 16 |
 
-1069 of the translated programs have a `main` that takes nothing. The script runs
+1089 of the translated programs have a `main` that takes nothing. The script runs
 it with Bend and in the Rust projection. An IO program gets the same scripted
 host in both, and has to ask for the same things in the same order.
 
 | Answer | Programs |
 | --- | --- |
-| the same | 1017 |
+| the same | 1036 |
 | another | 0 |
 | not compared: Bend refuses to run it, or stops with an error | 22 |
 | not compared: `main` is a type or a proof | 21 |
+| not compared: the Rust projection needs more than a minute | 4 |
 | not compared: Bend needs more than a minute | 4 |
-| not compared: the Rust projection needs more than a minute | 3 |
 | not compared: too deep for the stack of one of the two | 2 |
 
 This compares answers. See [structural mode](structural.md#evidence) for what a
@@ -33,19 +33,8 @@ real Rattle proved.
 
 ## Not translated
 
-* Two uses of one array see each other's writes. A function here has one answer. (11)
-  * `bench/runtime/histogram/main.bend`
-  * `tests/reg/brw_audit2_array_field.bend`
-  * `tests/reg/brw_audit2_array_match.bend`
-  * `tests/reg/spin_array_hold.bend`
-  * `tests/run/array_atomic_fadd.bend`
-  * `tests/run/array_fork_unshare.bend`
-  * `tests/run/array_fork.bend`
-  * `tests/run/array_lent.bend`
-  * `tests/run/array_nested_fork.bend`
-  * `tests/run/array_redirect_race.bend`
-  * `tests/run/stencil3d.bend`
-* It never ends, or nothing in its shape shows that it does. (11)
+* It never ends, or nothing in its shape shows that it does. (12)
+  * `demos/pure_hvm5_mini/main.bend`
   * `tests/check/string_literal_descends.bend`
   * `tests/check/unsafe_field.bend`
   * `tests/check/unsafe_loop.bend`
@@ -57,36 +46,8 @@ real Rattle proved.
   * `tests/run/unsafe_forward.bend`
   * `tests/run/unsafe_mark.bend`
   * `tests/run/unsafe_mutual.bend`
-* Its translation takes more than 60 seconds. (4)
-  * `bench/checker/defs_12800/main.bend`
-  * `bench/checker/generics_3200/main.bend`
-  * `bench/checker/proofs_3200/main.bend`
-  * `tests/compile/generic_flat_instance.bend`
-* Its types never end, and each needs a datatype. (3)
+* Its types never end, and each needs a datatype. (4)
   * `tests/check/eta_recursive_type.bend`
+  * `tests/compile/generic_flat_instance.bend`
   * `tests/compile/gpu_reach_closure_grow.bend`
   * `tests/compile/gpu_reach_closure_nested.bend`
-* use: cannot call a function inside the value-dependent type Pick as a host callback (3)
-  * `tests/compile/gpu_reach_closure_chain.bend`
-  * `tests/compile/gpu_reach_closure_instances.bend`
-  * `tests/compile/gpu_reach_closure_mutual.bend`
-* defs: recursive function that takes or returns a function (1)
-  * `demos/pure_hvm5_mini/main.bend`
-* compare_curve: unsupported expression AST node 'Rfl' (1)
-  * `evals/hard.protocol_equivalence.bend`
-* parallel_confluence: recursive function that takes or returns a function (1)
-  * `evals/hell.combinator_confluence.bend`
-* split_cost: type argument is not closed (1)
-  * `evals/hell.loop_normalization.bend`
-* affine: partial/over-application of 'capture' (1 vs 2 args) (1)
-  * `tests/compile/array_generic_cell.bend`
-* use: cannot call a function inside the value-dependent type Down as a host callback (1)
-  * `tests/compile/gpu_reach_closure_far.bend`
-* run: cannot convert StepU32 to U32 (1)
-  * `tests/compile/gpu_reach_closure_indexed.bend`
-* Hold.Hold.v: no target type for '_' (1)
-  * `tests/compile/gpu_reach_closure_typed.bend`
-* call: cannot call a function inside the value-dependent type Pick as a host callback (1)
-  * `tests/compile/gpu_reach_closure_wrapped.bend`
-* caller3: cannot convert PairPickPick to PairNode3Node3 (1)
-  * `tests/reg/unfold_poly_hot.bend`

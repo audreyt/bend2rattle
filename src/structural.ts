@@ -322,6 +322,12 @@ export class StructuralTypes {
     return freeVariables(type, () => ANY);
   }
 
+  // Only type arguments count: a growing value index keeps the same layout.
+  grows(arg: LTerm, i: number): boolean {
+    return arg.$ === "ADT" && this.typeArguments(arg).some((a) =>
+      a.$ === "Var" ? a.i === i : this.grows(a, i));
+  }
+
   // Grow<A> with a Grow<Pair<A, A>> inside would need a target type for every size.
   private checkGrowth(type: string, ctor: BendCtr, parameters: number, ctx: string): void {
     const { binders } = telescope(this.bundle.bend.term_lower(ctor.T, 0));
@@ -329,7 +335,7 @@ export class StructuralTypes {
       if (field.q.$ === "None" || field.A.$ !== "ADT" || field.A.k !== type) continue;
       for (const [i, arg] of field.A.x.entries()) {
         const b = binders[i];
-        if (b?.A.$ === "Typ" && arg.$ === "ADT" && this.typeArguments(arg).some((a) => a.$ === "Var" && a.i === b.i)) {
+        if (b?.A.$ === "Typ" && this.grows(arg, b.i)) {
           throw new Unsupported(ctx, `type argument ${b.k} grows inside ${type}.${ctor.k}`);
         }
       }
@@ -380,11 +386,24 @@ export class StructuralTypes {
   // An alias starts counting its binders at zero again.
   arrows(type: LTerm, depth = 0): LTerm {
     if (this.program(type)) return type;
-    const arrow = this.normalize(type);
+    if (type.$ === "All" && type.i === depth) return { ...type, B: this.arrows(type.B, depth + 1) };
+    // A type alias starts its own levels at zero. Keep arguments from
+    // the caller out of that range until all the new arrows have levels.
+    const saved = new Map<number, LTerm>();
+    const safe = freeVariables(type, (i) => {
+      if (i < 0 || i >= depth) return;
+      const key = -2_000_000 - i;
+      saved.set(key, { $: "Var", k: "_", i });
+      return { $: "Var", k: "_", i: key };
+    });
+    const arrow = this.normalize(safe);
     if (arrow.$ !== "All") return type;
-    const B = this.arrows(arrow.B, depth + 1);
-    if (arrow.i === depth) return { ...arrow, B };
-    return { ...arrow, i: depth, B: substitute(B, arrow.i, { $: "Var", k: arrow.k, i: depth }) };
+    const rename = (t: LTerm, level: number, scope: Map<number, LTerm>): LTerm => {
+      if (t.$ !== "All") return freeVariables(t, (i) => scope.get(i));
+      const inner = new Map(scope).set(t.i, { $: "Var", k: t.k, i: level });
+      return { ...t, i: level, A: rename(t.A, level, scope), B: rename(t.B, level + 1, inner) };
+    };
+    return this.arrows(rename(arrow, depth, saved), depth);
   }
 
   /** The A of an IO(A). */
@@ -576,7 +595,7 @@ export class StructuralTypes {
       // All value indices share this layout. A field whose type depends on
       // one must hold every choice, even if the first use fixes the index.
       const { binders } = telescope(this.bundle.bend.term_lower(source.T, 0));
-      const args = binders.map((b, n) => isStatic(b.A) ? x?.[n] : ANY);
+      const args = binders.map((b, n) => isStatic(b.A) || this.typeBox(b.A, x?.[n]) ? x?.[n] : ANY);
       return source.c.map((ctor) => ({ ctor, args }));
     });
     const ctors: StructuralCtor[] = [];
@@ -729,6 +748,28 @@ export class StructuralTypes {
         const name = this.name(choice, ctx);
         const chosen = choices.find((c) => c.fullName === `${union.shortName}.${name}`);
         if (chosen) return chosen;
+        // The checker may expose another layer inside a pair. Its field
+        // still has the recursive family's shared representation.
+        const record = this.normalize(choice);
+        if (record.$ === "ADT") {
+          const source = this.bundle.book.tlds[record.k];
+          const ctor = source?.$ === "ADT" && source.c.find((c) => c.k === constructor);
+          if (ctor) {
+            const fields = this.fields(ctor, record.x).filter((b) => b.q.$ !== "None" && !isStatic(b.A) && !this.isProof(b.A));
+            const matches = choices.filter((c) => {
+              const field = c.fields[0]!.type;
+              const adt = field.kind === "Adt" && this.adtByName.get(field.name);
+              if (!adt || adt.fullName !== record.k) return false;
+              const dest = this.constructors(adt).find((d) => d.fullName === constructor);
+              return dest && dest.fields.length === fields.length && dest.fields.every(({ type }, n) => {
+                const child = this.name(fields[n]!.A, ctx);
+                if (type.kind !== "Adt") return child === type.kind;
+                return child === type.name || this.unionOf(type)?.ctors.some((a) => a.fullName === `${type.name}.${child}`);
+              });
+            });
+            if (matches.length === 1) return matches[0]!;
+          }
+        }
       }
     }
     if (!found || other) throw new Unsupported(ctx, `${found ? "more than one" : "no"} type of ${union.shortName} has the constructor ${constructor ?? "of an empty match"}`);
@@ -742,6 +783,17 @@ export class StructuralTypes {
     return { adt, ctor: ctor as StructuralCtor };
   }
 
+  // A one-constructor record containing only types is a type argument
+  // in disguise. Keep its contents both in the key and in the fields.
+  private typeBox(domain: LTerm, arg?: LTerm): arg is Extract<LTerm, { $: "Ctr" }> {
+    if (arg?.$ !== "Ctr" || !arg.x.length) return false;
+    const type = this.normalize(domain);
+    const source = type.$ === "ADT" && this.bundle.book.tlds[type.k];
+    if (!source || source.$ !== "ADT" || source.c.length !== 1 || type.$ !== "ADT") return false;
+    const ctor = source.c[0]!;
+    return ctor.k === arg.k && this.fields(ctor, type.x).every((b) => b.A.$ === "Typ");
+  }
+
   // Quantities and value indices leave no trace at runtime. A family such as
   // the second component of Sigma has one target type for all its arguments.
   private typeArguments(type: Extract<LTerm, { $: "ADT" }>): LTerm[] {
@@ -750,6 +802,7 @@ export class StructuralTypes {
     const { binders } = telescope(this.bundle.bend.term_lower(source.T, 0));
     return type.x.flatMap((arg, i) => {
       const domain = binders[i]!.A;
+      if (this.typeBox(domain, arg)) return arg.x;
       return telescope(domain).result.$ === "Typ" ? [this.familyBody(domain, arg)] : [];
     });
   }

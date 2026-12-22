@@ -242,6 +242,22 @@ describe("structural mode", () => {
       "def probe(x: Chain<(Nat -> Nat)>) -> Nat:\n  0n")).rejects.toThrow("type argument A grows");
   });
 
+  test("refuses a recursive call that doubles its type argument", async () => {
+    await expect(translate(
+      "type Dup<A: Data> is Data:\n  Dup{x: A, y: A}\n" +
+      "def grow(-A: Data, n: Nat, +x: A) -> Nat:\n  match n:\n" +
+      "    case 0n: 0n\n    case 1n+p: grow(Dup<A>, p, Dup{x, x})\n" +
+      "def probe(n: Nat) -> Nat:\n  grow(U32, n, 0)")).rejects.toThrow("infinitely many specializations");
+  });
+
+  test("refuses a case for a NaN that the target does not have", async () => {
+    const pattern = (bits: number) => `F32{${Array.from({ length: 32 }, (_, i) => (bits >>> i) & 1)
+      .reduceRight((tail, b) => `WCon{${b ? "True" : "False"}{}, ${tail}}`, "WNil{}")}}`;
+    const probe = (bits: number) => `def probe(x: F32) -> Nat:\n  match x:\n    case ${pattern(bits)}: 1n\n    case _: 0n`;
+    await translate(probe(0x7fc00000));
+    await expect(translate(probe(0x7fc00001))).rejects.toThrow("a case for the NaN 0x7fc00001");
+  });
+
   test("goes back to the start for a last call and unwinds a stack for a pending sum", async () => {
     const loop = (last: string) => "def all(xs: List<String>) -> IO(Nat):\n  match xs:\n    case Nil{}:\n      IO.pure(Nat, 0n)\n    case x <> rest:\n" +
       `      do IO<Nat>:\n        IO.print(x)\n${last}\ndef probe(xs: List<String>) -> IO(Nat):\n  all(xs)`;

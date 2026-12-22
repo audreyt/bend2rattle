@@ -19,7 +19,7 @@ export const f32Literal = {
   rust: (bits: number) => `MaybeNan::<f32>::new(f32::from_bits(${bits}u32))`,
   spec: (bits: number) => `(b2r_float.canonicalize (b2r_bits.of_bits b2r_float.binary32 ${bits}))`,
 };
-const NAN_BITS = 0x7fc00000;
+export const NAN_BITS = 0x7fc00000;
 const TWO_TO_32 = 0x4f800000;
 
 const infix = (sign: string, name: string): F32Operation => ({

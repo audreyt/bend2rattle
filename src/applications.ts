@@ -60,6 +60,7 @@ interface Steps {
   readonly typeOf: (expr: IrExpr) => IrType;
   readonly call: (fn: string, args: IrExpr[], env: Scope, then: Then | undefined) => IrExpr;
   readonly finish: Then;
+  readonly impossible: () => IrExpr;
 }
 
 // For a stored function we learn whether it can reach a host handle only
@@ -67,6 +68,8 @@ interface Steps {
 export function sequenceCalls(def: IrDef, steps: Steps): IrExpr {
   const visit = (expr: IrExpr, env: Scope, then?: Then): IrExpr => {
     const done = then ?? steps.finish;
+    // No continuation runs in a branch excluded by the source indices.
+    if (expr.kind === "Impossible") return steps.impossible();
     if (!mentions(expr, (e) => e.kind === "Call" && steps.waiting.has(e.fn))) return done(expr);
     const each = (args: IrExpr[], build: (values: IrExpr[]) => IrExpr, values: IrExpr[] = []): IrExpr => {
       const arg = args[values.length];

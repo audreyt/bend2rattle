@@ -1,10 +1,17 @@
 # bend2rattle
 
-Translate a subset of [Bend 2](https://github.com/bendlang/bend) into
-[Rattle](https://github.com/anthropics/rattle) source and AnTT
-specifications. Give the translator a Bend module and, optionally, a set of
-laws and their proofs. Inspect the generated functions, their contracts and
-the manifest that maps each law to its target.
+Translate the full [Bend 2](https://github.com/bendlang/bend) language into
+[Rattle](https://github.com/anthropics/rattle) code and AnTT specifications.
+Give the translator a Bend module and, if you have them, laws with their proofs.
+You get a Rattle library: ordinary functions, a contract for each that says what
+it computes, the proofs, and a manifest that maps each law to its target.
+
+[`--structural`](docs/structural.md) mode takes every form in the syntax
+reference of `bend guide` and every definition in Base. The
+[coverage list](docs/coverage.md) has a measured result for each. The mode also
+translates 1,372 of the 1,388 programs in Bend's own repository that have
+something to run. The [other 16](docs/official.md#not-translated) cannot be shown
+to end, or need endlessly many types.
 
 The [Bend emission core](boot/backend.bend) can regenerate its own Rattle
 functions, eight named contracts and AnTT definitions from flat instructions.
@@ -162,8 +169,14 @@ For the separate Linux proof path, see [Rattle verification](docs/BOOTSTRAP.md#r
 
 ## Limits
 
-The goal is the entire language; [coverage](docs/coverage.md) shows what is left.
-
+* Rattle proves that every function ends. So `--structural` refuses one that it
+  cannot show to end, even with `@unsafe`, and a generic function that calls
+  itself at ever larger types.
+* The result runs on one CPU thread. A parallel call, or one for the GPU with
+  `!`, becomes an ordinary call. Programs that share an array run in a
+  [fixed order](docs/structural.md#shared-arrays).
+* [Some answers can differ](docs/structural.md#where-the-two-can-differ), such as
+  the last digit of `F32.sin`.
 * Without `--structural`, the default frontend supports selected operations on `Bool`, `Nat`, strings,
   lists, options and nonrecursive data types, plus selected structural
   recursion. See [the probe](examples/probe.bend) for examples. The target

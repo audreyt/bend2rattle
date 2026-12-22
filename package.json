@@ -1,7 +1,7 @@
 {
   "name": "bend2rattle",
   "version": "0.1.0",
-  "description": "Translate a Bend 2 subset to Rattle and AnTT, with a self-reproducing emission core",
+  "description": "Translate the full Bend 2 language to Rattle and AnTT, with a self-reproducing emission core",
   "packageManager": "bun@1.4.4",
   "private": true,
   "type": "module",

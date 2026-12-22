@@ -84,6 +84,13 @@ share a layout that covers both choices. If a function builds a recursive
 type at a variable depth, a caller that knows the depth uses that same type.
 The target does not unroll it into a different nest of pairs.
 
+One choice can be a function. A `Box` that holds either `Nat` or
+`Nat -> Nat` stores the number under one tag and a closure under the other.
+A call takes off the function tag before applying the closure. The tag check
+is part of the precondition. For a pair of choices, the translator opens the
+pair once and checks each field. If the index is a record that only wraps
+types, those types count as type arguments instead.
+
 In `Pack{-A: Type, x: A}` the program can move `x` but does not know its type.
 The host gives such a value a number. When the program packs a value itself,
 the target keeps the value with a tag for its type. For `x: List<A>` only the
@@ -122,6 +129,17 @@ For example, `Nat -> Nat` becomes `FnNatToNat`. Each lambda or partial
 application gets a constructor. Its fields hold the values it needs later.
 A named function may need no fields. `apply_fn_nat_to_nat(f, x)` matches
 on `f` and runs the chosen body.
+
+A function can also return a pair by taking a result type `R` and a
+consumer `A -> B -> R`. When a recursive producer does this, the translator
+can build the pair once and pass the two fields to each consumer. This also
+works for more fields. It does not give an arbitrary polymorphic function
+a single runtime type.
+
+The number of specializations must be finite. A recursive call from
+`grow(A, n)` to `grow(Dup<A>, p)` changes the type at every step, even if
+`p` is smaller than `n`. The translator refuses that call before building
+the next instance. A growing value index alone need not change the layout.
 
 A lambda can make another of the same type. The inner one keeps the outer
 argument in a field, apart from the argument it will get when called.
@@ -288,7 +306,10 @@ translator does not read the C or JavaScript.
 
 * Functions such as `F32.sin` have no exact definition in Bend: its answer comes
   from the platform's mathematical library. A last digit may differ.
-* `F32.bits` of a NaN is always `0x7fc00000` in the target.
+* The target has one NaN, with the bits `0x7fc00000`. So does Bend's JavaScript
+  runtime. Its C runtime and its checker keep the bits, so a program that builds
+  another NaN from a word can tell the two apart there. The translator refuses a
+  case for another NaN, which would never be taken.
 * Bend stops at a `Nat` above 2^48-1. The target needs a proof that every sum
   and product stays below 2^64, and the Rust projection stops there.
 * An array is a tree here, as in its definition. Bend's runtime keeps it flat,
@@ -307,7 +328,7 @@ to see how many a real Rattle proves.
 nobody wrote with this translator in mind. [Bend's own programs](official.md)
 has the result, with a reason for each program that is left out.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 767 of 767 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 778 of 778 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. The proof for a
@@ -331,14 +352,14 @@ functions, each with its own definition, contract and proof. A record that owns
 a tree and is copied gets a written `Clone`, whose contract says that the whole
 copy equals the original.
 
-As a negative control, 43 of the libraries got one false equation in `specs/`.
+As a negative control, 45 of the libraries got one false equation in `specs/`.
 They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, literals, IO
 programs and the parts that their branches share, functions from outside,
 functions kept as data, functions that call each other, recursion over several
 arguments, shared arrays, types that contain each other, types chosen by a
 value, empty types, names that would clash, one step of a condition and one
 branch of a wide match. Two programs with laws got one false law, each in both
-forms. Rattle rejected all 47, and proved each original.
+forms. Rattle rejected all 49, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

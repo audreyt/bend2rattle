@@ -88,9 +88,8 @@ async function download(dir: string): Promise<string> {
 
 /** Why a program is refused, for a reader who does not know the translator's messages. */
 const REASONS: readonly (readonly [RegExp, string])[] = [
-  [/share their cells|holds an array and is used twice/, "Two uses of one array see each other's writes. A function here has one answer."],
   [/lexicographic order|structurally decreasing argument/, "It never ends, or nothing in its shape shows that it does."],
-  [/ grows inside |unfolds into itself|larger type/, "Its types never end, and each needs a datatype."],
+  [/ grows in|unfolds into itself/, "Its types never end, and each needs a datatype."],
 ];
 const reasonFor = (r: Result) => r.kind === "too large" ? `Its translation takes more than ${TRANSLATE_MS / 1000} seconds.`
   : REASONS.find(([pattern]) => pattern.test(r.reason))?.[1] ?? r.reason.replaceAll("|", "\\|").replaceAll("<", "&lt;");
