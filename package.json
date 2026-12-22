@@ -10,6 +10,7 @@
     "test": "bun run build:example && bun test ./src ./examples/press",
     "check": "bun check --no-script",
     "setup": "bun examples/press/build.ts --setup",
+    "setup:antt": "bun scripts/antt-eval.ts --setup",
     "prove:example": "bun examples/press/build.ts --check",
     "build:example": "bun examples/press/build.ts --write",
     "test:example": "bun run build:example && bun test ./examples/press/kernel-hardening.test.ts",

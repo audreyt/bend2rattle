@@ -142,6 +142,10 @@ The option works for 732 of the 778 small libraries, 1,032 of the 1,372 programs
 [147 laws](docs/verification.md) of the examples. For
 [the others](docs/roundtrip.md#results), leave it out and rely on
 [the tests](docs/verification.md), which compare the answers with Bend's own runtime.
+[AnTT itself](docs/verification.md#antt-computes-the-specs) also computes 21,627
+closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
+libraries and compares them with Bend, sharing no code with our reader; that is a
+test over sampled inputs, not a proof.
 You still trust the reader, Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 

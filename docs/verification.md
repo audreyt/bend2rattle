@@ -97,6 +97,41 @@ are in functions that the script leaves out. One needs a number above 2^32.
 A match says nothing about compiled Rust, the contracts or the proofs. If the
 way back misreads the target just as the translator miswrote it, both agree.
 
+## AnTT computes the specs
+
+`bun scripts/antt-eval.ts` asks AnTT itself to compute closed answers of
+`specs/Lib.antt` and compares them with Bend's own runtime. The commit of
+`anthropics/rattle` and the checksums of the AnTT standard library and Rattle
+spec files stand in [antt.lock.json](../antt.lock.json). Run `bun run setup:antt`
+once to fetch, check, build and cache that exact `antt` executable.
+
+For each example and small library, the script imports the generated
+`specs/Lib.antt` unchanged and checks closed equalities by `refl` in AnTT.
+For IO programs, host callbacks and returned closures, it drives a bounded
+observer on both sides with the same scripted host replies. It runs the
+10 examples (`transfer`, `laws`, `lists`, `checkin`, `press`, `prefix`,
+`higher`, `recursive`, `brackets` and `probe`) and all 778 small libraries,
+including the ones that [the reader](roundtrip.md) marks `outside` or `unread`.
+Nine libraries are left out with their reason: Bend's JavaScript compiler
+refuses their open `Array` element types.
+
+In the same run, the script changes 28 specifications next to 24 honest ones:
+arithmetic, branches, slot boundaries, permissions, float operations, IO
+replies and an import alias (`*` imported as `+`). AnTT has to accept every
+honest specification and refuse every changed one.
+
+AnTT shares no code with the translator or with `checker/`. It parses the real
+imports and syntax of `specs/Lib.antt`, so it catches mistakes that every
+reader of ours could share. Still, this is a test over sampled inputs, not a
+proof: a bug on an unsampled input or an untested host reply can pass, and it
+says nothing about `src/kernel.rt`, `src/laws.rt` or Rattle's proofs.
+
+`bun run verify:local` runs `bun scripts/antt-eval.ts --if-available`. On a
+machine without AnTT it prints that it skips the comparison and exits zero.
+Locally, the full run adds about 70 seconds (about 10 seconds of it in AnTT
+itself). CI caches the built `antt` executable keyed on `antt.lock.json`, so it
+builds AnTT only when the pin changes.
+
 ## How callbacks disappear
 
 `src/specialize.ts` retains each argument with its lexical environment.
@@ -119,7 +154,8 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 108 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 112 passing tests, including AnTT lock checks and a rejected IR mutation that reverses a captured comparison |
+| `bun scripts/antt-eval.ts` | 10 examples (144 functions, 2,256 answers) and 769 of 778 small libraries (19,371 answers) proved by `refl` in AnTT, 9 open-Array libraries left out, 28 changed specifications refused next to 24 honest ones (~70 s total, ~10 s in AnTT) |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
 | `bun scripts/differential.ts` | 778 modules in `--structural` mode, 24,571 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
 | `bun scripts/roundtrip.ts --depth 20` | 172 functions in 13 programs, 180,355,072 comparisons and no difference. CI does not run it: it needs clang |
