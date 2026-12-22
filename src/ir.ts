@@ -172,6 +172,85 @@ export interface IrDef {
   decreasing?: number | "lexicographic";
 }
 
+// Each computed argument adds a contract and intermediate ranges to the
+// same recursion goal. Eight simultaneous updates already exhaust grind
+// for a histogram, even though each update is small.
+export function wideStep(def: IrDef): boolean {
+  return def.params.length >= 8 && mentions(def.body, (e) =>
+    e.kind === "Call" && e.fn === def.shortName && e.args.filter((a) => a.kind !== "Var").length >= 8);
+}
+
+// Cut large terms before deriving preconditions. Each part goes through
+// the same emitter, termination check and contract checks as its caller.
+function proofParts(def: IrDef, names: StructuralNames): IrDef[] {
+  const wide = wideStep(def);
+  // A box and a constructor at each level can reach the prover's depth
+  // limit of 64. Keep short literals together.
+  const deep = (e: IrExpr, depth: number): boolean =>
+    e.kind === "Ctor" && (depth >= 32 || e.args.some((a) => deep(a, depth + 1)));
+  if (!wide && !deep(def.body, 0)) return [];
+  const parts: IrDef[] = [];
+  const add = (suffix: string, types: readonly IrType[], returnType: IrType, body: IrExpr) => {
+    const key = `${def.shortName}.${suffix}`;
+    const name = names.generated(`part ${key}`, key);
+    const params = types.map((type, i) => ({ name: `arg${i}`, rustName: `arg${i}`, quant: "Lone" as const, type }));
+    const part: IrDef = {
+      shortName: name, fullName: name, ...names.fn(name, name),
+      params, returnType, body, recursive: false, calls: new Set(),
+    };
+    parts.push(part);
+    return name;
+  };
+
+  // Prove repeated word and float operations once. Their callers need
+  // only congruence, not all the cases of wrapping and rounding.
+  const ops = new Map<IrPrimitiveOp, string>();
+  const cut = (e: IrExpr, depth: number): IrExpr => {
+    if (e.kind === "Ctor") {
+      // Leave room in each piece for the operations that build its fields.
+      if (depth >= 12 && !mentions(e, (x) => x.kind === "Var" || (x.kind === "Call" && x.fn === def.shortName))) {
+        const body = cut(e, 0);
+        const fn = add(`part${parts.length + 1}`, [], { kind: "Adt", name: e.adt }, body);
+        return { kind: "Call", fn, args: [] };
+      }
+      return { ...e, args: e.args.map((a) => cut(a, depth + 1)) };
+    }
+    if (!wide) return e;
+    const visit = (a: IrExpr) => cut(a, 0);
+    switch (e.kind) {
+      case "Prim": {
+        const args = e.args.map(visit);
+        const sig = NATIVE_OPERATIONS[e.op];
+        if (!sig || !(e.op.startsWith("U32.") || e.op.startsWith("F32."))) return { ...e, args };
+        let fn = ops.get(e.op);
+        if (!fn) {
+          fn = add(e.op, sig.args, sig.result, {
+            ...e, args: sig.args.map((_, i) => ({ kind: "Var", name: `arg${i}` })),
+          });
+          ops.set(e.op, fn);
+        }
+        return { kind: "Call", fn, args };
+      }
+      case "Call": return { ...e, args: e.args.map(visit) };
+      case "If": return { ...e, cond: visit(e.cond), thenBranch: visit(e.thenBranch), elseBranch: visit(e.elseBranch) };
+      case "Let": return { ...e, bindings: e.bindings.map((b) => ({ ...b, value: visit(b.value) })), body: visit(e.body) };
+      case "Match": return { ...e, scrutinee: visit(e.scrutinee), arms: e.arms.map((a) => ({ ...a, body: visit(a.body) })) };
+      default: return e;
+    }
+  };
+  const body = cut(def.body, 0);
+  if (!parts.length) return [];
+  def.body = body;
+  for (const d of [def, ...parts]) {
+    d.calls.clear();
+    mentions(d.body, (e) => {
+      if (e.kind === "Call") d.calls.add(e.fn);
+      return false;
+    });
+  }
+  return parts;
+}
+
 export type IrProp =
   | { kind: "Eq"; lhs: IrExpr; rhs: IrExpr; eqType: IrType }
   | { kind: "Or"; left: IrProp; right: IrProp };
@@ -1861,6 +1940,12 @@ function lowerModule(
       calls,
       recursive: false,
     };
+    if (structural) {
+      for (const part of proofParts(def, structural.names)) {
+        defs.push(part);
+        defByName.set(part.shortName, part);
+      }
+    }
     defs.push(def);
     defByName.set(def.shortName, def);
   }

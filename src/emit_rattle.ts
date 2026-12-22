@@ -1,4 +1,4 @@
-import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, stripPrefix, toSnakeIdent } from "./ir.ts";
+import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, stripPrefix, toSnakeIdent, wideStep } from "./ir.ts";
 import type {
   IrAdt,
   IrDef,
@@ -17,6 +17,7 @@ import {
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
 import { callCount, mentions, preconditions } from "./preconditions.ts";
+import { NATIVE_OPERATIONS } from "./structural.ts";
 import { Names } from "./names.ts";
 import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
@@ -173,6 +174,23 @@ function rustReturnType(t: IrType, owned: boolean, borrowedLifetime: string | nu
 
 function hasBorrowedType(t: IrType): boolean {
   return t.kind === "String" || t.kind === "Maybe" || t.kind === "List";
+}
+
+// A let and the scrutinee of an elim supply no expected type. In
+// particular 0 and 1 could also be the endpoints of the interval.
+function needsNat(e: IrExpr): boolean {
+  switch (e.kind) {
+    case "NatLit":
+    case "U32Lit": return true;
+    case "Let": return needsNat(e.body);
+    case "Match": return e.arms.some((a) => needsNat(a.body));
+    case "If": return needsNat(e.thenBranch) || needsNat(e.elseBranch);
+    case "Prim": {
+      const result = NATIVE_OPERATIONS[e.op]?.result.kind;
+      return result === "Nat" || result === "U32" || result === "Char" || e.op === "Nat.div" || e.op === "Nat.mod";
+    }
+    default: return false;
+  }
 }
 
 function emitAnttExpr(
@@ -361,16 +379,25 @@ function emitAnttExpr(
       let out = "";
       for (const b of expr.bindings) {
         const val = emitAnttExpr(b.value, ir, nextEnv, inClause, replaceTarget);
-        const annotation = b.type ? ` : ${anttType(b.type, inClause)}` : "";
+        if (ir.structural && b.value.kind === "Var") {
+          nextEnv.set(b.name, val);
+          continue;
+        }
+        const annotation = b.type ? ` : ${anttType(b.type, inClause)}` : ir.structural && needsNat(b.value) ? " : \u2115" : "";
         out += `let ${b.name}${annotation} = ${val} in `;
         nextEnv.set(b.name, b.name);
       }
-      return `(${out}${emitAnttExpr(expr.body, ir, nextEnv, inClause, replaceTarget)})`;
+      const body = emitAnttExpr(expr.body, ir, nextEnv, inClause, replaceTarget);
+      return out ? `(${out}${body})` : body;
     }
     case "Match": {
       const scrut = emitAnttExpr(expr.scrutinee, ir, env, inClause, replaceTarget);
       const matched = expr.scrutinee.kind === "Var" && /^\w+$/.test(scrut) ? scrut : undefined;
       const expandedArms = expandMatchArmsForAntt(expr.arms, matched, ir, env, inClause, replaceTarget);
+      if (ir.structural && needsNat(expr.scrutinee)) {
+        const n = patternNames(ir, env).claim("number");
+        return `(let ${n} : \u2115 = ${scrut} in (elim ${n} [ ${expandedArms.join(" | ")} ]))`;
+      }
       return `(elim (${scrut}) [ ${expandedArms.join(" | ")} ])`;
     }
   }
@@ -643,11 +670,20 @@ function together(mark: string, declarations: readonly (readonly string[])[]): s
 // both the definition and its condition, without naming Rust branches.
 function specPlan(ir: IrModule) {
   const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
-  const steps = new Set([...ir.defs, ...conditions.values()].filter((d) => d.decreasing === "lexicographic"));
-  // Long programs overwhelm the tactic if every definition is open. Leave
-  // open what a condition mentions: the tactic alone checks each call.
-  const open = calledDefs([...conditions.values()].map((c) => c.body), ir);
+  // Keep recursion on constants closed. A single equation suffices to
+  // find the callee's condition in the caller's premise. Symbolic calls
+  // can need several reductions, e.g. a match on the bits of a word.
+  const fits = [...conditions.values()];
+  const ground = fits.some((d) => !d.params.length || mentions(d.body, (e) =>
+    e.kind === "Call" && !mentions(e.args, (x) => x.kind === "Var")));
+  const open = ground ? new Set<IrDef>() : calledDefs(fits.map((c) => c.body), ir);
+  const steps = new Set([...ir.defs, ...fits].filter((d) => d.decreasing === "lexicographic"));
   const closed = new Set(ir.defs.filter((d) => ir.structural && !open.has(d)));
+  if (ground) for (const d of fits) {
+    if (!d.recursive) continue;
+    steps.add(d);
+    closed.add(d);
+  }
   return { conditions, steps, closed };
 }
 
@@ -943,9 +979,34 @@ function canReturn(e: IrExpr, ir: IrModule): boolean {
 const clauseName = (law: IrLaw) => law.clauseName ?? law.shortName;
 const moduleName = (law: IrLaw) => law.rustName ?? toSnakeIdent(law.shortName);
 
+// Rust's match evidence is a right-nested sum. A wide sum can exceed
+// grind's depth limit. Each arm already records the constructor, calls
+// and result on that path, so give the tactic just that record.
+function branchProof(def: IrDef): string | undefined {
+  const e = def.body;
+  if (e.kind !== "Match" || e.scrutinee.kind !== "Var") return;
+  const target = e.scrutinee.name;
+  if (!def.params.some((p) => p.rustName === target)) return;
+  if (e.arms.length === 2 && e.arms[0]?.pattern.kind === "NatZero" && wideStep(def) &&
+      def.params.some((p) => p.type.kind === "F32")) {
+    return `\n  elim known.if-${target}-eq0.branch [ inl way \u21a6 grind only (way) | inr way \u21a6 grind only (way) steps 12800000 ]`;
+  }
+  if (e.arms.length < 8 ||
+      !e.arms.every((a) => a.pattern.kind === "Ctor" && a.body.kind !== "Impossible")) return;
+  const lines = [];
+  for (let i = 0; i < e.arms.length - 1; i++) {
+    const branch = i === 0 ? `known.match-${target}.branch` : `rest${i}`;
+    const next = i === e.arms.length - 2 ? "way \u21a6 grind only (way)" : `rest${i + 1} \u21a6`;
+    lines.push(`  elim ${branch} [ inl way \u21a6 grind only (way) | inr ${next}`);
+  }
+  return `\n${lines.join("\n")}${" ]".repeat(lines.length)}`;
+}
+
 function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningResult, { steps, closed }: SpecPlan): string {
   const lines: string[] = [];
-  lines.push("from RattleGenerated.Prelude use ThisTarget");
+  const branches = new Map(ir.structural ? ir.defs.map((d) => [d, branchProof(d)]) : []);
+  const split = [...branches.values()].some(Boolean);
+  lines.push(`from RattleGenerated.Prelude use ThisTarget${split ? ", inl, inr" : ""}`);
   lines.push("mod proofs ⦃this_target : ThisTarget⦄ where");
   lines.push("");
   lines.push(steps.size ? "from Rattle.core.specs.Lemmas.Auto use with_elements"
@@ -961,12 +1022,14 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
     lines.push("");
     // A hundred comparisons exceed grind's default four million steps.
     const wide = (d: IrDef) => mentions(d.body, (e) => e.kind === "If" && !!e.literal && literalChain(e).rows.length >= 32);
-    const prove = (name: string, opened: readonly IrDef[]) => lines.push(
+    const prove = (name: string, opened: readonly IrDef[], proof = ` grind (default_tactic)${opened.some(wide) ? " steps 12800000" : ""}`) => lines.push(
       `pub ${name} {𝓁} : needs.${name}-goal {𝓁}`, `unfolding ${opened.map((d) => `specs.${d.anttName}`).join(" ")}`,
-      `${name} known = grind (default_tactic)${opened.some(wide) ? " steps 12800000" : ""}`, "");
+      `${name} known =${proof}`, "");
     // A function and its definition have the same shape, so one step into the
     // definition is enough. A law can need all that it mentions.
-    for (const def of closed) if (canReturn(def.body, ir)) prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def]);
+    for (const def of ir.defs) if (closed.has(def) && canReturn(def.body, ir)) {
+      prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def], branches.get(def));
+    }
     for (const law of ir.laws) {
       const placed = plan.allPlans.find((p) => p.law === law);
       const mentioned = calledDefs([law.hypotheses, law.conclusion], ir);
@@ -1646,7 +1709,9 @@ function cloneImpl(adt: IrAdt, ir: IrModule): string[] {
     const names = c.fields.map((_, n) => `x${n}`);
     const copies = c.fields.map((f, n) =>
       f.type.kind === "Adt" && childField(adt, f, ir.trees) ? `Box::new(${f.type.name}::clone(x${n}))` : `x${n}.clone()`);
-    const of = (parts: readonly string[]) => `${adt.shortName}::${c.shortName}${parts.length ? `(${parts.join(", ")})` : ""}`;
+    const of = (parts: readonly string[]) => adt.kind === "struct"
+      ? `${adt.shortName} { ${c.fields.map((f, n) => `${f.rustName}: ${parts[n]}`).join(", ")} }`
+      : `${adt.shortName}::${c.shortName}${parts.length ? `(${parts.join(", ")})` : ""}`;
     return `            ${of(names)} => ${of(copies)},`;
   });
   return [
@@ -1674,7 +1739,12 @@ impl Model for ${adt.shortName} {
 }`;
   }
   const cyclic = ir.trees?.cycles.has(adt.shortName) === true;
-  const derive = cyclic ? `#[derive(Drop)]${total}` : ir.trees?.owned.has(adt.shortName) ? `#[derive(Clone${drop})]${total}` : "#[derive(Clone, Copy)]";
+  // A derived clone states a relation on the fields. A caller that passes
+  // the copy to another function needs equality of the whole record.
+  const copied = adt.kind === "struct" && ir.trees?.owned.has(adt.shortName) && ir.defs.some((def) =>
+    def.params.some((p) => p.type.kind === "Adt" && p.type.name === adt.shortName &&
+      [...treeClones(ir, def.params, def.body)?.keys() ?? []].some((e) => e.kind === "Var" && e.name === p.rustName)));
+  const derive = cyclic || copied ? `#[derive(Drop)]${total}` : ir.trees?.owned.has(adt.shortName) ? `#[derive(Clone${drop})]${total}` : "#[derive(Clone, Copy)]";
   if (adt.kind === "enum") {
     lines.push(derive);
     lines.push(`pub enum ${adt.shortName} {`);
@@ -1721,6 +1791,7 @@ impl Model for ${adt.shortName} {
     `    ghost ${adt.shortName} = { λ ${lambdaParams}. specs.${ctor.shortName} ${lambdaParams} };`,
   );
   lines.push("}");
+  if (copied) lines.push("", ...cloneImpl(adt, ir));
   return lines.join("\n");
 }
 

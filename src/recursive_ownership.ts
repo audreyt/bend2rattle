@@ -60,8 +60,9 @@ export function treeClones(
         return;
       case "Let": {
         // Include every binder, also one of unknown type: even an alias of
-        // a tree may be used more than once.
-        const inner = bound(expr.bindings, locals);
+        // a tree may be used more than once. But a shared numeral is Copy, and
+        // a clone would hide its value when checking a conversion on a literal.
+        const inner = bound(expr.bindings.filter(({ value }) => value.kind !== "NatLit" && value.kind !== "U32Lit"), locals);
         visit(expr.body, inner, live);
         for (const binding of expr.bindings.toReversed()) {
           live.delete(binding.name);

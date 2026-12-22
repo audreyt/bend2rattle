@@ -75,6 +75,31 @@ describe("structural mode", () => {
     expect(required).toEqual([["next", "next_fits"], ["probe", "probe_fits"]]);
   });
 
+  test("a closed recursive condition has an equation, not an evaluation", async () => {
+    const { specs, kernel, content } = await translate(
+      "def count(n: Nat) -> Nat:\n  match n:\n    case 0n: 0n\n    case 1n+p: 1n+count(p)\ndef probe() -> Nat:\n  count(512n)");
+    expect(kernel).toContain("requires fits { specs.probe_fits");
+    expect(specs).toContain("unfoldable pub count_fits");
+    expect(specs).toContain("count_fits-step zero = refl");
+    expect(specs).toMatch(/count_fits-step \(suc \w+\) = refl/);
+    expect(content("proofs/Lib.antt")).toContain("specs.count_fits-step");
+  });
+
+  test("the proof of descent uses the child, not a let alias", async () => {
+    const { specs } = await translate(
+      "def probe(n: Nat) -> Nat:\n  match n:\n    case 0n: 0n\n    case 1n+p:\n      m = p\n      probe(m)");
+    expect(specs).toMatch(/probe \(suc (\w+)\) = \(probe \(\1\)\)/);
+  });
+
+  test("gives numerals a type before eliminating or sharing them", async () => {
+    const { specs, kernel } = await translate(
+      "def pick(n: Nat) -> Nat -> Nat:\n  match n:\n    case 0n: x => x\n    case 1n+p: x => Nat.max(x, p)\n" +
+      "def probe(x: Nat) -> Nat:\n  +n = {16777217n : Nat}\n  Nat.max(n, pick(1n)(Nat.max(x, n)))");
+    expect(specs).toMatch(/let \w+ : \u2115 = 16777217 in/);
+    expect(specs).toMatch(/let (\w+) : \u2115 = 1 in \(elim \1 /);
+    expect(kernel).not.toContain(".clone()");
+  });
+
   test("keeps the bits of an F32 literal, and Bend's answer for a number too large for a U32", async () => {
     const { ir, kernel } = await translate("def probe() -> F32:\n  1.5\ndef cut(x: F32) -> U32:\n  F32.to_u32(x)");
     expect(ir.defByName.get("probe")!.body).toEqual({ kind: "F32Lit", bits: 0x3fc00000 });

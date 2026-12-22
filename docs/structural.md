@@ -273,22 +273,38 @@ to see how many a real Rattle proves.
 nobody wrote with this translator in mind. [Bend's own programs](official.md)
 has the result, with a reason for each program that is left out.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 743 of 743 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 752 of 752 such libraries as
 generated, with no axioms.
 
-The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
-`specs/` are closed. The proof for a function opens that function's definition
-and calls Rattle's tactic, which then has one step to compare, however long the
-program is. What a precondition mentions stays open, because the tactic has to
-look into it. The proof for a law opens all that the law mentions. A program that
-uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
+The translator writes the proofs too, in `proofs/Lib.antt`. The proof for a
+function usually opens just its own definition in `specs/` and calls Rattle's
+tactic, which then has one step to compare, however long the program is. The
+proof for a law opens all that the law mentions. A program that uses `F32.bits`
+also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 38 of the libraries got one false equation in `specs/`.
-They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, literals, IO programs
-and the parts that their branches share, functions from outside, functions kept
-as data, functions that call each other, recursion over several arguments, types that contain each
-other, types chosen by a value, empty types and names that would clash. Two programs with laws got one
-false law, each in both forms. Rattle rejected all 42, and proved each original.
+What a precondition mentions stays open, because the tactic has to look into it.
+That fails on closed arguments: opening `build_fits 22 0` can build a tree with
+millions of nodes. If a precondition has no arguments, or calls something on
+closed ones, its definitions stay closed too. The translator then proves
+`f_fits-step` for each recursive condition, by `refl` on the defining patterns.
+It gives the tactic one layer of the condition, enough to find what a call needs
+among the premises of its caller.
+
+Some programs are too large for one step. For a wide match, the proof takes the
+branches one at a time, each with only the facts on its path. A long chain of
+constructors, or a loop that updates many numbers at once, is cut into ordinary
+functions, each with its own definition, contract and proof. A record that owns
+a tree and is copied gets a written `Clone`, whose contract says that the whole
+copy equals the original.
+
+As a negative control, 40 of the libraries got one false equation in `specs/`.
+They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, literals, IO
+programs and the parts that their branches share, functions from outside,
+functions kept as data, functions that call each other, recursion over several
+arguments, types that contain each other, types chosen by a value, empty types,
+names that would clash, one step of a condition and one branch of a wide match.
+Two programs with laws got one false law, each in both forms. Rattle rejected
+all 44, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

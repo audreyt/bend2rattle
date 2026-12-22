@@ -1736,4 +1736,76 @@ def proof(s: Step) -> Proof(s):
       False{}
 def probe(s: Step) -> Proof(s):
   proof(s)`,
+  "a recursive condition on a constant": `def count(k: Nat) -> Nat:
+  match k:
+    case 0n: 0n
+    case 1n+p: 1n+count(p)
+def probe(b: Bool) -> Nat:
+  Bool.pick(Nat, b, count(512n), 1n)`,
+  "a numeral under elim": `def pick(n: Nat) -> Nat -> Nat:
+  match n:
+    case 0n: x => x
+    case 1n+p: x => Nat.add(x, p)
+def probe(x: Nat) -> Nat:
+  pick(1n)(x)`,
+  "a shared numeral in a let": `def probe(x: Nat) -> Nat:
+  +n = {16777217n : Nat}
+  Nat.max(n, Nat.max(x, n))`,
+  "a smaller child with a local name": `type Path is Type:
+  Stop{}
+  Next{tail: Path}
+def probe(p: Path) -> Nat:
+  match p:
+    case Stop{}: 0n
+    case Next{rest}:
+      tail = rest
+      1n+probe(tail)`,
+  "a copied record passed to a call": `type Bag is Data:
+  Bag{items: List<&2, Nat>}
+def has(b: Bag) -> Bool:
+  match b:
+    case Bag{Nil{}}: False{}
+    case Bag{h <> t}: True{}
+def keep(b: Bag, present: Bool) -> Bag:
+  Bool.pick(Bag, present, b, Bag{[]})
+def probe(+b: Bag) -> Bag:
+  keep(b, has(b))`,
+  "a wide match proof": `type Digit is Data:
+  D0{}
+  D1{}
+  D2{}
+  D3{}
+  D4{}
+  D5{}
+  D6{}
+  D7{}
+def probe(d: Digit) -> Nat:
+  match d:
+    case D0{}: 0n
+    case D1{}: 1n
+    case D2{}: 2n
+    case D3{}: 3n
+    case D4{}: 4n
+    case D5{}: 5n
+    case D6{}: 6n
+    case D7{}: 7n`,
+  "a long literal spine": `def probe() -> List<U32>:
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+   18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]`,
+  "eight simultaneous updates": `def turn(n: Nat, a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32) -> U32:
+  match n:
+    case 0n: a
+    case 1n+p:
+      turn(p, U32.add(b, 1), U32.add(c, 2), U32.add(d, 3), U32.add(e, 4),
+        U32.add(f, 5), U32.add(g, 6), U32.add(h, 7), U32.add(a, 8))
+def probe(x: U32) -> U32:
+  turn(8n, x, 0, 0, 0, 0, 0, 0, 0)`,
+  "a wide floating point step": `def halve(n: Nat, a: F32, b: F32, c: F32, d: F32, e: F32, f: F32, g: F32, h: F32) -> F32:
+  match n:
+    case 0n: a
+    case 1n+p:
+      halve(p, F32.mul(b, 0.5), F32.mul(c, 0.5), F32.mul(d, 0.5), F32.mul(e, 0.5),
+        F32.mul(f, 0.5), F32.mul(g, 0.5), F32.mul(h, 0.5), F32.mul(a, 0.5))
+def probe(x: F32) -> F32:
+  halve(8n, x, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));
