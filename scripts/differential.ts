@@ -44,7 +44,7 @@ const text = (s: string, adt: IrAdt): Value => {
 // As bits: both zeros, 1, 1.5, -2.5, 0.1, 2, -1, 3e9, 2^32, 1e10, the least and
 // greatest finite numbers, both infinities and the NaN.
 const F32_SAMPLES = [0, 0x80000000, 0x3f800000, 0x3fc00000, 0xc0200000, 0x3dcccccd, 0x40000000, 0xbf800000, 0x4f32d05e, 0x4f800000,
-  0x501502f9, 1, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000];
+  0x501502f9, 0x60ad78ec, 1, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000];
 
 /** The n of a Word(n) in this type, if it is a literal. */
 function wordWidth(term: unknown): number | undefined {
@@ -54,7 +54,7 @@ function wordWidth(term: unknown): number | undefined {
     let n = 0;
     let cur = x;
     for (; cur?.$ === "Ctr" && cur.k === "Succ"; cur = cur.x[0]) n++;
-    return n;
+    return cur?.$ === "Ctr" && cur.k === "Zero" ? n : undefined;
   }
   for (const child of Object.values(term)) {
     const found = wordWidth(child);

@@ -121,7 +121,7 @@ results use the local Rust projection, not a Linux Rattle verdict.
 | --- | --- |
 | `bun run test` | 108 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
-| `bun scripts/differential.ts` | 778 modules in `--structural` mode, 24,540 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
+| `bun scripts/differential.ts` | 778 modules in `--structural` mode, 24,571 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
 | `bun scripts/roundtrip.ts --depth 20` | 172 functions in 13 programs, 180,355,072 comparisons and no difference. CI does not run it: it needs clang |
 | `bun scripts/official.ts` | Every program in Bend's own repository, translated and, if it has a `main`, run in both. It downloads the repository, so CI does not run it; see [the result](official.md) |
 | `bun scripts/survey.ts OUT`, then Rattle | 778 of 778 of the same modules proved as generated. Forty-nine copies with a false equation or law were rejected; see [structural mode](structural.md) |
