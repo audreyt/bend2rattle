@@ -13,7 +13,7 @@ import { emitDependent } from "../src/dependent.ts";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
-import { allProbes, lock, pinned } from "./coverage-probes.ts";
+import { allProbes, compilerDir, lock, pinned } from "./coverage-probes.ts";
 import { differential } from "./differential.ts";
 
 const root = join(import.meta.dir, "..");
@@ -24,6 +24,8 @@ type Status =
   | { readonly kind: "translates"; readonly mode: string; readonly answers?: number; readonly untested?: string }
   | { readonly kind: "proof" }
   | { readonly kind: "refused"; readonly reason: string }
+  /** Bend refuses to run it too. */
+  | { readonly kind: "incomplete"; readonly reason: string }
   | { readonly kind: "bad-probe"; readonly reason: string };
 export interface Entry {
   readonly group: string;
@@ -32,10 +34,12 @@ export interface Entry {
   readonly status: Status;
 }
 
+// Structural mode is the route to the entire language, so the others only show
+// what is left of a refusal.
 const modes = {
+  "--structural": (b: Bundle) => emitRattleCrate(b, extractIrModule(b, { structural: true }), { crateName: "probe" }),
   default: (b: Bundle) => emitRattleCrate(b, extractIrModule(b), { crateName: "probe" }),
   "--recursive": (b: Bundle) => emitRattleCrate(b, extractIrModule(b, { recursive: true }), { crateName: "probe" }),
-  "--structural": (b: Bundle) => emitRattleCrate(b, extractIrModule(b, { structural: true }), { crateName: "probe" }),
   "--closures": (b: Bundle) => emitClosures(b, "probe", undefined),
   "--dependent": (b: Bundle) => emitDependent(b, "probe", undefined, undefined),
 };
@@ -46,22 +50,21 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 async function measure(dir: string, source: string): Promise<Status> {
   const kernelPath = join(dir, "probe.bend");
   writeFileSync(kernelPath, `import Base\n\n${source}\n`);
-  let bundle: Bundle;
-  try {
-    bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
-  } catch (error) {
-    const reason = message(error);
-    return { kind: reason.startsWith("Disallowed @unsafe or foreign") ? "refused" : "bad-probe", reason };
-  }
   let reason = "";
   for (const [mode, emit] of Object.entries(modes)) {
     try {
-      await emit(bundle);
+      await emit(await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, allowUnsafe: mode === "--structural" }));
       return { kind: "translates", mode };
     } catch (error) {
       // Structural mode covers the most, so its reason is the useful one.
       if (mode === "--structural") reason = message(error).replace(/^\[Bend2Rattle unsupported\] /, "");
+      if (reason.startsWith("Bend checker rejected input")) return { kind: "bad-probe", reason };
     }
+  }
+  if (reason.includes("unresolved holes")) {
+    const bend = Bun.spawn(["bun", join(compilerDir, "bend2/main.ts"), kernelPath], { stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+    const said = message((await Promise.all([new Response(bend.stdout).text(), new Response(bend.stderr).text()])).join(" "));
+    if (said.includes("The code is incomplete")) return { kind: "incomplete", reason: said };
   }
   return { kind: "refused", reason };
 }
@@ -90,6 +93,7 @@ const cell = (text: string) => text.replaceAll("|", "\\|").replaceAll("<", "&lt;
 function markdown(entries: readonly Entry[]): string {
   const tested = (e: Entry) => e.status.kind === "proof" || (e.status.kind === "translates" && (e.status.answers ?? 0) > 0);
   const accepted = (e: Entry) => e.status.kind === "translates" || e.status.kind === "proof";
+  const refused = entries.filter((e) => e.status.kind === "refused").length;
   const groups = Map.groupBy(entries, (e) => e.group);
   const lines = [
     "# Language coverage",
@@ -104,8 +108,9 @@ function markdown(entries: readonly Entry[]): string {
     "alone means that a crate was produced, but not compared. Neither is a proof;",
     "see [structural mode](structural.md) for that. A proof-only entry has no",
     "runtime content: Bend checks it and the translator erases it.",
+    "**Refused** is what is left to do.",
     "",
-    `**${entries.filter(tested).length} of ${entries.length} tested or proof only, ${entries.filter(accepted).length} accepted.**`,
+    `**${entries.filter(tested).length} of ${entries.length} tested or proof only, ${entries.filter(accepted).length} accepted, ${refused} refused.**`,
     "",
     "| Group | Tested | Accepted |",
     "| --- | --- | --- |",
@@ -114,10 +119,11 @@ function markdown(entries: readonly Entry[]): string {
   for (const [group, es] of groups) {
     lines.push("", `## ${group}`, "", "| Entry | Result |", "| --- | --- |");
     for (const { name, status } of es) {
-      const mode = status.kind === "translates" && status.mode !== "default" ? ` with \`${status.mode}\`` : "";
+      const mode = status.kind === "translates" && status.mode !== "--structural" ? ` with \`${status.mode}\`` : "";
       const result = status.kind === "translates" ? (status.answers ? `tested on ${status.answers} input${status.answers === 1 ? "" : "s"}`
           : `accepted${mode}, not compared${status.untested ? `: ${cell(status.untested)}` : ""}`)
         : status.kind === "proof" ? "proof only"
+        : status.kind === "incomplete" ? `no program: Bend refuses to run it too, with "${cell(status.reason)}"`
         : `**refused**: ${cell(status.reason)}`;
       lines.push(`| ${cell(name)} | ${result} |`);
     }
@@ -129,7 +135,7 @@ if (import.meta.main) {
   const entries = await coverage();
   const count = (kind: Status["kind"]) => entries.filter((e) => e.status.kind === kind).length;
   console.log(`COVERAGE bend=${pinned.version} entries=${entries.length} translates=${count("translates")} ` +
-    `proof=${count("proof")} refused=${count("refused")} bad-probe=${count("bad-probe")}`);
+    `proof=${count("proof")} incomplete=${count("incomplete")} refused=${count("refused")} bad-probe=${count("bad-probe")}`);
   if (process.argv.includes("--json")) console.log(JSON.stringify(entries));
   const bad = entries.filter((e) => e.status.kind === "bad-probe");
   for (const e of bad) console.error(`bad probe ${e.name}: ${(e.status as { reason: string }).reason}`);

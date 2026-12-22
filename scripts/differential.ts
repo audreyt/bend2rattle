@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule, type IrAdt, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
+import { childField } from "../src/recursive.ts";
 import { telescope, unapply } from "../src/structural.ts";
 import { allProbes, compilerDir, lock, programProbes } from "./coverage-probes.ts";
 import { plainRust } from "./plain-rust.ts";
@@ -65,6 +66,8 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
       if (adt.handle) return [1, 2, 3].map((id) => ({ js: adt.given ? `given("${adt.shortName}", ${id})` : `${id}`, rust: adt.kind === "enum" ? `${adt.shortName}::${adt.ctors[0]!.shortName}(${id}u64)` : `${adt.shortName} { id: ${id}u64 }` }));
+      // The value of another argument decides which of these Bend can take.
+      if (adt.union || adt.empty) return [];
       if (adt.fullName === "String") return ["", "a", "ab", "ba", "0", "12", " a b ", "水🦀", "aaa"].map((s) => text(s, ir));
       if (adt.fullName === "Word") {
         // The type fixes the length, and the target only answers for that one.
@@ -83,19 +86,15 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
           return { js: `[${xs.map((x) => x.js).join(", ")}]`, rust: build(xs) };
         });
       }
-      const recursive = adt.ctors.some((c) => c.fields.some((f) => f.type.kind === "Adt" && f.type.name === adt.shortName));
       return adt.ctors.flatMap((ctor) => {
-        if (recursive && depth <= 0 && ctor.fields.some((f) => f.type.kind === "Adt" && f.type.name === adt.shortName)) return [];
+        if (depth <= 0 && ctor.fields.some((f) => childField(adt, f, ir.trees))) return [];
         const fields = ctor.fields.map((f) => samples(f.type, ir, depth - 1, naturals, width));
         if (fields.some((f) => f.length === 0)) return [];
         const count = Math.min(6, Math.max(1, ...fields.map((f) => f.length)));
         return Array.from({ length: count }, (_, i) => {
           const args = fields.map((f, j) => f[(i * (j + 1) + j) % f.length]!);
           const js = `{${[`$: ${JSON.stringify(ctor.fullName)}`, ...args.map((a, j) => `${ctor.fields[j]!.name}: ${a.js}`)].join(", ")}}`;
-          const boxed = args.map((a, j) => {
-            const t = ctor.fields[j]!.type;
-            return t.kind === "Adt" && t.name === adt.shortName ? `Box::new(${a.rust})` : a.rust;
-          });
+          const boxed = args.map((a, j) => (childField(adt, ctor.fields[j]!, ir.trees) ? `Box::new(${a.rust})` : a.rust));
           const rust = adt.kind === "struct" ? `${adt.shortName} { ${boxed.map((a, j) => `${ctor.fields[j]!.rustName}: ${a}`).join(", ")} }`
             : boxed.length ? `${adt.shortName}::${ctor.shortName}(${boxed.join(", ")})` : `${adt.shortName}::${ctor.shortName}`;
           return { js, rust };
@@ -104,6 +103,13 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
     }
     default: throw new Error(`no samples for ${type.kind}`);
   }
+}
+
+/** The answers of a function whose first argument, a Bool, chooses the type of its answer. */
+function givenChoices(given: NonNullable<IrAdt["given"]>, ir: IrModule): Value[][] | undefined {
+  const union = given.answer.kind === "Adt" ? ir.adtByName.get(given.answer.name) : undefined;
+  if (!union?.union || union.ctors.length !== 2 || given.params[0]?.kind !== "Bool") return;
+  return union.ctors.map((c) => answersFor(c.fields[0]!.type, ir).map((v) => ({ js: v.js, rust: `${union.shortName}::${c.shortName}(${v.rust})` })));
 }
 
 /** What the scripted host answers, in turn. */
@@ -123,7 +129,10 @@ function rustPrinters(ir: IrModule): string {
         other => ["{".to_string(), drive_${stepOf(adt).toLowerCase()}(kernel::${start}(other.clone())), "}".to_string()].concat() }
 }`;
     }
+    if (adt.empty) return `fn show_${adt.shortName.toLowerCase()}(x: &${adt.shortName}) -> String { match x.never {} }`;
     const arms = adt.ctors.map((c) => {
+      // Bend has the bare value.
+      if (adt.union) return `        ${adt.shortName}::${c.shortName}(f0) => ${call(c.fields[0]!.type, "f0")},`;
       const names = c.fields.map((_, i) => `f${i}`);
       const pattern = adt.kind === "struct" ? `${adt.shortName} { ${c.fields.map((f, i) => `${f.rustName}: f${i}`).join(", ")} }`
         : names.length ? `${adt.shortName}::${c.shortName}(${names.join(", ")})` : `${adt.shortName}::${c.shortName}`;
@@ -139,6 +148,7 @@ function jsPrinter(type: IrType, ir: IrModule): string {
     array: adt.fullName === "Array",
     handle: adt.handle === true,
     step: adt.given?.program ? stepOf(adt) : "",
+    union: adt.union ? adt.ctors.map((c) => c.fields[0]!.type).map((t) => [t.kind, t.kind === "Adt" ? t.name : ""]) : null,
     ctors: Object.fromEntries(adt.ctors.map((c) => [c.fullName, c.fields.map((f) => [f.name, f.type.kind, f.type.kind === "Adt" ? f.type.name : ""])])),
   }]));
   return `((v) => show(${JSON.stringify(table)}, ${JSON.stringify([type.kind, type.kind === "Adt" ? type.name : ""])}, v))`;
@@ -146,11 +156,23 @@ function jsPrinter(type: IrType, ir: IrModule): string {
 
 const JS_SHOW = `
 const f32 = (bits) => new Float32Array(new Uint32Array([bits]).buffer)[0];
+function fits(table, [kind, name], v) {
+  if (kind === "Char") return typeof v === "string" && [...v].length === 1;
+  if (kind !== "Adt") return typeof v === { Bool: "boolean", Nat: "bigint", U32: "number", F32: "number" }[kind];
+  const adt = table[name];
+  if (adt.union) return adt.union.some((t) => fits(table, t, v));
+  return adt.text ? typeof v === "string" : adt.array ? Array.isArray(v) : v !== null && typeof v === "object" && v.$ in adt.ctors;
+}
 function show(table, [kind, name], v) {
   if (kind === "Char") return String(v.codePointAt(0));
   if (kind === "F32") return v !== v ? "nan" : String(new Uint32Array(new Float32Array([v]).buffer)[0]);
   if (kind !== "Adt") return String(v);
   const adt = table[name];
+  if (adt.union) {
+    const types = adt.union.filter((t) => fits(table, t, v));
+    if (types.length !== 1) throw new TypeError(types.length + " types of " + name + " fit the value");
+    return show(table, types[0], v);
+  }
   if (adt.text) return [...v].map((c) => "SCon(" + c.codePointAt(0) + ",").join("") + "SNil()" + ",)".repeat([...v].length);
   // A program that the kernel made for the host: run it to see what it does.
   if (adt.step && v.id === undefined) return "{" + drive(v, adt.step) + "}";
@@ -195,10 +217,11 @@ const pick = (text, n) => { let s = 0; for (const c of text) s = (s * 31 + c.cod
 const collect = (n, f) => (...xs) => xs.length < n ? collect(n - xs.length, (...ys) => f(...xs, ...ys)) : xs.length > n ? f(...xs.slice(0, n))(...xs.slice(n)) : f(...xs);
 function given(name, id) {
   const { params, io, answers } = GIVEN[name];
-  const call = (...xs) => {
+  const call = (...passed) => {
+    const xs = passed.filter((_, n) => params[n]);
     if (io) return (k) => ({ $: "$FFI", run: { name }, args: [self, ...xs], kont: k });
-    const all = answers();
-    return all[pick(xs.map((x, n) => params[n](x) + ",").join(""), all.length)];
+    const all = answers(xs[0]);
+    return all[pick(xs.map((x, n) => params.filter(Boolean)[n](x) + ",").join(""), all.length)];
   };
   const self = params.length === 0 ? call() : collect(params.length, call);
   self.id = id;
@@ -207,8 +230,16 @@ function given(name, id) {
 `;
 
 function jsGiven(ir: IrModule): string {
-  const types = ir.adts.flatMap((adt) => adt.given ? [`${adt.shortName}: {io: ${adt.given.io}, params: [${
-    adt.given.params.map((t) => jsPrinter(t, ir)).join(", ")}], answers: () => [${answersFor(adt.given.answer, ir).map((v) => v.js).join(", ")}]}`] : []);
+  const types = ir.adts.flatMap(({ shortName, given }) => {
+    if (!given) return [];
+    // Bend passes nothing for an erased argument, and a filler for a proof.
+    const params = [...given.params];
+    const printers = given.passed.flatMap((p) => (p === "nothing" ? [] : [p === "proof" ? "null" : jsPrinter(params.shift()!, ir)]));
+    const js = (values: readonly Value[]) => `[${values.map((v) => v.js).join(", ")}]`;
+    const choices = givenChoices(given, ir);
+    return [`${shortName}: {io: ${given.io}, params: [${printers.join(", ")}], answers: (first) => ${
+      choices ? `first ? ${js(choices[0]!)} : ${js(choices[1]!)}` : js(answersFor(given.answer, ir))}}`];
+  });
   return `const GIVEN = {${types.join(", ")}};\n${JS_GIVEN}`;
 }
 
@@ -247,12 +278,15 @@ function rustDriver(ir: IrModule, step: IrAdt, program: IrProgram | undefined): 
     const fields = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1);
     const answers = answersFor(r.answer, ir).map((v) => v.rust);
     const resume = ir.defByName.get(r.resume)!.rustName;
-    const choose = (by: string) => `match ${by} { ${answers.map((a, n) => `${n === answers.length - 1 ? "_" : n} => ${a}`).join(", ")} }`;
-    if (ir.adtByName.get(r.action)?.given?.io === false) {
+    const given = ir.adtByName.get(r.action)?.given;
+    const choices = given && givenChoices(given, ir)?.map((c) => c.map((v) => v.rust));
+    if (given?.io === false) {
+      const choose = (from: readonly string[]) => `match pick(&asked, ${from.length}) { ${from.map((a, n) => `${n === from.length - 1 ? "_" : n} => ${a}`).join(", ")} }`;
       // An ordinary function: Bend calls it without telling anybody.
       const text = fields.slice(1).map((f, n) => `${show(f.type, `&a${n + 1}`)}, ",".to_string()`).join(", ");
       return `            ${step.shortName}::${r.ctor}(${[...fields.map((_, n) => `a${n}`), "next"].join(", ")}) => {
-                let answer = ${choose(`pick(&[${text}].concat(), ${answers.length})`)};
+                let asked = [${text}].concat();
+                let answer = ${choices ? `if a1 { ${choose(choices[0]!)} } else { ${choose(choices[1]!)} }` : choose(answers)};
                 step = kernel::${resume}(next, answer);
                 continue;
             }`;
@@ -312,7 +346,7 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       let isProgram = false;
       let isStep = false;
       try {
-        const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
+        const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, allowUnsafe: true });
         ir = extractIrModule(bundle, { structural: true });
         const source = bundle.book.tlds.probe;
         if (source?.$ !== "Def") throw new TypeError("probe is not a definition");
@@ -338,6 +372,10 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       const naturals = DEPTH.has(name) ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 5, 31, 32, 40];
       const inputs = probe.params.map((p, n) => samples(p.type, ir, 3, naturals, widths[n]));
       const total = inputs.reduce((x, s) => x * s.length, 1);
+      if (total === 0) {
+        outcomes.push({ name, cases: 0, stopped: 0, problem: `no value to pass for ${probe.params[inputs.findIndex((s) => s.length === 0)]!.name}` });
+        continue;
+      }
       const count = Math.min(CASES, total);
       const rows = Array.from({ length: count }, (_, i) => {
         // Walk the whole product when it is small, otherwise stride through it.

@@ -111,7 +111,32 @@ describe("structural mode", () => {
     await expect(translate(ackermann)).rejects.toThrow("no single parameter gets smaller");
   });
 
-  test("refuses to invent a value of an empty type", async () => {
-    await expect(translate("def probe(e: Empty) -> Nat:\n  match e:")).rejects.toThrow("no runtime value");
+  test("invents no value of an empty type", async () => {
+    const { ir, kernel } = await translate("def probe(m: Maybe<&2, Empty>) -> Nat:\n  match m:\n    case None{}:\n      7n\n    case Some{e}:\n      match e:");
+    expect(ir.adtByName.get("Empty")!.empty).toBe(true);
+    // Only the model, which contracts use, names the value that they give the type.
+    expect(kernel.match(/EmptyNever/g)).toHaveLength(1);
+    expect(kernel).toContain("ghost Empty = { λ never. specs.EmptyNever };");
+    expect(kernel).toContain("=> match b2r_local0.never {},");
+  });
+
+  test("puts types that contain each other in one block, with boxes between them", async () => {
+    const { ir, kernel } = await translate("type Rose is Data:\n  Rose{v: Nat, kids: List<&2, Rose>}\ndef probe(r: Rose) -> Nat:\n  match r:\n    case Rose{v, kids}:\n      v");
+    expect([...ir.trees!.cycles.get("Rose")!].sort()).toEqual(["ListRose", "Rose"]);
+    expect(kernel).toContain("    MkRose(u64, Box<ListRose>),");
+    expect(kernel).toContain("    ConRose(Box<Rose>, Box<ListRose>),");
+  });
+
+  test("refuses a name that the shipped definitions use", async () => {
+    await expect(translate("def F32.text.show(n: Nat) -> Nat:\n  n\ndef probe(n: Nat) -> Nat:\n  F32.text.show(n)")).rejects.toThrow("name is reserved");
+  });
+
+  test("holds a value whose type depends on another in a type with every choice", async () => {
+    const types = "def T(b: Bool) -> Data:\n  match b:\n    case True{}:\n      Nat\n    case False{}:\n      Bool\n";
+    const { ir } = await translate(`${types}def probe(b: Bool) -> T(b):\n  match b:\n    case True{}:\n      1n\n    case False{}:\n      False{}`);
+    expect(ir.adtByName.get("T")!.ctors.map((c) => [c.shortName, c.fields[0]!.type.kind])).toEqual([["TNat", "Nat"], ["TBool", "Bool"]]);
+    const lists = types.replace("      Nat", "      List<&2, Nat>").replace("      Bool\n", "      List<&2, Bool>\n");
+    await expect(translate(`${lists}def probe(b: Bool) -> T(b):\n  match b:\n    case True{}:\n      []\n    case False{}:\n      []`))
+      .rejects.toThrow("more than one type of T has the constructor Nil");
   });
 });

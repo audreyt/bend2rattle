@@ -28,8 +28,8 @@ export const syntaxProbes: Record<string, string> = {
   "dependent pair type": "def probe(+n: Nat) -> &m: Nat -> {m == n : Nat}:\n  (n, {==})",
   "sum type": "def probe(b: Bool) -> Nat | Bool:\n  match b:\n    case True{}:\n      Inl{1n}\n    case False{}:\n      Inr{False{}}",
   "equality as an argument": "def probe(+n: Nat, e: {n == 0n : Nat}) -> Nat:\n  n",
-  "rewrite in a program": "def probe(+a: Nat, +b: Nat, e: {a == b : Nat}) -> {b == a : Nat}:\n  %e : {_ == a : Nat}\n  {==}",
-  "empty match": "def probe(e: Empty) -> Nat:\n  match e:",
+  "rewrite in a program": "def probe(+a: Nat, +b: Nat, e: {a == b : Nat}, v: Word(a)) -> Word(b):\n  %e : Word(_)\n  v",
+  "empty match": "def probe(m: Maybe<&2, Empty>) -> Nat:\n  match m:\n    case None{}:\n      7n\n    case Some{e}:\n      match e:",
   "U32 literal": "def probe() -> U32:\n  42",
   "F32 literal": "def probe() -> F32:\n  1.5",
   "Nat literal": "def probe() -> Nat:\n  1440n",
@@ -62,6 +62,27 @@ export const syntaxProbes: Record<string, string> = {
   "recursion on Nat": "def probe(n: Nat) -> Nat:\n  match n:\n    case 0n:\n      0n\n    case 1n+p:\n      1n+(1n+probe(p))",
   "recursion with an accumulator": "def probe(xs: List<Nat>, acc: Nat) -> Nat:\n  match xs:\n    case Nil{}:\n      acc\n    case Con{h, t}:\n      probe(t, Nat.add(acc, h))",
   "recursion on a later parameter": "def probe(k: Nat, n: Nat) -> Nat:\n  match n:\n    case 0n:\n      k\n    case 1n+p:\n      1n+probe(k, p)",
+  "def that fills a law": "law f:\n  for x: Nat\n  Nat\ndef f(x):\n  Nat.max(x, 1n)\ndef probe(x: Nat) -> Nat:\n  f(x)",
+  "law with a witness": "law next:\n  for +n: Nat\n  exs m: Nat\n  {m == 1n+n : Nat}\ndef next(n):\n  (1n+n, {==})\ndef probe(+n: Nat) -> &m: Nat -> {m == 1n+n : Nat}:\n  next(n)",
+  "law with a condition": "law same:\n  for n: Nat where {n == n : Nat}\n  Nat\ndef same(n):\n  (m, e) = n\n  m\ndef probe(+n: Nat) -> Nat:\n  same((n, {==}))",
+  "unsafe def": "@unsafe def halve(n: Nat, +acc: Nat) -> Nat:\n  match n:\n    case 0n:\n      acc\n    case 1n:\n      acc\n    case 1n+(1n+p):\n      halve(p, 1n+acc)\ndef probe(n: Nat) -> Nat:\n  halve(n, 0n)",
+  "minimum of quantities": "def one(a, b, -A: Kind(a <&> b), x: A) -> List<a <&> b, A>:\n  [x]\ndef probe(x: Nat) -> List<&2, Nat>:\n  one(&2, &2, Nat, x)",
+  "dependent function parameter": "def T(b: Bool) -> Data:\n  match b:\n    case True{}:\n      Nat\n    case False{}:\n      Bool\ndef probe(f: @b: Bool -> T(b), b: Bool) -> T(b):\n  f(b)",
+  "function with an erased parameter": "def twice(~f: (@-n: Nat -> Nat -> Nat), x: Nat) -> Nat:\n  f(0n, f(1n, x))\ndef probe(x: Nat) -> Nat:\n  twice(~(n => y => Nat.max(y, 3n)), x)",
+  "reusable datatype": "def probe(+xs: +List<Nat>) -> Nat & Nat:\n  (List.length(&2, Nat, xs), List.length(&2, Nat, xs))",
+  "inequality as an argument": "def probe(+n: Nat, e: {n != 0n : Nat}) -> Nat:\n  n",
+  "reusable lambda": "def once(~f: (@+n: Nat -> Nat), +x: Nat) -> Nat:\n  f(x)\ndef probe(+x: Nat) -> Nat:\n  once(~(+y => Nat.max(y, 3n)), x)",
+  "named rewrite": "def probe(+a: Nat, +b: Nat, e: {a == b : Nat}, v: Word(a)) -> Word(b):\n  %h@e : Word(_)\n  v",
+  "hole": "def probe(n: Nat) -> Nat:\n  ?TODO",
+  "erased let": "def probe(+n: Nat) -> Nat:\n  -m = Nat.add(n, 1n)\n  n",
+  "destructuring let of a constructor": "type P is Data:\n  P{a: Nat, b: Bool}\ndef probe(p: P) -> Nat:\n  P{a, b} = p\n  Bool.pick(Nat, b, a, 0n)",
+  "let with a type in a do block": "def probe(m: Maybe<&2, Nat>) -> Maybe<&2, Nat>:\n  do Maybe<&2, Nat>:\n    x : Nat <- m\n    y : Nat = Nat.max(x, 2n)\n    return y",
+  "operators over Nat": "def probe(+a: Nat, +b: Nat) -> Nat:\n  (a + b * 2n - 1n : Nat)",
+  "lambda that matches": "def apply(f: Bool -> Nat, b: Bool) -> Nat:\n  f(b)\ndef probe(b: Bool) -> Nat:\n  apply({\\{True: 1n; \\{False: 2n; \\{}}} : Bool -> Nat}, b)",
+  "let of a proof": "def probe(+n: Nat, v: Word(n)) -> Word(n):\n  -e = {{==} : {n == n : Nat}}\n  %e : Word(_)\n  v",
+  "foreign effect": "def Clock.now() -> IO(U32):\n  import \"./clock.c\"\n  import \"./clock.js\"\ndef probe() -> IO(U32):\n  Clock.now()",
+  "import of another file": "import ./other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
+  "import of a published package": "import 0x0123456789abcdef0123456789abcdef/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
 };
 
 /** Template functions of Base, each with closed arguments. */
@@ -80,6 +101,12 @@ export const templateProbes: Record<string, string> = {
   "Array.to_list.go": "def probe(a: Array<U32>, acc: List<U32>) -> List<U32>:\n  Array.to_list.go(~U32, a, acc)", "Array.to_list": "def probe(a: Array<U32>) -> List<U32>:\n  Array.to_list(~U32, a)",
   "Array.map": "def probe(a: Array<U32>) -> Array<U32>:\n  Array.map(~U32, ~U32, ~(x => (x + 1 : U32)), a)",
   "App.loop": "def probe(fuel: Nat, w: Window, s: U32) -> IO(Unit):\n  App.loop(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, fuel, w, s)", "App.run": "def probe(s: U32) -> IO(Unit):\n  App.run(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, \"t\", 8, 8, s)", "App.play": "def probe(frames: List<List<Event>>, s: U32) -> IO(Maybe<U32>):\n  App.play(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, frames, s)",
+};
+
+/** Nothing can be passed for an Empty, so these take one inside of a Maybe. */
+const emptyProbes: Record<string, string> = {
+  "Empty": "def probe(m: Maybe<&2, Empty>) -> Maybe<&2, Empty>:\n  m",
+  "Empty.absurd": "def probe(m: Maybe<&2, Empty>) -> Nat:\n  match m:\n    case None{}:\n      7n\n    case Some{e}:\n      Empty.absurd(Nat, e)",
 };
 
 const ref = (k: string): LTerm => ({ $: "Ref", k });
@@ -159,7 +186,7 @@ export async function allProbes(): Promise<Probe[]> {
     const tld = book.tlds[name];
     if (!tld || name.includes("~")) continue;
     const type = bend.term_lower(tld.T, 0);
-    const source = tld.$ === "ADT" ? typeProbe(name, type) : probeFor(name, type);
+    const source = emptyProbes[name] ?? (tld.$ === "ADT" ? typeProbe(name, type) : probeFor(name, type));
     probes.push({ group: tld.$ === "ADT" ? "type" : name.split(".")[0]!, name, source });
   }
   for (const name of Object.keys(book.tmps)) {
@@ -172,6 +199,105 @@ export async function allProbes(): Promise<Probe[]> {
 
 /** Longer programs, tested like the rest but not part of the inventory. */
 export const programProbes: readonly Probe[] = Object.entries({
+  "a type chosen by a value": `def T(b: Bool) -> Data:
+  match b:
+    case True{}:
+      Nat
+    case False{}:
+      List<&2, Bool>
+def make(b: Bool, +n: Nat) -> T(b):
+  match b:
+    case True{}:
+      Nat.max(n, 1n)
+    case False{}:
+      [Nat.is_eq(n, 0n)]
+def use(b: Bool, x: T(b)) -> Nat:
+  match b x:
+    case True{} 0n:
+      0n
+    case True{} 1n+p:
+      p
+    case False{} Nil{}:
+      100n
+    case False{} h <> t:
+      Bool.pick(Nat, h, 101n, 102n)
+def probe(+b: Bool, n: Nat) -> Nat:
+  use(b, make(b, n))`,
+  "a pair whose second type depends on its first value": `def T(b: Bool) -> Data:
+  match b:
+    case True{}:
+      Nat
+    case False{}:
+      String
+def make(+b: Bool, n: Nat) -> &c: Bool -> T(c):
+  match b:
+    case True{}:
+      (True{}, n)
+    case False{}:
+      (False{}, "none")
+def probe(+b: Bool, n: Nat) -> &c: Bool -> T(c):
+  make(b, n)`,
+  "a type that recurses on a value": `def Row(n: Nat) -> Type:
+  match n:
+    case 0n:
+      Unit
+    case 1n+p:
+      Nat & Row(p)
+def fill(n: Nat, +x: Nat) -> Row(n):
+  match n:
+    case 0n:
+      Unit{}
+    case 1n+p:
+      (x, fill(p, x))
+def top(n: Nat, r: Row(n)) -> Nat:
+  match n r:
+    case 0n _:
+      0n
+    case 1n+p Tuple{h, t}:
+      Nat.max(h, top(p, t))
+def probe(x: Nat) -> Nat:
+  top(3n, fill(3n, x))`,
+  "a tree with a list of children": `type Rose is Data:
+  Rose{v: Nat, kids: List<&2, Rose>}
+def most(fuel: Nat, rs: List<&2, Rose>, acc: Nat) -> Nat:
+  match fuel rs:
+    case 0n _:
+      acc
+    case 1n+p Nil{}:
+      acc
+    case 1n+p Rose{v, kids} <> t:
+      most(p, List.append(&2, Rose, kids, t), Nat.max(v, acc))
+def grow(r: Rose, +n: Nat) -> Rose:
+  match r:
+    case Rose{v, kids}:
+      Rose{Nat.max(v, n), Rose{n, []} <> kids}
+def probe(+r: Rose, n: Nat) -> Rose & Nat:
+  (grow(r, n), most(9n, [r], 0n))`,
+  "a type inside of a Maybe of itself": `type Chain is Data:
+  Link{v: Nat, next: Maybe<&2, Chain>}
+def last(c: Chain) -> Nat:
+  match c:
+    case Link{v, None{}}:
+      v
+    case Link{v, Some{d}}:
+      last(d)
+def probe(c: Chain) -> Nat:
+  last(c)`,
+  "a type without a value that recurses": `type Endless is Data:
+  Again{next: Endless}
+def probe(m: Maybe<&2, Endless>) -> Nat:
+  match m:
+    case None{}:
+      7n
+    case Some{Again{e}}:
+      8n`,
+  "numbers read from text": `def probe() -> List<&2, Maybe<&2, F32>>:
+  [F32.read(" -1.5e3"), F32.read("0.1"), F32.read(".5"), F32.read("5."), F32.read("16777217"), F32.read("3.4028236e38"),
+    F32.read("1e-46"), F32.read("7e-46"), F32.read("1e999999999999"), F32.read("INF"), F32.read("-infinity"), F32.read("nan"),
+    F32.read("."), F32.read("1e"), F32.read("1e+-2"), F32.read("1.2.3"), F32.read("1 "), F32.read("0x1")]`,
+  "numbers written and read back": `def probe(+x: F32) -> String & Maybe<&2, F32>:
+  +s = F32.show(F32.div(x, 3.0))
+  (s, F32.read(s))`,
   "answers kept across requests": `def probe(name: String, +n: Nat) -> IO(Nat):
   do IO<Nat>:
     IO.print(name)

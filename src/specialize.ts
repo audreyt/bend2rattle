@@ -396,6 +396,11 @@ class Specializer {
     return this.stripped.has(ref) ? 0 : instance.erased;
   }
 
+  private definition(name: string): BendDef | undefined {
+    const def = this.bundle.implemented.get(name) ?? this.bundle.book.tlds[name];
+    return def?.$ === "Def" ? def : undefined;
+  }
+
   // A definition to expand at this call, unless it has a native operation or
   // is an ordinary function of the kernel.
   private callable(name: string): Definition | undefined {
@@ -403,11 +408,13 @@ class Specializer {
     if (word) return word;
     const helper = this.helpers.get(name) ?? this.programs.get(name);
     if (helper) return helper;
-    if (!this.bundle.baseNames.has(name) || isNative(name)) return;
-    const def = this.bundle.book.tlds[name];
-    if (def?.$ !== "Def" || !def.v || this.structural!.isTypeLevel(name)) return;
+    if (!(this.bundle.baseNames.has(name) || this.bundle.implemented.has(name)) || isNative(name)) return;
+    const def = this.definition(name);
+    if (!def?.v || this.structural!.isTypeLevel(name)) return;
     const { term_lower } = this.bundle.bend;
-    return { name, type: term_lower(def.T, 0), body: term_lower(def.v, 0) };
+    const type = term_lower(def.T, 0);
+    // Whatever holds a proof is dropped later, so it needs no definition.
+    return this.structural!.isProof(telescope(type).result) ? undefined : { name, type, body: term_lower(def.v, 0) };
   }
 
   // Fix the erased arguments. A function that still takes or returns another
@@ -436,9 +443,12 @@ class Specializer {
         type = type.B;
         continue;
       }
-      const value = this.reduce(args[n]!, [], depth + 1);
+      let value = this.reduce(args[n]!, [], depth + 1);
       if (telescope(type.A).result.$ === "Typ") {
-        if (hasVariable(value)) throw new Bend2RattleUnsupportedError(def.name, "type argument is not closed");
+        // A value can choose between types, but the target type is the same for
+        // every value. A variable that stands for a type itself has no name.
+        if (hasVariable(value) && types.isFunction(value)) throw new Bend2RattleUnsupportedError(def.name, "type argument is not closed");
+        value = types.withoutValues(value);
         // Name a type family by its body: Sigma's second type, for example.
         const family = telescope(type.A).binders.reduce<LTerm>((t) => (t.$ === "Lam" ? t.f : t), value);
         label += `.${types.isFunction(family) ? `Fn${n}` : types.name(family, def.name)}`;
@@ -515,8 +525,8 @@ class Specializer {
     const known = this.references.get(name);
     if (known) return known;
     const found = new Set<string>();
-    const def = this.bundle.book.tlds[name];
-    if (def?.$ === "Def" && def.v && !isNative(name)) collectNames(this.bundle.bend.term_lower(def.v, 0), found);
+    const def = this.definition(name);
+    if (def?.v && !isNative(name)) collectNames(this.bundle.bend.term_lower(def.v, 0), found);
     this.references.set(name, found);
     return found;
   }
@@ -561,8 +571,8 @@ class Specializer {
   }
 
   private typeOf(name: string): LTerm | undefined {
-    const def = this.bundle.book.tlds[name];
-    return def?.$ === "Def" ? this.bundle.bend.term_lower(def.T, 0) : undefined;
+    const def = this.definition(name);
+    return def && this.bundle.bend.term_lower(def.T, 0);
   }
 
   normalize(term: LTerm): LTerm {

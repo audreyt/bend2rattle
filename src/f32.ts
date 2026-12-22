@@ -102,12 +102,40 @@ export const F32_OPERATIONS: Readonly<Record<string, F32Operation>> = {
     rust: (a) => `{ let x = ${a}; if x < ${f32Literal.rust(TWO_TO_32)} { FloatCast::<u32>::cast(x) } else { 0u32 } }`,
     spec: (a) => `(cond (b2r_compare.lt (${a}) ${f32Literal.spec(TWO_TO_32)}) (b2r_numbers.float_as_unsigned 32 (${a})) 0)`,
   },
-  // The bits of a NaN are not fixed in the target, so choose the usual ones.
-  "F32.bits": {
-    args: [f32], result: u32,
-    rust: (a) => `{ let x = ${a}; if x.is_nan() { ${NAN_BITS}u32 } else { x.to_bits() } }`,
-    spec: (a) => `(cond (b2r_float.is_nan (${a})) ${NAN_BITS} (b2r_bits.to_bits b2r_float.binary32 (${a})))`,
-  },
+  "F32.bits": { args: [f32], result: u32, rust: (a) => `b2r_f32_bits(${a})`, spec: (a) => `(b2r_f32_bits (${a}))` },
+};
+
+// The target does not fix the bits of a NaN, so choose the usual ones. That the
+// others keep their bits needs a lemma, which the tactic does not find.
+export const F32_BITS = {
+  spec: `abbrev pub b2r_f32_bits : b2r_float.Float → ℕ
+b2r_f32_bits x = (cond (b2r_float.is_nan (x)) ${NAN_BITS} (b2r_bits.to_bits b2r_float.binary32 (x)))
+`,
+  rust: `#[total]
+fn b2r_f32_bits(x: MaybeNan<f32>) -> u32
+    ensures def_eq { result ≡ specs.b2r_f32_bits (x) }
+{
+    let bits = x.to_bits();
+    if x.is_nan() { ${NAN_BITS}u32 } else { bits }
+}
+`,
+  proofImports: [
+    "from RattleIeee.Bits use to_bits", "from RattleIeee.Float use Float, binary32, canonicalize, fin, inf, is_nan, nan",
+    "from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits", "from std.Bool use false", "from std.Path use ap, sym, ◌∙◌, ◌≡◌",
+  ],
+  proof: `-- Only a NaN has bits that a contract forgets.
+same_float : (v x : Float) → canonicalize v ≡ x → is_nan x ≡ false → v ≡ x
+same_float (nan _ _ _) _ same number = grind_qf only (same, number)
+same_float (inf _) _ same _ = same
+same_float (fin _ _ _) _ same _ = same
+
+pub kernel-b2r_f32_bits-returns-clause-def_eq {𝓁} : needs.kernel-b2r_f32_bits-returns-clause-def_eq-goal {𝓁}
+kernel-b2r_f32_bits-returns-clause-def_eq known =
+    let kept : is_nan known.args.x ≡ false → known.to_bits-bits.result ≡ to_bits binary32 known.args.x =
+        λ number. sym (to_bits-of_bits binary32 known.to_bits-bits.result known.to_bits-bits.range)
+          ∙ ap (to_bits binary32) (same_float _ _ known.to_bits-bits.ensures.value number) in
+    grind_qf (kept)
+`,
 };
 
 export const F32_SPEC_IMPORTS = [

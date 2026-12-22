@@ -103,6 +103,8 @@ export interface LoadOptions {
   lawsPath?: string;
   proofPath?: string;
   allowUnprovedLaws?: boolean;
+  /** Accept `@unsafe` definitions, for a mode that shows again that each function ends. */
+  allowUnsafe?: boolean;
 }
 
 export interface LoadedBendBundle {
@@ -112,6 +114,8 @@ export interface LoadedBendBundle {
   bend: BendModule;
   book: BendBook;
   baseNames: Set<string>;
+  /** Bend definitions of functions that Base declares and the runtime computes, with their helpers. */
+  implemented: ReadonlyMap<string, BendDef>;
   kernelNamespace: string;
   lawsNamespace: string | null;
   inputHashes: Record<string, string>;
@@ -210,7 +214,7 @@ function assertLocalImportsOnly(
     const target = resolve(dirname(fileInScratch), local[1]!);
     if (!allowedInScratch.has(target)) {
       throw new Error(
-        `Bend import escapes declared input set in ${fileLabel}: ${line.trim()} -> ${target}`,
+        `Bend import escapes declared input set in ${fileLabel}: ${line.trim()}`,
       );
     }
   }
@@ -264,8 +268,16 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     const baseBendPath = realpathSync(join(compilerDir, "bend2/base.bend"));
 
     const baseBook = bend.book_nil();
-    await bend.book_load(baseBook, baseBendPath, "", new Map());
+    const baseSeen = new Map<string, string | null>();
+    await bend.book_load(baseBook, baseBendPath, "", baseSeen);
     const baseNames = new Set(Object.keys(baseBook.tlds));
+    const checked = baseBook.order.length;
+    await bend.book_load(baseBook, realpathSync(join(import.meta.dir, "float-text.bend")), "", baseSeen);
+    bend.book_valid(baseBook, checked);
+    const implemented = new Map<string, BendDef>();
+    for (const [name, tld] of Object.entries(baseBook.tlds)) {
+      if (!baseNames.has(name) && tld.$ === "Def") implemented.set(name, tld);
+    }
 
     const entryAbs = absProof ?? absLaws ?? absKernel;
     const entryRel = rawInputs.get(entryAbs)!.rel;
@@ -308,10 +320,13 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       );
     }
     for (const [name, tld] of Object.entries(book.tlds)) {
-      if (tld.$ === "Def" && (tld.u || (!tld.b && tld.i !== undefined))) {
+      if (implemented.has(name)) throw new Error(`name is reserved: ${name}`);
+      if (tld.$ === "Def" && ((tld.u && !opts.allowUnsafe) || (!tld.b && tld.i !== undefined))) {
         throw new Error(`Disallowed @unsafe or foreign Bend definition: ${name}`);
       }
     }
+
+    for (const name of ["show", "read"]) implemented.set(`F32.${name}`, implemented.get(`F32.text.${name}`)!);
 
     const entryDir = dirname(entryScratch);
     const computeNs = (absTarget: string): string => {
@@ -328,6 +343,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       bend,
       book,
       baseNames,
+      implemented,
       kernelNamespace: computeNs(absKernel),
       lawsNamespace: absLaws ? computeNs(absLaws) : null,
       inputHashes,

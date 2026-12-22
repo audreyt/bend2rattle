@@ -1,84 +1,85 @@
 import type { IrAdt, IrAdtField, IrDef, IrExpr, IrModule, IrPattern } from "./ir.ts";
+import { components } from "./graph.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 export interface TreeLayout {
-  /** One AnTT node-count function per directly recursive type. */
+  /** One AnTT node-count function per recursive type. */
   readonly sizes: ReadonlyMap<string, string>;
   /** Includes records and enums transitively containing a tree. */
   readonly owned: ReadonlySet<string>;
+  /** For each type that contains itself through others, the types of that cycle. */
+  readonly cycles: ReadonlyMap<string, readonly string[]>;
 }
 
-export function selfField(adt: IrAdt, field: IrAdtField): boolean {
-  return field.type.kind === "Adt" && field.type.name === adt.shortName;
+/** Whether a field can hold its own type again, perhaps inside of another type. Such a field needs a box. */
+export function childField(adt: IrAdt, field: IrAdtField, trees?: TreeLayout): boolean {
+  if (field.type.kind !== "Adt") return false;
+  return field.type.name === adt.shortName || trees?.cycles.get(adt.shortName)?.includes(field.type.name) === true;
 }
 
 // Boxes are a storage choice, not nodes of the inductive model.
-export function sizeEquations(adt: IrAdt, size: string): string[] {
-  const lines = [`abbrev pub ${size} : ${adt.shortName} → ℕ`];
+export function sizeEquations(adt: IrAdt, trees: TreeLayout): string[] {
+  const size = trees.sizes.get(adt.shortName)!;
+  const lines = [`pub ${size} : ${adt.shortName} → ℕ`];
   for (const ctor of adt.ctors) {
     const terms = ["1"];
     const fields = ctor.fields.map((field, i) => {
-      if (!selfField(adt, field)) return "_";
+      if (field.type.kind !== "Adt" || !childField(adt, field, trees)) return "_";
       const name = `child${i}`;
-      terms.push(`(${size} ${name})`);
+      terms.push(`(${trees.sizes.get(field.type.name)} ${name})`);
       return name;
     });
     const pattern = fields.length ? `(${ctor.shortName} ${fields.join(" ")})` : ctor.shortName;
     lines.push(`${size} ${pattern} = ${terms.join(" + ")}`);
   }
-  return [...lines, ""];
+  return lines;
 }
 
-export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursive: boolean): {
+export function layoutAdts(types: ReadonlyMap<string, IrAdt>, recursion: "none" | "direct" | "mutual"): {
   readonly adts: IrAdt[];
   readonly trees?: TreeLayout;
 } {
-  const active = new Set<string>();
-  const ordered = new Map<string, IrAdt>();
+  const adts: IrAdt[] = [];
   const sizes = new Map<string, string>();
   const owned = new Set<string>();
-  function visit(name: string): void {
-    if (ordered.has(name)) return;
+  const cycles = new Map<string, readonly string[]>();
+  const uses = (name: string): string[] => {
     const adt = types.get(name);
     if (!adt) throw new Bend2RattleUnsupportedError(name, "unknown ADT");
-    if (active.has(name)) {
-      throw new Bend2RattleUnsupportedError(name, recursive
-        ? "mutually recursive user ADTs are unsupported"
-        : "recursive user ADT is unsupported");
+    return adt.ctors.flatMap((c) => c.fields.flatMap((f) => (f.type.kind === "Adt" ? [f.type.name] : [])));
+  };
+  for (const group of components(types.keys(), uses)) {
+    const recursive = group.some((name) => uses(name).some((used) => group.includes(used)));
+    if (recursive && recursion === "none") throw new Bend2RattleUnsupportedError(group[0]!, "recursive user ADT is unsupported");
+    if (group.length > 1 && recursion !== "mutual") {
+      throw new Bend2RattleUnsupportedError(group[0]!, "mutually recursive user ADTs are unsupported");
     }
-    active.add(name);
-    for (const ctor of adt.ctors) {
-      for (const field of ctor.fields) {
-        if (field.type.kind !== "Adt") continue;
-        if (recursive && selfField(adt, field)) {
-          sizes.set(name, `b2r_size_${name}`);
-          owned.add(name);
-        } else {
-          visit(field.type.name);
-          if (owned.has(field.type.name)) owned.add(name);
-        }
+    for (const name of group) {
+      const adt = types.get(name)!;
+      adts.push(adt);
+      if (recursive) sizes.set(name, `b2r_size_${name}`);
+      if (recursive || uses(name).some((used) => owned.has(used))) owned.add(name);
+      if (group.length > 1) cycles.set(name, group);
+      // Only the fields of an enum are put in boxes.
+      if (recursive) adt.kind = "enum";
+      if (recursive && recursion === "direct" && adt.ctors.every((c) => c.fields.some((f) => childField(adt, f)))) {
+        throw new Bend2RattleUnsupportedError(name, "recursive ADT needs a base constructor");
       }
     }
-    if (sizes.has(name) && adt.ctors.every(c => c.fields.some(f => selfField(adt, f)))) {
-      throw new Bend2RattleUnsupportedError(name, "recursive ADT needs a base constructor");
-    }
-    active.delete(name);
-    ordered.set(name, adt);
   }
-  for (const name of types.keys()) visit(name);
-  if (!sizes.size) return { adts: [...(recursive ? ordered : types).values()] };
+  if (!sizes.size) return { adts: recursion === "none" ? [...types.values()] : adts };
   if (types.has("Box")) throw new Bend2RattleUnsupportedError("Box", "reserved for tree storage");
-  return { adts: [...ordered.values()], trees: { sizes, owned } };
+  return { adts, trees: { sizes, owned, cycles } };
 }
 
-export function childBindings(adt: IrAdt, pat: Extract<IrPattern, { kind: "Ctor" }>): string[] {
+export function childBindings(adt: IrAdt, pat: Extract<IrPattern, { kind: "Ctor" }>, trees?: TreeLayout): string[] {
   const ctor = adt.ctors.find(c => c.shortName === pat.ctor);
   if (!ctor || ctor.fields.length !== pat.binds.length) {
     throw new Bend2RattleUnsupportedError(pat.ctor, "inconsistent constructor pattern");
   }
   return pat.binds.filter((_, i) => {
     const field = ctor.fields[i];
-    return field && selfField(adt, field);
+    return field && childField(adt, field, trees);
   });
 }
 

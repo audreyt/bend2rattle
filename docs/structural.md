@@ -19,8 +19,11 @@ a `u32` that holds the code point, and `MaybeNan<f32>`, a float whose NaN has no
 bits. Every other type becomes a datatype, with one copy per choice of type
 arguments. `List<Nat>` is `ListNat` with constructors `NilNat` and `ConNat`.
 `Nat & Bool` is `PairNatBool`. `String` is `Text`, a list of characters, as in
-Base. Quantities, erased fields and proof fields leave no trace. A field of the
-same type is boxed.
+Base. Quantities, erased fields and proof fields leave no trace.
+
+A field that leads back to its own type is boxed. Types that contain each other,
+such as a tree with a `List` of trees, are declared in one block and get a
+written `Clone`, whose contract says that the copy equals the original.
 
 An index leaves no trace either. `Word(n)` is one datatype `Word` for every
 length `n`. Bend uses the length to rule out branches, such as an empty word
@@ -29,11 +32,26 @@ precondition that says the branch is not taken; see [functions](#functions). A p
 takes a `U32` or an `F32` apart into its word of bits, or builds one from a
 word, goes through two generated functions, `U32.to_word` and `U32.of_word`.
 
+A type can also be chosen by a value, as in a `T(b)` that is `Nat` for one `b`
+and `List<Bool>` for the other. The target has a datatype with one constructor
+for each choice, `TNat` and `TListBool`. The translator adds and removes them
+where Bend knows which one it is. If two choices have a constructor of the same
+name, such as two kinds of list, it cannot always tell, and refuses.
+
+A type without a value, such as `Empty`, holds Rust's `Infallible`, so no code
+can make one. A Rattle contract gives such a type one value all the same, and
+so do the specs: `EmptyNever`. What a function gives for it means nothing.
+
 Base only declares the `F32` operations. Bend's runtime rounds each result to
 32 bits, and so does the target. Its specs use Rattle's IEEE 754 definitions
 for arithmetic, comparison and rounding. For `exp`, `sin`, `pow` and the like
-they use Rattle's own models of the 64-bit functions, then round. `F32.show`
-and `F32.read` are not supported yet.
+they use Rattle's own models of the 64-bit functions, then round.
+
+Base does not say what `F32.show` and `F32.read` do either.
+[float-text.bend](../src/float-text.bend) does, in Bend, with whole numbers and
+lists of digits only. Bend checks that file each time it is loaded, and it is
+translated like the rest of Base. Nobody proved that it does the same as Bend's
+runtime. The tests compare the two.
 
 ## Functions
 
@@ -107,6 +125,9 @@ datatype and returned to the host is refused.
 * `F32.pow(1.0, x)` for a NaN or infinite `x` is a NaN in Bend's JavaScript and
   1 in its C. The target gives a NaN.
 * `F32.bits` of a NaN is always `0x7fc00000` in the target.
+* `F32.read` rounds once, and skips only ASCII spaces, as Bend's C does. The
+  JavaScript of Bend 2.0.16 rounds to 64 bits first, which can give another
+  answer right beside the middle of two floats. Later versions do not.
 * Bend stops at a `Nat` above 2^48-1. The target needs a proof that every sum
   and product stays below 2^64, and the Rust projection stops there.
 * Bend stops when a `U32` that is not a Unicode scalar value becomes a `Char`.
@@ -118,17 +139,24 @@ datatype and returned to the host is refused.
 
 `bun scripts/differential.ts` runs every accepted probe in both runtimes, on up
 to 48 generated inputs each. `bun scripts/survey.ts OUT` writes the same probes
-as Rattle libraries, to see how many a real Rattle proves without help.
+as Rattle libraries, to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 486 of 488 such libraries as
-generated, with no axioms and no written proofs. The default tactic does not
-finish two: `Nat.read.if`, which follows the digits of a number, and
-`F32.bits`, which needs a fact about turning bits into a float and back.
-As a negative control, twelve of the libraries got one false equation in
-`specs/`: for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add`,
-`F32.sin`, `Word.not`, `IO.die`, `TCP.send`, `Maybe.map`, `IO.fork` and one step
-of a longer IO program. Rattle rejected all twelve, each at the contract that
-ties the code to that equation.
+On 2026-12-22 a bootstrapped Linux Rattle proved 520 of 521 such libraries as
+generated, with no axioms. The tactic does not finish `Nat.read.if`, a
+helper of `Nat.read`.
+
+The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
+`specs/` are closed. The proof for a function opens that function's definition
+and calls Rattle's tactic, which then has one step to compare, however long the
+program is. What a precondition mentions stays open, because the tactic has to
+look into it. The proof for a law opens all that the law mentions. A program that
+uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
+
+As a negative control, 21 of the libraries got one false equation in `specs/`.
+They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs,
+functions from outside, types that contain each other, types chosen by a value
+and empty types. A program with laws got one false law, in both forms. Rattle
+rejected all 23, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

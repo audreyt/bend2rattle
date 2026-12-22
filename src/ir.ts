@@ -1,6 +1,7 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { PROGRAM, prepareDefinitions } from "./specialize.ts";
-import { decreasingParameter, layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
+import { components } from "./graph.ts";
+import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, isInstance } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit } from "./string-literals.ts";
 import { NATIVE_OPERATIONS, StructuralTypes, type StructuralCtor } from "./structural.ts";
@@ -50,9 +51,22 @@ export interface IrAdt {
   ctors: IrAdtCtor[];
   /** Made only by the host, which the target sees as a number. */
   handle?: boolean;
+  /** No value exists. Contracts give every type a value all the same, so the one constructor is for the specs. */
+  empty?: boolean;
+  /** For a type that each constructor leads back to: any value, which its model has to name. */
+  any?: IrExpr;
+  /** For a type that depends on a value: a constructor for each type it can be, which Bend does not have. */
+  union?: boolean;
   /** For a handle of a function or an IO program: how the host is to call it. */
-  given?: { readonly params: readonly IrType[]; readonly answer: IrType; readonly answerName: string; readonly io: boolean; readonly program?: LTerm | undefined };
+  given?: {
+    /** What each parameter is in Bend, and the types of those that are values. */
+    readonly passed: readonly ("value" | "proof" | "nothing")[]; readonly params: readonly IrType[];
+    readonly answer: IrType; readonly answerName: string; readonly io: boolean; readonly program?: LTerm | undefined;
+  };
 }
+
+const sameType = (a: IrType, b: IrType): boolean =>
+  a.kind === b.kind && (a.kind !== "Adt" || (b.kind === "Adt" && a.name === b.name));
 
 export interface IrParam {
   name: string;
@@ -586,7 +600,7 @@ export function extractIrModule(
   }
 
   // Structural types are discovered while lowering, so their layout comes last.
-  let layout: ReturnType<typeof layoutAdts> = structural ? { adts: [] } : layoutAdts(adtByName, options.recursive === true);
+  let layout: ReturnType<typeof layoutAdts> = structural ? { adts: [] } : layoutAdts(adtByName, options.recursive ? "direct" : "none");
   const parseType = (term: LTerm, ctx: string): IrType => {
     if (structural) return structural.resolve(term, ctx);
     const t = parseIrType(term, ctx, kernelNamespace, knownAdts);
@@ -606,7 +620,7 @@ export function extractIrModule(
     if (isInstance(name) || name.startsWith("List.contains~")) continue;
     const tld = book.tlds[name];
     if (!tld || tld.$ !== "Def") continue;
-    if (tld.u) {
+    if (tld.u && !structural) {
       throw new Bend2RattleUnsupportedError(name, "@unsafe definition is forbidden");
     }
     if (!tld.b && tld.i !== undefined) {
@@ -616,7 +630,8 @@ export function extractIrModule(
       throw new Bend2RattleUnsupportedError(name, "kernel definition has no body");
     }
     const loweredT = bend.term_lower(tld.T, 0);
-    if (isTypeReturn(loweredT)) {
+    // A type or a proof is nothing at run time, so no code there can use it.
+    if (isTypeReturn(loweredT) || structural?.isProof(splitAll(loweredT).ret)) {
       erasedTypeDefs.push(stripPrefix(name, kernelNamespace));
       erasedTypeFullNames.add(name);
       continue;
@@ -724,6 +739,11 @@ export function extractIrModule(
     return expr;
   };
   const typeOf = (expr: IrExpr, ctx: string): IrType => {
+    const type = inferType(expr);
+    if (!type) throw new Bend2RattleUnsupportedError(ctx, `cannot infer the type of ${expr.kind}`);
+    return type;
+  };
+  const inferType = (expr: IrExpr): IrType | undefined => {
     const known = expressionTypes.get(expr);
     if (known) return known;
     switch (expr.kind) {
@@ -734,16 +754,15 @@ export function extractIrModule(
       case "Ctor": return { kind: "Adt", name: expr.adt };
       case "If":
       case "Impossible": return expr.resultType;
-      case "Let": return typeOf(expr.body, ctx);
-      case "Match": if (expr.arms[0]) return typeOf(expr.arms[0].body, ctx); break;
+      case "Let": return inferType(expr.body);
+      case "Match": return expr.arms[0] && inferType(expr.arms[0].body);
       case "Prim": {
         const op = NATIVE_OPERATIONS[expr.op];
         if (op) return op.result;
         if (expr.op === "Nat.div" || expr.op === "Nat.mod") return { kind: "Nat" };
-        break;
       }
     }
-    throw new Bend2RattleUnsupportedError(ctx, `cannot infer the type of ${expr.kind}`);
+    return undefined;
   };
   let temporaries = 0;
   // Name a value unless it is a variable already, so that it is evaluated once.
@@ -752,6 +771,45 @@ export function extractIrModule(
     const name = `b2r_value${temporaries++}`;
     const type = typeOf(value, ctx);
     return { kind: "Let", bindings: [{ name, value }], body: body(typed({ kind: "Var", name }, type)) };
+  };
+  const isEmpty = (type: IrType): boolean => type.kind === "Adt" && structural!.adtByName.get(type.name)!.empty === true;
+  // No code runs after a value of an empty type. The one arm is for the specs.
+  const emptyMatch = (value: IrExpr, resultType: IrType | undefined, ctx: string): IrExpr => {
+    const type = typeOf(value, ctx);
+    const adt = type.kind === "Adt" && structural!.adtByName.get(type.name);
+    const result = resultType && structural!.inhabitant(resultType);
+    if (!adt || !resultType || !result) throw new Bend2RattleUnsupportedError(ctx, "match on an empty type whose result has no known type");
+    return named(value, ctx, (scrutinee) => ({
+      kind: "Match", scrutinee,
+      arms: [{ pattern: { kind: "Ctor", adt: adt.shortName, ctor: adt.ctors[0]!.shortName, binds: [] }, body: typed({ ...result }, resultType) }],
+    }));
+  };
+  // Bend knows which type a union holds, so the other cases cannot occur.
+  const openUnion = (
+    value: IrExpr, union: IrAdt, held: IrAdtCtor, resultType: IrType | undefined, ctx: string, body: (value: IrExpr) => IrExpr,
+  ): IrExpr => {
+    const other = resultType && structural!.inhabitant(resultType);
+    if (!resultType || !other) throw new Bend2RattleUnsupportedError(ctx, "match whose impossible branch has no known type");
+    const name = `b2r_value${temporaries++}`;
+    return named(value, ctx, (scrutinee) => ({
+      kind: "Match", scrutinee,
+      arms: union.ctors.map((c) => ({
+        pattern: { kind: "Ctor", adt: union.shortName, ctor: c.shortName, binds: [c === held ? name : "b2r_unused"] },
+        body: c === held ? body(typed({ kind: "Var", name }, held.fields[0]!.type)) : { kind: "Impossible", value: other, resultType },
+      })),
+    }));
+  };
+  // Bend puts no mark on a value whose type depends on another, but the target
+  // does. Add or remove it where such a type meets one of the types it can be.
+  const convert = (value: IrExpr, expected: IrType | undefined, ctx: string): IrExpr => {
+    const actual = expected && structural && inferType(value);
+    if (!actual || !expected || sameType(actual, expected)) return value;
+    const holds = (union: IrAdt | undefined, type: IrType) => union?.ctors.find((c) => sameType(c.fields[0]!.type, type));
+    const [into, from] = [structural!.unionOf(expected), structural!.unionOf(actual)];
+    const put = holds(into, actual);
+    if (into && put) return { kind: "Ctor", adt: into.shortName, ctor: put.shortName, args: [value] };
+    const held = holds(from, expected);
+    return from && held ? openUnion(value, from, held, expected, ctx, (v) => v) : value;
   };
   const prim = (op: IrPrimitiveOp, ...args: IrExpr[]): IrExpr => ({ kind: "Prim", op, args });
 
@@ -884,7 +942,8 @@ export function extractIrModule(
       const code = lowerExpr(term.x[0]!, env, ctx, mode, callsOut, { kind: "U32" });
       return typed({ ...code }, { kind: "Char" });
     }
-    let type = expected;
+    const union = expected && structural!.unionOf(expected);
+    let type = union ? structural!.choose(union, term.k, ctx).fields[0]!.type : expected;
     if (!type || type.kind !== "Adt") {
       const source = book.ctrs[term.k];
       if (!source) throw new Bend2RattleUnsupportedError(ctx, `unknown constructor '${term.k}'`);
@@ -895,6 +954,10 @@ export function extractIrModule(
       throw new Bend2RattleUnsupportedError(ctx, `constructor ${term.k} has ${term.x.length} arguments, not ${ctor.erased.length}`);
     }
     const live = term.x.filter((_, n) => !ctor.erased[n]);
+    if (adt.empty) {
+      const n = ctor.fields.findIndex((f) => isEmpty(f.type));
+      return emptyMatch(lowerExpr(live[n]!, env, ctx, mode, callsOut, ctor.fields[n]!.type), type, ctx);
+    }
     return {
       kind: "Ctor", adt: adt.shortName, ctor: ctor.shortName,
       args: live.map((x, n) => lowerExpr(x, env, ctx, mode, callsOut, ctor.fields[n]!.type)),
@@ -902,6 +965,10 @@ export function extractIrModule(
   };
 
   const lowerExpr = (
+    term: LTerm, env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, expected?: IrType,
+  ): IrExpr => structural?.shown(expected) ?? convert(lowerTerm(term, env, ctx, mode, callsOut, expected), expected, ctx);
+
+  const lowerTerm = (
     term: LTerm,
     env: Map<number, string>,
     ctx: string,
@@ -940,7 +1007,7 @@ export function extractIrModule(
             kind: "Prim",
             op: "Nat.add",
             args: [
-              lowerExpr(term.x[0]!, env, ctx, mode, callsOut),
+              lowerExpr(term.x[0]!, env, ctx, mode, callsOut, { kind: "Nat" }),
               { kind: "NatLit", value: 1n },
             ],
           };
@@ -1055,14 +1122,15 @@ export function extractIrModule(
       const { head, args } = unapply(term);
       const type = head.$ === "Var" ? variableTypes.get(head.i) : undefined;
       const given = type?.kind === "Adt" ? structural?.adtByName.get(type.name)?.given : undefined;
-      if (type?.kind === "Adt" && given && args.length === given.params.length + 2) {
-        const params = given.params.map((t, n) => ({ name: `x${n}`, type: t, value: args[n]! }));
+      if (type?.kind === "Adt" && given && args.length === given.passed.length + 2) {
+        const values = args.filter((_, n) => given.passed[n] === "value");
+        const params = given.params.map((t, n) => ({ name: `x${n}`, type: t, value: values[n]! }));
         return lowerRequest({
           action: type.name, label: `Call${type.name}`, params: [{ name: "f", type, value: head }, ...params],
           answer: given.answer, answerName: given.answerName,
         }, args.at(-1), env, ctx, mode, expected);
       }
-      if (head.$ === "Mat") {
+      if (head.$ === "Mat" || (structural && head.$ === "Efq")) {
         if (args.length < 1) {
           throw new Bend2RattleUnsupportedError(ctx, "match without scrutinee");
         }
@@ -1077,7 +1145,7 @@ export function extractIrModule(
           return {
             kind: "If",
             resultType,
-            cond: lowerExpr(args[1]!, env, ctx, mode, callsOut),
+            cond: lowerExpr(args[1]!, env, ctx, mode, callsOut, { kind: "Bool" }),
             thenBranch: lowerExpr(args[2]!, env, ctx, mode, callsOut, resultType),
             elseBranch: lowerExpr(args[3]!, env, ctx, mode, callsOut, resultType),
           };
@@ -1450,6 +1518,12 @@ export function extractIrModule(
     ctx: string, mode: "runtime" | "law", callsOut: Set<string>, expected: IrType | undefined,
   ): IrExpr => {
     const type = typeOf(value, ctx);
+    const union = structural!.unionOf(type);
+    if (union && (branches.length > 0 || fallback.$ === "Efq")) {
+      return openUnion(value, union, structural!.choose(union, branches[0]?.ctorKey, ctx), expected, ctx, (held) =>
+        lowerStructuralMatch(branches, fallback, held, env, ctx, mode, callsOut, expected));
+    }
+    if (isEmpty(type) && (branches.length > 0 || fallback.$ === "Efq")) return emptyMatch(value, expected, ctx);
     const branch = (handler: LTerm, fields: readonly (IrType | null)[], build: (binds: string[]) => IrPattern) => {
       const { binds, body } = peelLambdas(handler, fields.length);
       if (binds.length !== fields.length) {
@@ -1611,57 +1685,15 @@ export function extractIrModule(
     defByName.set(shortName, def);
   }
 
-  // Strongly connected components (Tarjan) of the first-order call graph.
-  // Any component with a self-loop or more than one member is a recursion group.
-  let tarjanIndex = 0;
-  const indexByName = new Map<string, number>();
-  const lowLink = new Map<string, number>();
-  const onStack = new Set<string>();
-  const stack: string[] = [];
-  const recursiveGroups: string[][] = [];
-  const strongConnect = (name: string): void => {
-    indexByName.set(name, tarjanIndex);
-    lowLink.set(name, tarjanIndex);
-    tarjanIndex++;
-    stack.push(name);
-    onStack.add(name);
-    const def = defByName.get(name);
-    for (const callee of def?.calls ?? []) {
-      if (!defByName.has(callee)) continue;
-      if (!indexByName.has(callee)) {
-        strongConnect(callee);
-        lowLink.set(name, Math.min(lowLink.get(name)!, lowLink.get(callee)!));
-      } else if (onStack.has(callee)) {
-        lowLink.set(name, Math.min(lowLink.get(name)!, indexByName.get(callee)!));
-      }
+  // A group of one recurses only if it calls itself.
+  const recursiveGroups = components(defs.map((d) => d.shortName), (name) => [...defByName.get(name)!.calls].filter((c) => defByName.has(c)))
+    .filter((group) => group.length > 1 || defByName.get(group[0]!)!.calls.has(group[0]!));
+  for (const member of recursiveGroups.flat()) {
+    const def = defByName.get(member)!;
+    if (def.params.length === 0) {
+      throw new Bend2RattleUnsupportedError(member, "recursive functions must take their structurally decreasing argument first");
     }
-    if (lowLink.get(name) === indexByName.get(name)) {
-      const group: string[] = [];
-      while (true) {
-        const member = stack.pop()!;
-        onStack.delete(member);
-        group.push(member);
-        if (member === name) break;
-      }
-      const isRecursive =
-        group.length > 1 || (group.length === 1 && defByName.get(group[0]!)!.calls.has(group[0]!));
-      if (isRecursive) {
-        for (const member of group) {
-          const d = defByName.get(member)!;
-          if (d.params.length === 0) {
-            throw new Bend2RattleUnsupportedError(
-              member,
-              "recursive functions must take their structurally decreasing argument first",
-            );
-          }
-          d.recursive = true;
-        }
-        recursiveGroups.push(group);
-      }
-    }
-  };
-  for (const d of defs) {
-    if (!indexByName.has(d.shortName)) strongConnect(d.shortName);
+    def.recursive = true;
   }
 
   const lowerProp = (
@@ -1733,8 +1765,13 @@ export function extractIrModule(
   }
 
   if (structural) {
-    layout = layoutAdts(structural.adtByName, true);
+    layout = layoutAdts(structural.adtByName, "mutual");
     for (const [name, adt] of structural.adtByName) adtByName.set(name, adt);
+    for (const adt of layout.adts) {
+      if (layout.trees && adt.ctors.every((c) => c.fields.some((f) => childField(adt, f, layout.trees)))) {
+        adt.any = structural.inhabitant({ kind: "Adt", name: adt.shortName })!;
+      }
+    }
     for (const def of defs) {
       if (!def.recursive) continue;
       const position = decreasingParameter(def);

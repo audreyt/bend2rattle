@@ -16,7 +16,9 @@ export function plainRust(kernel: string): string {
     .replace(/\bMaybeNan::<f64>::from\(/g, "f64::from(")
     .replace(/\bMaybeNan<f32>/g, "f32")
     .replace(/^impl Model for \w+ \{\n(?:    ghost .*\n)+\}\n/gm, "")
-    .replace(/^#\[total\]\n/gm, "")
+    .replace(/^    ghost .+\n/gm, "")
+    .replace(/^ *#\[total\]\n/gm, "")
     .replace(/^#\[derive\(Clone, Drop\)\]$/gm, "#[derive(Clone)]")
+    .replace(/^#\[derive\(Drop\)\]\n/gm, "")
     .replace(/^    (?:requires|ensures)(?: \w+)? \{ .+ \}\n/gm, "");
 }

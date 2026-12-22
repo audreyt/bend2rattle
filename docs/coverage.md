@@ -10,13 +10,14 @@ same answer as Bend's own runtime on every generated input. **Accepted**
 alone means that a crate was produced, but not compared. Neither is a proof;
 see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
+**Refused** is what is left to do.
 
-**476 of 494 tested or proof only, 488 accepted.**
+**501 of 515 tested or proof only, 511 accepted, 3 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 47 | 49 of 51 |
-| [type](#type) | 21 | 21 of 22 |
+| [syntax](#syntax) | 68 | 68 of 72 |
+| [type](#type) | 22 | 22 of 22 |
 | [Word](#word) | 25 | 25 of 25 |
 | [File](#file) | 9 | 9 of 9 |
 | [Socket](#socket) | 2 | 2 of 2 |
@@ -31,7 +32,7 @@ runtime content: Bend checks it and the translator erases it.
 | [TCP](#tcp) | 5 | 5 of 5 |
 | [UDP](#udp) | 4 | 4 of 4 |
 | [Equal](#equal) | 3 | 3 of 3 |
-| [Empty](#empty) | 0 | 0 of 1 |
+| [Empty](#empty) | 1 | 1 of 1 |
 | [Bool](#bool) | 9 | 9 of 9 |
 | [Cmp](#cmp) | 5 | 5 of 5 |
 | [Nat](#nat) | 29 | 29 of 29 |
@@ -39,7 +40,7 @@ runtime content: Bend checks it and the translator erases it.
 | [Result](#result) | 6 | 6 of 6 |
 | [List](#list) | 37 | 37 of 37 |
 | [U32](#u32) | 46 | 46 of 46 |
-| [F32](#f32) | 44 | 44 of 46 |
+| [F32](#f32) | 46 | 46 of 46 |
 | [Char](#char) | 12 | 12 of 12 |
 | [String](#string) | 40 | 40 of 40 |
 | [Array](#array) | 10 | 20 of 20 |
@@ -64,13 +65,13 @@ runtime content: Bend checks it and the translator erases it.
 | function parameter | tested on 24 inputs |
 | function result | tested on 48 inputs |
 | partial application | tested on 48 inputs |
-| dependent function type | **refused**: probe return: no target type for '\{True: Nat; False: Bool}(b^0)' |
+| dependent function type | tested on 2 inputs |
 | pair type and tuple | tested on 16 inputs |
-| dependent pair type | accepted with `--dependent`, not compared |
+| dependent pair type | tested on 8 inputs |
 | sum type | tested on 2 inputs |
 | equality as an argument | tested on 8 inputs |
-| rewrite in a program | accepted with `--dependent`, not compared |
-| empty match | **refused**: probe(e): empty type 'Empty' has no runtime value |
+| rewrite in a program | tested on 48 inputs |
+| empty match | tested on 1 input |
 | U32 literal | tested on 1 input |
 | F32 literal | tested on 1 input |
 | Nat literal | tested on 1 input |
@@ -103,12 +104,33 @@ runtime content: Bend checks it and the translator erases it.
 | recursion on Nat | tested on 8 inputs |
 | recursion with an accumulator | tested on 48 inputs |
 | recursion on a later parameter | tested on 48 inputs |
+| def that fills a law | tested on 8 inputs |
+| law with a witness | tested on 8 inputs |
+| law with a condition | tested on 8 inputs |
+| unsafe def | tested on 8 inputs |
+| minimum of quantities | tested on 8 inputs |
+| dependent function parameter | tested on 6 inputs |
+| function with an erased parameter | tested on 8 inputs |
+| reusable datatype | tested on 7 inputs |
+| inequality as an argument | tested on 24 inputs |
+| reusable lambda | tested on 8 inputs |
+| named rewrite | tested on 48 inputs |
+| hole | no program: Bend refuses to run it too, with "Error: 1 TODO found. The code is incomplete, and not a valid proof yet." |
+| erased let | tested on 8 inputs |
+| destructuring let of a constructor | tested on 6 inputs |
+| let with a type in a do block | tested on 7 inputs |
+| operators over Nat | tested on 48 inputs |
+| lambda that matches | tested on 2 inputs |
+| let of a proof | tested on 48 inputs |
+| foreign effect | **refused**: Disallowed nonlocal/hub/foreign Bend import in probe.bend: import "./clock.c" |
+| import of another file | **refused**: Bend import escapes declared input set in probe.bend: import ./other.bend as Other |
+| import of a published package | **refused**: Disallowed nonlocal/hub/foreign Bend import in probe.bend: import 0x0123456789abcdef0123456789abcdef/other.bend as Other |
 
 ## type
 
 | Entry | Result |
 | --- | --- |
-| Empty | **refused**: probe(x): empty type 'Empty' has no runtime value |
+| Empty | tested on 1 input |
 | Unit | tested on 1 input |
 | Bool | tested on 2 inputs |
 | Cmp | tested on 3 inputs |
@@ -293,7 +315,7 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| Empty.absurd | **refused**: probe(x0): empty type 'Empty' has no runtime value |
+| Empty.absurd | tested on 1 input |
 
 ## Bool
 
@@ -507,9 +529,9 @@ runtime content: Bend checks it and the translator erases it.
 | F32.is_le | tested on 48 inputs |
 | F32.is_gt | tested on 48 inputs |
 | F32.is_ge | tested on 48 inputs |
-| F32.show | **refused**: probe: unsupported function call 'F32.show' (arity 1) |
+| F32.show | tested on 16 inputs |
 | F32.bits | tested on 16 inputs |
-| F32.read | **refused**: probe: unsupported function call 'F32.read' (arity 1) |
+| F32.read | tested on 9 inputs |
 | F32.min | tested on 48 inputs |
 | F32.max | tested on 48 inputs |
 | F32.clamp | tested on 48 inputs |
@@ -587,22 +609,22 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| Array.size.node | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
+| Array.size.node | accepted, not compared: Bend cannot run it: error: an open Array element type |
 | Array.size | tested on 4 inputs |
-| Array.swap.lo | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
-| Array.swap.hi | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
-| Array.swap.go | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
-| Array.swap.if | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
-| Array.swap.at | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
+| Array.swap.lo | accepted, not compared: Bend cannot run it: error: an open Array element type |
+| Array.swap.hi | accepted, not compared: Bend cannot run it: error: an open Array element type |
+| Array.swap.go | accepted, not compared: Bend cannot run it: error: an open Array element type |
+| Array.swap.if | accepted, not compared: Bend cannot run it: error: an open Array element type |
+| Array.swap.at | accepted, not compared: Bend cannot run it: error: an open Array element type |
 | Array.swap | tested on 48 inputs |
-| Array.clone.node | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
+| Array.clone.node | accepted, not compared: Bend cannot run it: error: an open Array element type |
 | Array.clone | tested on 4 inputs |
 | Array.new | tested on 25 inputs |
 | Array.set.fin | tested on 6 inputs |
 | Array.set | tested on 48 inputs |
-| Array.get.go | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
-| Array.get.if | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
-| Array.get.at | accepted with `--structural`, not compared: Bend cannot run it: error: an open Array element type |
+| Array.get.go | accepted, not compared: Bend cannot run it: error: an open Array element type |
+| Array.get.if | accepted, not compared: Bend cannot run it: error: an open Array element type |
+| Array.get.at | accepted, not compared: Bend cannot run it: error: an open Array element type |
 | Array.get | tested on 40 inputs |
 | Array.to_list.go | tested on 28 inputs |
 | Array.to_list | tested on 4 inputs |

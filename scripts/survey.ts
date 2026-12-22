@@ -23,7 +23,7 @@ try {
     const crateName = `p${index.length}`;
     let files;
     try {
-      const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, allowUnsafe: true });
       files = emitRattleCrate(bundle, extractIrModule(bundle, { structural: true }), { crateName }).files;
     } catch {
       continue; // Refused: coverage.ts reports these.
