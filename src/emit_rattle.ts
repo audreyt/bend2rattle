@@ -15,7 +15,7 @@ import {
   returnModelRef,
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
-import { overflowConditions } from "./overflow.ts";
+import { preconditions } from "./preconditions.ts";
 import { F32_KERNEL_IMPORTS, F32_OPERATIONS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
@@ -193,6 +193,8 @@ function emitAnttExpr(
       return expr.value.toString();
     case "F32Lit":
       return f32Literal.spec(expr.bits);
+    case "Impossible":
+      return emitAnttExpr(expr.value, ir, env, inClause, replaceTarget);
     case "StrLit": {
       if (expr.value === "") return "[]";
       const litName = ir.stringLiterals.get(expr.value);
@@ -763,7 +765,7 @@ function emitSpecsLibAntt(ir: IrModule): string {
     if (size) lines.push(...sizeEquations(adt, size));
   }
 
-  const conditions = ir.structural ? overflowConditions(ir) : new Map<string, IrDef>();
+  const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
   // The conditions exist only in the specs, so only the specs can call them.
   const scope = { ...ir, defByName: new Map([...ir.defByName, ...[...conditions.values()].map((d) => [d.shortName, d] as const)]) };
   for (const def of ir.defs.flatMap((d) => [d, conditions.get(d.shortName) ?? []].flat())) {
@@ -1096,6 +1098,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       return `${expr.value}u32`;
     case "F32Lit":
       return f32Literal.rust(expr.bits);
+    case "Impossible":
+      return "unreachable!()";
     case "StrLit":
       return ownedWanted ? `String::from(${quoteString(expr.value)})` : quoteString(expr.value);
     case "NoneLit":
@@ -1748,7 +1752,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
 
   lines.push(...emitListGetHelpers(ir));
 
-  const conditions = ir.structural ? overflowConditions(ir) : new Map<string, IrDef>();
+  const conditions = ir.structural ? preconditions(ir) : new Map<string, IrDef>();
   for (const def of ir.defs) {
     const owned = ir.ownedMode;
     const needsLt =

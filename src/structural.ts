@@ -1,4 +1,4 @@
-import { toSnakeIdent, type IrAdt, type IrAdtCtor, type IrType } from "./ir.ts";
+import { toSnakeIdent, type IrAdt, type IrAdtCtor, type IrExpr, type IrType } from "./ir.ts";
 import { F32_OPERATIONS } from "./f32.ts";
 import type { LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
@@ -91,8 +91,46 @@ export class StructuralTypes {
   readonly adtByName = new Map<string, IrAdt>();
   private readonly byKey = new Map<string, IrType>();
   private readonly ctorNames = new Set<string>();
+  /** Types chosen by an index, such as Word(n), with the cases of each. */
+  private readonly families = new Map<string, readonly string[]>();
+  private readonly familyOf = new Map<string, string>();
 
-  constructor(private readonly bundle: LoadedBendBundle) {}
+  constructor(private readonly bundle: LoadedBendBundle) {
+    for (const [name, def] of Object.entries(bundle.book.tlds)) {
+      if (def?.$ !== "Def" || !def.v || !this.isTypeLevel(name)) continue;
+      const { binders } = telescope(bundle.bend.term_lower(def.T, 0));
+      if (binders.length === 0 || binders.some((b) => telescope(b.A).result.$ === "Typ")) continue;
+      const cases = this.cases(bundle.bend.term_lower(def.v, 0));
+      if (!cases || cases.length < 2 || cases.some((c) => this.familyOf.has(c))) continue;
+      this.families.set(name, cases);
+      for (const c of cases) this.familyOf.set(c, name);
+    }
+  }
+
+  /** The datatypes that a type-level match chooses from, if it does only that. */
+  private cases(term: LTerm): string[] | undefined {
+    if (term.$ === "Lam") return this.cases(term.f);
+    if (term.$ === "Efq") return [];
+    if (term.$ === "Mat") {
+      const [first, rest] = [this.cases(term.h), this.cases(term.m)];
+      return first && rest && [...first, ...rest];
+    }
+    const type = this.normalize(term);
+    return type.$ === "ADT" && !Object.hasOwn(NATIVE, type.k) && type.x.every((x) => !this.isType(x)) ? [type.k] : undefined;
+  }
+
+  private isType(term: LTerm): boolean {
+    const { $ } = this.normalize(term);
+    return $ === "ADT" || $ === "All" || $ === "Typ" || $ === "Eql";
+  }
+
+  // The index decides only which constructors can occur, so one datatype with
+  // all of them serves every index.
+  private family(type: LTerm): string | undefined {
+    if (type.$ === "ADT") return this.familyOf.get(type.k);
+    const { head } = unapply(type);
+    return head.$ === "Ref" && this.families.has(head.k) ? head.k : undefined;
+  }
 
   /** Unfold type-level definitions, such as Pair or Set, at the head. */
   normalize(term: LTerm): LTerm {
@@ -110,6 +148,7 @@ export class StructuralTypes {
         : apply(head.m, [scrutinee, ...rest]));
     }
     if (head.$ === "Ref") {
+      if (this.families.has(head.k)) return term;
       const def = this.bundle.book.tlds[head.k];
       if (def?.$ === "Def" && def.v && this.isTypeLevel(head.k)) {
         return this.normalize(apply(this.bundle.bend.term_lower(def.v, 0), args));
@@ -131,39 +170,58 @@ export class StructuralTypes {
   /** A name that is the same for equal closed types, and readable. */
   name(term: LTerm, ctx: string): string {
     const type = this.normalize(term);
+    const family = this.family(type);
+    if (family) return this.localName(family);
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return type.k;
-    const prefix = this.bundle.kernelNamespace ? `${this.bundle.kernelNamespace}.` : "";
-    const local = type.k.startsWith(prefix) ? type.k.slice(prefix.length) : type.k;
-    const base = (NAMES[type.k] ?? local).replaceAll(".", "_");
+    const base = this.localName(type.k);
     return base + this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
+  }
+
+  private localName(fullName: string): string {
+    const prefix = this.bundle.kernelNamespace ? `${this.bundle.kernelNamespace}.` : "";
+    const local = fullName.startsWith(prefix) ? fullName.slice(prefix.length) : fullName;
+    return (NAMES[fullName] ?? local).replaceAll(".", "_");
   }
 
   resolve(term: LTerm, ctx: string): IrType {
     const type = this.normalize(term);
+    const family = this.family(type);
+    if (family) {
+      return this.register(family, this.localName(family), "", this.families.get(family)!.map((k) => ({ k })), ctx);
+    }
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return NATIVE[type.k]!;
-    const name = this.name(type, ctx);
-    const key = `${type.k} ${name}`;
+    const suffix = this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
+    return this.register(type.k, this.name(type, ctx), suffix, [type], ctx);
+  }
+
+  /** One datatype with the constructors of each source, whose arguments are left open if none are given. */
+  private register(
+    fullName: string, name: string, suffix: string, sources: readonly { readonly k: string; readonly x?: readonly LTerm[] }[], ctx: string,
+  ): IrType {
+    const key = `${fullName} ${name}`;
     const known = this.byKey.get(key);
     if (known) return known;
     if (this.adtByName.has(name) || this.ctorNames.has(name)) throw new Unsupported(ctx, `type name collision: ${name}`);
-    const source = this.bundle.book.tlds[type.k];
-    if (source?.$ !== "ADT") throw new Unsupported(ctx, `type '${type.k}' has no constructors to translate`);
-    if (source.c.length === 0) throw new Unsupported(ctx, `empty type '${type.k}' has no runtime value`);
-    const suffix = this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
+    const found = sources.flatMap(({ k, x }) => {
+      const source = this.bundle.book.tlds[k];
+      if (source?.$ !== "ADT") throw new Unsupported(ctx, `type '${k}' has no constructors to translate`);
+      const parameters = telescope(this.bundle.bend.term_lower(source.T, 0)).binders.length;
+      return source.c.map((ctor) => ({ ctor, args: x ?? Array<undefined>(parameters).fill(undefined) }));
+    });
+    if (found.length === 0) throw new Unsupported(ctx, `empty type '${fullName}' has no runtime value`);
     const result: IrType = { kind: "Adt", name };
     const ctors: StructuralCtor[] = [];
-    const single = source.c.length === 1;
-    const adt: IrAdt = { fullName: type.k, shortName: name, kind: "enum", ctors };
+    const adt: IrAdt = { fullName, shortName: name, kind: "enum", ctors };
     // Register before visiting the fields: they can mention this type.
     this.byKey.set(key, result);
     this.adtByName.set(name, adt);
-    for (const ctor of source.c) {
+    for (const { ctor, args } of found) {
       let tele = this.bundle.bend.term_lower(ctor.T, 0);
-      for (const arg of type.x) {
+      for (const arg of args) {
         if (tele.$ !== "All") throw new Unsupported(ctx, `constructor '${ctor.k}' has too few parameters`);
-        tele = substitute(tele.B, tele.i, arg);
+        tele = arg ? substitute(tele.B, tele.i, arg) : tele.B;
       }
       const fields: IrAdtCtor["fields"] = [];
       const erased: boolean[] = [];
@@ -183,8 +241,29 @@ export class StructuralTypes {
       this.ctorNames.add(shortName);
       ctors.push({ fullName: ctor.k, shortName, fields, erased });
     }
-    if (single && ctors[0]!.fields.length > 0) adt.kind = "struct";
+    if (ctors.length === 1 && ctors[0]!.fields.length > 0) adt.kind = "struct";
     return result;
+  }
+
+  /** Any value of a type, for a branch that cannot be reached. */
+  inhabitant(type: IrType, seen: ReadonlySet<string> = new Set()): IrExpr | undefined {
+    switch (type.kind) {
+      case "Bool": return { kind: "BoolLit", value: false };
+      case "Nat": return { kind: "NatLit", value: 0n };
+      case "U32":
+      case "Char": return { kind: "U32Lit", value: 0 };
+      case "F32": return { kind: "F32Lit", bits: 0 };
+      case "Adt": {
+        if (seen.has(type.name)) return;
+        const inner = new Set([...seen, type.name]);
+        for (const ctor of this.adtByName.get(type.name)?.ctors ?? []) {
+          const args = ctor.fields.map((f) => this.inhabitant(f.type, inner));
+          if (args.every((x) => x !== undefined)) return { kind: "Ctor", adt: type.name, ctor: ctor.shortName, args };
+        }
+        return;
+      }
+      default: return;
+    }
   }
 
   ctor(type: IrType, fullName: string, ctx: string): { readonly adt: IrAdt; readonly ctor: StructuralCtor } {

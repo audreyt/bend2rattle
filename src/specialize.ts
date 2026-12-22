@@ -2,6 +2,8 @@ import type { BendDef, LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { filterPut, instances } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
+import { decodeU32Lit } from "./string-literals.ts";
+import { fromWord, toWord, WORD_DEFINITIONS } from "./words.ts";
 import { apply, hasVariable, isNative, StructuralTypes, substitute, telescope } from "./structural.ts";
 
 export interface Definition {
@@ -189,11 +191,23 @@ class Specializer {
         return { ...term, k, i, f: this.reduce({ term: term.f, scope: inner }, [], depth + 1) };
       }
       case "Mat":
+        if (this.structural && args[0] && (term.k === "U32" || term.k === "F32")) {
+          // The handler takes the word of the number's bits. Compute it once.
+          const v = this.reduce(suspend(toWord(term.k, this.reduce(args[0], [], depth + 1))), [], depth + 1);
+          const { i, k } = this.fresh();
+          const f = this.reduce({ term: term.h, scope }, [suspend({ $: "Var", k, i }), ...args.slice(1)], depth + 1);
+          return { $: "Let", k: [k], i: [i], q: [{ $: "Many" }], v: [v], f };
+        }
         if (args[0]) return app(this.cases(node, args.slice(1), depth), this.reduce(args[0], [], depth + 1));
         return proceed({ ...term, h: visit(term.h), m: visit(term.m) });
       case "ADT":
-      case "Ctr":
-        return proceed({ ...term, x: term.x.map(visit) });
+      case "Ctr": {
+        const built = { ...term, x: term.x.map(visit) };
+        if (this.structural && built.$ === "Ctr" && (built.k === "U32" || built.k === "F32") && decodeU32Lit(built, built.k) === null) {
+          return this.reduce(suspend(fromWord(built.k, built.x[0]!)), args, depth + 1);
+        }
+        return proceed(built);
+      }
       case "Eql":
         return { ...term, a: visit(term.a), b: visit(term.b), T: visit(term.T) };
       case "Efq":
@@ -217,6 +231,8 @@ class Specializer {
   // A definition to expand at this call, unless it has a native operation or
   // is an ordinary function of the kernel.
   private callable(name: string): Definition | undefined {
+    const word = WORD_DEFINITIONS.find((d) => d.name === name);
+    if (word) return word;
     const helper = this.helpers.get(name);
     if (helper) return helper;
     if (!this.bundle.baseNames.has(name) || isNative(name)) return;
@@ -439,7 +455,11 @@ export function prepareDefinitions(
     const body = bundle.bend.term_lower(source.v, 0);
     const sig = signature(type);
     const def = { name, type, body };
-    if (sig.open) helpers.set(name, def);
+    // An erased index, such as a length, needs no caller to fix it.
+    const open = structural
+      ? telescope(type).binders.some((b) => telescope(b.A).result.$ === "Typ" || structural.isFunction(b.A))
+      : sig.open;
+    if (open) helpers.set(name, def);
     else {
       if (sig.arity > source.n) curried.set(name, def);
       roots.push(def);

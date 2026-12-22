@@ -60,6 +60,18 @@ describe("structural mode", () => {
     expect(kernel).toMatch(/if x < .* \{ FloatCast::<u32>::cast\(x\) \} else \{ 0u32 \}/);
   });
 
+  test("uses one datatype for every length, and asks the caller for the right one", async () => {
+    const { ir, kernel } = await translate("def probe(n: Nat, w: Word(n)) -> Word(n):\n  Word.inc(n, w)");
+    expect(ir.adts.map((a) => [a.shortName, a.ctors.map((c) => c.shortName)])).toEqual([["Word", ["WNil", "WCon"]]]);
+    expect(kernel).toContain("Word::WNil => unreachable!()");
+    expect(kernel).toContain("requires fits { specs.probe_fits (n) (w) \u2261 true }");
+  });
+
+  test("drops an erased index from the signature", async () => {
+    const { ir } = await translate("def probe(-n: Nat, w: Word(n), x: Nat) -> Nat:\n  x");
+    expect(ir.defByName.get("probe")!.params.map((p) => p.type)).toEqual([{ kind: "Adt", name: "Word" }, { kind: "Nat" }]);
+  });
+
   test("refuses recursion with no single smaller parameter", async () => {
     // Bend accepts this lexicographic order.
     const ackermann = "def probe(+m: Nat, n: Nat) -> Nat:\n  match m n:\n    case 0n n:\n      1n+n\n" +

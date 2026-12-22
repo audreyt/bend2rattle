@@ -50,6 +50,12 @@ const ONE = 0x3f800000;
 const INFINITY = 0x7f800000;
 
 export const F32_OPERATIONS: Readonly<Record<string, F32Operation>> = {
+  // Not in Base: the inverse of F32.bits, for a program that builds an F32 from a word.
+  "F32.of_bits": {
+    args: [u32], result: f32,
+    rust: (a) => `MaybeNan::<f32>::new(f32::from_bits(${a}))`,
+    spec: (a) => `(b2r_float.canonicalize (b2r_bits.of_bits b2r_float.binary32 (${a})))`,
+  },
   "F32.exp": elementary("exp", "exp_model.exp64"), "F32.log": elementary("ln", "log_model.ln64"),
   "F32.log2": elementary("log2", "log_model.log2"), "F32.log10": elementary("log10", "log_model.log10"),
   "F32.sin": elementary("sin", "trig_model.sin"), "F32.cos": elementary("cos", "trig_model.cos"), "F32.tan": elementary("tan", "trig_model.tan"),

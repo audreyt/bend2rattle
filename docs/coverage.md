@@ -11,13 +11,13 @@ alone means that a crate was produced, but not compared. Neither is a proof;
 see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 
-**372 of 494 tested or proof only, 384 accepted.**
+**403 of 494 tested or proof only, 415 accepted.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 43 | 45 of 51 |
-| [type](#type) | 19 | 19 of 22 |
-| [Word](#word) | 4 | 4 of 25 |
+| [syntax](#syntax) | 44 | 46 of 51 |
+| [type](#type) | 20 | 20 of 22 |
+| [Word](#word) | 25 | 25 of 25 |
 | [File](#file) | 0 | 0 of 9 |
 | [Socket](#socket) | 0 | 0 of 2 |
 | [Listener](#listener) | 0 | 0 of 2 |
@@ -38,7 +38,7 @@ runtime content: Bend checks it and the translator erases it.
 | [Maybe](#maybe) | 6 | 6 of 8 |
 | [Result](#result) | 4 | 4 of 6 |
 | [List](#list) | 36 | 36 of 37 |
-| [U32](#u32) | 38 | 38 of 46 |
+| [U32](#u32) | 46 | 46 of 46 |
 | [F32](#f32) | 44 | 44 of 46 |
 | [Char](#char) | 12 | 12 of 12 |
 | [String](#string) | 40 | 40 of 40 |
@@ -55,7 +55,7 @@ runtime content: Bend checks it and the translator erases it.
 | datatype | tested on 7 inputs |
 | datatype with parameters | tested on 6 inputs |
 | recursive datatype | tested on 7 inputs |
-| indexed datatype | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| indexed datatype | tested on 7 inputs |
 | datatype that holds functions | **refused**: F.F.f: no target type for '@_:Nat -> Nat' |
 | erased parameter | tested on 8 inputs |
 | reusable parameter | tested on 8 inputs |
@@ -118,8 +118,8 @@ runtime content: Bend checks it and the translator erases it.
 | Maybe | tested on 7 inputs |
 | Result | tested on 12 inputs |
 | List | tested on 7 inputs |
-| Word.Nil | tested on 1 input |
-| Word.Con | **refused**: Word_Con: recursive ADT needs a base constructor |
+| Word.Nil | tested on 6 inputs |
+| Word.Con | tested on 6 inputs |
 | U32 | tested on 10 inputs |
 | F32 | tested on 16 inputs |
 | Char | tested on 9 inputs |
@@ -135,31 +135,31 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| Word | **refused**: Word_Con: recursive ADT needs a base constructor |
-| Word.zero | **refused**: Word.zero return: no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.not | **refused**: Word.not(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.and | **refused**: Word.and(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.or | **refused**: Word.or(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.xor | **refused**: Word.xor(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.shl.put | **refused**: Word.shl.put(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.shl | **refused**: Word.shl(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.shl.out.con | **refused**: Word_Con: recursive ADT needs a base constructor |
-| Word.shl.out | **refused**: Word.shl.out(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.shr.pad | **refused**: Word.shr.pad(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.shr | **refused**: Word.shr(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
+| Word | tested on 6 inputs |
+| Word.zero | tested on 1 input |
+| Word.not | tested on 6 inputs |
+| Word.and | tested on 36 inputs |
+| Word.or | tested on 36 inputs |
+| Word.xor | tested on 36 inputs |
+| Word.shl.put | tested on 12 inputs |
+| Word.shl | tested on 6 inputs |
+| Word.shl.out.con | tested on 12 inputs |
+| Word.shl.out | tested on 12 inputs |
+| Word.shr.pad | tested on 6 inputs |
+| Word.shr | tested on 6 inputs |
 | Word.cmp.fin | tested on 12 inputs |
-| Word.cmp | **refused**: Word.cmp(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.inc | **refused**: Word.inc(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.adc | **refused**: Word.adc(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.adc.con | **refused**: Word.adc.con(at): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(p^0)' |
-| Word.add | **refused**: Word.add(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.sub | **refused**: Word.sub(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
+| Word.cmp | tested on 36 inputs |
+| Word.inc | tested on 6 inputs |
+| Word.adc | tested on 48 inputs |
+| Word.adc.con | tested on 48 inputs |
+| Word.add | tested on 36 inputs |
+| Word.sub | tested on 36 inputs |
 | Word.add_comm.arm | proof only |
 | Word.add_comm.go | proof only |
 | Word.add_comm | proof only |
-| Word.to_nat | **refused**: Word.to_nat(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| Word.mul.go | **refused**: Word.mul.go(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(m^1)' |
-| Word.mul | **refused**: Word.mul(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
+| Word.to_nat | tested on 6 inputs |
+| Word.mul.go | tested on 48 inputs |
+| Word.mul | tested on 36 inputs |
 
 ## File
 
@@ -230,7 +230,7 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| IO | **refused**: probe(x): no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | IO.pure | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
 | IO.bind | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | IO.print | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
@@ -240,13 +240,13 @@ runtime content: Bend checks it and the translator erases it.
 | IO.args | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:List&lt;&1, String> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
 | IO.die | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
 | IO.pass | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.try | **refused**: probe(x0): no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), Nat> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO.try | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | IO.random_u32 | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Result&lt;&1, &1, Pair(U32, String), U32> -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.spawn | **refused**: probe(x0): no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
+| IO.spawn | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | IO.sleep | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Unit -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
 | IO.now | **refused**: probe return: no target type for '@-R:Type -> @k:(@_:Nat -> IO.OP&lt;R^1>) -> IO.OP&lt;R^1>' |
-| IO.fork.go | **refused**: IO.bind: no target type for 'Chan(Nat)' |
-| IO.fork | **refused**: IO.bind: no target type for 'Chan(Nat)' |
+| IO.fork.go | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| IO.fork | **refused**: probe: open higher-order or generic definition has no concrete caller |
 | IO.join.go | **refused**: probe(x0): no target type for 'Chan(Nat)' |
 | IO.join | **refused**: probe(x0): no target type for 'Chan(Nat)' |
 
@@ -446,15 +446,15 @@ runtime content: Bend checks it and the translator erases it.
 | U32.is_zero | tested on 10 inputs |
 | U32.to_nat | tested on 10 inputs |
 | U32.from_nat | tested on 8 inputs |
-| U32.divmod.go.fin | **refused**: Word_Con: recursive ADT needs a base constructor |
-| U32.divmod.go.shl | **refused**: U32.divmod.go.shl: U32 built from a word that is not a literal |
-| U32.divmod.go.rec | **refused**: Word.shl.out(w): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(n^0)' |
-| U32.divmod.go | **refused**: U32.divmod.go(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(m^0)' |
-| U32.div.fin | **refused**: U32.div.fin: U32 built from a word that is not a literal |
-| U32.div.if | **refused**: U32.divmod.go(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(m^0)' |
+| U32.divmod.go.fin | tested on 48 inputs |
+| U32.divmod.go.shl | tested on 48 inputs |
+| U32.divmod.go.rec | tested on 48 inputs |
+| U32.divmod.go | tested on 48 inputs |
+| U32.div.fin | tested on 6 inputs |
+| U32.div.if | tested on 48 inputs |
 | U32.div | tested on 48 inputs |
-| U32.mod.fin | **refused**: Word_Con: recursive ADT needs a base constructor |
-| U32.mod.if | **refused**: U32.divmod.go(a): no target type for '\{Zero: Word.Nil; Succ: (p => Word.Con&lt;p>)}(m^0)' |
+| U32.mod.fin | tested on 6 inputs |
+| U32.mod.if | tested on 48 inputs |
 | U32.mod | tested on 48 inputs |
 | U32.min | tested on 48 inputs |
 | U32.max | tested on 48 inputs |

@@ -16,11 +16,24 @@ See [coverage](coverage.md) for what it accepts today.
 
 `Bool`, `Nat`, `U32`, `Char` and `F32` have a native form: `bool`, `u64`, `u32`,
 a `u32` that holds the code point, and `MaybeNan<f32>`, a float whose NaN has no
-bits. Every other type becomes a datatype, with
-one copy per choice of type arguments. `List<Nat>` is `ListNat` with
-constructors `NilNat` and `ConNat`. `Nat & Bool` is `PairNatBool`. `String` is
-`Text`, a list of characters, as in Base. Quantities, erased fields and proof
-fields leave no trace. A field of the same type is boxed.
+bits. Every other type becomes a datatype, with one copy per choice of type
+arguments. `List<Nat>` is `ListNat` with constructors `NilNat` and `ConNat`.
+`Nat & Bool` is `PairNatBool`. `String` is `Text`, a list of characters, as in
+Base. Quantities, erased fields and proof fields leave no trace. A field of the
+same type is boxed.
+
+An index leaves no trace either. `Word(n)` is one datatype `Word` for every
+length `n`. Bend uses the length to rule out branches, such as an empty word
+of length 3. The target has `unreachable!()` there, and the function gets a
+precondition that says the branch is not taken; see [functions](#functions). A program that
+takes a `U32` or an `F32` apart into its word of bits, or builds one from a
+word, goes through two generated functions, `U32.to_word` and `U32.of_word`.
+
+Base only declares the `F32` operations. Bend's runtime rounds each result to
+32 bits, and so does the target. Its specs use Rattle's IEEE 754 definitions
+for arithmetic, comparison and rounding. For `exp`, `sin`, `pow` and the like
+they use Rattle's own models of the 64-bit functions, then round. `F32.show`
+and `F32.read` are not supported yet.
 
 ## Functions
 
@@ -35,16 +48,13 @@ The operations that Bend's compiler runs on machine words use the matching
 Rust operation: wrapping `U32` arithmetic, shifts, comparisons, and `Nat`
 addition, multiplication and division. Everything else in Base is translated.
 
-A function that adds or multiplies `Nat`s, itself or through a call, gets a
-precondition: `requires fits { specs.f_fits x ≡ true }`. The translator derives
-`f_fits` from the body of `f`. It says that every sum and product on the way
-stays below 2^64. A caller has to prove it.
-
-Base only declares the `F32` operations. Bend's runtime rounds each result to
-32 bits, and so does the target. Its specs use Rattle's IEEE 754 definitions
-for arithmetic, comparison and rounding. For `exp`, `sin`, `pow` and the like
-they use Rattle's own models of the 64-bit functions, then round. `F32.show`
-and `F32.read` are not supported yet.
+A function that adds or multiplies `Nat`s or has a branch that an index rules
+out, itself or through a call, gets a precondition:
+`requires fits { specs.f_fits x ≡ true }`. The translator derives `f_fits` from
+the body of `f`. It says that every sum and product on the way stays below 2^64
+and that no such branch is taken. A caller has to prove it. In the specs, a
+ruled-out branch has an arbitrary value, which the precondition keeps out of
+reach.
 
 ## Where the two can differ
 
@@ -66,14 +76,14 @@ and `F32.read` are not supported yet.
 to 48 generated inputs each. `bun scripts/survey.ts OUT` writes the same probes
 as Rattle libraries, to see how many a real Rattle proves without help.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 373 of 375 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 404 of 406 such libraries as
 generated, with no axioms and no written proofs. The default tactic does not
 finish two: `Nat.read.if`, which follows the digits of a number, and
 `F32.bits`, which needs a fact about turning bits into a float and back.
-As a negative control, six of the libraries got one false equation in
-`specs/`: for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add` and
-`F32.sin`. Rattle rejected all six, each at the contract that ties the code to
-that equation.
+As a negative control, seven of the libraries got one false equation in
+`specs/`: for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add`,
+`F32.sin` and `Word.not`. Rattle rejected all seven, each at the contract that
+ties the code to that equation.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

@@ -78,7 +78,7 @@ export type IrPrimitiveOp =
       "is_eq" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_nat" | "from_nat"}`
   | `F32.${"add" | "sub" | "mul" | "div" | "mod" | "neg" | "abs" | "sqrt" | "floor" | "ceil" | "trunc" |
       "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "atan2" | "pow" |
-      "is_eq" | "is_ne" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_u32" | "bits"}`
+      "is_eq" | "is_ne" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_u32" | "bits" | "of_bits"}`
   | "U32.to_f32"
   | "Nat.show"
   | "String.eq"
@@ -99,6 +99,8 @@ export type IrExpr =
   | { kind: "NatLit"; value: bigint }
   | { kind: "U32Lit"; value: number }
   | { kind: "F32Lit"; bits: number }
+  /** A branch that the source types rule out. `value` stands in for it in the specs. */
+  | { kind: "Impossible"; value: IrExpr; resultType: IrType }
   | { kind: "StrLit"; value: string }
   | { kind: "NoneLit"; inner: IrType }
   | { kind: "SomeLit"; value: IrExpr }
@@ -593,12 +595,12 @@ export function extractIrModule(
     string,
     { shortName: string; rustName: string; anttName: string; params: IrParam[]; returnType: IrType }
   >();
-  /** Positions of proof arguments, which structural mode drops. */
+  /** Positions of proofs and other erased arguments, which structural mode drops. */
   const proofs = new Map<string, readonly boolean[]>();
   for (const { name: fullName, type: loweredT } of prepared.definitions) {
     const shortName = stripPrefix(fullName, kernelNamespace);
     const { binders: source, ret } = splitAll(loweredT);
-    const isProof = source.map((b) => structural?.normalize(b.typeTerm).$ === "Eql");
+    const isProof = source.map((b) => structural !== undefined && (b.q === "None" || structural.normalize(b.typeTerm).$ === "Eql"));
     if (structural) proofs.set(fullName, isProof);
     const binders = source.filter((_, n) => !isProof[n]);
     const params: IrParam[] = [];
@@ -696,7 +698,8 @@ export function extractIrModule(
       case "U32Lit": return { kind: "U32" };
       case "F32Lit": return { kind: "F32" };
       case "Ctor": return { kind: "Adt", name: expr.adt };
-      case "If": return expr.resultType;
+      case "If":
+      case "Impossible": return expr.resultType;
       case "Let": return typeOf(expr.body, ctx);
       case "Match": if (expr.arms[0]) return typeOf(expr.arms[0].body, ctx); break;
       case "Prim": {
@@ -1294,6 +1297,17 @@ export function extractIrModule(
     return { kind: "Match", scrutinee: scrut, arms };
   };
 
+  const missingPatterns = (type: IrType, covered: readonly string[]): IrPattern[] => {
+    if (type.kind === "Bool") return [true, false].filter((v) => !covered.includes(v ? "True" : "False")).map((value) => ({ kind: "Bool", value }));
+    if (type.kind === "Nat") {
+      return [...(covered.includes("Zero") ? [] : [{ kind: "NatZero" } as const]),
+        ...(covered.some((c) => c !== "Zero") ? [] : [{ kind: "NatSucc", bind: "b2r_unused" } as const])];
+    }
+    if (type.kind !== "Adt") return [];
+    return structural!.adtByName.get(type.name)!.ctors.filter((c) => !covered.includes(c.fullName)).map((c) =>
+      ({ kind: "Ctor", adt: type.name, ctor: c.shortName, binds: c.fields.map((_, n) => `b2r_unused${n}`) }));
+  };
+
   // The specializer has pushed every extra argument into the branches.
   const lowerStructuralMatch = (
     branches: readonly { ctorKey: string; handler: LTerm }[], fallback: LTerm, value: IrExpr, env: Map<number, string>,
@@ -1349,6 +1363,15 @@ export function extractIrModule(
         arms.push({ pattern: { kind: "Wildcard", bind }, body });
       } else if (fallback.$ !== "Efq") {
         throw new Bend2RattleUnsupportedError(ctx, `unsupported match fallback node '${fallback.$}'`);
+      } else {
+        // An index of the scrutinee's type can rule out some constructors.
+        const missing = missingPatterns(type, branches.map((b) => b.ctorKey));
+        if (missing.length > 0) {
+          const resultType = expected ?? (arms[0] && typeOf(arms[0].body, ctx));
+          const value = resultType && structural!.inhabitant(resultType);
+          if (!resultType || !value) throw new Bend2RattleUnsupportedError(ctx, "match whose impossible branch has no known type");
+          for (const pattern of missing) arms.push({ pattern, body: { kind: "Impossible", value, resultType } });
+        }
       }
       return { kind: "Match", scrutinee, arms };
     });

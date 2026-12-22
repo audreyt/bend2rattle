@@ -8,7 +8,7 @@ import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule, type IrModule, type IrType } from "../src/ir.ts";
-import { loadVerifiedBendBundle } from "../src/loader.ts";
+import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { telescope } from "../src/structural.ts";
 import { allProbes, compilerDir, lock } from "./coverage-probes.ts";
 import { plainRust } from "./plain-rust.ts";
@@ -36,8 +36,24 @@ const text = (s: string, ir: IrModule): Value => {
 const F32_SAMPLES = [0, 0x80000000, 0x3f800000, 0x3fc00000, 0xc0200000, 0x3dcccccd, 0x40000000, 0xbf800000, 0x4f32d05e, 0x4f800000,
   0x501502f9, 1, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000];
 
+/** The n of a Word(n) in this type, if it is a literal. */
+function wordWidth(term: unknown): number | undefined {
+  if (typeof term !== "object" || term === null) return;
+  const { $, f, x } = term as { $?: string; f?: { $: string; k?: string }; x?: LTerm };
+  if ($ === "App" && f?.$ === "Ref" && f.k === "Word") {
+    let n = 0;
+    let cur = x;
+    for (; cur?.$ === "Ctr" && cur.k === "Succ"; cur = cur.x[0]) n++;
+    return n;
+  }
+  for (const child of Object.values(term)) {
+    const found = wordWidth(child);
+    if (found !== undefined) return found;
+  }
+}
+
 // Small values first, then the edges of each representation.
-function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[]): Value[] {
+function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[], width = 3): Value[] {
   switch (type.kind) {
     case "Bool": return ["false", "true"].map((b) => ({ js: b, rust: b }));
     case "Nat": return naturals.map((n) => ({ js: `${n}n`, rust: `${n}u64` }));
@@ -47,8 +63,15 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
       if (adt.fullName === "String") return ["", "a", "ab", "ba", "0", "12", " a b ", "水🦀", "aaa"].map((s) => text(s, ir));
+      if (adt.fullName === "Word") {
+        // The type fixes the length, and the target only answers for that one.
+        const patterns = [() => false, () => true, (i: number) => i === 0, (i: number) => i === width - 1, (i: number) => i % 2 === 0, (i: number) => i % 3 === 1];
+        return patterns.map((bit) => Array.from({ length: width }, (_, i) => bit(i)).reduceRight<Value>((t, b) => ({
+          js: `{$: "WCon", head: ${b}, tail: ${t.js}}`, rust: `Word::WCon(${b}, Box::new(${t.rust}))`,
+        }), { js: '{$: "WNil"}', rust: "Word::WNil" }));
+      }
       if (adt.fullName === "Array") {
-        const items = samples(adt.ctors[0]!.fields[0]!.type, ir, depth - 1, naturals);
+        const items = samples(adt.ctors[0]!.fields[0]!.type, ir, depth - 1, naturals, width);
         const [leaf, node] = adt.ctors.map((c) => `${adt.shortName}::${c.shortName}`);
         const build = (xs: readonly Value[]): string => xs.length === 1 ? `${leaf}(${xs[0]!.rust})`
           : `${node}(Box::new(${build(xs.slice(0, xs.length / 2))}), Box::new(${build(xs.slice(xs.length / 2))}))`;
@@ -60,7 +83,7 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
       const recursive = adt.ctors.some((c) => c.fields.some((f) => f.type.kind === "Adt" && f.type.name === adt.shortName));
       return adt.ctors.flatMap((ctor) => {
         if (recursive && depth <= 0 && ctor.fields.some((f) => f.type.kind === "Adt" && f.type.name === adt.shortName)) return [];
-        const fields = ctor.fields.map((f) => samples(f.type, ir, depth - 1, naturals));
+        const fields = ctor.fields.map((f) => samples(f.type, ir, depth - 1, naturals, width));
         if (fields.some((f) => f.length === 0)) return [];
         const count = Math.min(6, Math.max(1, ...fields.map((f) => f.length)));
         return Array.from({ length: count }, (_, i) => {
@@ -153,20 +176,26 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       let kernel: string;
       let arity = 0;
       let proofs: boolean[] = [];
+      let widths: (number | undefined)[] = [];
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
         ir = extractIrModule(bundle, { structural: true });
         const source = bundle.book.tlds.probe;
         if (source?.$ !== "Def") throw new TypeError("probe is not a definition");
         arity = source.n;
-        proofs = telescope(bundle.bend.term_lower(source.T, 0)).binders.map((b) => b.A.$ === "Eql");
+        const { binders } = telescope(bundle.bend.term_lower(source.T, 0));
+        // Bend passes no argument for an erased parameter, and a filler for a proof.
+        const live = binders.filter((b) => b.q.$ !== "None");
+        arity -= binders.slice(0, arity).filter((b) => b.q.$ === "None").length;
+        proofs = live.map((b) => b.A.$ === "Eql");
+        widths = live.filter((_, i) => !proofs[i]).map((b) => wordWidth(b.A));
         kernel = emitRattleCrate(bundle, ir, { crateName: "probe" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
       } catch {
         continue; // Refused: coverage.ts reports these.
       }
       const probe = ir.defByName.get("probe")!;
       const naturals = DEPTH.has(name) ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 5, 31, 32, 40];
-      const inputs = probe.params.map((p) => samples(p.type, ir, 3, naturals));
+      const inputs = probe.params.map((p, n) => samples(p.type, ir, 3, naturals, widths[n]));
       const total = inputs.reduce((x, s) => x * s.length, 1);
       const count = Math.min(CASES, total);
       const rows = Array.from({ length: count }, (_, i) => {
@@ -179,7 +208,7 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         });
       });
       const calls = rows.map((row) => {
-        // Bend keeps a slot for a proof, and returns a function past its own arity.
+        // Bend returns a function past the arity of the definition.
         const live = row.map((v) => v.js);
         const args = proofs.map((p) => (p ? "null" : live.shift()!));
         return `run(() => K.probe(${args.slice(0, arity).join(", ")})${args.slice(arity).map((a) => `(${a})`).join("")});`;
@@ -226,7 +255,7 @@ ${calls.join("\n")}
         outcomes.push(!ran.ok ? { ...agreed, problem: `run: ${ran.out.slice(0, 200)}` }
           : wanted.length !== cases || actual.length !== cases ? { ...agreed, problem: `${wanted.length} and ${actual.length} answers for ${cases} inputs` }
           : bad >= 0 ? { ...agreed, problem: `case ${bad}: Bend ${wanted[bad]!.slice(0, 120)}, translated ${String(actual[bad]).slice(0, 120)}` }
-          : agreed.cases === 0 ? { ...agreed, problem: "Bend stopped on every input" }
+          : agreed.cases === 0 ? { ...agreed, problem: `Bend stopped on every input: ${wanted[0]!.slice(0, 160)}` }
           : agreed);
       }
     }));

@@ -1,8 +1,10 @@
 import { Bend2RattleUnsupportedError, type IrDef, type IrExpr, type IrModule } from "./ir.ts";
 
-// A Bend Nat has no upper bound that a proof can see; a u64 has one. For each
-// function that adds or multiplies, itself or through a call, derive a second
-// function with the same shape that says whether every result fits.
+// Two things hold in Bend that the target has to be told: a Nat has no upper
+// bound that a proof can see, while a u64 has one, and the index of a type can
+// rule out a branch. For each function that adds, multiplies or has such a
+// branch, itself or through a call, derive a second function with the same
+// shape. It says whether every result fits and no impossible branch is taken.
 const LIMIT: IrExpr = { kind: "NatLit", value: 1n << 64n };
 const TRUE: IrExpr = { kind: "BoolLit", value: true };
 
@@ -20,12 +22,12 @@ function mentions(node: unknown, test: (e: IrExpr) => boolean): boolean {
 }
 
 /** The conditions, by the short name of the function that each belongs to. */
-export function overflowConditions(ir: IrModule): ReadonlyMap<string, IrDef> {
+export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
   const needed = new Set<string>();
   for (let before = -1; before !== needed.size;) {
     before = needed.size;
     for (const def of ir.defs) {
-      if (mentions(def.body, (e) => grows(e) || (e.kind === "Call" && needed.has(e.fn)))) needed.add(def.shortName);
+      if (mentions(def.body, (e) => grows(e) || e.kind === "Impossible" || (e.kind === "Call" && needed.has(e.fn)))) needed.add(def.shortName);
     }
   }
   const nameOf = (shortName: string) => `${shortName}.fits`;
@@ -38,6 +40,8 @@ export function overflowConditions(ir: IrModule): ReadonlyMap<string, IrDef> {
         return all([...e.args.map(fits), ...(needed.has(e.fn) ? [{ kind: "Call", fn: nameOf(e.fn), args: e.args } as IrExpr] : [])]);
       case "Ctor":
         return all(e.args.map(fits));
+      case "Impossible":
+        return { kind: "BoolLit", value: false };
       case "If": {
         const [yes, no] = [fits(e.thenBranch), fits(e.elseBranch)];
         const branches: IrExpr = isTrue(yes) && isTrue(no) ? TRUE
