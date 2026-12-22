@@ -153,6 +153,9 @@ For the separate Linux proof path, see [Rattle verification](docs/BOOTSTRAP.md#r
 
 ## Limits
 
+The goal is the entire language. [Coverage](docs/coverage.md) lists every
+syntax form and Base definition with the measured result.
+
 * The default frontend supports selected operations on `Bool`, `Nat`, strings,
   lists, options and nonrecursive data types, plus selected structural
   recursion. See [the probe](examples/probe.bend) for examples. The target
