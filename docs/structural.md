@@ -329,7 +329,10 @@ nobody wrote with this translator in mind. [Bend's own programs](official.md)
 has the result, with a reason for each program that is left out.
 
 On 2026-12-22 a bootstrapped Linux Rattle proved 778 of 778 such libraries as
-generated, with no axioms.
+generated, with no axioms. Of the libraries made from the programs in Bend's
+repository it proved 1,348 of 1,361. For the other 13, among them a 3D game and
+two ray tracers, its tactic finds no proof, and a checked build then fails.
+Eleven were not tried, nine of them for their size.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. The proof for a
 function usually opens just its own definition in `specs/` and calls Rattle's

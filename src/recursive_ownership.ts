@@ -49,6 +49,14 @@ export function treeClones(
     return inner;
   }
 
+  // A clone of a number would only hide its value from the tactic.
+  function isCopy(expr: IrExpr, locals: Locals): boolean {
+    if (["NatLit", "U32Lit"].includes(expr.kind)) return true;
+    if (!ir.structural) return false;
+    const type = typeOf(expr, locals);
+    return ["Prim", "F32Lit", "BoolLit"].includes(expr.kind) || (type !== undefined && type.kind !== "Adt");
+  }
+
   function visit(expr: IrExpr, locals: Locals, live: Set<string>): void {
     const before = (x: IrExpr) => visit(x, locals, live);
     switch (expr.kind) {
@@ -60,9 +68,8 @@ export function treeClones(
         return;
       case "Let": {
         // Include every binder, also one of unknown type: even an alias of
-        // a tree may be used more than once. But a shared numeral is Copy, and
-        // a clone would hide its value when checking a conversion on a literal.
-        const inner = bound(expr.bindings.filter(({ value }) => value.kind !== "NatLit" && value.kind !== "U32Lit"), locals);
+        // a tree may be used more than once.
+        const inner = bound(expr.bindings.filter(({ value }) => !isCopy(value, locals)), locals);
         visit(expr.body, inner, live);
         for (const binding of expr.bindings.toReversed()) {
           live.delete(binding.name);

@@ -49,7 +49,6 @@ const elementary = (method: string, model: string): F32Operation => ({
   spec: (a) => `(cond (b2r_float.is_nan (${a})) (${a}) ${narrowSpec(`b2r_core.${model} ${wideSpec(a)}`)})`,
 });
 const ONE = 0x3f800000;
-const INFINITY = 0x7f800000;
 
 const bitsOperation = (name: string): F32Operation => ({
   args: [f32], result: u32, rust: (a) => `${name}(${a})`, spec: (a) => `(${name} (${a}))`,
