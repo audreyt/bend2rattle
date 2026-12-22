@@ -64,7 +64,9 @@ async function measure(dir: string, source: string): Promise<Status> {
   if (reason.includes("unresolved holes")) {
     const bend = Bun.spawn(["bun", join(compilerDir, "bend2/main.ts"), kernelPath], { stdout: "pipe", stderr: "pipe", timeout: 20_000 });
     const said = message((await Promise.all([new Response(bend.stdout).text(), new Response(bend.stderr).text()])).join(" "));
-    if (said.includes("The code is incomplete")) return { kind: "incomplete", reason: said };
+    // On a new machine, Bend also says that there is an update.
+    const [refusal] = /\d+ TODOs? found\. The code is incomplete[^.]*\./.exec(said) ?? [];
+    if (refusal) return { kind: "incomplete", reason: refusal };
   }
   return { kind: "refused", reason };
 }
@@ -141,8 +143,12 @@ if (import.meta.main) {
   for (const e of bad) console.error(`bad probe ${e.name}: ${(e.status as { reason: string }).reason}`);
   if (bad.length > 0) process.exit(1);
   if (process.argv.includes("--write")) writeFileSync(report, markdown(entries));
-  if (process.argv.includes("--check") && readFileSync(report, "utf8") !== markdown(entries)) {
-    console.error("docs/coverage.md is out of date: run bun scripts/coverage.ts --write");
-    process.exit(1);
+  if (process.argv.includes("--check")) {
+    const [written, now] = [readFileSync(report, "utf8"), markdown(entries)].map((text) => text.split("\n")) as [string[], string[]];
+    const changed = now.filter((line) => !written.includes(line));
+    if (written.join("\n") !== now.join("\n")) {
+      console.error(`docs/coverage.md is out of date: run bun scripts/coverage.ts --write\n${changed.slice(0, 20).join("\n")}`);
+      process.exit(1);
+    }
   }
 }

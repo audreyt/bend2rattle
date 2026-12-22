@@ -115,7 +115,7 @@ runtime content: Bend checks it and the translator erases it.
 | inequality as an argument | tested on 24 inputs |
 | reusable lambda | tested on 8 inputs |
 | named rewrite | tested on 48 inputs |
-| hole | no program: Bend refuses to run it too, with "Error: 1 TODO found. The code is incomplete, and not a valid proof yet." |
+| hole | no program: Bend refuses to run it too, with "1 TODO found. The code is incomplete, and not a valid proof yet." |
 | erased let | tested on 8 inputs |
 | destructuring let of a constructor | tested on 6 inputs |
 | let with a type in a do block | tested on 7 inputs |
