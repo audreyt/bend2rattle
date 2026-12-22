@@ -210,6 +210,44 @@ def probe(data: Nat, +module: Nat, unsafe: Option) -> Nat:
       count(data, module)
     case Present{mutual}:
       count(mutual, Nat.add(data, module))`,
+  "a loop between requests": `def count(value: Result<&1, &1, U32 & String, String>, n: Nat) -> Nat:
+  match value:
+    case Done{text}:
+      1n+n
+    case Fail{why}:
+      n
+def all(names: List<String>, +found: Nat) -> IO(Nat):
+  match names:
+    case Nil{}:
+      IO.pure(Nat, found)
+    case name <> rest:
+      do IO<Nat>:
+        value : Result<&1, &1, U32 & String, String> <- IO.get_env(name)
+        all(rest, count(value, found))
+def probe(names: List<String>) -> IO(Nat):
+  all(names, 0n)`,
+  "a function from outside, called in order": `def probe(f: Nat -> Nat, g: Nat -> Nat -> Bool, +x: Nat) -> Nat:
+  +y = f(x)
+  Bool.pick(Nat, g(x, y), Nat.max(y, x), Nat.min(y, x))`,
+  "a function from outside inside a program": `def probe(name: Nat -> String, ask: String -> IO(Maybe<&2, Nat>), +n: Nat) -> IO(Nat):
+  do IO<Nat>:
+    answer : Maybe<&2, Nat> <- ask(name(n))
+    IO.print(Nat.show(n))
+    IO.pure(Nat, Maybe.default(&2, Nat, answer, n))`,
+  "a program handed to the host": `def twice(+c: Chan(Nat), n: Nat) -> IO(Bool):
+  do IO<Bool>:
+    first : Bool <- Chan.send(Nat, c, n)
+    IO.write("sent")
+    IO.pure(Bool, first)
+def share(n: Nat, c: Chan(Nat)) -> IO(Nat):
+  +c2 = c
+  do IO<Nat>:
+    IO.spawn(Bool, twice(c2, n))
+    IO.join(Nat, c2)
+def probe(n: Nat) -> IO(Nat):
+  do IO<Nat>:
+    c : Chan(Nat) <- Chan.new(Nat, 1)
+    share(n, c)`,
   "a program that calls another": `def ask(name: String) -> IO(Result<&1, &1, U32 & String, String>):
   do IO<Result<&1, &1, U32 & String, String>>:
     IO.write("> ")

@@ -38,7 +38,8 @@ and `F32.read` are not supported yet.
 ## Functions
 
 A generic function becomes one ordinary function per choice of types. A
-function that takes or returns another function is expanded where it is called.
+function that takes or returns another function is expanded where it is called;
+one that only the host calls is described [below](#functions-from-outside).
 When a helper only exists to be called back by a recursive function, it is
 folded into that function. The translator then looks for one parameter that
 every recursive call replaces by a strict part of itself, and refuses the
@@ -78,9 +79,26 @@ Bend's own actions are not part of this translation: the tests compare what is
 asked for, with which arguments, and what the program does with an answer. They
 do not open a file or a window.
 
-A program whose continuation is not known where it is translated is refused:
-one that takes an IO program or a function as an argument, or that recurses
-between actions, as `List.for_each` does.
+A program that ends by calling itself or another, as `List.for_each` does, goes
+back to the start of that one. A recursive call with more to do after it is
+refused: that would need a stack of what is left.
+
+## Functions from outside
+
+An exported function can take a function or an IO program as an argument, or a
+datatype that holds one, such as `App`. The target cannot run it. It is a number
+that the host chose, and a call of it is a request, `CallFn...(f, x, next)`, like
+any action of an IO program. So a function that makes such a call returns a
+`StepA` too, even if it does no IO in Bend. The host is trusted to answer the
+same call in the same way, as a Bend function would.
+
+A program that the kernel makes for the host to run, as in `IO.fork`, is a value
+of a type such as `IOBool`. If it is `IOBoolHandle(id)` it is one of the host's
+own. If not, `start_iobool(program)` gives its first step.
+
+Inside the kernel, a function that takes or returns another is still expanded
+where it is called, so nothing of this shows. A lambda that is stored in a
+datatype and returned to the host is refused.
 
 ## Where the two can differ
 
@@ -102,14 +120,15 @@ between actions, as `List.for_each` does.
 to 48 generated inputs each. `bun scripts/survey.ts OUT` writes the same probes
 as Rattle libraries, to see how many a real Rattle proves without help.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 459 of 461 such libraries as
+On 2026-12-22 a bootstrapped Linux Rattle proved 486 of 488 such libraries as
 generated, with no axioms and no written proofs. The default tactic does not
 finish two: `Nat.read.if`, which follows the digits of a number, and
 `F32.bits`, which needs a fact about turning bits into a float and back.
-As a negative control, ten of the libraries got one false equation in `specs/`:
-for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add`, `F32.sin`,
-`Word.not`, `IO.die`, `TCP.send` and one step of a longer IO program. Rattle
-rejected all ten, each at the contract that ties the code to that equation.
+As a negative control, twelve of the libraries got one false equation in
+`specs/`: for `List.length`, `Map.size`, `Nat.double`, `U32.add`, `F32.add`,
+`F32.sin`, `Word.not`, `IO.die`, `TCP.send`, `Maybe.map`, `IO.fork` and one step
+of a longer IO program. Rattle rejected all twelve, each at the contract that
+ties the code to that equation.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

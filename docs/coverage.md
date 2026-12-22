@@ -11,12 +11,12 @@ alone means that a crate was produced, but not compared. Neither is a proof;
 see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 
-**453 of 494 tested or proof only, 465 accepted.**
+**476 of 494 tested or proof only, 488 accepted.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 45 | 47 of 51 |
-| [type](#type) | 20 | 20 of 22 |
+| [syntax](#syntax) | 47 | 49 of 51 |
+| [type](#type) | 21 | 21 of 22 |
 | [Word](#word) | 25 | 25 of 25 |
 | [File](#file) | 9 | 9 of 9 |
 | [Socket](#socket) | 2 | 2 of 2 |
@@ -25,7 +25,7 @@ runtime content: Bend checks it and the translator erases it.
 | [Audio](#audio) | 4 | 4 of 4 |
 | [Chan](#chan) | 5 | 5 of 5 |
 | [Pair](#pair) | 3 | 3 of 3 |
-| [IO](#io) | 13 | 13 of 19 |
+| [IO](#io) | 19 | 19 of 19 |
 | [Exists](#exists) | 1 | 1 of 1 |
 | [Or](#or) | 1 | 1 of 1 |
 | [TCP](#tcp) | 5 | 5 of 5 |
@@ -35,9 +35,9 @@ runtime content: Bend checks it and the translator erases it.
 | [Bool](#bool) | 9 | 9 of 9 |
 | [Cmp](#cmp) | 5 | 5 of 5 |
 | [Nat](#nat) | 29 | 29 of 29 |
-| [Maybe](#maybe) | 6 | 6 of 8 |
-| [Result](#result) | 4 | 4 of 6 |
-| [List](#list) | 36 | 36 of 37 |
+| [Maybe](#maybe) | 8 | 8 of 8 |
+| [Result](#result) | 6 | 6 of 6 |
+| [List](#list) | 37 | 37 of 37 |
 | [U32](#u32) | 46 | 46 of 46 |
 | [F32](#f32) | 44 | 44 of 46 |
 | [Char](#char) | 12 | 12 of 12 |
@@ -46,7 +46,7 @@ runtime content: Bend checks it and the translator erases it.
 | [Map](#map) | 52 | 52 of 52 |
 | [Set](#set) | 9 | 9 of 9 |
 | [Image](#image) | 4 | 4 of 4 |
-| [App](#app) | 0 | 0 of 9 |
+| [App](#app) | 9 | 9 of 9 |
 
 ## syntax
 
@@ -56,12 +56,12 @@ runtime content: Bend checks it and the translator erases it.
 | datatype with parameters | tested on 6 inputs |
 | recursive datatype | tested on 7 inputs |
 | indexed datatype | tested on 7 inputs |
-| datatype that holds functions | **refused**: F.F.f: no target type for '@_:Nat -> Nat' |
+| datatype that holds functions | tested on 24 inputs |
 | erased parameter | tested on 8 inputs |
 | reusable parameter | tested on 8 inputs |
 | quantity parameter | tested on 48 inputs |
 | template | tested on 8 inputs |
-| function parameter | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| function parameter | tested on 24 inputs |
 | function result | tested on 48 inputs |
 | partial application | tested on 48 inputs |
 | dependent function type | **refused**: probe return: no target type for '\{True: Nat; False: Bool}(b^0)' |
@@ -129,7 +129,7 @@ runtime content: Bend checks it and the translator erases it.
 | Event | tested on 19 inputs |
 | Map | tested on 13 inputs |
 | IO.OP | tested on 12 inputs |
-| App | **refused**: AppNat.App.view: no target type for '@_:Nat -> Pair(Nat, Image)' |
+| App | tested on 3 inputs |
 
 ## Word
 
@@ -230,9 +230,9 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| IO | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| IO | tested on 3 inputs |
 | IO.pure | tested on 8 inputs |
-| IO.bind | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| IO.bind | tested on 9 inputs |
 | IO.print | tested on 9 inputs |
 | IO.write | tested on 9 inputs |
 | IO.print_err | tested on 9 inputs |
@@ -240,13 +240,13 @@ runtime content: Bend checks it and the translator erases it.
 | IO.args | tested on 1 input |
 | IO.die | tested on 48 inputs |
 | IO.pass | tested on 12 inputs |
-| IO.try | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| IO.try | tested on 3 inputs |
 | IO.random_u32 | tested on 1 input |
-| IO.spawn | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| IO.spawn | tested on 3 inputs |
 | IO.sleep | tested on 10 inputs |
 | IO.now | tested on 1 input |
-| IO.fork.go | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| IO.fork | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| IO.fork.go | tested on 9 inputs |
+| IO.fork | tested on 3 inputs |
 | IO.join.go | tested on 21 inputs |
 | IO.join | tested on 3 inputs |
 
@@ -358,11 +358,11 @@ runtime content: Bend checks it and the translator erases it.
 | Entry | Result |
 | --- | --- |
 | Maybe.pure | tested on 8 inputs |
-| Maybe.bind | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| Maybe.bind | tested on 21 inputs |
 | Maybe.default | tested on 48 inputs |
 | Maybe.is_some | tested on 7 inputs |
 | Maybe.is_none | tested on 7 inputs |
-| Maybe.map | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| Maybe.map | tested on 21 inputs |
 | Maybe.or | tested on 48 inputs |
 | Maybe.show | tested on 7 inputs |
 
@@ -371,11 +371,11 @@ runtime content: Bend checks it and the translator erases it.
 | Entry | Result |
 | --- | --- |
 | Result.pure | tested on 8 inputs |
-| Result.bind | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| Result.bind | tested on 36 inputs |
 | Result.default | tested on 48 inputs |
 | Result.is_done | tested on 12 inputs |
 | Result.is_fail | tested on 12 inputs |
-| Result.map | **refused**: probe: open higher-order or generic definition has no concrete caller |
+| Result.map | tested on 36 inputs |
 
 ## List
 
@@ -415,7 +415,7 @@ runtime content: Bend checks it and the translator erases it.
 | List.sort.pass | tested on 48 inputs |
 | List.sort.go | tested on 48 inputs |
 | List.sort | tested on 7 inputs |
-| List.for_each | **refused**: probe: partial/over-application of 'List.for_each~0' (3 vs 1 args) |
+| List.for_each | tested on 7 inputs |
 | List.show.go | tested on 7 inputs |
 | List.show | tested on 7 inputs |
 
@@ -692,12 +692,12 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| App.next | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.turn | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.draw | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.step | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.more | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.fold | **refused**: probe: open higher-order or generic definition has no concrete caller |
-| App.loop | **refused**: App.loop~0: partial template prefix |
-| App.run | **refused**: App.loop~0: partial template prefix |
-| App.play | **refused**: App.play~0: partial template prefix |
+| App.next | tested on 48 inputs |
+| App.turn | tested on 48 inputs |
+| App.draw | tested on 48 inputs |
+| App.step | tested on 48 inputs |
+| App.more | tested on 21 inputs |
+| App.fold | tested on 48 inputs |
+| App.loop | tested on 48 inputs |
+| App.run | tested on 10 inputs |
+| App.play | tested on 48 inputs |

@@ -1,5 +1,5 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
-import { prepareDefinitions } from "./specialize.ts";
+import { PROGRAM, prepareDefinitions } from "./specialize.ts";
 import { decreasingParameter, layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, isInstance } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit } from "./string-literals.ts";
@@ -50,6 +50,8 @@ export interface IrAdt {
   ctors: IrAdtCtor[];
   /** Made only by the host, which the target sees as a number. */
   handle?: boolean;
+  /** For a handle of a function or an IO program: how the host is to call it. */
+  given?: { readonly params: readonly IrType[]; readonly answer: IrType; readonly answerName: string; readonly io: boolean; readonly program?: LTerm | undefined };
 }
 
 export interface IrParam {
@@ -654,7 +656,7 @@ export function extractIrModule(
       seenParamNames.add(rustParam);
       params.push({ name: b.name, rustName: rustParam, quant: b.q, type: pType });
     }
-    const returnType = parseType(ret, `${shortName} return`);
+    const returnType = structural?.program(ret) ? structural.step(ret, `${shortName} return`) : parseType(ret, `${shortName} return`);
     sigByFullName.set(fullName, {
       shortName,
       rustName: toSnakeIdent(shortName),
@@ -787,12 +789,18 @@ export function extractIrModule(
   }
   const rests = new Map<string, Rest>();
   const requests = new Map<string, { ctor: string; action: string; answer: IrType; resume: string }[]>();
+  interface Request {
+    readonly action: string;
+    readonly label: string;
+    readonly params: readonly { readonly name: string; readonly type: IrType; readonly value: LTerm }[];
+    readonly answer: IrType;
+    readonly answerName: string;
+  }
   const lowerRequest = (
-    action: string, args: readonly LTerm[], env: Map<number, string>, ctx: string, mode: "runtime" | "law", step: IrType | undefined,
+    { action, label, params, answer, answerName }: Request, next: LTerm | undefined,
+    env: Map<number, string>, ctx: string, mode: "runtime" | "law", step: IrType | undefined,
   ): IrExpr => {
-    const { label, params, answer, answerName, arity } = structural!.signature(action, args, ctx);
-    const next = args[arity + 1];
-    if (args.length !== arity + 2 || next?.$ !== "Lam" || step?.kind !== "Adt") {
+    if (next?.$ !== "Lam" || step?.kind !== "Adt") {
       throw new Bend2RattleUnsupportedError(ctx, `${action} without a known continuation`);
     }
     const name = `After${answerName}In${step.name.replace(/^Step/, "")}`;
@@ -828,6 +836,34 @@ export function extractIrModule(
       args: [...params.map((p) => lowerExpr(p.value, env, ctx, mode, rest.calls, p.type)),
         { kind: "Ctor", adt: name, ctor: state, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) }],
     };
+  };
+
+  // An IO program as a value: the host's own, or one of these, which holds the
+  // variables that it needs. A function starts it.
+  const starts = new Map<string, { readonly adt: IrAdt; readonly step: IrType; readonly arms: { pattern: IrPattern; body: IrExpr }[]; readonly calls: Set<string> }>();
+  const lowerProgram = (
+    program: LTerm, env: Map<number, string>, ctx: string, mode: "runtime" | "law", expected: IrType | undefined,
+  ): IrExpr => {
+    const adt = expected?.kind === "Adt" ? structural!.adtByName.get(expected.name) : undefined;
+    if (!adt?.given?.program) throw new Bend2RattleUnsupportedError(ctx, "IO program of unknown type");
+    let start = starts.get(adt.shortName);
+    if (!start) {
+      const step = structural!.step(adt.given.program, ctx);
+      const bind = "b2r_unused";
+      adt.kind = "enum";
+      start = { adt, step, calls: new Set(), arms: [{
+        pattern: { kind: "Ctor", adt: adt.shortName, ctor: adt.ctors[0]!.shortName, binds: [bind] },
+        body: { kind: "Impossible", value: structural!.inhabitant(step)!, resultType: step },
+      }] };
+      starts.set(adt.shortName, start);
+    }
+    const body = lowerExpr(program, new Map(env), ctx, mode, start.calls, start.step);
+    const used = variableNames(body);
+    const captured = [...env].filter(([, n]) => used.has(n)).map(([i, n]) => ({ name: n, type: variableTypes.get(i)! }));
+    const ctor = structural!.claim(`${adt.shortName}${adt.ctors.length}`, ctx);
+    adt.ctors.push({ fullName: ctor, shortName: ctor, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
+    start.arms.push({ pattern: { kind: "Ctor", adt: adt.shortName, ctor, binds: captured.map((c) => c.name) }, body });
+    return { kind: "Ctor", adt: adt.shortName, ctor, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) };
   };
 
   const lowerStructuralCtor = (
@@ -1017,6 +1053,15 @@ export function extractIrModule(
       const natVal = decodeNatLit(term);
       if (natVal !== null) return { kind: "NatLit", value: natVal };
       const { head, args } = unapply(term);
+      const type = head.$ === "Var" ? variableTypes.get(head.i) : undefined;
+      const given = type?.kind === "Adt" ? structural?.adtByName.get(type.name)?.given : undefined;
+      if (type?.kind === "Adt" && given && args.length === given.params.length + 2) {
+        const params = given.params.map((t, n) => ({ name: `x${n}`, type: t, value: args[n]! }));
+        return lowerRequest({
+          action: type.name, label: `Call${type.name}`, params: [{ name: "f", type, value: head }, ...params],
+          answer: given.answer, answerName: given.answerName,
+        }, args.at(-1), env, ctx, mode, expected);
+      }
       if (head.$ === "Mat") {
         if (args.length < 1) {
           throw new Bend2RattleUnsupportedError(ctx, "match without scrutinee");
@@ -1038,7 +1083,11 @@ export function extractIrModule(
           };
         }
         if (structural) {
-          if (structural.effect(fnName)) return lowerRequest(fnName, args, env, ctx, mode, expected);
+          if (fnName === PROGRAM) return lowerProgram(args[0]!, env, ctx, mode, expected);
+          if (structural.effect(fnName)) {
+            const { arity, ...request } = structural.signature(fnName, args, ctx);
+            return lowerRequest({ action: fnName, ...request }, args.length === arity + 2 ? args.at(-1) : undefined, env, ctx, mode, expected);
+          }
           const native = NATIVE_OPERATIONS[fnName];
           if (native && args.length === native.args.length) {
             return prim(fnName as IrPrimitiveOp, ...args.map((a, n) => lowerExpr(a, env, ctx, mode, callsOut, native.args[n])));
@@ -1547,12 +1596,15 @@ export function extractIrModule(
     defs.push(def);
     defByName.set(def.shortName, def);
   }
-  for (const { adt, step, answer, arms, calls } of rests.values()) {
-    const shortName = `resume.${adt.shortName}`;
+  const entries = [
+    ...[...rests.values()].map((rest) => ({ ...rest, shortName: `resume.${rest.adt.shortName}` })),
+    ...[...starts.values()].map((start) => ({ ...start, shortName: `start.${start.adt.shortName}`, answer: undefined })),
+  ];
+  for (const { adt, step, answer, arms, calls, shortName } of entries) {
     const param = (name: string, type: IrType): IrParam => ({ name, rustName: `b2r_${name}`, quant: "Many", type });
     const def: IrDef = {
       fullName: shortName, shortName, rustName: toSnakeIdent(shortName), anttName: toAnttIdent(shortName),
-      params: [param("next", { kind: "Adt", name: adt.shortName }), param("answer", answer)], returnType: step,
+      params: [param("next", { kind: "Adt", name: adt.shortName }), ...(answer ? [param("answer", answer)] : [])], returnType: step,
       body: { kind: "Match", scrutinee: { kind: "Var", name: "b2r_next" }, arms }, calls, recursive: false,
     };
     defs.push(def);

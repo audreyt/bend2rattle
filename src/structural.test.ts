@@ -83,6 +83,22 @@ describe("structural mode", () => {
     expect(kernel).toContain("StepNat::IOPrintNat(s, AfterUnitInNat::AfterUnitInNat0(n))");
   });
 
+  test("asks the host to call a function from outside", async () => {
+    const { ir } = await translate("def probe(f: Nat -> Nat, x: Nat) -> Nat:\n  Nat.max(f(x), 1n)");
+    expect(ir.defByName.get("probe")!.returnType).toEqual({ kind: "Adt", name: "StepNat" });
+    expect(ir.programs).toEqual([{ step: "StepNat", requests: [
+      { ctor: "CallFnNatToNatNat", action: "FnNatToNat", answer: { kind: "Nat" }, resume: "resume.AfterNatInNat" },
+    ] }]);
+  });
+
+  test("goes back to the start for a last call, and refuses one with more to do after it", async () => {
+    const loop = (last: string) => "def all(xs: List<String>) -> IO(Nat):\n  match xs:\n    case Nil{}:\n      IO.pure(Nat, 0n)\n    case x <> rest:\n" +
+      `      do IO<Nat>:\n        IO.print(x)\n${last}\ndef probe(xs: List<String>) -> IO(Nat):\n  all(xs)`;
+    const { ir } = await translate(loop("        all(rest)"));
+    expect([...ir.defByName.get("resume.AfterUnitInNat")!.calls]).toEqual(["all"]);
+    await expect(translate(loop("        n : Nat <- all(rest)\n        IO.pure(Nat, 1n+n)"))).rejects.toThrow("more to do after the recursive call");
+  });
+
   test("keeps a name that the target reserves out of the target", async () => {
     const { ir } = await translate("def probe(data: Nat, zero: Nat, unsafe: Nat) -> Nat:\n  zero");
     expect(ir.defByName.get("probe")!.params.map((p) => p.rustName)).toEqual(["b_data", "b_zero", "b_unsafe"]);

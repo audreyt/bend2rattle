@@ -92,10 +92,10 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 54 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 56 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
-| `bun scripts/differential.ts` | 461 modules in `--structural` mode, 12,068 matching answers from Bend's runtime and the Rust projection. Bend stopped on 3 inputs. An IO program is compared request by request, against a scripted host. Ten internal array helpers are not compared, because Bend cannot run them by themselves |
-| `bun scripts/survey.ts OUT`, then Rattle | 459 of 461 of the same modules proved as generated. Ten copies with a false equation were rejected; see [structural mode](structural.md) |
+| `bun scripts/differential.ts` | 488 modules in `--structural` mode, 12,748 matching answers from Bend's runtime and the Rust projection. Bend stopped on 3 inputs. An IO program is compared request by request, against a scripted host. Ten internal array helpers are not compared, because Bend cannot run them by themselves |
+| `bun scripts/survey.ts OUT`, then Rattle | 486 of 488 of the same modules proved as generated. Twelve copies with a false equation were rejected; see [structural mode](structural.md) |
 | `bash scripts/checkin.sh` | 31 laws in one generated file; 51,508 matching values from Bend, native code and independent JavaScript expectations; eight mutated kernels, each rejected by one named law that accepts the original. Pointwise validation is off: nested matches are outside it |
 | `bash scripts/higher.sh` | 13 pointwise proofs; 2,201 matching values from Bend, native code and independent JavaScript expectations |
 | `bun run bootstrap` | 7/7 backend definitions checked, 47 forms, 8 named contracts; identical Rattle and AnTT output at stages 0, 1 and 2 |

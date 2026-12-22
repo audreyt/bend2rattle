@@ -195,8 +195,12 @@ export class StructuralTypes {
   /** A name that is the same for equal closed types, and readable. */
   name(term: LTerm, ctx: string): string {
     const result = this.program(term);
-    if (result) return `Step${this.name(result, ctx)}`;
+    if (result) return `IO${this.name(result, ctx)}`;
     const type = this.normalize(term);
+    if (type.$ === "All") {
+      const { binders, result: to } = this.arrow(type, ctx);
+      return `Fn${binders.map((b) => this.name(b.A, ctx)).join("")}To${this.name(to, ctx)}`;
+    }
     const handle = this.handle(type);
     if (handle) return this.localName(handle.k) + handle.args.map((a) => this.name(a, ctx)).join("");
     const family = this.family(type);
@@ -214,10 +218,9 @@ export class StructuralTypes {
   }
 
   resolve(term: LTerm, ctx: string): IrType {
-    // An IO program runs until it is done, halts, or needs something done.
     const result = this.program(term);
-    if (result) return this.resolve({ $: "ADT", k: "IO.OP", x: [result], r: [] }, ctx);
     const type = this.normalize(term);
+    if (result || type.$ === "All") return this.given(term, ctx);
     const handle = this.handle(type);
     if (handle) {
       const name = this.name(type, ctx);
@@ -237,6 +240,38 @@ export class StructuralTypes {
     if (Object.hasOwn(NATIVE, type.k)) return NATIVE[type.k]!;
     const suffix = this.typeArguments(type, ctx).map((a) => this.name(a, ctx)).join("");
     return this.register(type.k, this.name(type, ctx), suffix, [type], ctx);
+  }
+
+  /** What an IO(A) does next: it is done, halts, or needs something done. */
+  step(term: LTerm, ctx: string): IrType {
+    return this.resolve({ $: "ADT", k: "IO.OP", x: [this.program(term)!], r: [] }, ctx);
+  }
+
+  private arrow(type: LTerm, ctx: string) {
+    const { binders, result } = telescope(type);
+    if (binders.some((b, n) => b.q.$ === "None" || binders.slice(n + 1).some((c) => mentions(c.A, b.i)) || mentions(result, b.i))) {
+      throw new Unsupported(ctx, `function value of a dependent type ${this.show(type)}`);
+    }
+    return { binders, result };
+  }
+
+  // A function or an IO program that comes from outside. The target cannot run
+  // it, so it holds a number and asks the host to.
+  private given(term: LTerm, ctx: string): IrType {
+    const name = this.name(term, ctx);
+    if (!this.adtByName.has(name)) {
+      const { binders, result } = this.program(term) ? { binders: [], result: term } : this.arrow(this.normalize(term), ctx);
+      const answer = this.program(result);
+      const adt = this.open(name, name, ctx);
+      adt.kind = "struct";
+      adt.handle = true;
+      adt.ctors.push({ fullName: name, shortName: this.claim(`${name}Handle`, ctx), fields: [{ name: "id", rustName: "id", type: { kind: "Nat" } }] });
+      adt.given = {
+        params: binders.map((b) => this.resolve(b.A, ctx)), io: answer !== undefined,
+        answer: this.resolve(answer ?? result, ctx), answerName: this.name(answer ?? result, ctx), program: this.program(term) && term,
+      };
+    }
+    return { kind: "Adt", name };
   }
 
   /** A new datatype whose constructors the caller adds. */

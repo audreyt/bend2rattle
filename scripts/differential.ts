@@ -64,7 +64,7 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
     case "Char": return ["a", "Z", "0", "9", " ", "\n", "é", "水", "🦀"].map((c) => ({ js: JSON.stringify(c), rust: `${c.codePointAt(0)}u32` }));
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
-      if (adt.handle) return [1, 2, 3].map((id) => ({ js: `${id}`, rust: `${adt.shortName} { id: ${id}u64 }` }));
+      if (adt.handle) return [1, 2, 3].map((id) => ({ js: adt.given ? `given("${adt.shortName}", ${id})` : `${id}`, rust: adt.kind === "enum" ? `${adt.shortName}::${adt.ctors[0]!.shortName}(${id}u64)` : `${adt.shortName} { id: ${id}u64 }` }));
       if (adt.fullName === "String") return ["", "a", "ab", "ba", "0", "12", " a b ", "水🦀", "aaa"].map((s) => text(s, ir));
       if (adt.fullName === "Word") {
         // The type fixes the length, and the target only answers for that one.
@@ -115,6 +115,14 @@ function rustPrinters(ir: IrModule): string {
     t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "F32" ? `show_f32(${x})` : t.kind === "Bool" ? `(${x}).to_string()` : `(${x}).to_string()`;
   const f32 = "fn show_f32(x: &f32) -> String { if x.is_nan() { \"nan\".to_string() } else { x.to_bits().to_string() } }";
   return [f32, ...ir.adts.map((adt) => {
+    if (adt.given?.program && adt.kind === "enum") {
+      const own = adt.ctors[0]!.shortName;
+      const start = ir.defByName.get(`start.${adt.shortName}`)!.rustName;
+      return `fn show_${adt.shortName.toLowerCase()}(x: &${adt.shortName}) -> String {
+    match x { ${adt.shortName}::${own}(id) => ["${own}(".to_string(), id.to_string(), ",)".to_string()].concat(),
+        other => ["{".to_string(), drive_${stepOf(adt).toLowerCase()}(kernel::${start}(other.clone())), "}".to_string()].concat() }
+}`;
+    }
     const arms = adt.ctors.map((c) => {
       const names = c.fields.map((_, i) => `f${i}`);
       const pattern = adt.kind === "struct" ? `${adt.shortName} { ${c.fields.map((f, i) => `${f.rustName}: f${i}`).join(", ")} }`
@@ -130,6 +138,7 @@ function jsPrinter(type: IrType, ir: IrModule): string {
     text: adt.fullName === "String",
     array: adt.fullName === "Array",
     handle: adt.handle === true,
+    step: adt.given?.program ? stepOf(adt) : "",
     ctors: Object.fromEntries(adt.ctors.map((c) => [c.fullName, c.fields.map((f) => [f.name, f.type.kind, f.type.kind === "Adt" ? f.type.name : ""])])),
   }]));
   return `((v) => show(${JSON.stringify(table)}, ${JSON.stringify([type.kind, type.kind === "Adt" ? type.name : ""])}, v))`;
@@ -143,7 +152,9 @@ function show(table, [kind, name], v) {
   if (kind !== "Adt") return String(v);
   const adt = table[name];
   if (adt.text) return [...v].map((c) => "SCon(" + c.codePointAt(0) + ",").join("") + "SNil()" + ",)".repeat([...v].length);
-  if (adt.handle) return Object.keys(adt.ctors)[0] + "(" + v + ",)";
+  // A program that the kernel made for the host: run it to see what it does.
+  if (adt.step && v.id === undefined) return "{" + drive(v, adt.step) + "}";
+  if (adt.handle) return Object.keys(adt.ctors)[0] + "(" + (typeof v === "function" ? v.id : v) + ",)";
   if (adt.array && Array.isArray(v)) {
     const half = v.length / 2;
     return v.length === 1 ? show(table, [kind, name], { $: "ALeaf", [adt.ctors.ALeaf[0][0]]: v[0] })
@@ -158,7 +169,8 @@ function show(table, [kind, name], v) {
 // Run an IO program in Bend. The script plays the host: it answers each request
 // with the next sample of the answer's type, and writes down what was asked.
 const JS_DRIVE = `
-function drive(program, requests, print) {
+function drive(program, type) {
+  const { requests, print } = STEPS[type];
   const seen = [];
   let op = program((value) => ({ $: "Emit", value }));
   for (let step = 0; ; step++) {
@@ -176,22 +188,75 @@ function drive(program, requests, print) {
 }
 `;
 
-function jsRequests(ir: IrModule, program: IrProgram): string {
-  const step = ir.adtByName.get(program.step)!;
-  return `{${program.requests.map((r) => {
-    const args = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1).map((f) => jsPrinter(f.type, ir));
-    const answers = answersFor(r.answer, ir).map((v) => v.js);
-    return `${r.action.toLowerCase().replaceAll(".", "_")}: {action: "${r.action}", args: [${args.join(", ")}], answers: [${answers.join(", ")}]}`;
-  }).join(", ")}}`;
+// A function from outside gives the same answer in both runtimes: one of the
+// samples, chosen by its arguments. One that returns an IO program makes a request.
+const JS_GIVEN = `
+const pick = (text, n) => { let s = 0; for (const c of text) s = (s * 31 + c.codePointAt(0)) % 65521; return s % n; };
+const collect = (n, f) => (...xs) => xs.length < n ? collect(n - xs.length, (...ys) => f(...xs, ...ys)) : xs.length > n ? f(...xs.slice(0, n))(...xs.slice(n)) : f(...xs);
+function given(name, id) {
+  const { params, io, answers } = GIVEN[name];
+  const call = (...xs) => {
+    if (io) return (k) => ({ $: "$FFI", run: { name }, args: [self, ...xs], kont: k });
+    const all = answers();
+    return all[pick(xs.map((x, n) => params[n](x) + ",").join(""), all.length)];
+  };
+  const self = params.length === 0 ? call() : collect(params.length, call);
+  self.id = id;
+  return self;
+}
+`;
+
+function jsGiven(ir: IrModule): string {
+  const types = ir.adts.flatMap((adt) => adt.given ? [`${adt.shortName}: {io: ${adt.given.io}, params: [${
+    adt.given.params.map((t) => jsPrinter(t, ir)).join(", ")}], answers: () => [${answersFor(adt.given.answer, ir).map((v) => v.js).join(", ")}]}`] : []);
+  return `const GIVEN = {${types.join(", ")}};\n${JS_GIVEN}`;
+}
+
+/** The step type of a program that is held as a value. */
+const stepOf = (adt: IrAdt) => `Step${adt.given!.answerName}`;
+const stepTypes = (ir: IrModule) => ir.adts.filter((a) => a.fullName === "IO.OP");
+
+function jsSteps(ir: IrModule): string {
+  const types = stepTypes(ir).map((step) => {
+    const requests = (ir.programs?.find((p) => p.step === step.shortName)?.requests ?? []).map((r) => {
+      const args = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1).map((f) => jsPrinter(f.type, ir));
+      const name = ir.adtByName.get(r.action)?.given ? r.action : r.action.toLowerCase().replaceAll(".", "_");
+      return `${name}: {action: "${r.action}", args: [${args.join(", ")}], answers: [${answersFor(r.answer, ir).map((v) => v.js).join(", ")}]}`;
+    });
+    return `${step.shortName}: {requests: {${requests.join(", ")}}, print: ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)}}`;
+  });
+  return `const STEPS = {${types.join(", ")}};\n`;
 }
 
 /** The same script for the translation. */
+function rustDrivers(ir: IrModule): string {
+  const helpers = `fn pick(text: &str, n: u64) -> u64 { let mut s = 0u64; for c in text.chars() { s = (s * 31 + c as u64) % 65521; } s % n }
+fn text(t: &Text) -> String {
+    let (mut codes, mut rest) = (Vec::new(), t);
+    while let Text::SCon(c, tail) = rest { codes.push(c.to_string()); rest = tail; }
+    ["[".to_string(), codes.join(","), "]".to_string()].concat()
+}
+`;
+  const types = stepTypes(ir);
+  return types.length === 0 ? "" : helpers + types.map((step) => rustDriver(ir, step, ir.programs?.find((p) => p.step === step.shortName))).join("");
+}
+
 function rustDriver(ir: IrModule, step: IrAdt, program: IrProgram | undefined): string {
   const show = (t: IrType, x: string) => t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "F32" ? `show_f32(${x})` : `(${x}).to_string()`;
   const arms = (program?.requests ?? []).map((r) => {
     const fields = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1);
     const answers = answersFor(r.answer, ir).map((v) => v.rust);
     const resume = ir.defByName.get(r.resume)!.rustName;
+    const choose = (by: string) => `match ${by} { ${answers.map((a, n) => `${n === answers.length - 1 ? "_" : n} => ${a}`).join(", ")} }`;
+    if (ir.adtByName.get(r.action)?.given?.io === false) {
+      // An ordinary function: Bend calls it without telling anybody.
+      const text = fields.slice(1).map((f, n) => `${show(f.type, `&a${n + 1}`)}, ",".to_string()`).join(", ");
+      return `            ${step.shortName}::${r.ctor}(${[...fields.map((_, n) => `a${n}`), "next"].join(", ")}) => {
+                let answer = ${choose(`pick(&[${text}].concat(), ${answers.length})`)};
+                step = kernel::${resume}(next, answer);
+                continue;
+            }`;
+    }
     return `            ${step.shortName}::${r.ctor}(${[...fields.map((_, n) => `a${n}`), "next"].join(", ")}) => {
                 if count == ${STEPS} { seen.push("more".to_string()); return seen.join(" ; "); }
                 seen.push(["${r.action}(".to_string()${fields.map((f, n) => `, ${show(f.type, `&a${n}`)}, ",".to_string()`).join("")}, ")".to_string()].concat());
@@ -200,12 +265,7 @@ function rustDriver(ir: IrModule, step: IrAdt, program: IrProgram | undefined): 
             }`;
   });
   const [emit, halt] = step.ctors;
-  return `fn text(t: &Text) -> String {
-    let (mut codes, mut rest) = (Vec::new(), t);
-    while let Text::SCon(c, tail) = rest { codes.push(c.to_string()); rest = tail; }
-    ["[".to_string(), codes.join(","), "]".to_string()].concat()
-}
-fn drive(mut step: ${step.shortName}) -> String {
+  return `fn drive_${step.shortName.toLowerCase()}(mut step: ${step.shortName}) -> String {
     let (mut seen, mut count) = (Vec::<String>::new(), 0);
     loop {
         step = match step {
@@ -250,6 +310,7 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
       let proofs: boolean[] = [];
       let widths: (number | undefined)[] = [];
       let isProgram = false;
+      let isStep = false;
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath });
         ir = extractIrModule(bundle, { structural: true });
@@ -259,6 +320,7 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         const { binders, result } = telescope(bundle.bend.term_lower(source.T, 0));
         const { head } = unapply(result);
         isProgram = head.$ === "Ref" && head.k === "IO";
+        isStep = result.$ === "ADT" && result.k === "IO.OP";
         // Bend passes no argument for an erased parameter, and a filler for a proof.
         const live = binders.filter((b) => b.q.$ !== "None");
         arity -= binders.slice(0, arity).filter((b) => b.q.$ === "None").length;
@@ -294,16 +356,18 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         if (isProgram && args.length === 0) return "run(() => K.b2r_start(0n));";
         return `run(() => K.probe(${args.slice(0, arity).join(", ")})${args.slice(arity).map((a) => `(${a})`).join("")});`;
       });
-      const step = isProgram && probe.returnType.kind === "Adt" ? ir.adtByName.get(probe.returnType.name) : undefined;
-      const program = step && (ir.programs?.find((p) => p.step === step.shortName) ?? { step: step.shortName, requests: [] });
-      if (step && inputs.length === 0) {
+      // A function that calls one from outside runs in steps too, though not in Bend.
+      const returned = probe.returnType.kind === "Adt" ? ir.adtByName.get(probe.returnType.name) : undefined;
+      const step = returned?.fullName === "IO.OP" && !isStep ? returned : undefined;
+      if (isProgram && inputs.length === 0) {
         const result = /^def probe\(\) -> (.+):$/m.exec(source!)![1]!;
         writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n\ndef b2r_start(n: Nat) -> ${result}:\n  probe()\n`);
       } else {
         writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n`);
       }
-      const printJs = step ? `(p) => drive(p, ${jsRequests(ir, program!)}, ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)})` : jsPrinter(probe.returnType, ir);
-      writeFileSync(join(dir, id, "oracle.mjs"), `import K from "./oracle.bend";\n${JS_SHOW}${JS_DRIVE}const print = ${printJs};
+      const printJs = !step ? jsPrinter(probe.returnType, ir) : isProgram ? `(p) => drive(p, "${step.shortName}")`
+        : `(v) => "Emit(" + ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)}(v) + ",)"`;
+      writeFileSync(join(dir, id, "oracle.mjs"), `import K from "./oracle.bend";\n${JS_SHOW}${JS_DRIVE}${jsGiven(ir)}${jsSteps(ir)}const print = ${printJs};
 // Bend stops at a Nat above 2^48-1 and at a code point that is not a character.
 function run(call) {
   let line;
@@ -312,10 +376,10 @@ function run(call) {
 }
 ${calls.join("\n")}
 `);
-      const show = step ? (x: string) => `drive(${x})` : probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : (x: string) => `(${x}).to_string()`;
+      const show = step ? (x: string) => `drive_${step.shortName.toLowerCase()}(${x})` : probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : (x: string) => `(${x}).to_string()`;
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
-      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\n${step ? rustDriver(ir, step, program) : ""}fn main() {\n` +
+      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\n${rustDrivers(ir)}fn main() {\n` +
         rows.map((row) => `    println!("{}", ${show(`kernel::probe(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + "\n}\n");
       writeFileSync(join(dir, id, "kernel.rs"), plainRust(kernel));
       jobs.push({ name, id, cases: rows.length });
