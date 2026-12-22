@@ -1,22 +1,26 @@
 import type { LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
-function decodeCharLit(term: LTerm, ctx: string): string | null {
-  if (term.$ !== "Ctr" || term.k !== "Chr" || term.x.length !== 1) return null;
-  const [word] = term.x;
+export function decodeU32Lit(word: LTerm | undefined): number | null {
   if (word?.$ !== "Ctr" || word.k !== "U32" || word.x.length !== 1) return null;
   let [cur] = word.x;
-  let cp = 0;
+  let value = 0;
   let shift = 0;
   while (cur?.$ === "Ctr" && cur.k === "WCon" && cur.x.length === 2) {
     const [bit, tail] = cur.x;
     if (bit?.$ !== "Ctr" || shift >= 32) return null;
-    if (bit.k === "True") cp += 2 ** shift;
+    if (bit.k === "True") value += 2 ** shift;
     else if (bit.k !== "False") return null;
     shift++;
     cur = tail;
   }
-  if (cur?.$ !== "Ctr" || cur.k !== "WNil" || cur.x.length !== 0) return null;
+  return cur?.$ === "Ctr" && cur.k === "WNil" && cur.x.length === 0 ? value : null;
+}
+
+function decodeCharLit(term: LTerm, ctx: string): string | null {
+  if (term.$ !== "Ctr" || term.k !== "Chr" || term.x.length !== 1) return null;
+  const cp = decodeU32Lit(term.x[0]);
+  if (cp === null) return null;
   // Validate each Bend Char before JS can fuse two surrogates or UTF-8 can replace one.
   if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
     throw new Bend2RattleUnsupportedError(ctx, `not a Unicode scalar: U+${cp.toString(16)}`);

@@ -2,7 +2,7 @@ import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.
 import { prepareDefinitions } from "./specialize.ts";
 import { layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, isInstance } from "./templates.ts";
-import { decodeStringLit } from "./string-literals.ts";
+import { decodeStringLit, decodeU32Lit } from "./string-literals.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
 
@@ -303,6 +303,11 @@ function decodeNatLit(term: LTerm): bigint | null {
       n += 1n;
       cur = cur.x[0]!;
       continue;
+    }
+    // Bend spells a literal above 256 as U32.to_nat of a constant word.
+    if (cur.$ === "App" && cur.f.$ === "Ref" && cur.f.k === "U32.to_nat") {
+      const word = decodeU32Lit(cur.x);
+      return word === null ? null : n + BigInt(word);
     }
     return null;
   }
@@ -790,6 +795,8 @@ export function extractIrModule(
     }
 
     if (term.$ === "App") {
+      const natVal = decodeNatLit(term);
+      if (natVal !== null) return { kind: "NatLit", value: natVal };
       const { head, args } = unapply(term);
       if (head.$ === "Mat") {
         if (args.length < 1) {

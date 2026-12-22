@@ -255,6 +255,22 @@ describe("Bend2Rattle compiler", () => {
     });
   });
 
+  test("lowers Nat literals above 256 and rejects U32.to_nat of a variable", async () => {
+    await withTempDir(async (dir) => {
+      const lower = async (name: string, lines: string[]) => {
+        const kernelPath = join(dir, name);
+        writeFileSync(kernelPath, ["import Base", ...lines].join("\n") + "\n");
+        return extractIrModule(await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath }));
+      };
+      for (const n of [256n, 257n, 1440n, 4294967295n]) {
+        const ir = await lower(`lit_${n}.bend`, ["def below(n: Nat) -> Bool:", `  Nat.is_lt(n, ${n}n)`]);
+        expect(ir.defs[0]!.body).toMatchObject({ op: "Nat.is_lt", args: [{}, { kind: "NatLit", value: n }] });
+      }
+      await expect(lower("word.bend", ["def widen(n: U32) -> Nat:", "  U32.to_nat(n)"]))
+        .rejects.toThrow(Bend2RattleUnsupportedError);
+    });
+  });
+
   test("fails closed on unsupported Nat.div in runtime functions", async () => {
     await withTempDir(async (dir) => {
       const kPath = join(dir, "bad_div.bend");
