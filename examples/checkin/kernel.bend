@@ -167,10 +167,12 @@ def needed(a: Ask) -> Bool:
     case Both{}:
       True{}
 
+# The three dates are whole days, counted from any fixed day. The time of day
+# is not checked here: the caller must ask at 06:00, 12:00 or 20:00.
 # `tried` is recorded before sending, so an uncertain delivery is not repeated.
-def may_send(armed: Bool, tried: Bool, +day: Nat, start: Nat, end: Nat, a: Ask) -> Bool:
+def may_send(armed: Bool, tried: Bool, +today: Nat, first_day: Nat, last_day: Nat, a: Ask) -> Bool:
   Bool.and(armed, Bool.and(Bool.not(tried),
-    Bool.and(Bool.and(Nat.is_le(start, day), Nat.is_le(day, end)), needed(a))))
+    Bool.and(Bool.and(Nat.is_le(first_day, today), Nat.is_le(today, last_day)), needed(a))))
 
 # Used only to state laws: "if p then q".
 def implies(p: Bool, q: Bool) -> Bool:

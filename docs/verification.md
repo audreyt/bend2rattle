@@ -92,9 +92,9 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 42 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 43 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
-| `bash scripts/checkin.sh` | 18 named contracts; 50,036 matching values from Bend, native code and independent JavaScript expectations; two mutated kernels rejected by their laws. Pointwise validation is off: nested matches are outside it |
+| `bash scripts/checkin.sh` | 24 laws in one generated file; 50,036 matching values from Bend, native code and independent JavaScript expectations; four mutated kernels rejected by their laws. Pointwise validation is off: nested matches are outside it |
 | `bash scripts/higher.sh` | 13 pointwise proofs; 2,201 matching values from Bend, native code and independent JavaScript expectations |
 | `bun run bootstrap` | 7/7 backend definitions checked, 47 forms, 8 named contracts; identical Rattle and AnTT output at stages 0, 1 and 2 |
 | Independent brackets module | 3/3 definitions checked, 2 contracts, 8 correct UTF-8 results from the second output |
@@ -104,6 +104,11 @@ results use the local Rust projection, not a Linux Rattle verdict.
 | `bash scripts/dependent.sh` | 8,341 matching values, four invalid modules rejected; changing `<` to `<=` trips the index test |
 | `bash scripts/certificates.sh` | 7 backend and 13 example equalities rechecked independently, 14 rejection cases |
 | `bash scripts/source-bootstrap.sh` | Three generations agree on three source files. Two local binaries agree byte for byte. Recompiled emitter reproduces the checked pair and the independent checker accepts it. |
+
+On 2026-12-22 a bootstrapped Linux Rattle also proved two crates generated
+with `--laws-module`: check-in (24 laws) and the press kernel without its
+wire (98 laws). A copy of the check-in crate with one false law failed, and
+Rattle printed a counterexample.
 
 The higher-order oracle covers all Boolean lists through length six with
 both initial values. Implication distinguishes the two fold directions.

@@ -38,19 +38,38 @@ it does **not** check Rattle contracts.
 
 ## Laws you can read
 
-Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 18
+Start with [`examples/checkin/LAWS.bend`](examples/checkin/LAWS.bend): 24
 annotated promises about a reminder that asks two people, three times a day,
 to say they are safe. A language model reads their messages; the laws limit
-what its answer can do. One report answers one slot. Doubt never cancels a
-reminder. Nobody answers for somebody else, with one named exception.
+what its answer can do. A clear report counts, for one slot. Doubt never
+cancels a reminder. Nobody answers for somebody else, with one named exception.
 
 ```sh
 bash scripts/checkin.sh
 ```
 
 The script proves the laws, translates them, compares 50,036 decisions and
-checks that two plausible mistakes are rejected. The laws do not say that
+checks that four plausible mistakes are rejected. The laws do not say that
 the model reads a message correctly.
+
+By default each law becomes a contract on the function it is about. Add
+`--laws-module` to get them all in one Rattle file, `src/laws.rt`, with the
+comments and order of `LAWS.bend`:
+
+```rust
+// The exception: the helper may vouch for the first person only.
+#[total]
+pub fn helper_cannot_answer_for_second()
+    ensures {
+        (reading : Reading) → (minute : ℕ) → (slot : Slot) → (now : ℕ) →
+        counts reading ByHelper Second minute slot now ≡ false
+    }
+{}
+```
+
+These laws speak about `specs/`. The `def_eq` contract on each kernel function
+ties the running code to them. Callers no longer see the laws on the functions
+themselves.
 
 ## Higher-order programs
 

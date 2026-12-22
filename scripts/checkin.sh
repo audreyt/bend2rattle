@@ -15,14 +15,14 @@ echo "Artifacts: $work"
 src=examples/checkin
 cli=(bun src/cli.ts --compiler-lock bend-compiler.lock.json --crate-name checkin)
 args=(--kernel "$src/kernel.bend" --laws "$src/LAWS.bend" --proof "$src/PROOF.bend"
-      --wire "$src/wire.rt" --out "$work/checkin")
+      --wire "$src/wire.rt" --laws-module --out "$work/checkin")
 "${cli[@]}" "${args[@]}"
 "${cli[@]}" "${args[@]}" --check
 
-# Every law must reach the target as a named contract.
-awk '/^law / {sub(/:$/, "", $2); print $2}' "$src/LAWS.bend" | sort > "$work/laws"
-awk '$1=="ensures" && $2!="def_eq" && $3=="{" {print $2}' "$work/checkin/src/kernel.rt" | sort > "$work/clauses"
-diff -u "$work/laws" "$work/clauses"
+# All laws must reach the target, in one file and in the same order.
+awk '/^law / {sub(/:$/, "", $2); print $2}' "$src/LAWS.bend" > "$work/laws"
+awk '/^pub fn / {sub(/\(\)$/, "", $3); print $3}' "$work/checkin/src/laws.rt" > "$work/targets"
+diff -u "$work/laws" "$work/targets"
 
 compiler=$(bun -e 'import {resolveCompilerCache} from "./src/loader.ts";
   console.log(resolveCompilerCache("bend-compiler.lock.json").compilerDir)')
@@ -39,7 +39,8 @@ fi
 timeout 60 "$native" < "$work/cases" > "$work/native"
 diff -u "$work/bend" "$work/native"
 
-# Two mistakes a reviewer could miss. Each still type-checks; a law rejects it.
+# Mistakes a reviewer could miss: two accept too much, two ignore a real answer.
+# Each still type-checks; a law rejects it.
 reject() {
   local name=$1 law=$2 from=$3 to=$4
   mkdir "$work/$name"
@@ -58,5 +59,8 @@ reject() {
 reject any_slot one_report_one_slot 'same_slot(slot_of(minute), slot)' 'True{}'
 reject helper_for_all helper_cannot_answer_for_second $'case ByHelper{}:\n      match person:\n        case First{}:\n          True{}\n        case Second{}:\n          False{}' \
   $'case ByHelper{}:\n      match person:\n        case First{}:\n          True{}\n        case Second{}:\n          True{}'
-printf 'CHECKIN mode=%s laws=%s answers=%s rejected=any_slot,helper_for_all\n' \
+reject helper_ignored helper_can_answer_for_first $'case ByHelper{}:\n      match person:\n        case First{}:\n          True{}' \
+  $'case ByHelper{}:\n      match person:\n        case First{}:\n          False{}'
+reject noon_ignored noon_report_counts 'Nat.is_lt(minute, 960n), Noon{},' 'Nat.is_lt(minute, 960n), Outside{},'
+printf 'CHECKIN mode=%s laws=%s answers=%s rejected=any_slot,helper_for_all,helper_ignored,noon_ignored\n' \
   "$mode" "$(wc -l < "$work/laws" | tr -d ' ')" "$(wc -l < "$work/native" | tr -d ' ')"

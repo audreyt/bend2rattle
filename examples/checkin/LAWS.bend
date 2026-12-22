@@ -6,13 +6,66 @@
 #
 # NOT promised here: that the language model reads a message correctly, that
 # clocks and sender accounts are right, that the caller looks at every
-# message, or that a sent reminder arrives. Tests and logs cover those.
+# message and asks at the right time of day, or that a sent reminder arrives.
+# Tests and logs cover those.
+#
+# Times are minutes since midnight: 720 is 12:00.
 
 import Base
 import ./kernel.bend as K
 
 # ---------------------------------------------------------------------------
-# 1. One report answers one slot.
+# 1. A clear report counts.
+#
+# Without these, a program that ignored everybody would keep every other
+# promise and go on reminding people who had answered.
+# ---------------------------------------------------------------------------
+
+# The model said "safe" with a probability from 0.800 to 1.000.
+law confident_answer_is_safe:
+  for +thousandths: Nat
+  for high_enough: {Nat.is_le(800n, thousandths) == True{} : Bool}
+  for possible: {Nat.is_le(thousandths, 1000n) == True{} : Bool}
+  {K.read(True{}, thousandths) == K.Safe{} : K.Reading}
+
+# Both people can answer for themselves, at any time that belongs to the slot.
+law first_can_answer_for_themselves:
+  for +minute: Nat
+  for +slot: K.Slot
+  for +now: Nat
+  for right_slot: {K.same_slot(K.slot_of(minute), slot) == True{} : Bool}
+  for arrived: {Nat.is_le(minute, now) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, minute, slot, now) == True{} : Bool}
+
+law second_can_answer_for_themselves:
+  for +minute: Nat
+  for +slot: K.Slot
+  for +now: Nat
+  for right_slot: {K.same_slot(K.slot_of(minute), slot) == True{} : Bool}
+  for arrived: {Nat.is_le(minute, now) == True{} : Bool}
+  {K.counts(K.Safe{}, K.BySecond{}, K.Second{}, minute, slot, now) == True{} : Bool}
+
+# The helper can vouch for the first person.
+law helper_can_answer_for_first:
+  for +minute: Nat
+  for +slot: K.Slot
+  for +now: Nat
+  for right_slot: {K.same_slot(K.slot_of(minute), slot) == True{} : Bool}
+  for arrived: {Nat.is_le(minute, now) == True{} : Bool}
+  {K.counts(K.Safe{}, K.ByHelper{}, K.First{}, minute, slot, now) == True{} : Bool}
+
+# Each slot can be answered before its reminder: at 05:50, 11:50 and 18:00.
+law morning_report_counts:
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 350n, K.Morning{}, 360n) == True{} : Bool}
+
+law noon_report_counts:
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 710n, K.Noon{}, 720n) == True{} : Bool}
+
+law evening_report_counts:
+  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 1080n, K.Evening{}, 1200n) == True{} : Bool}
+
+# ---------------------------------------------------------------------------
+# 2. One report answers one slot.
 # ---------------------------------------------------------------------------
 
 # If one message counts for two slots, they are the same slot. Without this,
@@ -36,10 +89,6 @@ law one_report_one_slot:
 law noon_reply_leaves_evening_open:
   {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 730n, K.Evening{}, 1200n) == False{} : Bool}
 
-# 18:00 does answer 20:00. Nobody is asked again two hours later.
-law early_evening_report_counts:
-  {K.counts(K.Safe{}, K.ByFirst{}, K.First{}, 1080n, K.Evening{}, 1200n) == True{} : Bool}
-
 # A message from after the moment of checking cannot be used.
 law future_report_never_counts:
   for reading: K.Reading
@@ -52,7 +101,7 @@ law future_report_never_counts:
   {K.counts(reading, author, person, minute, slot, now) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
-# 2. Doubt never cancels a reminder.
+# 3. Doubt never cancels a reminder.
 # ---------------------------------------------------------------------------
 
 # A greeting, a wish, an emoji or an uncertain reading: the reminder stays,
@@ -78,7 +127,7 @@ law low_confidence_is_unclear:
   {K.read(answered, thousandths) == K.Unclear{} : K.Reading}
 
 # ---------------------------------------------------------------------------
-# 3. Nobody answers for somebody else, with one named exception.
+# 4. Nobody answers for somebody else, with one named exception.
 # ---------------------------------------------------------------------------
 
 law first_cannot_answer_for_second:
@@ -112,7 +161,7 @@ law stranger_never_counts:
   {K.counts(reading, K.ByOther{}, person, minute, slot, now) == False{} : Bool}
 
 # ---------------------------------------------------------------------------
-# 4. Ask exactly the people who have not answered.
+# 5. Ask exactly the people who have not answered.
 # ---------------------------------------------------------------------------
 
 law first_asked_exactly_when_missing:
@@ -126,55 +175,55 @@ law second_asked_exactly_when_missing:
   {K.asks_second(K.ask(first_ok, second_ok)) == Bool.not(second_ok) : Bool}
 
 # ---------------------------------------------------------------------------
-# 5. When a reminder may be sent, and when it must be.
+# 6. When a reminder may be sent, and when it must be.
 # ---------------------------------------------------------------------------
 
 law disarmed_never_sends:
   for tried: Bool
-  for day: Nat
-  for start: Nat
-  for end: Nat
+  for today: Nat
+  for first_day: Nat
+  for last_day: Nat
   for who: K.Ask
-  {K.may_send(False{}, tried, day, start, end, who) == False{} : Bool}
+  {K.may_send(False{}, tried, today, first_day, last_day, who) == False{} : Bool}
 
 # At most one attempt per slot, even if the first outcome is uncertain.
 law second_attempt_never_sends:
   for armed: Bool
-  for day: Nat
-  for start: Nat
-  for end: Nat
+  for today: Nat
+  for first_day: Nat
+  for last_day: Nat
   for who: K.Ask
-  {K.may_send(armed, True{}, day, start, end, who) == False{} : Bool}
+  {K.may_send(armed, True{}, today, first_day, last_day, who) == False{} : Bool}
 
 law before_window_never_sends:
   for armed: Bool
   for tried: Bool
-  for +day: Nat
-  for +start: Nat
-  for end: Nat
+  for +today: Nat
+  for +first_day: Nat
+  for last_day: Nat
   for who: K.Ask
-  for too_early: {Nat.is_le(start, day) == False{} : Bool}
-  {K.may_send(armed, tried, day, start, end, who) == False{} : Bool}
+  for too_early: {Nat.is_le(first_day, today) == False{} : Bool}
+  {K.may_send(armed, tried, today, first_day, last_day, who) == False{} : Bool}
 
 law after_window_never_sends:
   for armed: Bool
   for tried: Bool
-  for +day: Nat
-  for start: Nat
-  for +end: Nat
+  for +today: Nat
+  for first_day: Nat
+  for +last_day: Nat
   for who: K.Ask
-  for too_late: {Nat.is_le(day, end) == False{} : Bool}
-  {K.may_send(armed, tried, day, start, end, who) == False{} : Bool}
+  for too_late: {Nat.is_le(today, last_day) == False{} : Bool}
+  {K.may_send(armed, tried, today, first_day, last_day, who) == False{} : Bool}
 
 # The safety half: armed, inside the window and not yet tried, a reminder is
 # due unless both people have answered. Silence always needs two reports.
 law missing_report_must_send:
   for first_ok: Bool
   for second_ok: Bool
-  for +day: Nat
-  for +start: Nat
-  for +end: Nat
-  for started: {Nat.is_le(start, day) == True{} : Bool}
-  for not_over: {Nat.is_le(day, end) == True{} : Bool}
-  {K.may_send(True{}, False{}, day, start, end, K.ask(first_ok, second_ok))
+  for +today: Nat
+  for +first_day: Nat
+  for +last_day: Nat
+  for started: {Nat.is_le(first_day, today) == True{} : Bool}
+  for not_over: {Nat.is_le(today, last_day) == True{} : Bool}
+  {K.may_send(True{}, False{}, today, first_day, last_day, K.ask(first_ok, second_ok))
     == Bool.not(Bool.and(first_ok, second_ok)) : Bool}

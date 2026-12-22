@@ -156,8 +156,36 @@ def L.one_report_one_slot(r, a, p, minute, s, t, now, later):
 def L.noon_reply_leaves_evening_open():
   {==}
 
-def L.early_evening_report_counts():
+def L.morning_report_counts():
   {==}
+
+def L.noon_report_counts():
+  {==}
+
+def L.evening_report_counts():
+  {==}
+
+def L.confident_answer_is_safe(n, high_enough, possible):
+  %Equal.sym(Bool, Nat.is_le(800n, n), True{}, high_enough) : {Bool.pick(K.Reading,
+    Bool.and(_, Nat.is_le(n, 1000n)), K.Safe{}, K.Unclear{}) == K.Safe{} : K.Reading}
+  %Equal.sym(Bool, Nat.is_le(n, 1000n), True{}, possible) : {Bool.pick(K.Reading,
+    _, K.Safe{}, K.Unclear{}) == K.Safe{} : K.Reading}
+  {==}
+
+def L.first_can_answer_for_themselves(minute, slot, now, right_slot, arrived):
+  %Equal.sym(Bool, K.same_slot(K.slot_of(minute), slot), True{}, right_slot) : {Bool.and(_,
+    Nat.is_le(minute, now)) == True{} : Bool}
+  arrived
+
+def L.second_can_answer_for_themselves(minute, slot, now, right_slot, arrived):
+  %Equal.sym(Bool, K.same_slot(K.slot_of(minute), slot), True{}, right_slot) : {Bool.and(_,
+    Nat.is_le(minute, now)) == True{} : Bool}
+  arrived
+
+def L.helper_can_answer_for_first(minute, slot, now, right_slot, arrived):
+  %Equal.sym(Bool, K.same_slot(K.slot_of(minute), slot), True{}, right_slot) : {Bool.and(_,
+    Nat.is_le(minute, now)) == True{} : Bool}
+  arrived
 
 def L.future_report_never_counts(r, a, p, minute, s, now, e):
   %Equal.sym(Bool, Nat.is_le(minute, now), False{}, e) : {Bool.and(Bool.and(K.is_safe(r), K.may_speak(a, p)),
