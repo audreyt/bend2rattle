@@ -11,12 +11,12 @@ alone means that a crate was produced, but not compared. Neither is a proof;
 see [structural mode](structural.md) for that. A proof-only entry has no
 runtime content: Bend checks it and the translator erases it.
 
-**325 of 494 tested or proof only, 337 accepted.**
+**372 of 494 tested or proof only, 384 accepted.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 42 | 44 of 51 |
-| [type](#type) | 18 | 18 of 22 |
+| [syntax](#syntax) | 43 | 45 of 51 |
+| [type](#type) | 19 | 19 of 22 |
 | [Word](#word) | 4 | 4 of 25 |
 | [File](#file) | 0 | 0 of 9 |
 | [Socket](#socket) | 0 | 0 of 2 |
@@ -38,8 +38,8 @@ runtime content: Bend checks it and the translator erases it.
 | [Maybe](#maybe) | 6 | 6 of 8 |
 | [Result](#result) | 4 | 4 of 6 |
 | [List](#list) | 36 | 36 of 37 |
-| [U32](#u32) | 37 | 37 of 46 |
-| [F32](#f32) | 0 | 0 of 46 |
+| [U32](#u32) | 38 | 38 of 46 |
+| [F32](#f32) | 44 | 44 of 46 |
 | [Char](#char) | 12 | 12 of 12 |
 | [String](#string) | 40 | 40 of 40 |
 | [Array](#array) | 10 | 20 of 20 |
@@ -72,7 +72,7 @@ runtime content: Bend checks it and the translator erases it.
 | rewrite in a program | accepted with `--dependent`, not compared |
 | empty match | **refused**: probe(e): empty type 'Empty' has no runtime value |
 | U32 literal | tested on 1 input |
-| F32 literal | **refused**: probe: constructor 'WNil' does not belong to its expected type |
+| F32 literal | tested on 1 input |
 | Nat literal | tested on 1 input |
 | Char literal | tested on 1 input |
 | String literal | tested on 1 input |
@@ -121,7 +121,7 @@ runtime content: Bend checks it and the translator erases it.
 | Word.Nil | tested on 1 input |
 | Word.Con | **refused**: Word_Con: recursive ADT needs a base constructor |
 | U32 | tested on 10 inputs |
-| F32 | **refused**: Word_Con: recursive ADT needs a base constructor |
+| F32 | tested on 16 inputs |
 | Char | tested on 9 inputs |
 | String | tested on 9 inputs |
 | Array | tested on 4 inputs |
@@ -461,7 +461,7 @@ runtime content: Bend checks it and the translator erases it.
 | U32.clamp | tested on 48 inputs |
 | U32.pow | tested on 48 inputs |
 | U32.is_even | tested on 10 inputs |
-| U32.to_f32 | **refused**: probe: unsupported function call 'U32.to_f32' (arity 1) |
+| U32.to_f32 | tested on 10 inputs |
 | U32.show.go | tested on 48 inputs |
 | U32.show.fin | tested on 48 inputs |
 | U32.show.if | tested on 20 inputs |
@@ -474,52 +474,52 @@ runtime content: Bend checks it and the translator erases it.
 
 | Entry | Result |
 | --- | --- |
-| F32.to_u32 | **refused**: probe: unsupported function call 'F32.to_u32' (arity 1) |
-| F32.add | **refused**: probe: unsupported function call 'F32.add' (arity 2) |
-| F32.sub | **refused**: probe: unsupported function call 'F32.sub' (arity 2) |
-| F32.mul | **refused**: probe: unsupported function call 'F32.mul' (arity 2) |
-| F32.div | **refused**: probe: unsupported function call 'F32.div' (arity 2) |
-| F32.mod | **refused**: probe: unsupported function call 'F32.mod' (arity 2) |
-| F32.pow | **refused**: probe: unsupported function call 'F32.pow' (arity 2) |
-| F32.atan2 | **refused**: probe: unsupported function call 'F32.atan2' (arity 2) |
-| F32.neg | **refused**: probe: unsupported function call 'F32.neg' (arity 1) |
-| F32.abs | **refused**: probe: unsupported function call 'F32.abs' (arity 1) |
-| F32.sqrt | **refused**: probe: unsupported function call 'F32.sqrt' (arity 1) |
-| F32.exp | **refused**: probe: unsupported function call 'F32.exp' (arity 1) |
-| F32.log | **refused**: probe: unsupported function call 'F32.log' (arity 1) |
-| F32.log2 | **refused**: probe: unsupported function call 'F32.log2' (arity 1) |
-| F32.log10 | **refused**: probe: unsupported function call 'F32.log10' (arity 1) |
-| F32.sin | **refused**: probe: unsupported function call 'F32.sin' (arity 1) |
-| F32.cos | **refused**: probe: unsupported function call 'F32.cos' (arity 1) |
-| F32.tan | **refused**: probe: unsupported function call 'F32.tan' (arity 1) |
-| F32.asin | **refused**: probe: unsupported function call 'F32.asin' (arity 1) |
-| F32.acos | **refused**: probe: unsupported function call 'F32.acos' (arity 1) |
-| F32.atan | **refused**: probe: unsupported function call 'F32.atan' (arity 1) |
-| F32.sinh | **refused**: probe: unsupported function call 'F32.sinh' (arity 1) |
-| F32.cosh | **refused**: probe: unsupported function call 'F32.cosh' (arity 1) |
-| F32.tanh | **refused**: probe: unsupported function call 'F32.tanh' (arity 1) |
-| F32.floor | **refused**: probe: unsupported function call 'F32.floor' (arity 1) |
-| F32.ceil | **refused**: probe: unsupported function call 'F32.ceil' (arity 1) |
-| F32.trunc | **refused**: probe: unsupported function call 'F32.trunc' (arity 1) |
-| F32.is_eq | **refused**: probe: unsupported function call 'F32.is_eq' (arity 2) |
-| F32.is_ne | **refused**: probe: unsupported function call 'F32.is_ne' (arity 2) |
-| F32.is_lt | **refused**: probe: unsupported function call 'F32.is_lt' (arity 2) |
-| F32.is_le | **refused**: probe: unsupported function call 'F32.is_le' (arity 2) |
-| F32.is_gt | **refused**: probe: unsupported function call 'F32.is_gt' (arity 2) |
-| F32.is_ge | **refused**: probe: unsupported function call 'F32.is_ge' (arity 2) |
+| F32.to_u32 | tested on 16 inputs |
+| F32.add | tested on 48 inputs |
+| F32.sub | tested on 48 inputs |
+| F32.mul | tested on 48 inputs |
+| F32.div | tested on 48 inputs |
+| F32.mod | tested on 48 inputs |
+| F32.pow | tested on 48 inputs |
+| F32.atan2 | tested on 48 inputs |
+| F32.neg | tested on 16 inputs |
+| F32.abs | tested on 16 inputs |
+| F32.sqrt | tested on 16 inputs |
+| F32.exp | tested on 16 inputs |
+| F32.log | tested on 16 inputs |
+| F32.log2 | tested on 16 inputs |
+| F32.log10 | tested on 16 inputs |
+| F32.sin | tested on 16 inputs |
+| F32.cos | tested on 16 inputs |
+| F32.tan | tested on 16 inputs |
+| F32.asin | tested on 16 inputs |
+| F32.acos | tested on 16 inputs |
+| F32.atan | tested on 16 inputs |
+| F32.sinh | tested on 16 inputs |
+| F32.cosh | tested on 16 inputs |
+| F32.tanh | tested on 16 inputs |
+| F32.floor | tested on 16 inputs |
+| F32.ceil | tested on 16 inputs |
+| F32.trunc | tested on 16 inputs |
+| F32.is_eq | tested on 48 inputs |
+| F32.is_ne | tested on 48 inputs |
+| F32.is_lt | tested on 48 inputs |
+| F32.is_le | tested on 48 inputs |
+| F32.is_gt | tested on 48 inputs |
+| F32.is_ge | tested on 48 inputs |
 | F32.show | **refused**: probe: unsupported function call 'F32.show' (arity 1) |
-| F32.bits | **refused**: probe: unsupported function call 'F32.bits' (arity 1) |
+| F32.bits | tested on 16 inputs |
 | F32.read | **refused**: probe: unsupported function call 'F32.read' (arity 1) |
-| F32.min | **refused**: F32.min: unsupported function call 'F32.is_lt' (arity 2) |
-| F32.max | **refused**: F32.max: unsupported function call 'F32.is_lt' (arity 2) |
-| F32.clamp | **refused**: F32.min: unsupported function call 'F32.is_lt' (arity 2) |
-| F32.lerp | **refused**: F32.lerp: unsupported function call 'F32.add' (arity 2) |
-| F32.square | **refused**: F32.square: unsupported function call 'F32.mul' (arity 2) |
-| F32.hypot | **refused**: F32.hypot: unsupported function call 'F32.sqrt' (arity 1) |
-| F32.round | **refused**: F32.round: unsupported function call 'F32.floor' (arity 1) |
-| F32.pi | **refused**: F32.pi: constructor 'WNil' does not belong to its expected type |
-| F32.from_nat | **refused**: F32.from_nat: unsupported function call 'U32.to_f32' (arity 1) |
-| F32.to_nat | **refused**: F32.to_nat: unsupported function call 'F32.to_u32' (arity 1) |
+| F32.min | tested on 48 inputs |
+| F32.max | tested on 48 inputs |
+| F32.clamp | tested on 48 inputs |
+| F32.lerp | tested on 48 inputs |
+| F32.square | tested on 16 inputs |
+| F32.hypot | tested on 48 inputs |
+| F32.round | tested on 16 inputs |
+| F32.pi | tested on 1 input |
+| F32.from_nat | tested on 8 inputs |
+| F32.to_nat | tested on 16 inputs |
 
 ## Char
 

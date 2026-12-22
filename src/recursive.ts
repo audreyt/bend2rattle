@@ -213,6 +213,7 @@ function checkCalls(expr: IrExpr, traversal: Traversal, smaller: ReadonlySet<str
     case "BoolLit":
     case "NatLit":
     case "U32Lit":
+    case "F32Lit":
     case "StrLit": return;
     default: return expr satisfies never;
   }

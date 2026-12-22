@@ -54,6 +54,12 @@ describe("structural mode", () => {
     expect(required).toEqual([["next", "next_fits"], ["probe", "probe_fits"]]);
   });
 
+  test("keeps the bits of an F32 literal, and Bend's answer for a number too large for a U32", async () => {
+    const { ir, kernel } = await translate("def probe() -> F32:\n  1.5\ndef cut(x: F32) -> U32:\n  F32.to_u32(x)");
+    expect(ir.defByName.get("probe")!.body).toEqual({ kind: "F32Lit", bits: 0x3fc00000 });
+    expect(kernel).toMatch(/if x < .* \{ FloatCast::<u32>::cast\(x\) \} else \{ 0u32 \}/);
+  });
+
   test("refuses recursion with no single smaller parameter", async () => {
     // Bend accepts this lexicographic order.
     const ackermann = "def probe(+m: Nat, n: Nat) -> Nat:\n  match m n:\n    case 0n n:\n      1n+n\n" +

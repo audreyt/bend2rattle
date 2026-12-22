@@ -1,8 +1,9 @@
 import type { LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
-export function decodeU32Lit(word: LTerm | undefined): number | null {
-  if (word?.$ !== "Ctr" || word.k !== "U32" || word.x.length !== 1) return null;
+/** The word inside a `U32` literal, or inside an `F32` one. */
+export function decodeU32Lit(word: LTerm | undefined, ctor: "U32" | "F32" = "U32"): number | null {
+  if (word?.$ !== "Ctr" || word.k !== ctor || word.x.length !== 1) return null;
   let [cur] = word.x;
   let value = 0;
   let shift = 0;

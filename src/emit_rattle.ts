@@ -16,6 +16,7 @@ import {
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
 import { overflowConditions } from "./overflow.ts";
+import { F32_KERNEL_IMPORTS, F32_OPERATIONS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, selfField, sizeEquations } from "./recursive.ts";
@@ -84,6 +85,8 @@ function anttType(t: IrType, prefixSpecs: boolean): string {
     case "U32":
     case "Char":
       return "ℕ";
+    case "F32":
+      return "b2r_float.Float";
     case "String":
       return "List ℕ";
     case "Maybe":
@@ -105,6 +108,8 @@ function rustParamType(t: IrType, owned: boolean): string {
     case "U32":
     case "Char":
       return "u32";
+    case "F32":
+      return "MaybeNan<f32>";
     case "String":
       return "&str";
     case "Maybe":
@@ -128,6 +133,8 @@ function rustValueType(t: IrType, owned: boolean): string {
     case "U32":
     case "Char":
       return "u32";
+    case "F32":
+      return "MaybeNan<f32>";
     case "String":
       return owned ? "String" : "&'static str";
     case "Maybe":
@@ -184,6 +191,8 @@ function emitAnttExpr(
     case "NatLit":
     case "U32Lit":
       return expr.value.toString();
+    case "F32Lit":
+      return f32Literal.spec(expr.bits);
     case "StrLit": {
       if (expr.value === "") return "[]";
       const litName = ir.stringLiterals.get(expr.value);
@@ -211,6 +220,8 @@ function emitAnttExpr(
     }
     case "Prim": {
       const a = expr.args.map((x) => emitAnttExpr(x, ir, env, inClause, replaceTarget));
+      const f32 = F32_OPERATIONS[expr.op];
+      if (f32) return f32.spec(...a);
       switch (expr.op) {
         case "Bool.and":
           return `((${a[0]}) && (${a[1]}))`;
@@ -653,6 +664,7 @@ function emitSpecsLibAntt(ir: IrModule): string {
     "from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, leb, ltb, max, min, not, true, ℕ, [], ◌&&◌, ◌+◌, ◌∷◌, ◌||◌",
   );
   lines.push("from Rattle.core.specs.Traits.Cmp use text_eq");
+  if (usesF32(ir)) lines.push(...F32_SPEC_IMPORTS);
   if (ir.usesListLastStr || ir.usesListContainsStr) {
     lines.push("from RattleOwnership.References use RefValue");
   }
@@ -1082,6 +1094,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       return `${expr.value}u64`;
     case "U32Lit":
       return `${expr.value}u32`;
+    case "F32Lit":
+      return f32Literal.rust(expr.bits);
     case "StrLit":
       return ownedWanted ? `String::from(${quoteString(expr.value)})` : quoteString(expr.value);
     case "NoneLit":
@@ -1121,6 +1135,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
     }
     case "Prim": {
       const a = expr.op === "String.append" ? [] : expr.args.map((x) => emitRustExpr(x, ctx, indent));
+      const f32 = F32_OPERATIONS[expr.op];
+      if (f32) return f32.rust(...a);
       switch (expr.op) {
         case "Bool.and":
           return `(${a[0]} && ${a[1]})`;
@@ -1688,10 +1704,9 @@ function emitListGetHelpers(ir: IrModule): string[] {
 
 function emitKernelRt(ir: IrModule, plan: LawPlanningResult): string {
   const lines: string[] = [];
-  if (ir.adts.length > 0) {
-    lines.push("use core::marker::Model;");
-    lines.push("");
-  }
+  if (ir.adts.length > 0) lines.push("use core::marker::Model;");
+  if (usesF32(ir)) lines.push(...F32_KERNEL_IMPORTS);
+  if (lines.length > 0) lines.push("");
 
   if (ir.listGetElems.size > 0) {
     lines.push("ghost { from native.List use get_elem? };");

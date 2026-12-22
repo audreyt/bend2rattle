@@ -15,6 +15,7 @@ export type IrType =
   | { kind: "U32" }
   /** A Unicode scalar value, held as its code point. */
   | { kind: "Char" }
+  | { kind: "F32" }
   | { kind: "String" }
   | { kind: "Maybe"; inner: IrType }
   | { kind: "List"; inner: IrType }
@@ -75,6 +76,10 @@ export type IrPrimitiveOp =
   | "Nat.mod"
   | `U32.${"add" | "sub" | "mul" | "div" | "mod" | "and" | "or" | "xor" | "not" | "shl" | "shr" | "inc" | "shln" | "shrn" |
       "is_eq" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_nat" | "from_nat"}`
+  | `F32.${"add" | "sub" | "mul" | "div" | "mod" | "neg" | "abs" | "sqrt" | "floor" | "ceil" | "trunc" |
+      "exp" | "log" | "log2" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "atan2" | "pow" |
+      "is_eq" | "is_ne" | "is_lt" | "is_le" | "is_gt" | "is_ge" | "to_u32" | "bits"}`
+  | "U32.to_f32"
   | "Nat.show"
   | "String.eq"
   | "String.starts_with"
@@ -93,6 +98,7 @@ export type IrExpr =
   | { kind: "BoolLit"; value: boolean }
   | { kind: "NatLit"; value: bigint }
   | { kind: "U32Lit"; value: number }
+  | { kind: "F32Lit"; bits: number }
   | { kind: "StrLit"; value: string }
   | { kind: "NoneLit"; inner: IrType }
   | { kind: "SomeLit"; value: IrExpr }
@@ -688,6 +694,7 @@ export function extractIrModule(
       case "BoolLit": return { kind: "Bool" };
       case "NatLit": return { kind: "Nat" };
       case "U32Lit": return { kind: "U32" };
+      case "F32Lit": return { kind: "F32" };
       case "Ctor": return { kind: "Adt", name: expr.adt };
       case "If": return expr.resultType;
       case "Let": return typeOf(expr.body, ctx);
@@ -704,7 +711,7 @@ export function extractIrModule(
   let temporaries = 0;
   // Name a value unless it is a variable already, so that it is evaluated once.
   const named = (value: IrExpr, ctx: string, body: (name: IrExpr) => IrExpr): IrExpr => {
-    if (value.kind === "Var" || value.kind === "NatLit" || value.kind === "U32Lit") return body(value);
+    if (value.kind === "Var" || value.kind === "NatLit" || value.kind === "U32Lit" || value.kind === "F32Lit") return body(value);
     const name = `b2r_value${temporaries++}`;
     const type = typeOf(value, ctx);
     return { kind: "Let", bindings: [{ name, value }], body: body(typed({ kind: "Var", name }, type)) };
@@ -742,6 +749,11 @@ export function extractIrModule(
       const value = decodeU32Lit(term);
       if (value === null) throw new Bend2RattleUnsupportedError(ctx, "U32 built from a word that is not a literal");
       return { kind: "U32Lit", value };
+    }
+    if (term.k === "F32") {
+      const bits = decodeU32Lit(term, "F32");
+      if (bits === null) throw new Bend2RattleUnsupportedError(ctx, "F32 built from a word that is not a literal");
+      return { kind: "F32Lit", bits };
     }
     if (term.k === "Chr") {
       const code = lowerExpr(term.x[0]!, env, ctx, mode, callsOut, { kind: "U32" });
@@ -1305,7 +1317,7 @@ export function extractIrModule(
       }
       return { pattern: build(live), body: lowerExpr(body, inner, ctx, mode, callsOut, expected) };
     };
-    if (type.kind === "Char" || type.kind === "U32") {
+    if (type.kind === "Char" || type.kind === "U32" || type.kind === "F32") {
       const only = branches[0];
       if (branches.length !== 1 || !only || only.ctorKey !== "Chr") {
         throw new Bend2RattleUnsupportedError(ctx, `match on the bits of a ${type.kind}`);

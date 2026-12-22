@@ -11,6 +11,7 @@ import { extractIrModule, type IrModule, type IrType } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
 import { telescope } from "../src/structural.ts";
 import { allProbes, compilerDir, lock } from "./coverage-probes.ts";
+import { plainRust } from "./plain-rust.ts";
 
 const CASES = 48;
 
@@ -30,12 +31,18 @@ const text = (s: string, ir: IrModule): Value => {
   return { js: JSON.stringify(s), rust };
 };
 
+// As bits: both zeros, 1, 1.5, -2.5, 0.1, 2, -1, 3e9, 2^32, 1e10, the least and
+// greatest finite numbers, both infinities and the NaN.
+const F32_SAMPLES = [0, 0x80000000, 0x3f800000, 0x3fc00000, 0xc0200000, 0x3dcccccd, 0x40000000, 0xbf800000, 0x4f32d05e, 0x4f800000,
+  0x501502f9, 1, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000];
+
 // Small values first, then the edges of each representation.
 function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[]): Value[] {
   switch (type.kind) {
     case "Bool": return ["false", "true"].map((b) => ({ js: b, rust: b }));
     case "Nat": return naturals.map((n) => ({ js: `${n}n`, rust: `${n}u64` }));
     case "U32": return [0, 1, 2, 7, 31, 48, 65, 0x7fffffff, 0x80000000, 0xffffffff].map((n) => ({ js: `${n}`, rust: `${n}u32` }));
+    case "F32": return F32_SAMPLES.map((bits) => ({ js: `f32(${bits})`, rust: `f32::from_bits(${bits}u32)` }));
     case "Char": return ["a", "Z", "0", "9", " ", "\n", "é", "水", "🦀"].map((c) => ({ js: JSON.stringify(c), rust: `${c.codePointAt(0)}u32` }));
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
@@ -76,8 +83,9 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
 // Both printers write constructors as Name(field, ...), scalars as numbers.
 function rustPrinters(ir: IrModule): string {
   const call = (t: IrType, x: string): string =>
-    t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "Bool" ? `(${x}).to_string()` : `(${x}).to_string()`;
-  return ir.adts.map((adt) => {
+    t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "F32" ? `show_f32(${x})` : t.kind === "Bool" ? `(${x}).to_string()` : `(${x}).to_string()`;
+  const f32 = "fn show_f32(x: &f32) -> String { if x.is_nan() { \"nan\".to_string() } else { x.to_bits().to_string() } }";
+  return [f32, ...ir.adts.map((adt) => {
     const arms = adt.ctors.map((c) => {
       const names = c.fields.map((_, i) => `f${i}`);
       const pattern = adt.kind === "struct" ? `${adt.shortName} { ${c.fields.map((f, i) => `${f.rustName}: f${i}`).join(", ")} }`
@@ -85,7 +93,7 @@ function rustPrinters(ir: IrModule): string {
       return `        ${pattern} => ["${c.fullName}(".to_string()${c.fields.map((f, i) => `, ${call(f.type, names[i]!)}, ",".to_string()`).join("")}, ")".to_string()].concat(),`;
     });
     return `fn show_${adt.shortName.toLowerCase()}(x: &${adt.shortName}) -> String {\n    match x {\n${arms.join("\n")}\n    }\n}`;
-  }).join("\n");
+  })].join("\n");
 }
 
 function jsPrinter(type: IrType, ir: IrModule): string {
@@ -98,8 +106,10 @@ function jsPrinter(type: IrType, ir: IrModule): string {
 }
 
 const JS_SHOW = `
+const f32 = (bits) => new Float32Array(new Uint32Array([bits]).buffer)[0];
 function show(table, [kind, name], v) {
   if (kind === "Char") return String(v.codePointAt(0));
+  if (kind === "F32") return v !== v ? "nan" : String(new Uint32Array(new Float32Array([v]).buffer)[0]);
   if (kind !== "Adt") return String(v);
   const adt = table[name];
   if (adt.text) return [...v].map((c) => "SCon(" + c.codePointAt(0) + ",").join("") + "SNil()" + ",)".repeat([...v].length);
@@ -183,7 +193,7 @@ function run(call) {
 }
 ${calls.join("\n")}
 `);
-      const show = probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : (x: string) => `(${x}).to_string()`;
+      const show = probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : (x: string) => `(${x}).to_string()`;
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
       writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\nfn main() {\n` +
@@ -225,17 +235,6 @@ ${calls.join("\n")}
     if (process.env.KEEP) console.log(`Artifacts: ${dir}`);
     else rmSync(dir, { recursive: true, force: true });
   }
-}
-
-// The same erasure of contracts and models as scripts/rust-view.ts.
-function plainRust(kernel: string): string {
-  return kernel
-    .replace(/^#!\[dialect\(Rust\)\]\n/, "")
-    .replace(/^use core::marker::Model;\n/m, "")
-    .replace(/^impl Model for \w+ \{\n(?:    ghost .*\n)+\}\n/gm, "")
-    .replace(/^#\[total\]\n/gm, "")
-    .replace(/^#\[derive\(Clone, Drop\)\]$/gm, "#[derive(Clone)]")
-    .replace(/^    (?:requires|ensures)(?: \w+)? \{ .+ \}\n/gm, "");
 }
 
 if (import.meta.main) {

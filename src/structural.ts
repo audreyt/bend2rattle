@@ -1,4 +1,5 @@
 import { toSnakeIdent, type IrAdt, type IrAdtCtor, type IrType } from "./ir.ts";
+import { F32_OPERATIONS } from "./f32.ts";
 import type { LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
 
@@ -7,7 +8,7 @@ import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
 // definition can be translated from its own source. Only the types below
 // have a native representation.
 const NATIVE: Readonly<Record<string, IrType>> = {
-  Bool: { kind: "Bool" }, Nat: { kind: "Nat" }, U32: { kind: "U32" }, Char: { kind: "Char" },
+  Bool: { kind: "Bool" }, Nat: { kind: "Nat" }, U32: { kind: "U32" }, Char: { kind: "Char" }, F32: { kind: "F32" },
 };
 const NAMES: Readonly<Record<string, string>> = { Sigma: "Pair", String: "Text" };
 
@@ -29,6 +30,7 @@ export const NATIVE_OPERATIONS: Readonly<Record<string, { readonly args: readonl
   "U32.inc": { args: [u32], result: u32 },
   "U32.shln": { args: [u32, nat], result: u32 }, "U32.shrn": { args: [u32, nat], result: u32 },
   "U32.to_nat": { args: [u32], result: nat }, "U32.from_nat": { args: [nat], result: u32 },
+  ...F32_OPERATIONS,
 };
 
 /** Handled by the frontend itself, so not expanded from Base. */
