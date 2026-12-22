@@ -16,7 +16,7 @@ import {
   returnModelRef,
 } from "./laws.ts";
 import { printLawsModule, type LawStatement } from "./laws_module.ts";
-import { callCount, preconditions } from "./preconditions.ts";
+import { callCount, mentions, preconditions } from "./preconditions.ts";
 import { Names } from "./names.ts";
 import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import type { DirectLawAttachment, LawPlanningResult, WitnessLawPlan } from "./laws.ts";
@@ -341,6 +341,16 @@ function emitAnttExpr(
       return `(${sp}${def.anttName} ${args})`;
     }
     case "If": {
+      if (expr.literal) {
+        const print = (x: IrExpr) => emitAnttExpr(x, ir, env, inClause, replaceTarget);
+        const { rows, fallback } = literalChain(expr);
+        return rows.map(({ cond, thenBranch }) => {
+          const args = equalityArgs(cond);
+          const test = args ? `(eqb ${args.map(print).join(" ")})` : print(cond);
+          return `(cond ${test} (${print(thenBranch)})`;
+        }).join("\n  ") +
+          `\n  (${print(fallback)})${")".repeat(rows.length)}`;
+      }
       const c = emitAnttExpr(expr.cond, ir, env, inClause, replaceTarget);
       const t = emitAnttExpr(expr.thenBranch, ir, env, inClause, replaceTarget);
       const e = emitAnttExpr(expr.elseBranch, ir, env, inClause, replaceTarget);
@@ -949,9 +959,11 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
     if (steps.size) lines.push("", `pub ruleset default_tactic = (with_elements, ${[...steps].map((d) => `specs.${d.anttName}-step`).join(", ")})`);
     if (helper) lines.push("", helper.proof);
     lines.push("");
+    // A hundred comparisons exceed grind's default four million steps.
+    const wide = (d: IrDef) => mentions(d.body, (e) => e.kind === "If" && !!e.literal && literalChain(e).rows.length >= 32);
     const prove = (name: string, opened: readonly IrDef[]) => lines.push(
       `pub ${name} {𝓁} : needs.${name}-goal {𝓁}`, `unfolding ${opened.map((d) => `specs.${d.anttName}`).join(" ")}`,
-      `${name} known = grind (default_tactic)`, "");
+      `${name} known = grind (default_tactic)${opened.some(wide) ? " steps 12800000" : ""}`, "");
     // A function and its definition have the same shape, so one step into the
     // definition is enough. A law can need all that it mentions.
     for (const def of closed) if (canReturn(def.body, ir)) prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def]);
@@ -1125,6 +1137,18 @@ function emitBorrowedString(expr: IrExpr, ctx: RustCtx, indent: number): string 
 }
 
 type ReturnOwnership = "string" | "list" | "borrow";
+
+const equalityArgs = (e: IrExpr) => e.kind === "Prim" && (e.op === "U32.is_eq" || e.op === "Nat.is_eq") ? e.args : undefined;
+
+function literalChain(expr: IrExpr) {
+  const rows = [];
+  let fallback = expr;
+  while (fallback.kind === "If" && fallback.literal) {
+    rows.push(fallback);
+    fallback = fallback.elseBranch;
+  }
+  return { rows, fallback };
+}
 
 function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: ReturnOwnership = "borrow"): string {
   const { ir } = ctx;
@@ -1321,6 +1345,20 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       return `${def.rustName}(${args})`;
     }
     case "If": {
+      if (expr.literal) {
+        const { rows, fallback } = literalChain(expr);
+        const block = (x: IrExpr) => {
+          const body = emitRustExpr(x, ctx, indent + 4, ownership);
+          return body.includes("\n") ? `{\n${pad}    ${body}\n${pad}}` : `{ ${body} }`;
+        };
+        const tests = rows.map(({ cond, thenBranch }) => {
+          const args = equalityArgs(cond);
+          const test = args ? args.map((arg) => arg.kind === "NatLit" || arg.kind === "U32Lit"
+            ? String(arg.value) : emitRustExpr(arg, ctx, indent)).join(" == ") : emitRustExpr(cond, ctx, indent);
+          return `if ${test} ${block(thenBranch)}`;
+        });
+        return [...tests, block(fallback)].join(`\n${pad}else `);
+      }
       const c = emitRustExpr(expr.cond, ctx, indent);
       const t = emitRustExpr(expr.thenBranch, ctx, indent + 4, ownership);
       const e = emitRustExpr(expr.elseBranch, ctx, indent + 4, ownership);
@@ -1849,8 +1887,9 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
       .map((p) => `${p.rustName}: ${rustParamType(p.type, owned)}`)
       .join(", ");
 
+    if (def.literal !== undefined) lines.push(`// ${def.literal}`);
     lines.push("#[total]");
-    lines.push(`pub fn ${def.rustName}${ltDecl}(${paramList}) -> ${retRust}`);
+    lines.push(`${def.literal === undefined ? "pub " : ""}fn ${def.rustName}${ltDecl}(${paramList}) -> ${retRust}`);
 
     const resRef = returnModelRef(def.returnType, owned);
     const specCall =
@@ -2036,7 +2075,7 @@ export function emitRattleCrate(
         bend_constructors: a.ctors.map((c) => ir.renamed?.get(c.shortName) ?? stripPrefix(c.fullName, bundle.kernelNamespace)),
       }),
     })),
-    runtime_defs: ir.defs.map((d) => ({
+    runtime_defs: ir.defs.filter((d) => d.literal === undefined).map((d) => ({
       bend_name: d.shortName,
       rust_name: d.rustName,
       antt_name: d.anttName,

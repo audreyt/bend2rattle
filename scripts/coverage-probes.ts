@@ -276,6 +276,10 @@ function typeProbe(name: string, type: LTerm): string {
 }
 
 export interface Probe {
+  /** The definition to run, if it is not `probe`. */
+  readonly entry?: string;
+  /** A program that is there already, and is used in its place. */
+  readonly path?: string;
   readonly group: string;
   readonly name: string;
   readonly source: string | null;
@@ -313,6 +317,10 @@ export async function allProbes(): Promise<Probe[]> {
   }
   return probes;
 }
+
+// Spell the exact bits even for values with no decimal literal.
+const floatPattern = (bits: number) => `F32{${Array.from({ length: 32 }, (_, i) =>
+  (bits >>> i) & 1 ? "True" : "False").reduceRight((tail, b) => `WCon{${b}{}, ${tail}}`, "WNil{}")}}`;
 
 /** Longer programs, tested like the rest but not part of the inventory. */
 export const programProbes: readonly Probe[] = Object.entries({
@@ -1533,4 +1541,199 @@ def probe(+b: Bool, +n: Nat, +k: Nat) -> IO(Nat):
     +c : Nat <- note(use(pick(b, a), k), a)
     d : Nat <- note(use(pick(Bool.not(b), c), a), c)
     IO.pure(Nat, d)`,
+  "names of built-in constructors": `def pick(yes: Bool, no: Nat, refl: Nat) -> Nat:
+  match yes:
+    case True{}:
+      no
+    case False{}:
+      refl
+def pos(inl: Nat, inr: List<Nat>) -> Nat:
+  match inr:
+    case Nil{}:
+      inl
+    case x <> rest:
+      Nat.max(x, pos(inl, rest))
+def probe(yes: Bool, +no: Nat, inr: List<Nat>) -> Nat:
+  pick(yes, pos(no, inr), no)`,
+  "a type and a function with one name": `def uses(b: Bool) -> Data:
+  match b:
+    case True{}:
+      Nat
+    case False{}:
+      Bool
+def Uses(b: Bool, x: uses(b)) -> Nat:
+  match b:
+    case True{}:
+      x
+    case False{}:
+      Bool.pick(Nat, x, 1n, 0n)
+def probe(n: Nat, c: Bool) -> Nat:
+  Nat.max(Uses(True{}, n), Uses(False{}, c))`,
+  "one word literal": `def probe(x: U32) -> U32:
+  match x:
+    case 4294967295:
+      17
+    case rest:
+      rest`,
+  "three word literals": `def probe(x: U32) -> U32:
+  match x:
+    case 1:
+      10
+    case 2:
+      20
+    case 2147483648:
+      30
+    case _:
+      0`,
+  "hundred word literals": `def probe(x: U32) -> U32:
+  match x:
+${Array.from({ length: 100 }, (_, i) => `    case ${i + 1}: ${(i + 1) * 10}`).join("\n")}
+    case _: 0`,
+  "character literals": `def probe(x: Char) -> U32:
+  match x:
+    case Chr{65}: 1
+    case 'Z': 2
+    case '\\u{6c34}': 3
+    case Chr{code}: code`,
+  "text with a common prefix": `def probe(s: String) -> String:
+  match s:
+    case "a": "ab"
+    case "ab": "yes"
+    case "aaa": "no"
+    case "hi": "yes"
+    case "ho": "no"
+    case other: other`,
+  "literal pair": `def probe(p: U32 & U32) -> U32:
+  match p:
+    case Tuple{0, 1}: 42
+    case Tuple{1, 7}: 43
+    case Tuple{_, n}: n`,
+  "literal constructor field": `type Item is Data:
+  End{}
+  Code{code: U32}
+def probe(it: Item) -> Nat:
+  match it:
+    case End{}: 0n
+    case Code{2}: 7n
+    case Code{k}: U32.to_nat(k)`,
+  "float literal bits": `def probe(x: F32) -> U32:
+  match x:
+    case 0.0: 1
+    case ${floatPattern(0x80000000)}: 2
+    case ${floatPattern(0x7fc00000)}: 3
+    case 1.5: 4
+    case _: 5`,
+  "large natural literals": `def probe(n: Nat) -> Nat:
+  match n:
+    case 300n: 4097n
+    case 65n: 4294967295n
+    case k: k`,
+  "literal predecessor": `def probe(n: Nat) -> Nat:
+  match n:
+    case 300n: probe(299n)
+    case k: k`,
+  "keep the low bit": `def probe(x: U32) -> Bool:
+  match x:
+    case U32{WCon{b, t}}: b`,
+  "overlapping word defaults": `def probe(x: U32, y: U32) -> U32:
+  match x y:
+    case 1 2: 5
+    case _ 2: 6
+    case 1 _: 7
+    case a _: a`,
+  "literal branch fits": `def probe(x: U32, n: Nat) -> Nat:
+  match x:
+    case 1: 1n+n
+    case 2: Nat.mul(n, 3n)
+    case _: n`,
+  "shared text values": `def lit_yes() -> String:
+  "other"
+def probe(lit_yes_2: Bool) -> String & String:
+  match lit_yes_2:
+    case True{}: ("yes", "yes")
+    case False{}: (lit_yes(), "yes!")`,
+  "segmented text": `def probe() -> String:
+  "prefix\\n\\"quoted\\"\\\\${"abcdefghij".repeat(6)}\\u{1f980}"`,
+  "long list of numbers": `def probe() -> List<U32>:
+  [${Array.from({ length: 600 }, (_, i) => i % 10).join(", ")}]`,
+  "long list of characters": `def probe() -> List<Char>:
+  [${Array.from({ length: 53 }, (_, i) => i % 2 ? "'A'" : "'\\u{6c34}'").join(", ")}]`,
+  "bit default before wildcard": `def probe(x: U32) -> U32:
+  match x:
+    case 0: 10
+    case 1: 11
+    case U32{WCon{True{}, t}}: 12
+    case _: 13`,
+  "segmented natural table": `def probe(n: Nat) -> Nat:
+  match n:
+${Array.from({ length: 130 }, (_, i) => `    case ${i}n: ${1000 + i}n`).join("\n")}
+    case rest: rest`,
+  "a constructor called Value": `type Slot is Data:
+  Value{n: Nat}
+  Vacant{}
+def fill(s: Slot, n: Nat) -> Slot:
+  match s:
+    case Value{m}:
+      Value{Nat.max(m, n)}
+    case Vacant{}:
+      Value{n}
+def probe(s: Slot, n: Nat) -> Slot:
+  fill(s, n)`,
+  "cases with the same type": `type Leaf is Data:
+  Leaf{x: U32}
+type Twin is Data:
+  Twin{a: U32, b: U32}
+def Cell(r: Nat, c: Nat) -> Data:
+  match r c:
+    case 0n 0n:
+      Leaf
+    case 1n+p 0n:
+      Leaf
+    case 0n 1n+q:
+      Leaf
+    case 1n+p 1n+q:
+      Twin
+def make(r: Nat, c: Nat, +x: U32) -> Cell(r, c):
+  match r c:
+    case 0n 0n:
+      Leaf{x}
+    case 1n+p 0n:
+      Leaf{U32.inc(x)}
+    case 0n 1n+q:
+      Leaf{x}
+    case 1n+p 1n+q:
+      Twin{x, 7}
+def total(r: Nat, c: Nat, m: Cell(r, c)) -> U32:
+  match r c:
+    case 0n 0n:
+      Leaf{x} = m
+      x
+    case 1n+p 0n:
+      Leaf{x} = m
+      x
+    case 0n 1n+q:
+      Leaf{x} = m
+      x
+    case 1n+p 1n+q:
+      Twin{a, b} = m
+      U32.add(a, b)
+def probe(+r: Nat, +c: Nat, x: U32) -> U32:
+  total(r, c, make(r, c, x))`,
+  "one type in every case": `type Step is Data:
+  Go{}
+  Stop{}
+def Proof(s: Step) -> Data:
+  match s:
+    case Go{}:
+      Bool
+    case Stop{}:
+      Bool
+def proof(s: Step) -> Proof(s):
+  match s:
+    case Go{}:
+      True{}
+    case Stop{}:
+      False{}
+def probe(s: Step) -> Proof(s):
+  proof(s)`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));

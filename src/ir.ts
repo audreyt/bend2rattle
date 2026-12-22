@@ -1,13 +1,13 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.ts";
-import { fieldNames, lawNames, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
+import { fieldNames, lawNames, literalName, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
 import { sequenceCalls, waitingCalls } from "./applications.ts";
 import { mentions } from "./preconditions.ts";
 import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, templateArguments } from "./templates.ts";
-import { decodeStringLit, decodeU32Lit } from "./string-literals.ts";
+import { decodeStringLit, decodeU32Lit, LiteralPool } from "./string-literals.ts";
 import { isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
@@ -136,7 +136,7 @@ export type IrExpr =
   | { kind: "Prim"; op: IrPrimitiveOp; args: IrExpr[]; elem?: IrType }
   /** For a lexicographic call, the original patterns through the first smaller argument. */
   | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[] }
-  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr }
+  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean }
   | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr }
   | {
       kind: "Match";
@@ -166,6 +166,8 @@ export interface IrDef {
   calls: Set<string>;
   /** True when this definition belongs to a (possibly mutual) recursion group. */
   recursive: boolean;
+  /** A short, escaped preview of a generated literal. */
+  literal?: string;
   /** One decreasing parameter (the first if absent), or the parameters in order. */
   decreasing?: number | "lexicographic";
 }
@@ -647,20 +649,11 @@ function lowerModule(
   }
 
   const stringLiterals = new Map<string, string>();
+  const literals = structural && new LiteralPool(structural);
+  const literalNames = new Names();
   const registerStringLit = (val: string): void => {
     if (stringLiterals.has(val)) return;
-    const slug = val
-      .replace(/[^A-Za-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .toLowerCase();
-    const base = slug ? `lit_${slug}` : "lit_empty";
-    let candidate = base;
-    let idx = 2;
-    const used = new Set(stringLiterals.values());
-    while (used.has(candidate)) {
-      candidate = `${base}_${idx++}`;
-    }
-    stringLiterals.set(val, candidate);
+    stringLiterals.set(val, literalNames.claim(literalName(val)));
   };
 
   let usesListLastStr = false;
@@ -1065,6 +1058,10 @@ function lowerModule(
     callsOut: Set<string>,
     expected?: IrType,
   ): IrExpr => {
+    if ((term.$ === "Text" || term.$ === "Values") && literals) {
+      const { type, expr } = literals.use(term, callsOut);
+      return typed(expr, type);
+    }
     if (term.$ === "Ann") {
       const annType = parseType(term.T, ctx);
       return lowerExpr(term.x, env, ctx, mode, callsOut, annType);
@@ -1180,6 +1177,40 @@ function lowerModule(
       throw new Bend2RattleUnsupportedError(ctx, `unsupported constructor '${term.k}'`);
     }
 
+    if (term.$ === "Switch" && literals) {
+      const branch = (body: LTerm) => lowerExpr(body, env, ctx, mode, callsOut, expected);
+      const rows = term.rows.map(({ test, body }) => ({
+        cond: lowerExpr(test, env, ctx, mode, callsOut, { kind: "Bool" }), thenBranch: branch(body),
+      }));
+      const fallback = branch(term.fallback);
+      const resultType = expected ?? typeOf(fallback, ctx);
+      const chain = () => literals.cases(rows, fallback, resultType, callsOut);
+      // In a case for k+1, a recursive call on k is a call on the
+      // predecessor. Keep one structural match so AnTT can see it.
+      const sig = sigByFullName.get(ctx);
+      if (sig && callsOut.has(sig.shortName)) {
+        const pred = localName("pred", env);
+        let target: IrExpr | undefined;
+        let zero = fallback;
+        for (const { cond, thenBranch } of rows) {
+          if (cond.kind !== "Prim" || cond.op !== "Nat.is_eq") continue;
+          const [x, n] = cond.args;
+          if (x?.kind !== "Var" || n?.kind !== "NatLit") continue;
+          if (n.value === 0n) zero = thenBranch;
+          const index = sig.params.findIndex((p) => p.rustName === x.name);
+          if (index < 0 || thenBranch.kind !== "Call" || thenBranch.fn !== sig.shortName) continue;
+          const arg = thenBranch.args[index];
+          if (arg?.kind !== "NatLit" || arg.value + 1n !== n.value) continue;
+          thenBranch.args[index] = { kind: "Var", name: pred };
+          target = x;
+        }
+        if (target) return { kind: "Match", scrutinee: target, arms: [
+          { pattern: { kind: "NatZero" }, body: zero },
+          { pattern: { kind: "NatSucc", bind: pred }, body: chain() },
+        ] };
+      }
+      return chain();
+    }
     if (term.$ === "Let") {
       const nextEnv = new Map(env);
       const bindings: Extract<IrExpr, { kind: "Let" }>["bindings"] = [];
@@ -1294,6 +1325,9 @@ function lowerModule(
           const native = Object.hasOwn(NATIVE_OPERATIONS, fnName) && NATIVE_OPERATIONS[fnName];
           if (native && args.length === native.args.length) {
             return prim(fnName as IrPrimitiveOp, ...args.map((a, n) => lowerExpr(a, env, ctx, mode, callsOut, native.args[n])));
+          }
+          if (fnName === "Nat.double" && args.length === 1) {
+            return prim("Nat.mul", lowerExpr(args[0]!, env, ctx, mode, callsOut, { kind: "Nat" }), { kind: "NatLit", value: 2n });
           }
           if ((fnName === "Nat.cmp" || fnName === "U32.cmp" || fnName === "Nat.divmod") && args.length === 2) {
             const [a, b] = args.map((x) => lowerExpr(x, env, ctx, mode, callsOut, { kind: fnName === "U32.cmp" ? "U32" : "Nat" })) as [IrExpr, IrExpr];
@@ -2067,7 +2101,7 @@ function lowerModule(
         if (e.kind === "Call") def.calls.add(e.fn);
         return false;
       });
-      for (const fn of def.calls) if (!defByName.has(fn)) throw new Bend2RattleUnsupportedError(def.shortName, `unresolved callback ${fn}`);
+      for (const fn of def.calls) if (!defByName.has(fn) && !literals?.defines(fn)) throw new Bend2RattleUnsupportedError(def.shortName, `unresolved callback ${fn}`);
     }
   }
 
@@ -2186,6 +2220,15 @@ function lowerModule(
   }
 
   if (structural) {
+    if (literals) {
+      const names = structural.names.locals([
+        ...defs.flatMap((d) => d.params.map((p) => p.rustName)),
+        ...laws.flatMap((l) => l.binders.map((b) => b.name)),
+      ]);
+      const helpers = literals.definitions(names);
+      defs.unshift(...helpers);
+      for (const d of helpers) defByName.set(d.shortName, d);
+    }
     layout = layoutAdts(structural.adtByName, "mutual", structural.names.specs);
     // Only a recursive layout imports Box. Keep the source spelling otherwise.
     if (layout.trees && structural.adtByName.has("Box")) return lowerModule(bundle, options, relays, true, closures);

@@ -42,6 +42,8 @@ Use [`--structural`](docs/structural.md) for ordinary Bend code. It gives every
 type a target datatype and translates Base from its own source, so lists,
 strings, maps, generic functions and `U32` work together. [Coverage](docs/coverage.md)
 lists every syntax form and Base definition with the measured result.
+[Bend's own programs](docs/official.md) does the same for every program in
+Bend's repository.
 
 ## Laws you can read
 

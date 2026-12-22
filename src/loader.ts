@@ -14,6 +14,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { bits32 } from "./words.ts";
+import { LITERAL_PART } from "./string-literals.ts";
 import { runtimeName } from "./names.ts";
 
 export interface CompilerLock {
@@ -26,6 +27,8 @@ export interface CompilerLock {
 }
 
 export type Quant = { $: "None" } | { $: "Lone" } | { $: "Many" };
+
+export type ListLiteral = { $: "Values"; element: "U32" | "Nat" | "F32" | "Char"; values: number[] };
 
 export type LTerm =
   | { $: "Var"; k: string; i: number }
@@ -41,7 +44,11 @@ export type LTerm =
   | { $: "App"; f: LTerm; x: LTerm }
   | { $: "ADT"; k: string; x: LTerm[]; r: string[] }
   | { $: "Ctr"; k: string; x: LTerm[] }
+  | { $: "Text"; value: string }
+  | ListLiteral
   | { $: "Mat"; k: string; h: LTerm; m: LTerm }
+  /** Literal cases after specialization. Only the chosen body runs. */
+  | { $: "Switch"; rows: { test: LTerm; body: LTerm }[]; fallback: LTerm }
   | { $: "Efq" }
   | { $: "Eql"; a: LTerm; b: LTerm; T: LTerm }
   | { $: "Rfl" }
@@ -134,7 +141,7 @@ const GLOBAL: ReadonlySet<string> = new Set(["Ref", "ADT", "Ctr", "Mat"]);
  * Bend's checker, but a term has no source positions and no Lit nodes, a call
  * of a template names the instance, and a body comes as it was checked.
  */
-export async function importBend(compilerDir: string): Promise<BendModule> {
+export async function importBend(compilerDir: string, structural = false): Promise<BendModule> {
   const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
   const checked = new WeakMap<object, LTerm>();
   const notes = new WeakMap<LTerm, () => LTerm>();
@@ -144,11 +151,56 @@ export async function importBend(compilerDir: string): Promise<BendModule> {
   // The checker notes the type of each part. Unlike a type that the source
   // gives, it is still a closure, to be read under the binders around it.
   const isNoted = (t: LTerm): t is Extract<LTerm, { $: "Ann" }> => t.$ === "Ann" && t.T.$ === "Var" && t.T.i < 0;
+  // Unlike text, a list arrives as a chain even when every item is a
+  // literal. Keep long, closed lists flat before descending into the tail.
+  const list = (start: LTerm): ListLiteral | undefined => {
+    const strip = (t: LTerm): LTerm | Literal => isNoted(t) ? t.x : t;
+    let node: LTerm | Literal = start;
+    let element: ListLiteral["element"] | undefined;
+    const values: number[] = [];
+    while (node.$ === "Ctr" && node.k === "Con") {
+      const [head, tail] = node.x;
+      if (!head || !tail) return;
+      const item = strip(head);
+      const char = item.$ === "Ctr" && item.k === "Chr" && item.x[0];
+      const lit = char ? strip(char) : item;
+      if (lit.$ !== "Lit" || lit.k === "String" || (char && lit.k !== "U32")) return;
+      const kind = char ? "Char" : lit.k;
+      element ??= kind;
+      if (element !== kind) return;
+      values.push(lit.v);
+      node = strip(tail);
+    }
+    if (element && values.length > LITERAL_PART && node.$ === "Ctr" && node.k === "Nil") return { $: "Values", element, values };
+  };
   const plain = (term: unknown, scope: number, origin: Origin): unknown => {
     if (Array.isArray(term)) return term.map((t) => plain(t, scope, origin));
     if (typeof term !== "object" || term === null) return term;
     const t = term as LTerm | Literal;
+    if (structural && t.$ === "Ctr" && t.k === "Con" && origin.rename("Con") === "Con") {
+      const flat = list(t);
+      if (flat) return flat;
+    }
+    if (structural && t.$ === "Lit" && t.k === "String" && origin.rename("SCon") === "SCon") {
+      return { $: "Text", value: t.v };
+    }
     if (t.$ === "Lit") return plain(writeOut(t), scope, origin);
+    // Without Base, a number can arrive as thousands of nested Succ. Do not recurse.
+    if (t.$ === "Ctr" && t.x.length === 1) {
+      const chain = [{ k: t.k, T: undefined as LTerm | undefined }];
+      let rest = t.x[0]!;
+      for (;;) {
+        const node = isNoted(rest) ? rest.x : rest;
+        if (node.$ !== "Ctr" || node.x.length !== 1) break;
+        chain.push({ k: node.k, T: isNoted(rest) ? rest.T : undefined });
+        rest = node.x[0]!;
+      }
+      return chain.reduceRight((inner, { k, T }) => {
+        const value = ctr(origin.rename(k), inner);
+        if (T) notes.set(value, () => plain(bend.term_lower(T, scope), scope, origin) as LTerm);
+        return value;
+      }, plain(rest, scope, origin) as LTerm);
+    }
     if (isNoted(t)) {
       const value = plain(t.x, scope, origin) as LTerm;
       if (value.$ === "Ctr" || value.$ === "Mat" || value.$ === "Efq") {
@@ -443,7 +495,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       writeFileSync(dst, bytes);
     }
 
-    const bend = await importBend(compilerDir);
+    const bend = await importBend(compilerDir, opts.structural);
     const baseBendPath = realpathSync(join(compilerDir, "bend2/base.bend"));
 
     const baseBook = bend.book_nil();
@@ -472,7 +524,8 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       await bend.book_load(book, entryScratch, "", seen);
       bend.book_valid(book);
     } catch (error) {
-      throw new Error(`Bend checker rejected input:\n${bend.err_show(error)}`, { cause: error });
+      const why = error instanceof Error ? error.message : bend.err_show(error);
+      throw new Error(`Bend checker rejected input:\n${why}`, { cause: error });
     }
 
     const allowedReal = new Set<string>([

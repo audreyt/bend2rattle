@@ -1,5 +1,6 @@
 import { stripPrefix, toAnttIdent, toSnakeIdent, type IrAdt, type IrAdtCtor, type IrDef, type IrExpr, type IrType } from "./ir.ts";
 import { F32_OPERATIONS } from "./f32.ts";
+import { bits32 } from "./words.ts";
 import type { BendCtr, LoadedBendBundle, LTerm } from "./loader.ts";
 import { fieldNames, type StructuralNames } from "./names.ts";
 import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
@@ -39,7 +40,7 @@ export const NATIVE_OPERATIONS: Readonly<Record<string, { readonly args: readonl
 
 /** Handled by the frontend itself, so not expanded from Base. */
 export function isNative(name: string): boolean {
-  return Object.hasOwn(NATIVE_OPERATIONS, name) || ["Bool.pick", "Nat.cmp", "U32.cmp", "Nat.divmod"].includes(name);
+  return Object.hasOwn(NATIVE_OPERATIONS, name) || ["Bool.pick", "Nat.cmp", "U32.cmp", "Nat.divmod", "Nat.double"].includes(name);
 }
 
 export function telescope(type: LTerm): { readonly binders: Extract<LTerm, { $: "All" }>[]; readonly result: LTerm } {
@@ -167,8 +168,8 @@ export class StructuralTypes {
       if (refs.has(name)) recursive.add(name);
       const { binders } = telescope(bundle.bend.term_lower(def.T, 0));
       if (binders.length === 0 || binders.some((b) => telescope(b.A).result.$ === "Typ")) continue;
-      const cases = this.cases(body);
-      if (!cases || cases.length < 2 || cases.some((c) => this.familyOf.has(c))) continue;
+      const cases = [...new Set(this.cases(body))];
+      if (cases.length < 2 || cases.some((c) => this.familyOf.has(c))) continue;
       this.families.set(name, cases);
       for (const c of cases) this.familyOf.set(c, name);
     }
@@ -233,7 +234,14 @@ export class StructuralTypes {
       return next(apply(freeVariables(body, (i) => values.get(i)), args.slice(values.size)));
     }
     if (head.$ === "Mat" && args.length > 0) {
-      const scrutinee = this.normalize(args[0]!);
+      let scrutinee = this.normalize(args[0]!);
+      // Unfold only the character a type actually inspects.
+      if (scrutinee.$ === "Text") {
+        const c = scrutinee.value.codePointAt(0);
+        scrutinee = c === undefined ? { $: "Ctr", k: "SNil", x: [] } : { $: "Ctr", k: "SCon", x: [
+          { $: "Ctr", k: "Chr", x: [bits32("U32", c)] }, { $: "Text", value: scrutinee.value.slice(c > 0xffff ? 2 : 1) },
+        ] };
+      }
       if (scrutinee.$ !== "Ctr") return term;
       const rest = args.slice(1);
       return next(scrutinee.k === head.k

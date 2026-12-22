@@ -1,4 +1,8 @@
-import type { LTerm } from "./loader.ts";
+import type { ListLiteral, LTerm } from "./loader.ts";
+import type { IrDef, IrExpr, IrType } from "./ir.ts";
+import { literalName, type Names } from "./names.ts";
+import { mentions } from "./preconditions.ts";
+import type { StructuralTypes } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 /** The word inside a `U32` literal, or inside an `F32` one. */
@@ -68,4 +72,112 @@ export function utf8ByteList(s: string): string {
   const bytes = Buffer.from(s, "utf8");
   if (bytes.length === 0) return "[]";
   return `[ ${[...bytes].join(", ")} ]`;
+}
+
+// Build short, independently checked definitions, tail first. Neither
+// target has to read a constructor expression as deep as the whole text.
+export const LITERAL_PART = 24;
+const TABLE_PART = 64;
+
+type Series = Extract<LTerm, { $: "Text" }> | ListLiteral;
+
+function item(kind: ListLiteral["element"], n: number): IrExpr {
+  switch (kind) {
+    case "Nat": return { kind: "NatLit", value: BigInt(n) };
+    case "F32": return { kind: "F32Lit", bits: n };
+    case "Char":
+    case "U32": return { kind: "U32Lit", value: n };
+  }
+}
+
+export class LiteralPool {
+  private readonly entries = new Map<string, { key: string; type: IrType; term: Series }>();
+  private readonly tables: Omit<IrDef, "rustName" | "anttName">[] = [];
+
+  constructor(private readonly types: StructuralTypes) {}
+
+  private chain(type: IrType, items: IrExpr[], next?: string): IrExpr {
+    const text = type.kind === "Adt" && this.types.adtByName.get(type.name)?.fullName === "String";
+    const { adt, ctor } = this.types.ctor(type, text ? "SNil" : "Nil", "literal");
+    const cons = this.types.ctor(type, text ? "SCon" : "Con", "literal").ctor;
+    const tail: IrExpr = next ? { kind: "Call", fn: next, args: [] }
+      : { kind: "Ctor", adt: adt.shortName, ctor: ctor.shortName, args: [] };
+    return items.reduceRight<IrExpr>((rest, head) => ({
+      kind: "Ctor", adt: adt.shortName, ctor: cons.shortName, args: [head, rest],
+    }), tail);
+  }
+
+  use(term: Series, calls: Set<string>): { type: IrType; expr: IrExpr } {
+    const type = this.types.resolve(term.$ === "Text" ? { $: "Ref", k: "String" }
+      : { $: "ADT", k: "List", x: [{ $: "Qua", q: { $: "Many" } }, { $: "Ref", k: term.element }], r: [] }, "literal");
+    if (term.$ === "Text") {
+      const c = term.value.codePointAt(0);
+      if (c === undefined) return { type, expr: this.chain(type, []) };
+      if (term.value.length === (c > 0xffff ? 2 : 1)) return { type, expr: this.chain(type, [item("Char", c)]) };
+    }
+    const id = JSON.stringify(term);
+    const fn = this.entries.get(id)?.key ?? `literal value ${this.entries.size}`;
+    this.entries.set(id, { key: fn, type, term });
+    calls.add(fn);
+    return { type, expr: { kind: "Call", fn, args: [] } };
+  }
+
+  // A hundred tests fit in one proof; a single proof of 500 ran out of
+  // steps. Cut only pure tables whose sole input is the number being tested.
+  cases(rows: readonly { cond: IrExpr; thenBranch: IrExpr }[], fallback: IrExpr, resultType: IrType, calls: Set<string>): IrExpr {
+    const first = rows[0]?.cond;
+    const x = first?.kind === "Prim" && first.args[0];
+    const split = rows.length > 100 && x && x.kind === "Var" &&
+      !mentions([rows, fallback], (e) => e.kind === "Call" || (e.kind === "Var" && e.name !== x.name));
+    let next: string | undefined;
+    const result = rows.reduceRight<IrExpr>((elseBranch, row, i) => {
+      const body: IrExpr = { kind: "If", resultType, ...row, elseBranch, literal: true };
+      if (!split || i === 0 || i % TABLE_PART !== 0) return body;
+      const shortName = `literal table ${this.tables.length}`;
+      const type: IrType = { kind: first.op === "Nat.is_eq" ? "Nat" : "U32" };
+      this.tables.push({
+        fullName: shortName, shortName, returnType: resultType, body, recursive: false,
+        params: [{ name: x.name, rustName: x.name, quant: "Many", type }], calls: new Set(next ? [next] : []),
+        literal: `Literal cases from row ${i + 1}.`,
+      });
+      next = shortName;
+      return { kind: "Call", fn: shortName, args: [x] };
+    }, fallback);
+    if (next) calls.add(next);
+    return result;
+  }
+
+  /** Its definitions come last, when every other name is known. */
+  defines(fn: string): boolean {
+    return this.tables.some((t) => t.shortName === fn) || [...this.entries.values()].some((e) => e.key === fn);
+  }
+
+  definitions(names: Names): IrDef[] {
+    const defs: IrDef[] = [];
+    for (const table of this.tables) {
+      const name = names.claim("lit_table");
+      defs.push({ ...table, rustName: name, anttName: name });
+    }
+    for (const { key, type, term } of this.entries.values()) {
+      const values = term.$ === "Text" ? [...term.value].map((c) => c.codePointAt(0)!) : term.values;
+      const base = names.claim(term.$ === "Text" ? literalName(term.value).slice(0, 36) : `lit_list_${term.element.toLowerCase()}`);
+      let next: string | undefined;
+      for (let i = Math.floor((values.length - 1) / LITERAL_PART); i >= 0; i--) {
+        const start = i * LITERAL_PART;
+        const name = i === 0 ? base : names.claim(`${base}_part${i + 1}`);
+        const shortName = i === 0 ? key : `${key} part ${i + 1}`;
+        const part = values.slice(start, start + LITERAL_PART);
+        const items = part.map((n) => item(term.$ === "Text" ? "Char" : term.element, n));
+        defs.push({
+          fullName: shortName, shortName, rustName: name, anttName: name, params: [], returnType: type,
+          body: this.chain(type, items, next), calls: new Set(next ? [next] : []), recursive: false,
+          literal: term.$ === "Text" ? quoteString(String.fromCodePoint(...part) + (next ? "..." : ""))
+            .replace(/[\u0085\u2028-\u202e\u2066-\u2069]/gu, (c) => `\\u{${c.codePointAt(0)?.toString(16)}}`)
+            : `[${part.join(", ")}${next ? ", ..." : ""}]`,
+        });
+        next = shortName;
+      }
+    }
+    return defs;
+  }
 }

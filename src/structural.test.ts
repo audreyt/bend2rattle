@@ -81,6 +81,46 @@ describe("structural mode", () => {
     expect(kernel).toMatch(/if x < .* \{ FloatCast::<u32>::cast\(x\) \} else \{ 0u32 \}/);
   });
 
+  test("prints word cases at one depth and checks only the chosen sum", async () => {
+    const { kernel, specs } = await translate(
+      "def probe(x: U32, n: Nat) -> Nat:\n  match x:\n    case 1: 1n+n\n    case 2: 20n\n    case _: n");
+    expect(kernel).toContain("    if x == 1 { (n + 1u64) }\n    else if x == 2 { 20u64 }\n    else { n }");
+    expect(kernel).not.toContain("u32_to_word");
+    expect(specs).toContain("probe_fits x n = (cond (eqb x 1) ((ltb (((n) + (1))) (18446744073709551616)))\n  (true))");
+  });
+
+  test("keeps a word when the program uses its bit", async () => {
+    const { kernel } = await translate("def probe(x: U32) -> Bool:\n  match x:\n    case U32{WCon{b, t}}: b");
+    expect(kernel).toContain("u32_to_word(32u64, x)");
+    expect(kernel).toContain("Word::WCon(");
+  });
+
+  test("a sparse Nat case returns the original number without rebuilding it", async () => {
+    const { kernel } = await translate("def probe(n: Nat) -> Nat:\n  match n:\n    case 300n: 4097n\n    case k: k");
+    expect(kernel).toContain("if n == 300 { 4097u64 }\n    else { n }");
+    expect(kernel).not.toContain("requires fits");
+  });
+
+  test("one text definition serves a pattern and a result without shadowing names", async () => {
+    const { kernel, specs } = await translate(
+      'def lit_yes() -> String:\n  "no"\ndef probe(lit_yes_2: String) -> String:\n  match lit_yes_2:\n    case "yes": "yes"\n    case _: lit_yes()');
+    expect(kernel.match(/^\/\/ "yes"$/gm)).toHaveLength(1);
+    expect(kernel).toContain("fn lit_yes_3() -> Text");
+    expect(kernel).toContain("if string_eq(lit_yes_2, lit_yes_3()) { lit_yes_3() }");
+    expect(specs).toContain("pub lit_yes_3 : Text");
+    expect(specs).toContain("(String_eq (lit_yes_2) (lit_yes_3)) (lit_yes_3)");
+  });
+
+  test("reads a long text once and bounds the depth of each definition", async () => {
+    const { kernel } = await translate(`def probe() -> String:\n  "a\\n${"b".repeat(5998)}"`);
+    const bodies = kernel.split("\n").filter((line) => line.startsWith("    Text::SCon"));
+    const sizes = bodies.map((body) => body.split("Text::SCon").length - 1);
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(6000);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(24);
+    expect(kernel).toContain('// "a\\n');
+    expect(kernel).toContain("_part2()");
+  });
+
   test("keeps the condition of a function apart from a function with that name", async () => {
     const { specs } = await translate(
       "def next(n: Nat) -> Nat:\n  Nat.add(n, 1n)\n" +

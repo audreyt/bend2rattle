@@ -12,7 +12,8 @@ export function stripPrefix(fullName: string, ns: string): string {
 }
 
 // A variable has one spelling in Rust, its contract and the specs. In
-// particular, zero and suc would be constructors on the left of an equation.
+// particular, zero and suc would be constructors on the left of an equation,
+// and so would those of AnTT's Prim.
 const SHARED = [
   // AnTT's keywords, from antt/tools/words/words.json.
   "data", "record", "where", "module", "mutual", "deriving", "use", "mod",
@@ -21,6 +22,7 @@ const SHARED = [
   "infixr", "Type", "coe", "fcoe", "tcoe", "hcom", "com",
   "zero", "suc", "true", "false", "result", "specs", "types", "contracts", "tt",
   "max", "min", "length", "take", "drop", "cond", "not", "eqb", "leb", "ltb",
+  "yes", "no", "refl",
 ];
 const RUST_RESERVED = new Set([
   ...SHARED, "abstract", "become", "box", "break", "continue", "extern", "final", "gen", "macro", "override", "priv",
@@ -65,17 +67,19 @@ export class Names {
     this.used = new Set(reserved);
   }
 
-  claim(base: string, separator = "_", first = 2): string {
+  claim(base: string, separator = "_", first = 2, beside?: Names): string {
     let name = base;
-    for (let n = first; this.used.has(name); n++) name = `${base}${separator}${n}`;
+    for (let n = first; this.used.has(name) || beside?.used.has(name); n++) name = `${base}${separator}${n}`;
     this.used.add(name);
+    beside?.used.add(name);
     return name;
   }
 
-  name(key: string, base: string, separator = "_"): string {
+  /** The name for a key. It is not one of `beside` either. */
+  name(key: string, base: string, separator = "_", beside?: Names): string {
     const known = this.assigned.get(key);
     if (known !== undefined) return known;
-    const name = this.claim(base, separator);
+    const name = this.claim(base, separator, 2, beside);
     this.assigned.set(key, name);
     return name;
   }
@@ -95,6 +99,8 @@ export class Names {
 const RATTLE = [
   "_", "ghost", "requires", "ensures", "invariant", "decreases", "proof", "proofs", "axioms", "proved", "unsafe", "extern",
   "unproved", "proves_on_build", "total", "unconfined", "needs", "given", "default_tactic", "this_target",
+  // Rattle keeps NAME-uses for what the function NAME uses.
+  "uses",
 ];
 const IMPORTS = [
   "text_eq", "bit_and", "bit_or", "bit_xor", "b2r_arith", "b2r_bits", "b2r_compare", "b2r_convert",
@@ -105,6 +111,11 @@ const PROOF_IMPORTS = ["ThisTarget", "to_bits", "Float", "binary32", "canonicali
 export const lawNames = () => new Names([...RATTLE, ...PROOF_IMPORTS, "def_eq", "fits"]);
 
 export const fieldNames = () => new Names([...RATTLE, "from"]);
+
+export function literalName(value: string): string {
+  const slug = value.replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+  return slug ? `lit_${slug}` : "lit_empty";
+}
 
 export class StructuralNames {
   readonly rust = new Names(RATTLE);
@@ -181,7 +192,8 @@ export class StructuralNames {
 
   type(source: string, base: string, args: readonly string[]): string {
     const plain = this.data(base + args.join(""));
-    const name = this.specs.name(JSON.stringify([source, ...args]), plain, "");
+    // Rust lets a type and a function share a name, but Rattle then renames one.
+    const name = this.specs.name(JSON.stringify([source, ...args]), plain, "", this.rust);
     if (name !== plain || this.ambiguous.has(stripPrefix(source, this.namespace))) {
       this.renamed.set(name, source.includes(" ") ? plain : this.sourceName(source));
     }
@@ -195,7 +207,8 @@ export class StructuralNames {
 
   ctor(type: string, source: string, suffix: string): string {
     const plain = this.ctorBase(source, suffix);
-    const base = this.specs.taken.has(plain) ? `Mk${plain}` : plain;
+    // Rattle's Model calls the type of the specs Value, next to the constructors.
+    const base = this.specs.taken.has(plain) || plain === "Value" ? `Mk${plain}` : plain;
     const name = this.specs.name(`ctor ${type} ${source}`, base, "");
     const local = stripPrefix(source, this.namespace);
     if (name !== plain && (name !== `Mk${plain}` || local.includes(":"))) {

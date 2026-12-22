@@ -3,8 +3,9 @@ import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
+import { literalCases } from "./literal-patterns.ts";
 import { spelling } from "./names.ts";
-import { fromWord, match, toWord, WORD_DEFINITIONS } from "./words.ts";
+import { bits32, fromWord, match, toWord, WORD_DEFINITIONS } from "./words.ts";
 import { apply, collectNames, freeVariables, isNative, isStatic, StructuralTypes, substitute, telescope, unapply, witnesses } from "./structural.ts";
 
 /** Retry without expanding higher-order calls. */
@@ -305,7 +306,43 @@ class Specializer {
         }
         return { ...term, k, i, f: this.reduce({ term: term.f, scope: inner }, [], depth + 1) };
       }
+      case "Switch":
+        return { ...term, rows: term.rows.map((r) => ({ test: visit(r.test), body: this.reduce({ term: r.body, scope }, args, depth + 1) })),
+          fallback: this.reduce({ term: term.fallback, scope }, args, depth + 1) };
       case "Mat":
+        if (this.structural && args[0]) {
+          const { k: label, i: index } = freshBinder(this.reserved, this.next);
+          const held = { $: "Var", k: label, i: index } as const;
+          const cases = literalCases(term, held);
+          if (cases) {
+            this.fresh();
+            const input = this.reduce(args[0], [], depth + 1);
+            const value = input.$ === "Var" ? input : held;
+            const inner = new Map(scope).set(index, suspend(value));
+            const branch = (body: LTerm) => this.reduce({ term: body, scope: inner }, args.slice(1), depth + 1);
+            const bindings = input === value ? [] : [{ i: index, k: label, v: input }];
+            let subject: LTerm = value;
+            if (term.k === "F32") {
+              const { i, k } = this.fresh();
+              bindings.push({ i, k, v: app({ $: "Ref", k: "F32.bits" }, value) });
+              subject = { $: "Var", i, k };
+            }
+            const rows = cases.rows.map((r) => {
+              let test: LTerm;
+              if (typeof r.value !== "number") {
+                test = this.reduce(suspend({ $: "Ref", k: "String.eq" }), [suspend(subject), suspend(r.value)], depth + 1);
+              } else {
+                const bits = bits32("U32", r.value);
+                const nat = term.k === "Succ" || term.k === "Zero";
+                const literal = nat ? app({ $: "Ref", k: "U32.to_nat" }, bits) : bits;
+                test = apply({ $: "Ref", k: nat ? "Nat.is_eq" : "U32.is_eq" }, [subject, literal]);
+              }
+              return { test, body: branch(r.body) };
+            });
+            const result: LTerm = { $: "Switch", rows, fallback: branch(cases.fallback) };
+            return bindings.reduceRight<LTerm>((f, { k, i, v }) => ({ $: "Let", k: [k], i: [i], q: [{ $: "Many" }], v: [v], f }), result);
+          }
+        }
         if (this.structural && args[0] && (term.k === "U32" || term.k === "F32")) {
           // The handler takes the word of the number's bits. Compute it once.
           const v = this.reduce(suspend(toWord(term.k, this.reduce(args[0], [], depth + 1))), [], depth + 1);
@@ -339,6 +376,8 @@ class Specializer {
         return { ...term, a: visit(term.a), b: visit(term.b), T: visit(term.T) };
       case "Efq":
         return proceed(this.noted(node, { ...term }));
+      case "Text":
+      case "Values":
       case "Qua":
       case "Qnt":
         return proceed(term);
@@ -396,6 +435,8 @@ class Specializer {
   // into an IO program: do the calls in order, then give the result to `then`.
   private sequence(term: LTerm, then: (value: LTerm) => LTerm): LTerm {
     if (!this.callsGiven(term)) return then(term);
+    if (term.$ === "Switch") return { ...term,
+      rows: term.rows.map((r) => ({ ...r, body: this.sequence(r.body, then) })), fallback: this.sequence(term.fallback, then) };
     const { head, args } = unapply(term);
     if (head.$ === "Var" && (this.joins.has(head.i) || head.i === this.frame?.under.i)) return this.each(args, (values) => then(apply(head, values)));
     if (args.length > 0 && head.$ === "Var") {
@@ -419,6 +460,8 @@ class Specializer {
   // The same for the steps of an IO program, whose parts can call one too.
   private settle(term: LTerm): LTerm {
     if (!this.callsGiven(term)) return term;
+    if (term.$ === "Switch") return { ...term,
+      rows: term.rows.map((r) => ({ ...r, body: this.settle(r.body) })), fallback: this.settle(term.fallback) };
     const { head, args } = unapply(term);
     if (args.length > 0 && head.$ === "Mat") return this.sequence(args[0]!, (value) => app(this.sequenceArms(head, (t) => this.settle(t)), value));
     if (head.$ === "Ref" && head.k === "Bool.pick") {
@@ -893,7 +936,7 @@ function matches(term: LTerm): boolean {
 
 /** Built from constructors only, so there is nothing to compute. */
 function isConstant(term: LTerm): boolean {
-  return term.$ === "Ref" || (term.$ === "Ctr" && term.x.every(isConstant));
+  return term.$ === "Text" || term.$ === "Values" || term.$ === "Ref" || (term.$ === "Ctr" && term.x.every(isConstant));
 }
 
 /** Whether a program can go one of several ways here. */

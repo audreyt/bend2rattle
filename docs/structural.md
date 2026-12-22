@@ -17,7 +17,9 @@ See [coverage](coverage.md) for what it accepts today.
 Bend names come first. If two names look the same in Rust or AnTT, the first
 in the source keeps that spelling. The other gets a number, as in `probe_2`.
 Generated names, including frames and their resume functions, come last.
-If you call a type `Text`, Bend's `String` becomes `Text2`. When two imports
+If you call a type `Text`, Bend's `String` becomes `Text2`. A constructor with
+the name of a type, or with one that Rattle keeps for itself, gets `Mk` in
+front, as in `MkUnit`. When two imports
 have the same short name, `bend2rattle.manifest.json` keeps the full Bend
 paths alongside the target names.
 
@@ -43,6 +45,32 @@ of length 3. The target has `unreachable!()` there, and the function gets a
 precondition that says the branch is not taken; see [functions](#functions). A program that
 takes a `U32` or an `F32` apart into its word of bits, or builds one from a
 word, goes through two generated functions, `U32.to_word` and `U32.of_word`.
+
+## Literals
+
+Bend checks a number pattern one bit or one successor at a time. The
+translator reads that tree back as a row of `if` and `else if` tests.
+This works inside a tuple or another constructor too. The tests compare
+`F32` bits, so the two zeros are distinct. A program that uses the bits
+themselves still gets a `Word`.
+
+The tree already says which case wins when patterns overlap. The translator
+combines defaults only if they agree. A default can return the original
+number. Only the branch taken has to meet its `fits` condition.
+
+A text of two or more characters gets one name per crate. For example,
+`IO.print("yes")` uses `lit_yes()` in Rust and `lit_yes` in the specs.
+A comment above the function shows the text. A whole-string pattern uses
+the same name and the `String.eq` from Base. A pattern that binds the tail
+still takes the string apart.
+
+Long texts and literal lists of numbers or characters come in parts of at
+most 24 elements. Each part calls the next and has its own `def_eq` proof.
+For a table of more than 100 cases, one proof can exceed the tactic's step
+limit. If the table needs only its input number and makes no calls, it is
+split into functions of at most 64 cases. A miss continues in the next one.
+
+## Other types
 
 A type can also be chosen by a value, as in a `T(b)` that is `Nat` for one `b`
 and `List<Bool>` for the other. The target has a datatype with one constructor
@@ -241,7 +269,11 @@ operations only as a part of them. For these, Bend's checker confirms each
 answer. `bun scripts/survey.ts OUT` writes the same probes as Rattle libraries,
 to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 719 of 719 such libraries as
+`bun scripts/official.ts` tries the programs in Bend's own repository, which
+nobody wrote with this translator in mind. [Bend's own programs](official.md)
+has the result, with a reason for each program that is left out.
+
+On 2026-12-22 a bootstrapped Linux Rattle proved 743 of 743 such libraries as
 generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
@@ -251,12 +283,12 @@ program is. What a precondition mentions stays open, because the tactic has to
 look into it. The proof for a law opens all that the law mentions. A program that
 uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 35 of the libraries got one false equation in `specs/`.
-They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs
+As a negative control, 38 of the libraries got one false equation in `specs/`.
+They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, literals, IO programs
 and the parts that their branches share, functions from outside, functions kept
 as data, functions that call each other, recursion over several arguments, types that contain each
 other, types chosen by a value, empty types and names that would clash. Two programs with laws got one
-false law, each in both forms. Rattle rejected all 39, and proved each original.
+false law, each in both forms. Rattle rejected all 42, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,
