@@ -1119,7 +1119,7 @@ def L.loop_fresh_progress(l, seen, cur, e1, e2):
 def L.loop_singleton_same(l, cur, e):
   %Equal.sym(Bool, String.eq(l, cur), True{}, e)
     : {Bool.pick(K.LoopStatus, _, K.LSNoProgress{},
-      Bool.pick(K.LoopStatus, Bool.or(_, False{}),
+      Bool.pick(K.LoopStatus, List.any.if(u => False{}, _),
         K.LSOscillation{}, K.LSProgress{}))
       == K.LSNoProgress{} : K.LoopStatus}
   {==}
@@ -1127,7 +1127,7 @@ def L.loop_singleton_same(l, cur, e):
 def L.loop_singleton_fresh(l, cur, e):
   %Equal.sym(Bool, String.eq(l, cur), False{}, e)
     : {Bool.pick(K.LoopStatus, _, K.LSNoProgress{},
-      Bool.pick(K.LoopStatus, Bool.or(_, False{}),
+      Bool.pick(K.LoopStatus, List.any.if(u => False{}, _),
         K.LSOscillation{}, K.LSProgress{}))
       == K.LSProgress{} : K.LoopStatus}
   {==}

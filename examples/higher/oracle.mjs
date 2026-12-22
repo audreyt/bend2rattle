@@ -15,8 +15,8 @@ for (const x of [false, true]) {
     );
   }
 }
-for (const k of [0n, 7n, 10000n]) {
-  for (const x of [0n, 1n, 42n]) row([K.plus(k, x)], [k + x]);
+for (const k of [0, 7, 10000]) {
+  for (const x of [0, 1, 42]) row([K.plus(k, x)], [k + x]);
 }
 
 const list = xs => xs.reduceRight((tail, head) => ({ $: "Con", head, tail }), { $: "Nil" });
@@ -47,14 +47,14 @@ for (const seed of [false, true]) {
     }
   }
 }
-for (const n of [0n, 1n, 2n, 3n, 4n, 5n, 9n]) row([K.poly_number(n)], [n > 2n]);
-const data = [1n, 2n, 3n, 4n, 0n, 9n, 3n, 9n];
+for (const n of [0, 1, 2, 3, 4, 5, 9]) row([K.poly_number(n)], [n > 2]);
+const data = [1, 2, 3, 4, 0, 9, 3, 9];
 for (let i = 0; i <= data.length; i++) {
   const xs = data.slice(0, i);
-  row([K.any_zero(list(xs)), K.all_small(list(xs))], [xs.includes(0n), xs.every(x => x < 4n)]);
-  const filtered = xs.filter(x => x > 2n);
+  row([K.any_zero(list(xs)), K.all_small(list(xs))], [xs.includes(0), xs.every(x => x < 4)]);
+  const filtered = xs.filter(x => x > 2);
   const actual = [K.flags, K.kept, K.pipeline].map(f => values(f(list(xs))));
-  const expected = [xs.map(x => x > 2n), filtered, filtered.map(x => x < 5n)];
+  const expected = [xs.map(x => x > 2), filtered, filtered.map(x => x < 5)];
   row(actual.map(v => v.length), expected.map(v => v.length));
   actual.flat().forEach((x, j) => row([x], [expected.flat()[j]]));
 }

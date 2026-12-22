@@ -12,6 +12,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { bits32 } from "./words.ts";
 
 export interface CompilerLock {
   version: string;
@@ -63,8 +64,11 @@ export interface BendADT {
 export interface BendDef {
   $: "Def";
   n: number;
+  /** How many template parameters it has. Its instances have none. */
+  x: number;
   T: unknown;
   v: unknown | null;
+  /** The body as it was checked. */
   e?: LTerm;
   b?: boolean;
   u?: boolean;
@@ -77,9 +81,10 @@ export interface BendBook {
   tlds: Record<string, BendTLD>;
   ctrs: Record<string, BendCtr>;
   order: string[];
+  /** Holes, and laws without a definition too. */
   hols: number;
-  open: number;
-  tmps: Record<string, unknown>;
+  /** For each template, the instance that each list of closed arguments made. */
+  tmps: Record<string, Map<string, string>>;
 }
 
 export interface BendModule {
@@ -94,6 +99,71 @@ export interface BendModule {
   term_lower(term: unknown, dep?: number): LTerm;
   term_show(term: LTerm): string;
   err_show(error: unknown): string;
+}
+
+/** A number or a text that Bend keeps in one node. An F32 is its bits. */
+type Literal = { $: "Lit"; k: "Nat" | "U32" | "F32"; v: number } | { $: "Lit"; k: "String"; v: string };
+
+const ctr = (k: string, ...x: LTerm[]): LTerm => ({ $: "Ctr", k, x });
+
+// What Bend's lit_step gives in the end, except that a long Nat stays a U32.
+function writeOut({ k, v }: Literal): LTerm {
+  if (k === "String") return [...v].reduceRight<LTerm>((t, c) => ctr("SCon", ctr("Chr", bits32("U32", c.codePointAt(0)!)), t), ctr("SNil"));
+  if (k !== "Nat") return bits32(k, v);
+  if (v > 256) return { $: "App", f: { $: "Ref", k: "U32.to_nat" }, x: bits32("U32", v) };
+  return Array.from({ length: v }).reduce<LTerm>((n) => ctr("Succ", n), ctr("Zero"));
+}
+
+/**
+ * Bend's checker, but a term has no source positions and no Lit nodes, a call
+ * of a template names the instance, and a body comes as it was checked.
+ */
+export async function importBend(compilerDir: string): Promise<BendModule> {
+  const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
+  const checked = new WeakMap<object, LTerm>();
+  const templates = new Map<string, { readonly parameters: number; readonly instances: ReadonlyMap<string, string> }>();
+  // The checker notes the type of each part. Unlike a type that the source
+  // gives, it is still a closure, to be read under the binders around it.
+  const isNoted = (t: LTerm): t is Extract<LTerm, { $: "Ann" }> => t.$ === "Ann" && t.T.$ === "Var" && t.T.i < 0;
+  const plain = (term: unknown, scope: number): unknown => {
+    if (Array.isArray(term)) return term.map((t) => plain(t, scope));
+    if (typeof term !== "object" || term === null) return term;
+    const t = term as LTerm | Literal;
+    if (t.$ === "Lit") return writeOut(t);
+    if (isNoted(t)) return plain(t.x, scope);
+    if (t.$ === "App") {
+      const args: LTerm[] = [];
+      let head: LTerm = t;
+      for (; head.$ === "App"; head = head.f) args.unshift(head.x);
+      const template = head.$ === "Ref" ? templates.get(head.k) : undefined;
+      const instance = template?.instances.get(args.slice(0, template.parameters).map((x) => closedKey(x, scope)).join("\n"));
+      if (template && instance) {
+        return args.slice(template.parameters).reduce<LTerm>((f, x) => ({ $: "App", f, x: plain(x, scope) as LTerm }), { $: "Ref", k: instance });
+      }
+    }
+    const inner = scope + (t.$ === "Lam" || t.$ === "All" ? 1 : t.$ === "Let" ? t.k.length : 0);
+    return Object.fromEntries(Object.entries(t).filter(([k]) => k !== "s").map(([k, v]) =>
+      [k, t.$ === "Let" && k === "v" ? t.v.map((x) => named(x, scope)) : plain(v, k === "f" || k === "B" ? inner : scope)]));
+  };
+  // How Bend writes a closed argument down, for which no binder counts.
+  const closedKey = (term: LTerm, scope: number): string => JSON.stringify(term, (k, v: unknown) =>
+    k === "s" ? undefined : k !== "i" ? v : Array.isArray(v) ? v.map((i) => i - scope) : (v as number) - scope);
+  // A let does not say the type of its value. Keep the note if the value does not either.
+  const named = (x: LTerm, scope: number): unknown => {
+    const value = plain(x, scope) as LTerm;
+    if (!isNoted(x) || (value.$ !== "Ctr" && value.$ !== "Lam" && value.$ !== "Mat")) return value;
+    const T = plain(bend.term_lower(x.T, scope), scope) as LTerm;
+    return value.$ === "Ctr" && (T.$ !== "ADT" || T.x.length === 0) ? value : { $: "Ann", x: value, T };
+  };
+  return {
+    ...bend,
+    book_valid(book, done) {
+      bend.book_valid(book, done);
+      for (const def of Object.values(book.tlds)) if (def.$ === "Def" && def.v && def.e) checked.set(def.v, def.e);
+      for (const [name, instances] of Object.entries(book.tmps)) templates.set(name, { parameters: (book.tlds[name] as BendDef).x, instances });
+    },
+    term_lower: (term, scope = 0) => plain(checked.get(term as object) ?? bend.term_lower(term, scope), scope) as LTerm,
+  };
 }
 
 export interface LoadOptions {
@@ -251,7 +321,9 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     inputHashes[rel.split(sep).join("/")] = sha256Hex(bytes);
   }
 
-  const scratch = mkdtempSync(join(tmpdir(), "bend2rattle-load-"));
+  // Bend names a module by its real path.
+  const temporary = realpathSync(tmpdir());
+  const scratch = mkdtempSync(join(temporary, "bend2rattle-load-"));
   try {
     const allowedInScratch = new Set<string>();
     for (const { rel } of rawInputs.values()) {
@@ -264,7 +336,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       writeFileSync(dst, bytes);
     }
 
-    const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
+    const bend = await importBend(compilerDir);
     const baseBendPath = realpathSync(join(compilerDir, "bend2/base.bend"));
 
     const baseBook = bend.book_nil();
@@ -272,11 +344,11 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     await bend.book_load(baseBook, baseBendPath, "", baseSeen);
     const baseNames = new Set(Object.keys(baseBook.tlds));
     const checked = baseBook.order.length;
-    await bend.book_load(baseBook, realpathSync(join(import.meta.dir, "float-text.bend")), "", baseSeen);
+    await bend.book_load(baseBook, realpathSync(join(import.meta.dir, "runtime.bend")), "", baseSeen);
     bend.book_valid(baseBook, checked);
     const implemented = new Map<string, BendDef>();
     for (const [name, tld] of Object.entries(baseBook.tlds)) {
-      if (!baseNames.has(name) && tld.$ === "Def") implemented.set(name, tld);
+      if (!baseNames.has(name) && tld.$ === "Def") implemented.set(name.replace(/^Runtime\./, ""), tld);
     }
 
     const entryAbs = absProof ?? absLaws ?? absKernel;
@@ -307,26 +379,25 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       }
     }
 
-    if (book.hols !== 0) {
-      throw new Error(`Bend input contains unresolved holes: holes=${book.hols}`);
+    const open = Object.values(book.tlds).filter((t) => t.$ === "Def" && !t.b && t.v === null && t.i === undefined).length;
+    if (book.hols > open) {
+      throw new Error(`Bend input contains unresolved holes: holes=${book.hols - open}`);
     }
     const proofVerified = Boolean(absProof);
-    if (proofVerified && book.open !== 0) {
-      throw new Error(`Bend proof incomplete: open=${book.open}`);
+    if (proofVerified && open !== 0) {
+      throw new Error(`Bend proof incomplete: open=${open}`);
     }
-    if (!proofVerified && !opts.allowUnprovedLaws && book.open !== 0) {
+    if (!proofVerified && !opts.allowUnprovedLaws && open !== 0) {
       throw new Error(
-        `Bend input contains ${book.open} open laws without --proof (pass --allow-unproved-laws to translate unproved law headers only)`,
+        `Bend input contains ${open} open laws without --proof (pass --allow-unproved-laws to translate unproved law headers only)`,
       );
     }
     for (const [name, tld] of Object.entries(book.tlds)) {
-      if (implemented.has(name)) throw new Error(`name is reserved: ${name}`);
-      if (tld.$ === "Def" && ((tld.u && !opts.allowUnsafe) || (!tld.b && tld.i !== undefined))) {
+      if (!baseNames.has(name) && implemented.has(name)) throw new Error(`name is reserved: ${name}`);
+      if (tld.$ === "Def" && !baseNames.has(name) && ((tld.u && !opts.allowUnsafe) || tld.i !== undefined)) {
         throw new Error(`Disallowed @unsafe or foreign Bend definition: ${name}`);
       }
     }
-
-    for (const name of ["show", "read"]) implemented.set(`F32.${name}`, implemented.get(`F32.text.${name}`)!);
 
     const entryDir = dirname(entryScratch);
     const computeNs = (absTarget: string): string => {
@@ -350,7 +421,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       proofVerified,
     };
   } finally {
-    if (!scratch.startsWith(resolve(tmpdir()) + sep)) {
+    if (!scratch.startsWith(temporary + sep)) {
       throw new Error("Refusing to clean unsafe scratch directory");
     }
     rmSync(scratch, { recursive: true, force: true });

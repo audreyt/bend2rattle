@@ -8,15 +8,20 @@ import { loadVerifiedBendBundle } from "./loader.ts";
 
 const compilerLockPath = join(import.meta.dir, "../bend-compiler.lock.json");
 
-async function translate(source: string) {
+async function translate(source: string, laws?: string) {
   const dir = mkdtempSync(join(tmpdir(), "b2r-structural-"));
   try {
     const kernelPath = join(dir, "kernel.bend");
+    const lawsPath = join(dir, "LAWS.bend");
     writeFileSync(kernelPath, `import Base\n\n${source}\n`);
-    const bundle = await loadVerifiedBendBundle({ compilerLockPath, kernelPath });
+    if (laws) writeFileSync(lawsPath, `import Base\nimport ./kernel.bend as K\n\n${laws}\n`);
+    const bundle = await loadVerifiedBendBundle({
+      compilerLockPath, kernelPath, allowUnsafe: true, ...(laws && { lawsPath, allowUnprovedLaws: true }),
+    });
     const ir = extractIrModule(bundle, { structural: true });
     const { files } = emitRattleCrate(bundle, ir, { crateName: "tiny" });
-    return { ir, kernel: files.find((f) => f.relPath === "src/kernel.rt")!.content };
+    const content = (path: string) => files.find((f) => f.relPath === path)!.content;
+    return { ir, kernel: content("src/kernel.rt"), specs: content("specs/Lib.antt") };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -30,6 +35,13 @@ describe("structural mode", () => {
     expect(ir.adts.map((a) => a.shortName).sort()).toEqual(["ListBool", "ListNat"]);
     expect(ir.defs.map((d) => d.shortName).sort()).toEqual(["List.take.Bool", "List.take.Nat", "f", "g"]);
     expect(kernel).toContain("ConNat(u64, Box<ListNat>)");
+  });
+
+  test("gives constructors the same names when laws are in a file of their own", async () => {
+    const { ir } = await translate(
+      "type Light is Data:\n  Red{}\n  Green{}\ndef next(l: Light) -> Light:\n  match l:\n    case Red{}:\n      Green{}\n    case Green{}:\n      Red{}",
+      "law red_ends:\n  {K.next(K.Red{}) == K.Green{} : K.Light}");
+    expect(ir.adtByName.get("Light")!.ctors.map((c) => c.shortName)).toEqual(["Red", "Green"]);
   });
 
   test("computes a shared argument once", async () => {
@@ -60,6 +72,16 @@ describe("structural mode", () => {
     expect(kernel).toMatch(/if x < .* \{ FloatCast::<u32>::cast\(x\) \} else \{ 0u32 \}/);
   });
 
+  test("keeps the condition of a function apart from a function with that name", async () => {
+    const { specs } = await translate(
+      "def next(n: Nat) -> Nat:\n  Nat.add(n, 1n)\n" +
+      "def next.fits(n: Nat) -> Bool:\n  Nat.is_eq(n, 3n)\n" +
+      "def probe(n: Nat) -> Bool:\n  next.fits(next(n))");
+    expect(specs).toContain("next_fits n = (eqb (n) (3))");
+    expect(specs).toContain("probe n = (next_fits ((next (n))))");
+    expect(specs).toContain("probe_fits n = (next_fits_here (n))");
+  });
+
   test("uses one datatype for every length, and asks the caller for the right one", async () => {
     const { ir, kernel } = await translate("def probe(n: Nat, w: Word(n)) -> Word(n):\n  Word.inc(n, w)");
     expect(ir.adts.map((a) => [a.shortName, a.ctors.map((c) => c.shortName)])).toEqual([["Word", ["WNil", "WCon"]]]);
@@ -75,12 +97,17 @@ describe("structural mode", () => {
   test("turns an IO program into steps that carry what they still need", async () => {
     const { ir, kernel } = await translate(
       "def probe(s: String, n: Nat) -> IO(Nat):\n  do IO<Nat>:\n    IO.print(s)\n    t : Nat <- IO.now()\n    IO.pure(Nat, Nat.max(t, n))");
-    expect(ir.adtByName.get("StepNat")!.ctors.map((c) => c.fullName)).toEqual(["Emit", "Halt", "IO.now", "IO.print"]);
+    expect(ir.adtByName.get("StepNat")!.ctors.map((c) => c.fullName)).toEqual(["Emit", "Halt", "Exit", "IO.now", "IO.print"]);
     expect(ir.programs).toEqual([{ step: "StepNat", requests: [
       { ctor: "IONowNat", action: "IO.now", answer: { kind: "Nat" }, resume: "resume.AfterNatInNat" },
       { ctor: "IOPrintNat", action: "IO.print", answer: { kind: "Adt", name: "Unit" }, resume: "resume.AfterUnitInNat" },
     ] }]);
     expect(kernel).toContain("StepNat::IOPrintNat(s, AfterUnitInNat::AfterUnitInNat0(n))");
+  });
+
+  test("declares what a request needs before the program that makes it", async () => {
+    const { ir } = await translate("def probe(s: String) -> IO(Unit):\n  IO.print(String.append(s, \"!\"))");
+    expect(ir.defs.map((d) => d.shortName)).toEqual(["String.append", "probe", "resume.AfterUnitInUnit"]);
   });
 
   test("asks the host to call a function from outside", async () => {
@@ -102,6 +129,13 @@ describe("structural mode", () => {
   test("keeps a name that the target reserves out of the target", async () => {
     const { ir } = await translate("def probe(data: Nat, zero: Nat, unsafe: Nat) -> Nat:\n  zero");
     expect(ir.defByName.get("probe")!.params.map((p) => p.rustName)).toEqual(["b_data", "b_zero", "b_unsafe"]);
+  });
+
+  test("lets the function that takes the list apart stand for two that call each other", async () => {
+    const { ir } = await translate(
+      "@unsafe\ndef walk(xs: List<Nat>) -> Nat:\n  match xs:\n    case Nil{}:\n      0n\n    case x <> rest:\n      walk.at(x, rest)\n" +
+      "@unsafe\ndef walk.at(x: Nat, rest: List<Nat>) -> Nat:\n  Nat.max(x, walk(rest))");
+    expect(ir.defs.map((d) => [d.shortName, d.recursive, [...d.calls]])).toEqual([["walk", true, ["walk"]], ["walk.at", false, ["walk"]]]);
   });
 
   test("refuses recursion with no single smaller parameter", async () => {
@@ -128,7 +162,7 @@ describe("structural mode", () => {
   });
 
   test("refuses a name that the shipped definitions use", async () => {
-    await expect(translate("def F32.text.show(n: Nat) -> Nat:\n  n\ndef probe(n: Nat) -> Nat:\n  F32.text.show(n)")).rejects.toThrow("name is reserved");
+    await expect(translate("def F32.text.digits(n: Nat) -> Nat:\n  n\ndef probe(n: Nat) -> Nat:\n  F32.text.digits(n)")).rejects.toThrow("name is reserved");
   });
 
   test("holds a value whose type depends on another in a type with every choice", async () => {

@@ -54,7 +54,7 @@ export class Terms {
   private id = 0;
 
   constructor(readonly bundle: LoadedBendBundle) {
-    if (bundle.book.hols || bundle.book.open || bundle.lawsNamespace !== null) {
+    if (bundle.book.hols || bundle.lawsNamespace !== null) {
       unsupported("dependent", "expected a closed kernel without separate law or proof files");
     }
     for (const name of new Set(bundle.book.order)) {
@@ -72,7 +72,7 @@ export class Terms {
       else if (params.some(p => p.A.$ === "All" || p.A.$ === "Typ" || p.A.$ === "Qnt")) {
         this.helpers.add(name);
       }
-      this.entries.set(name, { name, body: def.e, params, result });
+      this.entries.set(name, { name, body: bundle.bend.term_lower(def.v), params, result });
     }
   }
 
@@ -130,7 +130,7 @@ export class Terms {
           if (term.k === "Exists" || term.k === "Pair") {
             const def = this.bundle.book.tlds[term.k];
             if (def?.$ !== "Def" || !def.e) unsupported(term.k, "missing checked Base definition");
-            node = close(def.e);
+            node = close(this.bundle.bend.term_lower(def.v));
             continue;
           }
           break;

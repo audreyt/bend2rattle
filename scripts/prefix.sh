@@ -64,7 +64,7 @@ reject scalar 'not a Unicode scalar' --kernel "$src/bad-scalar.bend"
 cp "$src/LAWS.bend" "$src/PROOF.bend" "$work/"
 awk '{n += sub(/^  String[.]starts_with\(s, p\)$/, "  String.starts_with(p, s)"); print}
      END {if (n != 1) exit 1}' "$src/kernel.bend" > "$work/kernel.bend"
-reject swapped 'Location: LAWS.prefix_result' --kernel "$work/kernel.bend" \
+reject swapped 'Location: L.prefix_result' --kernel "$work/kernel.bend" \
   --laws "$work/LAWS.bend" --proof "$work/PROOF.bend"
 
 # The Rust projection is outside Bend's proof. Check that a runnable suffix

@@ -7,7 +7,7 @@ trap 'rm -rf "$work"' EXIT
 # Regression anchors for these particular inputs and targets. Do not derive
 # the expected values from the candidate the checker is about to inspect.
 boot=a81ec66386f4900476e074d994650643a6a931fc556dbc95ad83422ea183385d
-higher=43e766faced1cb21a0f5e405c7a1a260a9114884868503bd931bb3d24ef98d97
+higher=c59c5f949f9eec0f32e97dffb13cd9264dc17c07fd499706a7228aa1daac99bf
 example=examples/higher
 for crate in backend higher; do
   if [[ $crate == backend ]]; then

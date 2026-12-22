@@ -36,7 +36,7 @@ bun src/cli.ts --compiler-lock bend-compiler.lock.json \
   --proof examples/higher/PROOF.bend --wire examples/higher/wire.rt \
   --crate-name higher --validate-scalars --out "$out"
 bun checker/check.ts --kernel examples/higher/kernel.bend --out "$out" \
-  --trusted-sha256 43e766faced1cb21a0f5e405c7a1a260a9114884868503bd931bb3d24ef98d97
+  --trusted-sha256 c59c5f949f9eec0f32e97dffb13cd9264dc17c07fd499706a7228aa1daac99bf
 ```
 
 Success exits zero and names the checked source entries, number of runtime
@@ -78,8 +78,8 @@ not part of the commitment: it must match an independently reconstructed
 script byte for byte and pass the pinned checker.
 
 The trusted computing base includes this checker, Bun and its environment,
-the original source, the review of the targets, and Bend 2.0.16 at
-`981899d6b2fb2c109ed83545cffed9d20910a025`. The checker pins the bytes of
+the original source, the review of the targets, and Bend 2.0.41 at
+`4196f030447ad669a56a6fefa061203d8d0c1d5b`. The checker pins the bytes of
 `bend2/bend.ts` and `bend2/base.bend` directly and stages only those
 verified bytes in a fresh directory before import. By default it looks
 under `${XDG_CACHE_HOME:-$HOME/.cache}/bend2rattle/<lock-sha256>`; pass
@@ -106,8 +106,8 @@ sandbox for hostile source code, concurrent writers or resource exhaustion.
    steps. Calls must use reconstructed functions, not the original as a
    shortcut. Compare the entire `validation/equivalence.bend`, then load
    it with the original in a fresh book. Require exactly the intended
-   imports, completed definitions, no unsafe or non-Base foreign definitions,
-   no holes or open laws, and successful Bend checking.
+   imports, completed definitions, no unsafe or foreign definitions outside
+   Base, no holes or open laws, and successful Bend checking.
 
 ## Limits
 

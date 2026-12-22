@@ -15,11 +15,13 @@ import { allProbes, compilerDir, lock, programProbes } from "./coverage-probes.t
 import { plainRust } from "./plain-rust.ts";
 
 const CASES = 48;
+/** Enough for every pair of samples, if a function takes at most two plain numbers. */
+const PAIRS = 256;
 /** An IO program is stopped after this many requests. */
 const STEPS = 12;
 
 // These take a depth: their work doubles, or quadruples, with every step.
-const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow"]);
+const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow", "parallel let of recursive calls"]);
 
 /** One value, written for both runtimes. */
 interface Value {
@@ -59,13 +61,13 @@ function wordWidth(term: unknown): number | undefined {
 function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[], width = 3): Value[] {
   switch (type.kind) {
     case "Bool": return ["false", "true"].map((b) => ({ js: b, rust: b }));
-    case "Nat": return naturals.map((n) => ({ js: `${n}n`, rust: `${n}u64` }));
+    case "Nat": return naturals.map((n) => ({ js: `${n}`, rust: `${n}u64` }));
     case "U32": return [0, 1, 2, 7, 31, 48, 65, 0x7fffffff, 0x80000000, 0xffffffff].map((n) => ({ js: `${n}`, rust: `${n}u32` }));
     case "F32": return F32_SAMPLES.map((bits) => ({ js: `f32(${bits})`, rust: `f32::from_bits(${bits}u32)` }));
     case "Char": return ["a", "Z", "0", "9", " ", "\n", "é", "水", "🦀"].map((c) => ({ js: JSON.stringify(c), rust: `${c.codePointAt(0)}u32` }));
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
-      if (adt.handle) return [1, 2, 3].map((id) => ({ js: adt.given ? `given("${adt.shortName}", ${id})` : `${id}`, rust: adt.kind === "enum" ? `${adt.shortName}::${adt.ctors[0]!.shortName}(${id}u64)` : `${adt.shortName} { id: ${id}u64 }` }));
+      if (adt.handle) return [1, 2, 3].map((id) => ({ js: adt.given ? `given("${adt.shortName}", ${id})` : `{handle: "${adt.shortName}", id: ${id}}`, rust: adt.kind === "enum" ? `${adt.shortName}::${adt.ctors[0]!.shortName}(${id}u64)` : `${adt.shortName} { id: ${id}u64 }` }));
       // The value of another argument decides which of these Bend can take.
       if (adt.union || adt.empty) return [];
       if (adt.fullName === "String") return ["", "a", "ab", "ba", "0", "12", " a b ", "水🦀", "aaa"].map((s) => text(s, ir));
@@ -118,9 +120,10 @@ const answersFor = (type: IrType, ir: IrModule): Value[] => samples(type, ir, 2,
 // Both printers write constructors as Name(field, ...), scalars as numbers.
 function rustPrinters(ir: IrModule): string {
   const call = (t: IrType, x: string): string =>
-    t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "F32" ? `show_f32(${x})` : t.kind === "Bool" ? `(${x}).to_string()` : `(${x}).to_string()`;
+    t.kind === "Adt" ? `show_${t.name.toLowerCase()}(${x})` : t.kind === "F32" ? `show_f32(${x})` : t.kind === "Char" ? `show_char(*${x})` : `(${x}).to_string()`;
   const f32 = "fn show_f32(x: &f32) -> String { if x.is_nan() { \"nan\".to_string() } else { x.to_bits().to_string() } }";
-  return [f32, ...ir.adts.map((adt) => {
+  const char = "fn show_char(x: u32) -> String { char::from_u32(x).map_or(0xFFFD, |c| c as u32).to_string() }";
+  return [f32, char, ...ir.adts.map((adt) => {
     if (adt.given?.program && adt.kind === "enum") {
       const own = adt.ctors[0]!.shortName;
       const start = ir.defByName.get(`start.${adt.shortName}`)!.rustName;
@@ -155,16 +158,28 @@ function jsPrinter(type: IrType, ir: IrModule): string {
 }
 
 const JS_SHOW = `
+// Bend keeps a number that is no character in four units, the first of which is
+// 0xDC00. To the outside it gives U+FFFD, as these printers do on both sides.
+function codes(text) {
+  const found = [];
+  for (let i = 0; i < text.length;) {
+    const c = text.codePointAt(i);
+    found.push(c >= 0xD800 && c <= 0xDFFF ? 0xFFFD : c);
+    i += c === 0xDC00 ? 4 : c > 0xFFFF ? 2 : 1;
+  }
+  return found;
+}
 const f32 = (bits) => new Float32Array(new Uint32Array([bits]).buffer)[0];
 function fits(table, [kind, name], v) {
-  if (kind === "Char") return typeof v === "string" && [...v].length === 1;
-  if (kind !== "Adt") return typeof v === { Bool: "boolean", Nat: "bigint", U32: "number", F32: "number" }[kind];
+  if (kind === "Char") return typeof v === "string" && codes(v).length === 1;
+  if (kind !== "Adt") return typeof v === { Bool: "boolean", Nat: "number", U32: "number", F32: "number" }[kind];
   const adt = table[name];
   if (adt.union) return adt.union.some((t) => fits(table, t, v));
+  if (adt.handle) return v?.handle === name;
   return adt.text ? typeof v === "string" : adt.array ? Array.isArray(v) : v !== null && typeof v === "object" && v.$ in adt.ctors;
 }
 function show(table, [kind, name], v) {
-  if (kind === "Char") return String(v.codePointAt(0));
+  if (kind === "Char") return String(codes(v)[0]);
   if (kind === "F32") return v !== v ? "nan" : String(new Uint32Array(new Float32Array([v]).buffer)[0]);
   if (kind !== "Adt") return String(v);
   const adt = table[name];
@@ -173,10 +188,13 @@ function show(table, [kind, name], v) {
     if (types.length !== 1) throw new TypeError(types.length + " types of " + name + " fit the value");
     return show(table, types[0], v);
   }
-  if (adt.text) return [...v].map((c) => "SCon(" + c.codePointAt(0) + ",").join("") + "SNil()" + ",)".repeat([...v].length);
+  if (adt.text) return codes(v).map((c) => "SCon(" + c + ",").join("") + "SNil()" + ",)".repeat(codes(v).length);
   // A program that the kernel made for the host: run it to see what it does.
   if (adt.step && v.id === undefined) return "{" + drive(v, adt.step) + "}";
-  if (adt.handle) return Object.keys(adt.ctors)[0] + "(" + (typeof v === "function" ? v.id : v) + ",)";
+  if (adt.handle) {
+    if (v?.handle !== name) throw new TypeError("not a " + name);
+    return Object.keys(adt.ctors)[0] + "(" + v.id + ",)";
+  }
   if (adt.array && Array.isArray(v)) {
     const half = v.length / 2;
     return v.length === 1 ? show(table, [kind, name], { $: "ALeaf", [adt.ctors.ALeaf[0][0]]: v[0] })
@@ -193,20 +211,27 @@ function show(table, [kind, name], v) {
 const JS_DRIVE = `
 function drive(program, type) {
   const { requests, print } = STEPS[type];
-  const seen = [];
-  let op = program((value) => ({ $: "Emit", value }));
-  for (let step = 0; ; step++) {
-    while (op !== null && typeof op === "object" && op.$ === "$JMP") op = op.f(...op.x);
-    if (op.$ === "Emit") return [...seen, "Emit(" + print(op.value) + ",)"].join(" ; ");
-    if (op.$ === "Halt") return [...seen, "Halt(" + op.code + "," + JSON.stringify([...op.message].map((c) => c.codePointAt(0))) + ",)"].join(" ; ");
-    if (op.$ !== "$FFI") throw new TypeError("unknown step " + op.$);
-    if (step === ${STEPS}) return [...seen, "more"].join(" ; ");
-    const request = requests[op.run.name];
-    if (!request) throw new TypeError("unknown action " + op.run.name);
-    if (op.args.length !== request.args.length) throw new TypeError("wrong number of arguments for " + request.action);
-    seen.push(request.action + "(" + op.args.map((a, n) => request.args[n](a) + ",").join("") + ")");
-    op = op.kont(request.answers[step % request.answers.length]);
-  }
+  const go = (op, step) => {
+    if (op.$ === "Emit") return ["Emit(" + print(op.value) + ",)"];
+    if (op.$ === "Halt") return ["Halt(" + op.code + "," + JSON.stringify(codes(op.message)) + ",)"];
+    if (op.$ === "Exit") return ["Exit(" + op.code + ",)"];
+    if (step === ${STEPS}) return ["more"];
+    // An action can occur at several types, which Bend does not pass. If one of
+    // them does not fit here, or further on, it is another.
+    let failure = new TypeError("unknown action " + op.$);
+    for (const r of requests[op.$] ?? []) {
+      try {
+        if (op.args.length !== r.args.length) throw new TypeError("wrong number of arguments for " + op.$);
+        const said = op.$ + "(" + op.args.map((a, n) => r.args[n](a) + ",").join("") + ")";
+        return [said, ...go(op.kont(r.answers[step % r.answers.length]), step + 1)];
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        failure = error;
+      }
+    }
+    throw failure;
+  };
+  return go(typeof program === "function" ? program((value) => ({ $: "Emit", value })) : program, 0).join(" ; ");
 }
 `;
 
@@ -219,12 +244,13 @@ function given(name, id) {
   const { params, io, answers } = GIVEN[name];
   const call = (...passed) => {
     const xs = passed.filter((_, n) => params[n]);
-    if (io) return (k) => ({ $: "$FFI", run: { name }, args: [self, ...xs], kont: k });
+    if (io) return (k) => ({ $: name, args: [self, ...xs], kont: k });
     const all = answers(xs[0]);
     return all[pick(xs.map((x, n) => params.filter(Boolean)[n](x) + ",").join(""), all.length)];
   };
   const self = params.length === 0 ? call() : collect(params.length, call);
   self.id = id;
+  self.handle = name;
   return self;
 }
 `;
@@ -249,11 +275,11 @@ const stepTypes = (ir: IrModule) => ir.adts.filter((a) => a.fullName === "IO.OP"
 
 function jsSteps(ir: IrModule): string {
   const types = stepTypes(ir).map((step) => {
-    const requests = (ir.programs?.find((p) => p.step === step.shortName)?.requests ?? []).map((r) => {
+    const byAction = Map.groupBy(ir.programs?.find((p) => p.step === step.shortName)?.requests ?? [], (r) => r.action);
+    const requests = [...byAction].map(([action, kinds]) => `"${action}": [${kinds.map((r) => {
       const args = step.ctors.find((c) => c.shortName === r.ctor)!.fields.slice(0, -1).map((f) => jsPrinter(f.type, ir));
-      const name = ir.adtByName.get(r.action)?.given ? r.action : r.action.toLowerCase().replaceAll(".", "_");
-      return `${name}: {action: "${r.action}", args: [${args.join(", ")}], answers: [${answersFor(r.answer, ir).map((v) => v.js).join(", ")}]}`;
-    });
+      return `{args: [${args.join(", ")}], answers: [${answersFor(r.answer, ir).map((v) => v.js).join(", ")}]}`;
+    }).join(", ")}]`);
     return `${step.shortName}: {requests: {${requests.join(", ")}}, print: ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)}}`;
   });
   return `const STEPS = {${types.join(", ")}};\n`;
@@ -264,7 +290,7 @@ function rustDrivers(ir: IrModule): string {
   const helpers = `fn pick(text: &str, n: u64) -> u64 { let mut s = 0u64; for c in text.chars() { s = (s * 31 + c as u64) % 65521; } s % n }
 fn text(t: &Text) -> String {
     let (mut codes, mut rest) = (Vec::new(), t);
-    while let Text::SCon(c, tail) = rest { codes.push(c.to_string()); rest = tail; }
+    while let Text::SCon(c, tail) = rest { codes.push(show_char(*c)); rest = tail; }
     ["[".to_string(), codes.join(","), "]".to_string()].concat()
 }
 `;
@@ -298,13 +324,14 @@ function rustDriver(ir: IrModule, step: IrAdt, program: IrProgram | undefined): 
                 kernel::${resume}(next, answer)
             }`;
   });
-  const [emit, halt] = step.ctors;
+  const [emit, halt, exit] = step.ctors;
   return `fn drive_${step.shortName.toLowerCase()}(mut step: ${step.shortName}) -> String {
     let (mut seen, mut count) = (Vec::<String>::new(), 0);
     loop {
         step = match step {
             ${step.shortName}::${emit!.shortName}(value) => { seen.push(["Emit(".to_string(), ${show(emit!.fields[0]!.type, "&value")}, ",)".to_string()].concat()); return seen.join(" ; "); }
             ${step.shortName}::${halt!.shortName}(code, message) => { seen.push(["Halt(".to_string(), code.to_string(), ",".to_string(), text(&message), ",)".to_string()].concat()); return seen.join(" ; "); }
+            ${step.shortName}::${exit!.shortName}(code) => { seen.push(["Exit(".to_string(), code.to_string(), ",)".to_string()].concat()); return seen.join(" ; "); }
 ${arms.join("\n")}
         };
         count += 1;
@@ -313,11 +340,29 @@ ${arms.join("\n")}
 `;
 }
 
+/** The names in a parameter list. A type can hold commas of its own. */
+function parameterNames(params: string): string[] {
+  const names: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= params.length; i++) {
+    const c = params[i];
+    if (c !== undefined && "(<{[".includes(c)) depth++;
+    else if (c !== undefined && ")}]".includes(c) || (c === ">" && params[i - 1] !== "-")) depth--;
+    else if ((c === undefined || c === ",") && depth === 0 && i > start) {
+      names.push(/^\s*[-+]?(\w+)/.exec(params.slice(start, i))![1]!);
+      start = i + 1;
+    }
+  }
+  return names;
+}
+
 export interface Outcome {
   readonly name: string;
   readonly cases: number;
   /** Inputs on which Bend itself stopped, so that there was no answer. */
   readonly stopped: number;
+  readonly why?: string;
   readonly problem?: string;
 }
 
@@ -376,10 +421,11 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         outcomes.push({ name, cases: 0, stopped: 0, problem: `no value to pass for ${probe.params[inputs.findIndex((s) => s.length === 0)]!.name}` });
         continue;
       }
-      const count = Math.min(CASES, total);
+      const plain = probe.params.length <= 2 && probe.params.every((p) => p.type.kind !== "Adt");
+      const count = Math.min(plain ? PAIRS : CASES, total);
       const rows = Array.from({ length: count }, (_, i) => {
         // Walk the whole product when it is small, otherwise stride through it.
-        let index = total <= CASES ? i : Math.floor((i * total) / count) + (i % 7);
+        let index = total === count ? i : Math.floor((i * total) / count) + (i % 7);
         return inputs.map((s) => {
           const value = s[index % s.length]!;
           index = Math.floor(index / s.length);
@@ -390,31 +436,36 @@ export async function differential(only: readonly string[] = []): Promise<Outcom
         // Bend returns a function past the arity of the definition.
         const live = row.map((v) => v.js);
         const args = proofs.map((p) => (p ? "null" : live.shift()!));
-        // Bend exports no IO program without a parameter, so go through one.
-        if (isProgram && args.length === 0) return "run(() => K.b2r_start(0n));";
+        // Bend exports no function that gives an IO program, but one that starts it.
+        if (isProgram) return `run(() => K.b2r_start(${[0, ...args].join(", ")}));`;
         return `run(() => K.probe(${args.slice(0, arity).join(", ")})${args.slice(arity).map((a) => `(${a})`).join("")});`;
       });
       // A function that calls one from outside runs in steps too, though not in Bend.
       const returned = probe.returnType.kind === "Adt" ? ir.adtByName.get(probe.returnType.name) : undefined;
       const step = returned?.fullName === "IO.OP" && !isStep ? returned : undefined;
-      if (isProgram && inputs.length === 0) {
-        const result = /^def probe\(\) -> (.+):$/m.exec(source!)![1]!;
-        writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n\ndef b2r_start(n: Nat) -> ${result}:\n  probe()\n`);
+      if (isProgram) {
+        const [, params, result] = /^def probe\((.*)\) -> IO\((.+)\):$/m.exec(source!)!;
+        const names = parameterNames(params!);
+        writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n\ndef b2r_start(${["b2r_n: Nat", ...(params ? [params] : [])].join(", ")}) -> IO.OP<(${result})>:\n` +
+          `  probe(${[...names, result, "(b2r_x => Emit{b2r_x})"].join(", ")})\n`);
       } else {
         writeFileSync(join(dir, id, "oracle.bend"), `import Base\n\n${source}\n`);
       }
       const printJs = !step ? jsPrinter(probe.returnType, ir) : isProgram ? `(p) => drive(p, "${step.shortName}")`
         : `(v) => "Emit(" + ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)}(v) + ",)"`;
       writeFileSync(join(dir, id, "oracle.mjs"), `import K from "./oracle.bend";\n${JS_SHOW}${JS_DRIVE}${jsGiven(ir)}${jsSteps(ir)}const print = ${printJs};
-// Bend stops at a Nat above 2^48-1 and at a code point that is not a character.
+// Bend stops at a Nat above 2^48-1.
 function run(call) {
   let line;
-  try { line = print(call()); } catch (e) { line = "STOPPED " + e?.message; }
+  try { line = print(call()); } catch (e) {
+    const why = String(e?.message ?? e);
+    line = (why.startsWith("bend: ") ? "STOPPED " : "FAILED ") + why;
+  }
   console.log(line);
 }
 ${calls.join("\n")}
 `);
-      const show = step ? (x: string) => `drive_${step.shortName.toLowerCase()}(${x})` : probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : (x: string) => `(${x}).to_string()`;
+      const show = step ? (x: string) => `drive_${step.shortName.toLowerCase()}(${x})` : probe.returnType.kind === "Adt" ? (x: string) => `show_${(probe.returnType as { name: string }).name.toLowerCase()}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : probe.returnType.kind === "Char" ? (x: string) => `show_char(${x})` : (x: string) => `(${x}).to_string()`;
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
       writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\n${rustDrivers(ir)}fn main() {\n` +
@@ -441,9 +492,10 @@ ${calls.join("\n")}
         const ran = await run(["./run"], at);
         const actual = ran.out.split("\n").slice(0, -1);
         const wanted = bend.out.split("\n").slice(0, -1);
-        const stopped = wanted.filter((line) => line.startsWith("STOPPED")).length;
+        const stops = wanted.filter((line) => line.startsWith("STOPPED"));
+        const stopped = stops.length;
         const bad = wanted.findIndex((line, i) => !line.startsWith("STOPPED") && line !== actual[i]);
-        const agreed = { name, cases: cases - stopped, stopped };
+        const agreed = { name, cases: cases - stopped, stopped, ...(stopped > 0 && { why: stops[0]!.slice("STOPPED ".length) }) };
         outcomes.push(!ran.ok ? { ...agreed, problem: `run: ${ran.out.slice(0, 200)}` }
           : wanted.length !== cases || actual.length !== cases ? { ...agreed, problem: `${wanted.length} and ${actual.length} answers for ${cases} inputs` }
           : bad >= 0 ? { ...agreed, problem: `case ${bad}: Bend ${wanted[bad]!.slice(0, 120)}, translated ${String(actual[bad]).slice(0, 120)}` }
@@ -461,6 +513,7 @@ ${calls.join("\n")}
 if (import.meta.main) {
   const outcomes = await differential(process.argv.slice(2));
   const bad = outcomes.filter((o) => o.problem);
+  for (const { name, stopped, why } of outcomes) if (why) console.log(`STOPPED ${name}: ${stopped} inputs, ${why}`);
   for (const { name, problem } of bad) console.log(`DIFFERENT ${name}: ${problem}`);
   console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}`);
   if (bad.length > 0) process.exitCode = 1;

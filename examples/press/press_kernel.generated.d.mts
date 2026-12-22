@@ -13,20 +13,20 @@ export type BendList<T> = Tag<"Nil"> | (Tag<"Con"> & { readonly head: T; readonl
 export type BendStages = Tag<"Stages"> & Readonly<import("./press_kernel").PressStages>;
 
 declare const kernel: {
-  QA_ROUNDS(): bigint;
+  QA_ROUNDS(): number;
   isKnownRoute(route: string): boolean;
-  attemptsExhausted(attempt: bigint, limit: bigint): boolean;
-  decideReviewStep(route: Route, failsafe: boolean, verdict: Verdict, blockers: bigint,
-    attempt: bigint, limit: bigint, hard: bigint): Decision;
-  hardBlockerCount(failed: boolean, blockers: bigint): bigint;
-  decideRepairMode(seen: bigint, fix: boolean, left: bigint): Repair;
-  repairPathUsable(present: boolean, revision: bigint, current: bigint): boolean;
+  attemptsExhausted(attempt: number, limit: number): boolean;
+  decideReviewStep(route: Route, failsafe: boolean, verdict: Verdict, blockers: number,
+    attempt: number, limit: number, hard: number): Decision;
+  hardBlockerCount(failed: boolean, blockers: number): number;
+  decideRepairMode(seen: number, fix: boolean, left: number): Repair;
+  repairPathUsable(present: boolean, revision: number, current: number): boolean;
   repairLoopStatus(seen: BendList<string>, current: string): LoopStatus;
-  decideQaRound(pass: boolean, status: LoopStatus, changed: boolean, round: bigint, limit: bigint): Round;
-  decideFinalCheck(done: boolean, action: Action, calls: bigint, limit: bigint): Check;
+  decideQaRound(pass: boolean, status: LoopStatus, changed: boolean, round: number, limit: number): Round;
+  decideFinalCheck(done: boolean, action: Action, calls: number, limit: number): Check;
   decideFinalReview(verdict: FVerdict): Review;
-  qualityEvidenceComplete(expected: bigint, checked: bigint, unresolved: bigint): boolean;
-  visionEvidenceComplete(expected: bigint, checked: bigint, conformance: boolean): boolean;
+  qualityEvidenceComplete(expected: number, checked: number, unresolved: number): boolean;
+  visionEvidenceComplete(expected: number, checked: number, conformance: boolean): boolean;
   identityMatches(expected: string, actual: string): boolean;
   mayFinalize(stages: BendStages, expected: string, attested: string): boolean;
   "Route.read"(s: string): Route;

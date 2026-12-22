@@ -74,7 +74,7 @@ reject() {
     echo "unexpected acceptance: $name" >&2
     exit 1
   fi
-  grep -Fq "LAWS.$law" "$work/$name.log" || { cat "$work/$name.log" >&2; exit 1; }
+  grep -Fxq "Location: L.$law" "$work/$name.log" || { cat "$work/$name.log" >&2; exit 1; }
 }
 reject any_slot one_report_one_slot 'same_slot(slot_of(minute), slot)' 'True{}'
 reject any_day report_from_another_day_never_counts 'Nat.is_eq(sent, today)' 'True{}'

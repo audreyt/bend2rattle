@@ -3,6 +3,7 @@
 // that Rust does not have. Rust's `f32` already behaves like a MaybeNan<f32>.
 const CASTS = `trait FloatCast<T> { fn cast(self) -> T; }
 impl FloatCast<f32> for u32 { fn cast(self) -> f32 { self as f32 } }
+impl FloatCast<f32> for u64 { fn cast(self) -> f32 { self as f32 } }
 impl FloatCast<u32> for f32 { fn cast(self) -> u32 { self as u32 } }
 impl FloatCast<f32> for f64 { fn cast(self) -> f32 { self as f32 } }
 `;

@@ -1,6 +1,6 @@
 import type { BendDef, LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
-import { type Instance, filterPut, instances } from "./templates.ts";
+import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
 import { fromWord, toWord, WORD_DEFINITIONS } from "./words.ts";
@@ -58,13 +58,14 @@ class Specializer {
   private readonly opened = new Map<string, Definition>();
   /** Kernel functions that return an IO program, which each caller continues in its own way. */
   readonly programs = new Map<string, Definition>();
-  private readonly stripped = new WeakSet<LTerm>();
   /** The types of variables that hold a function or an IO program. */
   private readonly functions = new Map<number, LTerm>();
   private sequenced = false;
   /** The source name of each opened definition, and of the one being entered. */
   private readonly origin = new Map<string, string>();
   private readonly references = new Map<string, ReadonlySet<string>>();
+  /** The functions that have others folded into them. */
+  readonly folds = new Set<string>();
   private header = "";
   private remaining = 100_000;
   private next = 0;
@@ -74,8 +75,8 @@ class Specializer {
     private readonly curried: ReadonlyMap<string, Definition>,
     private readonly bundle: LoadedBendBundle,
     private readonly structural?: StructuralTypes,
-    /** Helpers that cannot recurse on their own, so every call expands them. */
-    private readonly expanded: ReadonlySet<string> = new Set(),
+    /** Of functions that call each other, those that leave it to another one to take the argument apart. */
+    private readonly relays: ReadonlySet<string> = new Set(),
   ) {
     this.templates = instances(bundle, structural !== undefined);
     this.special = new Set([...helpers.keys(), ...curried.keys(), ...this.templates.keys()]);
@@ -150,13 +151,8 @@ class Specializer {
         if (program) return program;
         const instance = this.templates.get(term.k);
         if (instance) {
-          const erased = this.erasedArguments(term, instance);
-          if (args.length < erased) {
-            throw new Bend2RattleUnsupportedError(term.k, "partial template prefix");
-          }
-          return args.slice(erased).reduce<LTerm>(
-            (fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), this.useInstance(instance),
-          );
+          this.useInstance(instance);
+          return proceed(term);
         }
         const effect = this.structural?.effect(term.k);
         if (effect && args.length === telescope(effect).binders.length + 2) {
@@ -164,8 +160,8 @@ class Specializer {
         }
         const generic = this.structural && this.callable(term.k);
         if (generic) return this.open(generic, args, depth);
-        if (!this.structural && term.k === "List.filter.put") {
-          return this.reduce(suspend(filterPut(this.bundle)), args, depth + 1);
+        if (!this.structural && isTemplateHelper(term.k)) {
+          return this.reduce(suspend(templateHelper(this.bundle, term.k)), args, depth + 1);
         }
         const helper = this.helpers.get(term.k) ?? this.curried.get(term.k);
         if (helper) {
@@ -362,38 +358,30 @@ class Specializer {
     const instance = this.templates.get(name);
     const def = instance ?? this.programs.get(name);
     if (!def) return;
-    const live = args.slice(instance ? this.erasedArguments(ref, instance) : 0);
     const { binders, result } = telescope(def.type);
-    if (!this.structural.program(result) || live.length > binders.length + 2) return;
-    const call = (given: readonly Suspension[]) => given.reduce<LTerm>(
-      (fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), instance ? this.useInstance(instance) : { $: "Ref", k: name });
+    if (!this.structural.program(result) || args.length > binders.length + 2) return;
+    const call = (given: readonly Suspension[]) => {
+      if (instance) this.useInstance(instance);
+      return given.reduce<LTerm>((fn, arg) => app(fn, this.reduce(arg, [], depth + 1)), ref);
+    };
     // What comes after is not known yet. Decide when this is reduced again.
-    if (live.length < binders.length + 2) return call(live);
+    if (args.length < binders.length + 2) return call(args);
     const { i, k } = this.fresh();
-    const last = this.reduce(live.at(-1)!, [suspend({ $: "Var", k, i })], depth + 1);
+    const last = this.reduce(args.at(-1)!, [suspend({ $: "Var", k, i })], depth + 1);
     const answer = last.$ === "Ctr" && last.k === "Emit" ? last.x[0] : undefined;
     if (answer?.$ !== "Var" || answer.i !== i) {
       let head = last;
       while (head.$ === "App") head = head.f;
-      if (last.$ === "App" && head.$ === "Var") return call(live);
+      if (last.$ === "App" && head.$ === "Var") return call(args);
       if (this.reaches(name, name)) throw new Bend2RattleUnsupportedError(name, "recursive IO program with more to do after the recursive call");
-      return instance ? this.inline(def, binders, live, depth) : undefined;
+      return instance ? this.inline(def, binders, args, depth) : undefined;
     }
-    return call(live.slice(0, -2));
+    return call(args.slice(0, -2));
   }
 
-  // A term can be reduced more than once. Remember which references to an
-  // instance have already lost their template arguments.
-  private useInstance(instance: Instance): LTerm {
+  private useInstance(instance: Definition): void {
     this.used.add(instance.name);
     this.pending.add(instance);
-    const ref: LTerm = { $: "Ref", k: instance.name };
-    this.stripped.add(ref);
-    return ref;
-  }
-
-  private erasedArguments(ref: LTerm, instance: Instance): number {
-    return this.stripped.has(ref) ? 0 : instance.erased;
   }
 
   private definition(name: string): BendDef | undefined {
@@ -402,15 +390,19 @@ class Specializer {
   }
 
   // A definition to expand at this call, unless it has a native operation or
-  // is an ordinary function of the kernel.
+  // is an ordinary function of the kernel that does not call this one back.
   private callable(name: string): Definition | undefined {
     const word = WORD_DEFINITIONS.find((d) => d.name === name);
     if (word) return word;
     const helper = this.helpers.get(name) ?? this.programs.get(name);
     if (helper) return helper;
-    if (!(this.bundle.baseNames.has(name) || this.bundle.implemented.has(name)) || isNative(name)) return;
+    const inBase = this.bundle.baseNames.has(name) || this.bundle.implemented.has(name);
+    if (!(inBase || this.helps(name)) || isNative(name)) return;
     const def = this.definition(name);
     if (!def?.v || this.structural!.isTypeLevel(name)) return;
+    if (name === "Array.fork" || name === "Array.join") {
+      throw new Bend2RattleUnsupportedError(name, "both arrays share their cells, so an answer can depend on which of two threads writes first");
+    }
     const { term_lower } = this.bundle.bend;
     const type = term_lower(def.T, 0);
     // Whatever holds a proof is dropped later, so it needs no definition.
@@ -423,15 +415,19 @@ class Specializer {
     const types = this.structural!;
     const { binders } = telescope(def.type);
     const inline = (): LTerm => {
-      if (this.reaches(def.name, def.name) && !this.helps(def.name) && !this.expanded.has(def.name)) {
+      if (this.reaches(def.name, def.name) && !this.helps(def.name)) {
         throw new Bend2RattleUnsupportedError(def.name, "recursive function that takes or returns a function");
       }
       this.used.add(def.name);
       return this.inline(def, binders, args, depth);
     };
-    // Base writes some recursion as a function and helpers that call it back.
+    // Some recursion is written as a function and helpers that call it back.
     // Fold the helpers into the function that is being entered.
-    if (args.length < binders.length || this.helps(def.name) || this.expanded.has(def.name)) return inline();
+    if (this.helps(def.name)) {
+      this.folds.add(this.header);
+      return inline();
+    }
+    if (args.length < binders.length) return inline();
     let type = def.type;
     let label = def.name;
     const fixed: (LTerm | undefined)[] = [];
@@ -501,8 +497,10 @@ class Specializer {
     return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f };
   }
 
+  /** Whether this function and the one being entered call each other, and this is the one to fold. */
   private helps(name: string): boolean {
-    return this.header !== "" && name !== this.header && this.reaches(name, this.header) && this.reaches(this.header, name);
+    return this.header !== "" && name !== this.header && (this.relays.has(name) || !this.relays.has(this.header))
+      && this.reaches(name, this.header) && this.reaches(this.header, name);
   }
 
   /** Whether a call of `from` can lead to a call of `to`. */
@@ -539,7 +537,7 @@ class Specializer {
     const kept: { readonly k: string; readonly i: number; readonly q: (typeof term.q)[number]; readonly v: LTerm }[] = [];
     for (const [j, x] of term.v.entries()) {
       const v = this.reduce({ term: x, scope }, [], depth + 1);
-      if (isConstant(v) || this.isFunctionValue(v)) {
+      if (isConstant(v) || this.isFunctionValue(v) || this.isProofValue(v)) {
         inner.set(term.i[j]!, suspend(v));
         continue;
       }
@@ -550,6 +548,16 @@ class Specializer {
     const f = this.reduce({ term: term.f, scope: inner }, args, depth + 1);
     if (kept.length === 0) return f;
     return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map((b) => b.q), v: kept.map((b) => b.v), f };
+  }
+
+  private isProofValue(term: LTerm): boolean {
+    if (term.$ === "Ann") return this.structural!.isProof(term.T) || this.isProofValue(term.x);
+    if (term.$ === "Rfl") return true;
+    const { head, args } = unapply(term);
+    const type = head.$ === "Ref" ? this.typeOf(head.k) : undefined;
+    if (!type) return false;
+    const { binders, result } = telescope(type);
+    return binders.length === args.length && this.structural!.isProof(result);
   }
 
   private isFunctionValue(term: LTerm): boolean {
@@ -657,7 +665,7 @@ export function prepareDefinitions(
   bundle: LoadedBendBundle,
   raw: readonly (readonly [string, BendDef])[],
   structural?: StructuralTypes,
-  expanded?: ReadonlySet<string>,
+  relays?: ReadonlySet<string>,
 ) {
   const roots: Definition[] = [];
   const helpers = new Map<string, Definition>();
@@ -677,7 +685,7 @@ export function prepareDefinitions(
       roots.push(def);
     }
   }
-  const pass = new Specializer(helpers, curried, bundle, structural, expanded);
+  const pass = new Specializer(helpers, curried, bundle, structural, relays);
   for (const def of roots) if (structural?.program(telescope(def.type).result)) pass.programs.set(def.name, def);
   const definitions = roots.map(d => pass.enter(d));
   // Nothing here gives these their function arguments, so the host will.
@@ -699,5 +707,6 @@ export function prepareDefinitions(
     finish: () => pass.finish(),
     /** The Base or kernel definition behind a generated name. */
     source: (name: string) => pass.source(name),
+    folds: (source: string) => pass.folds.has(source),
   };
 }

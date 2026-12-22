@@ -26,7 +26,6 @@ interface Definition {
 interface Book {
   tlds: Record<string, Definition>;
   hols: number;
-  open: number;
 }
 interface Checker {
   book_nil(): Book;
@@ -136,9 +135,9 @@ async function generate(write: boolean): Promise<void> {
     } catch (error) {
       throw new Error(`Bend proof rejected:\n${checker.err_show(error)}`, { cause: error });
     }
-    if (book.hols !== 0 || book.open !== 0) throw new Error(`Bend proof incomplete: holes=${book.hols}, open=${book.open}`);
+    if (book.hols !== 0) throw new Error(`Bend proof incomplete: ${book.hols} holes or laws without a proof`);
     for (const [name, definition] of Object.entries(book.tlds)) {
-      if (definition.$ === "Def" && (definition.u || (!definition.b && definition.i !== undefined))) {
+      if (definition.$ === "Def" && !definition.b && (definition.u || definition.i !== undefined)) {
         throw new Error(`Bend proof includes unsafe/foreign definition: ${name}`);
       }
     }

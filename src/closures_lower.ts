@@ -30,7 +30,7 @@ function signature(name: string, type: LTerm, arity: number): Signature {
 }
 
 export function sources(bundle: LoadedBendBundle): Source[] {
-  if (bundle.lawsNamespace !== null || bundle.kernelNamespace || bundle.book.open || bundle.book.hols) {
+  if (bundle.lawsNamespace !== null || bundle.kernelNamespace || bundle.book.hols) {
     throw new Unsupported("closures", "expected one closed, checked kernel without laws or proof files");
   }
   const defs: Source[] = [];

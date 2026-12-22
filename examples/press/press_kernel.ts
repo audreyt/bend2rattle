@@ -4,7 +4,7 @@
  * Bend (press_kernel.bend) is the sole executable source of every shipping
  * decision. This module keeps the historical public API (argument order,
  * return vocabulary, QA_ROUNDS, PressStages) and only validates the JS/Bend
- * boundary: finite nonnegative safe integers before BigInt, string codecs,
+ * boundary: finite nonnegative safe integers, string codecs,
  * JS arrays → Bend List (`Con.head`/`Con.tail`), and stage records.
  * Decision branches live in Bend; the generated module is
  * press_kernel.generated.mjs.
@@ -22,16 +22,16 @@ import type {
 } from "./press_kernel.generated.mjs";
 
 /** Production QA repair rounds before the final sanitize-only check. */
-export const QA_ROUNDS = Number(K.QA_ROUNDS());
+export const QA_ROUNDS = K.QA_ROUNDS();
 
 
-function natArg(n: number, name: string): bigint {
+function natArg(n: number, name: string): number {
   if (!Number.isSafeInteger(n) || n < 0) {
     throw new RangeError(
       `press_kernel: ${name} must be a nonnegative safe integer`,
     );
   }
-  return BigInt(n);
+  return n;
 }
 
 function stringList(xs: readonly string[]): BendList<string> {
@@ -146,10 +146,10 @@ export function hardBlockerCount(
   hardDimensionFailed: boolean,
   blockers: number,
 ): number {
-  return Number(K.hardBlockerCount(
+  return K.hardBlockerCount(
     hardDimensionFailed,
     natArg(blockers, "blockers"),
-  ));
+  );
 }
 
 // ---------------------------------------------------------------------------

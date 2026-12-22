@@ -59,9 +59,9 @@ The script proves the laws, translates them, compares 51,508 decisions and
 checks that eight plausible mistakes are each rejected by the law that names
 them. The laws do not say that the model reads a message correctly.
 
-By default each law becomes a contract on the function it is about. Add
-`--laws-module` to get them all in one Rattle file, `src/laws.rt`, with the
-comments and order of `LAWS.bend`:
+By default each law becomes a contract, on the function it is about or on a
+small one made for it. Add `--laws-module` to get them all in one Rattle file,
+`src/laws.rt`, with the comments and order of `LAWS.bend`:
 
 ```rust
 // The exception: the helper may vouch for the first person only.

@@ -17,7 +17,7 @@ const bundle = await loadVerifiedBendBundle({
   compilerLockPath: compilerLock, kernelPath: kernel, lawsPath: laws, proofPath: proof,
 });
 const ir = extractIrModule(bundle);
-if (!ir.specialized.includes("backend.translate")) throw new TypeError("expected polymorphic backend");
+if (!ir.specialized.includes("backend:translate")) throw new TypeError("expected polymorphic backend");
 const digest = bundle.inputHashes["backend.bend"];
 if (!digest) throw new TypeError("missing backend digest");
 const certificate = await validateScalars(ir, { kernel, digest }, { compilerLockPath: compilerLock });

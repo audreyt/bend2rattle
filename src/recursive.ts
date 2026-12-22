@@ -83,19 +83,32 @@ export function childBindings(adt: IrAdt, pat: Extract<IrPattern, { kind: "Ctor"
   });
 }
 
+const rebuilt = (ctor: string, fields: readonly string[]) => `${ctor}(${fields.join(",")})`;
+
+/** Whether the first thing that a function does is to take this parameter apart. */
+export function takesApart(def: IrDef, position: number): boolean {
+  let { body } = def;
+  while (body.kind === "Let") body = body.body;
+  return body.kind === "Match" && body.scrutinee.kind === "Var" && body.scrutinee.name === def.params[position]!.rustName;
+}
+
 // Find a parameter that every self-call replaces by a strict part of itself.
 // Bend's checker allows more, such as a lexicographic order; refuse those.
 export function decreasingParameter(def: IrDef): number | undefined {
   const roots = new Map(def.params.map((p, n) => [p.rustName, n]));
   let candidates = new Set(def.params.keys());
+  // A part that was taken apart and is put together again is still that part.
+  const partOf = (arg: IrExpr | undefined, smaller: ReadonlyMap<string, number>) =>
+    arg?.kind === "Var" ? smaller.get(arg.name)
+      : arg?.kind === "Ctor" && arg.args.every((x) => x.kind === "Var") ? smaller.get(rebuilt(arg.ctor, arg.args.map((x) => (x as { name: string }).name)))
+      : undefined;
   const visit = (expr: IrExpr, smaller: ReadonlyMap<string, number>): void => {
     const here = (child: IrExpr) => visit(child, smaller);
     switch (expr.kind) {
       case "Call":
         if (expr.fn === def.shortName) {
           candidates = new Set([...candidates].filter((n) => {
-            const arg = expr.args[n];
-            return arg?.kind === "Var" && smaller.get(arg.name) === n;
+            return partOf(expr.args[n], smaller) === n;
           }));
         }
         return expr.args.forEach(here);
@@ -107,6 +120,8 @@ export function decreasingParameter(def: IrDef): number | undefined {
           const inner = new Map(smaller);
           const binds = pattern.kind === "Ctor" ? pattern.binds : pattern.kind === "NatSucc" ? [pattern.bind] : [];
           for (const bind of binds) root === undefined ? inner.delete(bind) : inner.set(bind, root);
+          const whole = target === undefined ? undefined : smaller.get(target);
+          if (pattern.kind === "Ctor" && whole !== undefined) inner.set(rebuilt(pattern.ctor, binds), whole);
           visit(body, inner);
         }
         return;

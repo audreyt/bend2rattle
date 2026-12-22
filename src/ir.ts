@@ -1,8 +1,8 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { PROGRAM, prepareDefinitions } from "./specialize.ts";
 import { components } from "./graph.ts";
-import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, type TreeLayout } from "./recursive.ts";
-import { dependencyOrder, isInstance } from "./templates.ts";
+import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
+import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit } from "./string-literals.ts";
 import { NATIVE_OPERATIONS, StructuralTypes, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
@@ -211,7 +211,7 @@ export interface IrModule {
 }
 
 export function qualifyPrefix(ns: string): string {
-  return ns === "" ? "" : `${ns}.`;
+  return ns === "" ? "" : `${ns}:`;
 }
 
 export function stripPrefix(fullName: string, ns: string): string {
@@ -449,26 +449,11 @@ function parseIrType(
   throw new Bend2RattleUnsupportedError(ctx, `unsupported type AST node '${term.$}'`);
 }
 
-function isStringListContainsTemplate(name: string, bundle: LoadedBendBundle): boolean {
-  if (!name.startsWith("List.contains~")) return false;
-  const tld = bundle.book.tlds[name];
-  if (!tld || tld.$ !== "Def" || !tld.v) return false;
-  const loweredT = bundle.bend.term_lower(tld.T, 0);
-  const { binders, ret } = splitAll(loweredT);
-  if (binders.length !== 4) return false;
-  if (ret.$ !== "ADT" && ret.$ !== "Ref") return false;
-  if (ret.k !== "Bool") return false;
-  const xsType = binders[2]!.typeTerm;
-  const xType = binders[3]!.typeTerm;
-  const isListStr =
-    xsType.$ === "ADT" &&
-    xsType.k === "List" &&
-    xsType.x.length === 2 &&
-    ((xsType.x[1]!.$ === "Ref" && xsType.x[1]!.k === "String") ||
-      (xsType.x[1]!.$ === "ADT" && xsType.x[1]!.k === "String"));
-  const isStr =
-    (xType.$ === "Ref" && xType.k === "String") || (xType.$ === "ADT" && xType.k === "String");
-  return isListStr && isStr;
+/** The predicate of an instance of List.contains for texts. */
+function stringListContains(name: string, bundle: LoadedBendBundle): LTerm | undefined {
+  if (!name.startsWith("List.contains~")) return;
+  const [element, predicate] = templateArguments(bundle, name);
+  return (element?.$ === "Ref" || element?.$ === "ADT") && element.k === "String" ? predicate : undefined;
 }
 
 function flattenMatchChain(term: LTerm): {
@@ -512,7 +497,7 @@ function variableNames(node: unknown, found = new Set<string>()): ReadonlySet<st
 export function extractIrModule(
   bundle: LoadedBendBundle,
   options: { readonly recursive?: boolean; readonly structural?: boolean } = {},
-  expanded: ReadonlySet<string> = new Set(),
+  relays: ReadonlySet<string> = new Set(),
 ): IrModule {
   const { book, bend, baseNames, kernelNamespace, lawsNamespace } = bundle;
   const kPrefix = qualifyPrefix(kernelNamespace);
@@ -617,9 +602,9 @@ export function extractIrModule(
 
   for (const name of orderedNames) {
     if (!isKernelSymbol(name)) continue;
-    if (isInstance(name) || name.startsWith("List.contains~")) continue;
     const tld = book.tlds[name];
-    if (!tld || tld.$ !== "Def") continue;
+    // Only the instances of a template are definitions.
+    if (!tld || tld.$ !== "Def" || tld.x > 0) continue;
     if (tld.u && !structural) {
       throw new Bend2RattleUnsupportedError(name, "@unsafe definition is forbidden");
     }
@@ -639,7 +624,7 @@ export function extractIrModule(
     rawDefs.push([name, tld]);
   }
 
-  const prepared = prepareDefinitions(bundle, rawDefs, structural, expanded);
+  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays);
   const sigByFullName = new Map<
     string,
     { shortName: string; rustName: string; anttName: string; params: IrParam[]; returnType: IrType }
@@ -856,7 +841,7 @@ export function extractIrModule(
   }
   const lowerRequest = (
     { action, label, params, answer, answerName }: Request, next: LTerm | undefined,
-    env: Map<number, string>, ctx: string, mode: "runtime" | "law", step: IrType | undefined,
+    env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
   ): IrExpr => {
     if (next?.$ !== "Lam" || step?.kind !== "Adt") {
       throw new Bend2RattleUnsupportedError(ctx, `${action} without a known continuation`);
@@ -891,7 +876,7 @@ export function extractIrModule(
     }
     return {
       kind: "Ctor", adt: step.name, ctor,
-      args: [...params.map((p) => lowerExpr(p.value, env, ctx, mode, rest.calls, p.type)),
+      args: [...params.map((p) => lowerExpr(p.value, env, ctx, mode, callsOut, p.type)),
         { kind: "Ctor", adt: name, ctor: state, args: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)) }],
     };
   };
@@ -1128,7 +1113,7 @@ export function extractIrModule(
         return lowerRequest({
           action: type.name, label: `Call${type.name}`, params: [{ name: "f", type, value: head }, ...params],
           answer: given.answer, answerName: given.answerName,
-        }, args.at(-1), env, ctx, mode, expected);
+        }, args.at(-1), env, ctx, mode, callsOut, expected);
       }
       if (head.$ === "Mat" || (structural && head.$ === "Efq")) {
         if (args.length < 1) {
@@ -1154,7 +1139,7 @@ export function extractIrModule(
           if (fnName === PROGRAM) return lowerProgram(args[0]!, env, ctx, mode, expected);
           if (structural.effect(fnName)) {
             const { arity, ...request } = structural.signature(fnName, args, ctx);
-            return lowerRequest({ action: fnName, ...request }, args.length === arity + 2 ? args.at(-1) : undefined, env, ctx, mode, expected);
+            return lowerRequest({ action: fnName, ...request }, args.length === arity + 2 ? args.at(-1) : undefined, env, ctx, mode, callsOut, expected);
           }
           const native = NATIVE_OPERATIONS[fnName];
           if (native && args.length === native.args.length) {
@@ -1317,9 +1302,9 @@ export function extractIrModule(
             args: [lowerExpr(args[2]!, env, ctx, mode, callsOut)],
           };
         }
-        if (isStringListContainsTemplate(fnName, bundle) && args.length === 4) {
-          const predicate = args[1];
-          if (predicate?.$ !== "Ref" || predicate.k !== "String.eq") {
+        const predicate = stringListContains(fnName, bundle);
+        if (predicate && args.length === 2) {
+          if (predicate.$ !== "Ref" || predicate.k !== "String.eq") {
             throw new Bend2RattleUnsupportedError(ctx, "List.contains requires String.eq");
           }
           usesListContainsStr = true;
@@ -1327,8 +1312,8 @@ export function extractIrModule(
             kind: "Prim",
             op: "List.contains_str",
             args: [
-              lowerExpr(args[2]!, env, ctx, mode, callsOut),
-              lowerExpr(args[3]!, env, ctx, mode, callsOut),
+              lowerExpr(args[0]!, env, ctx, mode, callsOut),
+              lowerExpr(args[1]!, env, ctx, mode, callsOut),
             ],
           };
         }
@@ -1775,17 +1760,17 @@ export function extractIrModule(
     for (const def of defs) {
       if (!def.recursive) continue;
       const position = decreasingParameter(def);
-      if (position !== undefined) {
+      const name = prepared.source(def.fullName);
+      const settled = relays.has(name) || !prepared.folds(name);
+      if (position !== undefined && (settled || takesApart(def, position))) {
         def.decreasing = position;
         continue;
       }
-      // A helper of another recursive function need not shrink anything by
-      // itself. Expand it where it is called and start again.
-      const name = prepared.source(def.fullName);
-      if (expanded.has(name) || rawDefs.some(([raw]) => raw === name)) {
-        throw new Bend2RattleUnsupportedError(def.shortName, "no single parameter gets smaller in every recursive call");
-      }
-      return extractIrModule(bundle, options, new Set([...expanded, name]));
+      if (settled) throw new Bend2RattleUnsupportedError(def.shortName, "no single parameter gets smaller in every recursive call");
+      // This function has others folded into it, but it only hands on what one
+      // of them takes apart. That one has to stand for the recursion, so that
+      // the definitions open one argument at a time. Start again.
+      return extractIrModule(bundle, options, new Set([...relays, name]));
     }
   }
   const ir: IrModule = {

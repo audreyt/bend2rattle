@@ -1450,8 +1450,11 @@ function emitNatMatch(
   const zeroArm = expr.arms.find((a) => a.pattern.kind === "NatZero");
   const succArm = expr.arms.find((a) => a.pattern.kind === "NatSucc");
   const wildcard = expr.arms.find((a) => a.pattern.kind === "Wildcard");
-  const emitArm = (arm: (typeof expr.arms)[number] | undefined): string =>
-    arm ? emitRustExpr(arm.body, ctx, indent + 8, ownership) : "unreachable!()";
+  const emitArm = (arm: (typeof expr.arms)[number] | undefined): string => {
+    if (!arm) return "unreachable!()";
+    const body = emitRustExpr(arm.body, ctx, indent + 8, ownership);
+    return arm.pattern.kind === "Wildcard" && arm.pattern.bind ? `{ let ${arm.pattern.bind} = ${scrut}; ${body} }` : body;
+  };
   const zeroBody = zeroArm ? emitArm(zeroArm) : wildcard ? emitArm(wildcard) : "unreachable!()";
   let succBody: string;
   if (succArm && succArm.pattern.kind === "NatSucc") {

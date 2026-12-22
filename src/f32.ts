@@ -4,6 +4,7 @@ import type { IrModule, IrType } from "./ir.ts";
 // one NaN. Bend's runtime rounds each result to 32 bits, as these do.
 const f32: IrType = { kind: "F32" };
 const u32: IrType = { kind: "U32" };
+const nat: IrType = { kind: "Nat" };
 const bool: IrType = { kind: "Bool" };
 
 export interface F32Operation {
@@ -67,17 +68,14 @@ export const F32_OPERATIONS: Readonly<Record<string, F32Operation>> = {
     spec: (a, b) => `(cond (b2r_float.is_nan (${a})) (${a}) (cond (b2r_float.is_nan (${b})) (${b}) ` +
       `${narrowSpec(`b2r_core.arc_model.atan2 ${wideSpec(a)} ${wideSpec(b)}`)}))`,
   },
-  // Bend's JavaScript gives NaN for 1 to the power of NaN, and for 1 or -1 to
-  // an infinite power. C gives 1. Follow the first, which the tests run.
+  // One to any power is 1, and so is any number to the power of 0. That holds for a NaN too.
   "F32.pow": {
     args: [f32, f32], result: f32,
-    rust: (a, b) => `{ let (x, y) = (${a}, ${b}); if y.is_nan() { y } else if y == ${f32Literal.rust(0)} { ${f32Literal.rust(ONE)} } ` +
-      `else if x.is_nan() { x } else if x.abs() == ${f32Literal.rust(ONE)} && y.abs() == ${f32Literal.rust(INFINITY)} { ${f32Literal.rust(NAN_BITS)} } ` +
-      `else { ${narrow(`${wide("x")}.powf(${wide("y")})`)} } }`,
-    spec: (a, b) => `(cond (b2r_float.is_nan (${b})) (${b}) (cond (b2r_compare.eq (${b}) ${f32Literal.spec(0)}) ${f32Literal.spec(ONE)} ` +
-      `(cond (b2r_float.is_nan (${a})) (${a}) (cond (b2r_compare.eq (b2r_float.with_sign false (${a})) ${f32Literal.spec(ONE)} && ` +
-      `b2r_compare.eq (b2r_float.with_sign false (${b})) ${f32Literal.spec(INFINITY)}) ${f32Literal.spec(NAN_BITS)} ` +
-      `${narrowSpec(`b2r_core.power_model.powf ${wideSpec(a)} ${wideSpec(b)}`)}))))`,
+    rust: (a, b) => `{ let (x, y) = (${a}, ${b}); if x == ${f32Literal.rust(ONE)} || y == ${f32Literal.rust(0)} { ${f32Literal.rust(ONE)} } ` +
+      `else if x.is_nan() { x } else if y.is_nan() { y } else { ${narrow(`${wide("x")}.powf(${wide("y")})`)} } }`,
+    spec: (a, b) => `(cond (b2r_compare.eq (${a}) ${f32Literal.spec(ONE)} || b2r_compare.eq (${b}) ${f32Literal.spec(0)}) ${f32Literal.spec(ONE)} ` +
+      `(cond (b2r_float.is_nan (${a})) (${a}) (cond (b2r_float.is_nan (${b})) (${b}) ` +
+      `${narrowSpec(`b2r_core.power_model.powf ${wideSpec(a)} ${wideSpec(b)}`)})))`,
   },
   "F32.add": infix("+", "add"), "F32.sub": infix("-", "sub"), "F32.mul": infix("*", "mul"),
   "F32.div": infix("/", "div"), "F32.mod": infix("%", "rem"),
@@ -93,6 +91,11 @@ export const F32_OPERATIONS: Readonly<Record<string, F32Operation>> = {
   "F32.is_ge": compare(">=", (a, b) => `(b2r_compare.le (${b}) (${a}))`),
   "U32.to_f32": {
     args: [u32], result: f32,
+    rust: (a) => `FloatCast::<MaybeNan<f32>>::cast(${a})`,
+    spec: (a) => `(b2r_convert.of_int b2r_float.binary32 (b2r_integer.pos (${a})))`,
+  },
+  "F32.from_nat": {
+    args: [nat], result: f32,
     rust: (a) => `FloatCast::<MaybeNan<f32>>::cast(${a})`,
     spec: (a) => `(b2r_convert.of_int b2r_float.binary32 (b2r_integer.pos (${a})))`,
   },

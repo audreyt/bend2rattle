@@ -80,8 +80,8 @@ use restrictions before this transformation. The pass has depth and
 expansion limits. An open helper without a concrete caller fails.
 
 `src/templates.ts` uses the concrete instances that the pinned Bend
-frontend already created. It removes the erased prefix at definitions
-and calls and orders dependencies before callers. List recursion remains
+frontend already created, and puts each function before its callers. The
+loader makes every call name its instance. List recursion remains
 explicit. Copying a remaining slice into an owned vector can be costly;
 the examples do not establish a complexity bound.
 
@@ -92,10 +92,10 @@ results use the local Rust projection, not a Linux Rattle verdict.
 
 | Scenario | Observed result |
 | --- | --- |
-| `bun run test` | 59 passing tests, including a rejected IR mutation that reverses a captured comparison |
+| `bun run test` | 63 passing tests, including a rejected IR mutation that reverses a captured comparison |
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
-| `bun scripts/differential.ts` | 521 modules in `--structural` mode, 13,206 matching answers from Bend's runtime and the Rust projection. Bend stopped on 3 inputs. An IO program is compared request by request, against a scripted host. Ten internal array helpers are not compared, because Bend cannot run them by themselves |
-| `bun scripts/survey.ts OUT`, then Rattle | 520 of 521 of the same modules proved as generated. Twenty-three copies with a false equation or law were rejected; see [structural mode](structural.md) |
+| `bun scripts/differential.ts` | 617 modules in `--structural` mode, 21,338 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Eight internal array helpers are not compared, because Bend cannot run them by themselves |
+| `bun scripts/survey.ts OUT`, then Rattle | 617 of 617 of the same modules proved as generated. Twenty-seven copies with a false equation or law were rejected; see [structural mode](structural.md) |
 | `bash scripts/checkin.sh` | 31 laws in one generated file; 51,508 matching values from Bend, native code and independent JavaScript expectations; eight mutated kernels, each rejected by one named law that accepts the original. Pointwise validation is off: nested matches are outside it |
 | `bash scripts/higher.sh` | 13 pointwise proofs; 2,201 matching values from Bend, native code and independent JavaScript expectations |
 | `bun run bootstrap` | 7/7 backend definitions checked, 47 forms, 8 named contracts; identical Rattle and AnTT output at stages 0, 1 and 2 |

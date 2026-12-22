@@ -7,13 +7,13 @@ import { pathToFileURL } from "node:url";
 import { reconstruct } from "./certificate.ts";
 import { inventory, reject, type Bend, type Book } from "./source.ts";
 
-// Bend 2.0.16, revision 981899d6b2fb2c109ed83545cffed9d20910a025.
+// Bend 2.0.41, revision 4196f030447ad669a56a6fefa061203d8d0c1d5b.
 // The cache key is only a locator. Never import code from the output or
 // select the executable using a lock provided by the certificate producer.
-const cacheKey = "9989e201dedee3c10f0e82440aeda69d477a8b4672bde1bb039d3171685ecc26";
+const cacheKey = "f9980ebf605852713f254bcccb91d940c60353cbcf688b428688f6acce98199c";
 const pins = {
-  "bend.ts": "47e1b06e2fa4466bad702f86d8cbce03f40e833a8ba8eaa1e04297fa46dc94a9",
-  "base.bend": "e149828ca05581f61d1b06cf2a7d1a744e394d29a4c8e1942e5062ecbf30f5b8",
+  "bend.ts": "24e424ae6a540bd8930a26b8e87a270d2be7c16835a3dbf85adc43348b0ce6e6",
+  "base.bend": "bf00428ba6320fc92de5db11d2c2efd59ebbea8716b0ff8406b19e6f0a97676a",
 } as const;
 
 function sha256(bytes: Buffer | string): string {
@@ -54,9 +54,10 @@ async function checkBook(bend: Bend, dir: string, proof: boolean): Promise<Book>
       seen.get(join(dir, "kernel.bend")) !== "kernel" || (proof && seen.get(entry) !== "")) {
     reject("unexpected Bend import graph");
   }
-  if (book.open !== 0 || book.hols !== 0) reject("unfinished Bend book");
+  if (book.hols !== 0) reject("unfinished Bend book");
+  // Base is pinned, and marks some of its own array functions unsafe.
   for (const [name, d] of Object.entries(book.tlds)) {
-    if (d.$ === "Def" && (d.u || (!d.b && (d.i !== undefined || d.v === null || !d.e)))) {
+    if (d.$ === "Def" && !d.b && (d.u || d.i !== undefined || d.v === null || !d.e)) {
       reject(`unsafe, foreign or unchecked definition: ${name}`);
     }
   }

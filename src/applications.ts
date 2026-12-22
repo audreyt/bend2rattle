@@ -1,4 +1,5 @@
 import type { LTerm } from "./loader.ts";
+import { isTemplateHelper } from "./templates.ts";
 
 // A local closure may be the only higher-order value in the whole file.
 // Preserve unrelated first-order lets, including shared computations.
@@ -7,7 +8,7 @@ export function needsReduction(term: LTerm, special: ReadonlySet<string>): boole
   switch (term.$) {
     case "App": return term.f.$ === "Var" || term.f.$ === "Lam" || term.f.$ === "Ann" ||
       term.f.$ === "Let" || visit(term.f) || visit(term.x);
-    case "Ref": return special.has(term.k) || term.k === "List.filter.put";
+    case "Ref": return special.has(term.k) || isTemplateHelper(term.k);
     case "Lam": return visit(term.f);
     case "Mat": return visit(term.h) || visit(term.m);
     case "Let": return term.v.some(visit) || visit(term.f);

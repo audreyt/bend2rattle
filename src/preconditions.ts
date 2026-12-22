@@ -30,7 +30,8 @@ export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
       if (mentions(def.body, (e) => grows(e) || e.kind === "Impossible" || (e.kind === "Call" && needed.has(e.fn)))) needed.add(def.shortName);
     }
   }
-  const nameOf = (shortName: string) => `${shortName}.fits`;
+  // Base has a Nat.read.fits. No name in Bend has a space.
+  const nameOf = (shortName: string) => `${shortName} fits`;
 
   const fits = (e: IrExpr): IrExpr => {
     switch (e.kind) {
@@ -65,8 +66,10 @@ export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
   const conditions = new Map<string, IrDef>();
   for (const def of ir.defs) {
     if (!needed.has(def.shortName)) continue;
-    const anttName = `${def.anttName}_fits`;
-    if (taken.has(anttName)) throw new Bend2RattleUnsupportedError(def.shortName, `name is reserved: ${anttName}`);
+    let anttName = `${def.anttName}_fits`;
+    // Base has names such as Nat.read.fits.
+    while (taken.has(anttName)) anttName += "_here";
+    taken.add(anttName);
     conditions.set(def.shortName, {
       ...def, shortName: nameOf(def.shortName), anttName, returnType: { kind: "Bool" }, body: fits(def.body), calls: new Set(),
     });

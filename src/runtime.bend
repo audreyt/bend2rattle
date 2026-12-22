@@ -1,7 +1,10 @@
 import Base
 
-# F32.show and F32.read. Base only declares them, and Bend's runtime has its
-# own code for them, so these say what that code does.
+# Base only declares some functions, and Bend's runtime has its own code for
+# them. Runtime.X says here what that code does for X.
+
+# Texts of floats
+# ===============
 #
 # A decimal number is a list of digits, the lowest first, and a scale: the
 # digits times 10^-scale. A float is given by its bits without the sign, so
@@ -232,7 +235,7 @@ def F32.text.signed(nan: Bool, positive: Bool, +b: U32) -> String:
     case False{} False{}:
       SCon{'-', F32.text.magnitude(U32.is_eq(b, 0), U32.is_eq(b, 2139095040), b)}
 
-def F32.text.show(a: F32) -> String:
+def Runtime.F32.show(a: F32) -> String:
   +bits = F32.bits(a)
   +b = (bits .&. 2147483647 : U32)
   F32.text.signed(U32.is_gt(b, 2139095040), U32.is_eq(b, bits), b)
@@ -355,5 +358,51 @@ def F32.text.trim(s: String) -> String:
     case SCon{Chr{+c}, +t}:
       Bool.pick(String, Bool.or(U32.is_eq(c, 32), Bool.and(U32.is_ge(c, 9), U32.is_le(c, 13))), F32.text.trim(t), SCon{Chr{c}, t})
 
-def F32.text.read(s: String) -> Maybe<&2, F32>:
+def Runtime.F32.read(s: String) -> Maybe<&2, F32>:
   F32.text.read.sign(F32.text.trim(s))
+
+# Atomics
+# =======
+#
+# Each writes one slot of an array and returns the array with the old value.
+# Here one thread runs at a time, so nothing can come between.
+
+def Array.atomic.write(f: U32 -> U32 -> U32, r: Array<U32> & U32, +i: U32, v: U32) -> Array<U32> & U32:
+  (a, +old) = r
+  (Array.set(U32, a, i, f(old, v)), old)
+
+def Runtime.Array.atomic.add(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.write(U32.add, Array.get(U32, a, i), i, v)
+
+def Runtime.Array.atomic.min(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.write(U32.min, Array.get(U32, a, i), i, v)
+
+def Runtime.Array.atomic.max(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.write(U32.max, Array.get(U32, a, i), i, v)
+
+def Runtime.Array.atomic.and(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.write(U32.and, Array.get(U32, a, i), i, v)
+
+def Runtime.Array.atomic.or(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.write(U32.or, Array.get(U32, a, i), i, v)
+
+def Runtime.Array.atomic.xor(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.write(U32.xor, Array.get(U32, a, i), i, v)
+
+def Runtime.Array.atomic.exch(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & U32:
+  Array.swap(U32, a, i, v)
+
+def Array.atomic.replace(r: Array<U32> & U32, +i: U32, x: U32, v: U32) -> Array<U32> & U32:
+  (a, +old) = r
+  (Array.set(U32, a, i, Bool.pick(U32, U32.is_eq(old, x), v, old)), old)
+
+# Write v only where x stands.
+def Runtime.Array.atomic.cas(a: Array<U32>, +i: U32, +x: U32, +v: U32) -> Array<U32> & U32:
+  Array.atomic.replace(Array.get(U32, a, i), i, x, v)
+
+def Array.atomic.increase(r: Array<F32> & F32, +i: U32, v: F32) -> Array<F32> & F32:
+  (a, +old) = r
+  (Array.set(F32, a, i, F32.add(old, v)), old)
+
+def Runtime.Array.atomic.fadd(a: Array<F32>, +i: U32, +v: F32) -> Array<F32> & F32:
+  Array.atomic.increase(Array.get(F32, a, i), i, v)

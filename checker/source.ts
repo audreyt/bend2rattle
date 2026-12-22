@@ -15,7 +15,6 @@ type Declaration =
 
 export interface Book {
   readonly tlds: Readonly<Record<string, Declaration>>;
-  readonly open: number;
   readonly hols: number;
 }
 
@@ -53,7 +52,7 @@ function unannotated(t: Type): Type {
 export function inventory(bend: Bend, book: Book): Inventory {
   const variants = new Map<string, readonly string[]>([["Bool", ["False", "True"]]]);
   const payloads = new Set<string>();
-  const local = Object.entries(book.tlds).filter(([name]) => name.startsWith("kernel."));
+  const local = Object.entries(book.tlds).filter(([name]) => name.startsWith("kernel:"));
   for (const [key, decl] of local) {
     if (decl.$ !== "ADT") continue;
     if (decl.n || !decl.c.length) reject(`unsupported datatype ${key}`);
@@ -66,7 +65,7 @@ export function inventory(bend: Bend, book: Book): Inventory {
     if (t.$ !== "Ref" && t.$ !== "ADT") reject(`unsupported type form ${t.$}`);
     if (t.k === "List" || t.k === "Maybe" || payloads.has(t.k)) return;
     if (t.$ === "ADT" && t.x.length) reject(`unexpected arguments to ${t.k}`);
-    const name = t.k.replace(/^kernel\./, "K.");
+    const name = t.k.replace(/^kernel:/, "K.");
     if (name === "Nat" || name === "String" || variants.has(name)) return name;
     return reject(`unsupported type ${t.k}`);
   }

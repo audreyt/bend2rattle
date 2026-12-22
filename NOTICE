@@ -8,7 +8,7 @@ This product includes software developed by Audrey Tang.
 
 External tools are not covered by this dedication:
 
-* Bend 2.0.16 (https://github.com/bendlang/bend), Apache-2.0.
+* Bend 2.0.41 (https://github.com/bendlang/bend), Apache-2.0.
   Pinned by revision and per-file SHA-256 in bend-compiler.lock.json.
 * Rattle / AnTT (https://github.com/anthropics/rattle), Apache-2.0.
   See docs/BOOTSTRAP.md for the reference revision.

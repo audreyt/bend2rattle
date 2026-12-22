@@ -21,7 +21,7 @@ function row(words, actual, expected) {
 function counts(answered, p, a, w, minute, s, now, sent = 7, today = 7) {
   const allowed = [[0], [1], [0], []][a].includes(w);
   row(["counts", Number(answered), p, a, w, sent, minute, s, today, now],
-    K.counts(K.read(answered, BigInt(p)), tag(authors[a]), tag(people[w]), BigInt(sent), BigInt(minute), tag(slots[s]), BigInt(today), BigInt(now)),
+    K.counts(K.read(answered, p), tag(authors[a]), tag(people[w]), sent, minute, tag(slots[s]), today, now),
     answered && p >= 800 && p <= 1000 && allowed && sent === today && s < 3 && minute >= opens[s] && minute < closes[s] && minute <= now);
 }
 
@@ -39,7 +39,7 @@ for (const f of [false, true]) for (const g of [false, true]) {
   for (const armed of [false, true]) for (const tried of [false, true])
     for (let day = 0; day < 5; day++) for (let start = 0; start < 5; start++) for (let end = 0; end < 5; end++)
       row(["send", ...[armed, tried].map(Number), day, start, end, ...[f, g].map(Number)],
-        K.may_send(armed, tried, BigInt(day), BigInt(start), BigInt(end), a),
+        K.may_send(armed, tried, day, start, end, a),
         armed && !tried && start <= day && day <= end && !(f && g));
 }
 writeFileSync(process.argv[2], input.join("\n") + "\n");

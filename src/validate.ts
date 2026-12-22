@@ -118,7 +118,7 @@ export async function validateScalars(
       compilerLockPath: compiler.compilerLockPath, compilerCacheDir: compiler.compilerCacheDir,
       kernelPath, lawsPath, allowUnprovedLaws: false,
     });
-    if (checked.book.open || checked.book.hols) reject("unfinished validation");
+    if (checked.book.hols) reject("unfinished validation");
     return {
       checked: proofs.map(d => d.shortName),
       files: [

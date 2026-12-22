@@ -1,4 +1,4 @@
-import { toSnakeIdent, type IrAdt, type IrAdtCtor, type IrExpr, type IrType } from "./ir.ts";
+import { stripPrefix, toSnakeIdent, type IrAdt, type IrAdtCtor, type IrExpr, type IrType } from "./ir.ts";
 import { F32_OPERATIONS } from "./f32.ts";
 import type { LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
@@ -306,9 +306,7 @@ export class StructuralTypes {
   }
 
   private localName(fullName: string): string {
-    const prefix = this.bundle.kernelNamespace ? `${this.bundle.kernelNamespace}.` : "";
-    const local = fullName.startsWith(prefix) ? fullName.slice(prefix.length) : fullName;
-    return (NAMES[fullName] ?? local).replaceAll(".", "_");
+    return (NAMES[fullName] ?? stripPrefix(fullName, this.bundle.kernelNamespace)).replaceAll(/[^\w]/g, "_");
   }
 
   resolve(term: LTerm, ctx: string): IrType {
@@ -466,7 +464,7 @@ export class StructuralTypes {
         if (gone) continue;
         fields.push({ name: field.k, rustName: toSnakeIdent(field.k), type: this.resolve(field.A, `${name}.${ctor.k}.${field.k}`) });
       }
-      const local = ctor.k.slice(ctor.k.lastIndexOf(".") + 1);
+      const [local] = /[^.:]*$/.exec(ctor.k)!;
       // Types and constructors share one namespace in the specs.
       const plain = rename(local + suffix);
       const shortName = this.adtByName.has(plain) || this.ctorNames.has(plain) ? `Mk${plain}` : plain;

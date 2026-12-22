@@ -16,8 +16,10 @@ const match = (cases: readonly (readonly [string, LTerm])[]): LTerm =>
   cases.reduceRight<LTerm>((m, [k, h]) => ({ $: "Mat", k, h, m }), { $: "Efq" });
 
 const bit = (value: boolean): LTerm => ctr(value ? "True" : "False");
-const u32 = (value: number): LTerm =>
-  ctr("U32", Array.from({ length: 32 }, (_, i) => bit(((value >>> i) & 1) === 1)).reduceRight<LTerm>((t, b) => ctr("WCon", b, t), ctr("WNil")));
+/** A U32 or an F32 with these bits. */
+export const bits32 = (type: "U32" | "F32", value: number): LTerm =>
+  ctr(type, Array.from({ length: 32 }, (_, i) => bit(((value >>> i) & 1) === 1)).reduceRight<LTerm>((t, b) => ctr("WCon", b, t), ctr("WNil")));
+const u32 = (value: number): LTerm => bits32("U32", value);
 const width = Array.from({ length: 32 }).reduce<LTerm>((n) => ctr("Succ", n), ctr("Zero"));
 
 const [n, x, p, b, t] = [variable("n", 0), variable("x", 1), variable("p", 2), variable("b", 3), variable("t", 4)];

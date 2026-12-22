@@ -1,11 +1,11 @@
 // Every syntax form and every Base definition, as one closed module each.
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolveCompilerCache, type BendModule, type LTerm } from "../src/loader.ts";
+import { importBend, resolveCompilerCache, type LTerm } from "../src/loader.ts";
 
 export const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
 export const { compilerDir, lock: pinned } = resolveCompilerCache(lock);
-const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
+const bend = await importBend(compilerDir);
 
 // Probes that cannot be derived from a signature.
 
@@ -60,6 +60,9 @@ export const syntaxProbes: Record<string, string> = {
   "do block over IO": "def probe() -> IO(Unit):\n  do IO<Unit>:\n    IO.print(\"a\")\n    IO.print(\"b\")",
   "do block over Maybe": "def probe(m: Maybe<&2, Nat>) -> Maybe<&2, Nat>:\n  do Maybe<&2, Nat>:\n    x : Nat <- m\n    return Nat.add(x, 1n)",
   "recursion on Nat": "def probe(n: Nat) -> Nat:\n  match n:\n    case 0n:\n      0n\n    case 1n+p:\n      1n+(1n+probe(p))",
+  "successor of a term": "def probe(n: Nat) -> Nat:\n  3n+Nat.max(n, 1n)",
+  "unsafe def with a question mark": "def halve?(n: Nat, +acc: Nat) -> Nat:\n  match n:\n    case 0n:\n      acc\n    case 1n:\n      acc\n    case 1n+(1n+p):\n      halve(p, 1n+acc)\ndef probe(n: Nat) -> Nat:\n  halve(n, 0n)",
+  "law for a template": "law twice:\n  for ~f: Nat -> Nat\n  for x: Nat\n  Nat\ndef twice(f, x):\n  f(f(x))\ndef probe(x: Nat) -> Nat:\n  twice(~(y => Nat.max(y, 3n)), x)",
   "recursion with an accumulator": "def probe(xs: List<Nat>, acc: Nat) -> Nat:\n  match xs:\n    case Nil{}:\n      acc\n    case Con{h, t}:\n      probe(t, Nat.add(acc, h))",
   "recursion on a later parameter": "def probe(k: Nat, n: Nat) -> Nat:\n  match n:\n    case 0n:\n      k\n    case 1n+p:\n      1n+probe(k, p)",
   "def that fills a law": "law f:\n  for x: Nat\n  Nat\ndef f(x):\n  Nat.max(x, 1n)\ndef probe(x: Nat) -> Nat:\n  f(x)",
@@ -79,7 +82,25 @@ export const syntaxProbes: Record<string, string> = {
   "let with a type in a do block": "def probe(m: Maybe<&2, Nat>) -> Maybe<&2, Nat>:\n  do Maybe<&2, Nat>:\n    x : Nat <- m\n    y : Nat = Nat.max(x, 2n)\n    return y",
   "operators over Nat": "def probe(+a: Nat, +b: Nat) -> Nat:\n  (a + b * 2n - 1n : Nat)",
   "lambda that matches": "def apply(f: Bool -> Nat, b: Bool) -> Nat:\n  f(b)\ndef probe(b: Bool) -> Nat:\n  apply({\\{True: 1n; \\{False: 2n; \\{}}} : Bool -> Nat}, b)",
-  "let of a proof": "def probe(+n: Nat, v: Word(n)) -> Word(n):\n  -e = {{==} : {n == n : Nat}}\n  %e : Word(_)\n  v",
+  "let of a proof": "def probe(+n: Nat, v: Word(n)) -> Word(n):\n  e = {{==} : {n == n : Nat}}\n  %e : Word(_)\n  v",
+  "law with an erased parameter": "law keep:\n  for -A: Type\n  for x: A\n  A\ndef keep(A, x):\n  x\ndef probe(n: Nat) -> Nat:\n  keep(Nat, n)",
+  "quantity parameter with its type": "def first(-a: Quant, -A: Kind(a), x: A) -> A:\n  x\ndef probe(n: Nat) -> Nat:\n  first(&1, Nat, n)",
+  "quantity zero": "def probe(xs: List<&0, Nat>) -> Nat:\n  List.length(&0, Nat, xs)",
+  "other comparison operators": "def probe(+a: U32, +b: U32) -> Bool & Bool & Bool:\n  ((a <= b : U32), (a > b : U32), (a >= b : U32))",
+  "patterns of different kinds in one case": "def probe(xs: List<Nat>, n: Nat) -> Nat:\n  match xs n:\n    case Con{x, _} 1n+p:\n      Nat.add(x, p)\n    case _ _:\n      0n",
+  "reusable variable in a pattern": "type Box is Data:\n  Box{x: Nat}\ndef probe(b: Box) -> Nat:\n  match b:\n    case Box{+x}:\n      Nat.add(x, x)",
+  "function kept in a variable": "def adder(k: Nat) -> Nat -> Nat:\n  x => Nat.add(x, k)\ndef probe(n: Nat) -> Nat:\n  f = adder(2n)\n  g = adder(5n)\n  g(f(n))",
+  "parallel let of recursive calls": "def probe(+n: Nat) -> U32:\n  match n:\n    case 0n:\n      1\n    case 1n+p:\n      a b = probe(p) probe(p)\n      (a + b : U32)",
+  "comments": "# On a line of its own.\ndef probe(n: Nat) -> Nat:\n  Nat.max(n, 1n) # After code.",
+  "array write, then read": "def probe(v: U32) -> Array<U32> & U32:\n  a = [0 : U32*8n]\n  a[5] <- v\n  a[5]",
+  "fields of a reusable value": "type Box is Data:\n  Box{x: Nat}\ndef probe(+b: Box) -> Nat:\n  match b:\n    case Box{x}:\n      Nat.add(x, x)",
+  "function type as a type argument": "def first(a, -A: Kind(a), x: A) -> A:\n  x\ndef probe(f: Nat -> Nat, n: Nat) -> Nat:\n  g = first(&1, Nat -> Nat, f)\n  g(n)",
+  "proof by induction": "law add_zero:\n  for n: Nat\n  {Nat.add(n, 0n) == n : Nat}\ndef add_zero(n):\n  match n:\n    case 0n:\n      {==}\n    case 1n+p:\n      %add_zero(p) : {1n+Nat.add(p, 0n) == 1n+_ : Nat}\n      {==}\ndef probe(+n: Nat, v: Word(Nat.add(n, 0n))) -> Word(n):\n  %add_zero(n) : Word(_)\n  v",
+  "return in a do block over IO": "def probe(name: String) -> IO(String):\n  do IO<String>:\n    IO.print(name)\n    return \"done\"",
+  "case that falls back to a wider pattern": "def probe(xs: List<Bool>) -> Nat:\n  match xs:\n    case Nil{}:\n      0n\n    case Con{True{}, _}:\n      1n\n    case Con{_, rest}:\n      Nat.max(probe(rest), 2n)",
+  "rewrite on one line": "def probe(+a: Nat, +b: Nat, e: {a == b : Nat}, v: Word(a)) -> Word(b):\n  %e : Word(_); v",
+  "statements in parentheses": "def probe(a: Nat) -> Nat:\n  Nat.max(1n, (x = Nat.add(a, 1n); Nat.add(x, 2n)))",
+  "statements in a lambda": "def twice(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))\ndef probe(a: Nat) -> Nat:\n  twice(~(x =>\n    y = Nat.add(x, 1n)\n    Nat.max(y, 3n)), a)",
   "foreign effect": "def Clock.now() -> IO(U32):\n  import \"./clock.c\"\n  import \"./clock.js\"\ndef probe() -> IO(U32):\n  Clock.now()",
   "import of another file": "import ./other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
   "import of a published package": "import 0x0123456789abcdef0123456789abcdef/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
@@ -100,11 +121,24 @@ export const templateProbes: Record<string, string> = {
   "List.for_each": "def probe(xs: List<String>) -> IO(Unit):\n  List.for_each(~&1, ~String, ~IO.print, xs)", "Maybe.show": "def probe(m: Maybe<&2, Nat>) -> String:\n  Maybe.show(~&2, ~Nat, ~Nat.show, m)", "List.show.go": "def probe(xs: List<&2, Nat>) -> String:\n  List.show.go(~&2, ~Nat, ~Nat.show, xs)", "List.show": "def probe(xs: List<&2, Nat>) -> String:\n  List.show(~&2, ~Nat, ~Nat.show, xs)",
   "Array.to_list.go": "def probe(a: Array<U32>, acc: List<U32>) -> List<U32>:\n  Array.to_list.go(~U32, a, acc)", "Array.to_list": "def probe(a: Array<U32>) -> List<U32>:\n  Array.to_list(~U32, a)",
   "Array.map": "def probe(a: Array<U32>) -> Array<U32>:\n  Array.map(~U32, ~U32, ~(x => (x + 1 : U32)), a)",
+  "List.sort.pairs": "def probe(xs: List<&2, Nat>) -> List<&2, List<&2, Nat>>:\n  List.sort.pairs(~Nat, ~Nat.is_le, xs)",
+  "Array.show": "def probe(a: Array<U32>) -> String:\n  Array.show(~U32, ~(s => x => s ++ U32.show(x)), a)",
+  "Array.show.at": "def probe(a: Array<U32>) -> String:\n  Array.show.at(~U32, ~(s => x => s ++ U32.show(x)), Array.size(U32, a))",
+  "Array.show.go": "def probe(n: Nat, +i: U32, s: String, r: Array<U32> & U32) -> String:\n  Array.show.go(~U32, ~(s => x => s ++ U32.show(x)), n, i, s, r)",
+  "Array.write.go": "def probe(n: Nat, +i: U32, s: String, r: Array<U32> & U32) -> IO(Unit):\n  Array.write.go(~U32, ~(s => x => IO.write(s ++ U32.show(x))), n, i, s, r)",
+  "Array.write.at": "def probe(a: Array<U32>) -> IO(Unit):\n  Array.write.at(~U32, ~(s => x => IO.write(s ++ U32.show(x))), Array.size(U32, a))",
+  "Array.write": "def probe(a: Array<U32>) -> IO(Unit):\n  Array.write(~U32, ~(s => x => IO.write(s ++ U32.show(x))), a)",
+  "Array.map.go": "def probe(+n: Nat, +i: U32, b: Array<U32>, r: Array<U32> & U32) -> Array<U32>:\n  Array.map.go(~U32, ~U32, ~(x => (x + 1 : U32)), n, i, b, r)",
+  "Array.map.at": "def probe(v: U32, a: Array<U32>) -> Array<U32>:\n  Array.map.at(~U32, ~U32, ~(x => (x + 1 : U32)), v, Array.size(U32, a))",
+  "Array.map.seed": "def probe(a: Array<U32>) -> Array<U32>:\n  Array.map.seed(~U32, ~U32, ~(x => (x + 1 : U32)), Array.get(U32, a, 0))",
   "App.loop": "def probe(fuel: Nat, w: Window, s: U32) -> IO(Unit):\n  App.loop(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, fuel, w, s)", "App.run": "def probe(s: U32) -> IO(Unit):\n  App.run(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, \"t\", 8, 8, s)", "App.play": "def probe(frames: List<List<Event>>, s: U32) -> IO(Maybe<U32>):\n  App.play(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, frames, s)",
 };
 
-/** Nothing can be passed for an Empty, so these take one inside of a Maybe. */
-const emptyProbes: Record<string, string> = {
+/** Nothing can be passed for an Empty, so two of these take one inside of a Maybe. */
+const specialProbes: Record<string, string> = {
+  // Outside of the array, Bend reads whatever is there.
+  "Array.get_unchecked": "def probe(a: Array<U32>) -> Array<U32> & U32:\n  Array.get_unchecked(U32, a, 0)",
+  "Array.fork": "def probe(a: Array<U32>) -> Array<U32> & Array<U32>:\n  Array.fork(U32, a)",
   "Empty": "def probe(m: Maybe<&2, Empty>) -> Maybe<&2, Empty>:\n  m",
   "Empty.absurd": "def probe(m: Maybe<&2, Empty>) -> Nat:\n  match m:\n    case None{}:\n      7n\n    case Some{e}:\n      Empty.absurd(Nat, e)",
 };
@@ -186,13 +220,14 @@ export async function allProbes(): Promise<Probe[]> {
     const tld = book.tlds[name];
     if (!tld || name.includes("~")) continue;
     const type = bend.term_lower(tld.T, 0);
-    const source = emptyProbes[name] ?? (tld.$ === "ADT" ? typeProbe(name, type) : probeFor(name, type));
+    if (tld.$ === "Def" && tld.x > 0) {
+      const source = templateProbes[name];
+      if (!source) throw new Error(`no probe for template ${name}`);
+      probes.push({ group: name.split(".")[0]!, name, source });
+      continue;
+    }
+    const source = specialProbes[name] ?? (tld.$ === "ADT" ? typeProbe(name, type) : probeFor(name, type));
     probes.push({ group: tld.$ === "ADT" ? "type" : name.split(".")[0]!, name, source });
-  }
-  for (const name of Object.keys(book.tmps)) {
-    const source = templateProbes[name];
-    if (!source) throw new Error(`no probe for template ${name}`);
-    probes.push({ group: name.split(".")[0]!, name, source });
   }
   return probes;
 }
@@ -362,9 +397,9 @@ def probe(names: List<String>) -> IO(Nat):
     IO.pure(Nat, Maybe.default(&2, Nat, answer, n))`,
   "a program handed to the host": `def twice(+c: Chan(Nat), n: Nat) -> IO(Bool):
   do IO<Bool>:
-    first : Bool <- Chan.send(Nat, c, n)
+    first : Result<&1, &1, Nat, Unit> <- Chan.send(Nat, c, n)
     IO.write("sent")
-    IO.pure(Bool, first)
+    IO.pure(Bool, True{})
 def share(n: Nat, c: Chan(Nat)) -> IO(Nat):
   +c2 = c
   do IO<Nat>:
@@ -383,4 +418,21 @@ def probe(first: String, second: String) -> IO(String & String):
     a : String <- IO.try(String, ask(first))
     b : String <- IO.try(String, ask(second))
     IO.pure(String & String, (a, b))`,
+  "two functions that call each other": `@unsafe
+def walk(xs: List<&2, Nat>) -> Nat:
+  match xs:
+    case Nil{}:
+      0n
+    case Con{+x, rest}:
+      walk.at(x, rest, Nat.is_eq(x, 1n) || Nat.is_eq(x, 2n))
+@unsafe
+def walk.at(x: Nat, rest: List<&2, Nat>, stop: Bool) -> Nat:
+  match stop:
+    case True{}:
+      Nat.max(x, walk(rest))
+    case False{}:
+      walk(rest)
+@unsafe
+def probe(x: Nat, rest: List<&2, Nat>, stop: Bool) -> Nat:
+  walk.at(x, rest, stop)`,
 }).map(([name, source]) => ({ group: "program", name, source }));

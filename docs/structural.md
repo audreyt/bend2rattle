@@ -42,30 +42,35 @@ A type without a value, such as `Empty`, holds Rust's `Infallible`, so no code
 can make one. A Rattle contract gives such a type one value all the same, and
 so do the specs: `EmptyNever`. What a function gives for it means nothing.
 
-Base only declares the `F32` operations. Bend's runtime rounds each result to
-32 bits, and so does the target. Its specs use Rattle's IEEE 754 definitions
+Base only declares the basic `F32` operations. Bend's runtime rounds each
+result to 32 bits, and so does the target. Its specs use Rattle's IEEE 754 definitions
 for arithmetic, comparison and rounding. For `exp`, `sin`, `pow` and the like
 they use Rattle's own models of the 64-bit functions, then round.
 
-Base does not say what `F32.show` and `F32.read` do either.
-[float-text.bend](../src/float-text.bend) does, in Bend, with whole numbers and
-lists of digits only. Bend checks that file each time it is loaded, and it is
-translated like the rest of Base. Nobody proved that it does the same as Bend's
-runtime. The tests compare the two.
+Base does not say what `F32.show`, `F32.read` and the atomic operations on an
+array do either. [runtime.bend](../src/runtime.bend) does, in Bend. For the
+texts of floats it uses only whole numbers and lists of digits. Bend checks that
+file each time it is loaded, and it is translated like the rest of Base. Nobody
+proved that it does the same as Bend's runtime. The tests compare the two.
 
 ## Functions
 
 A generic function becomes one ordinary function per choice of types. A
 function that takes or returns another function is expanded where it is called;
 one that only the host calls is described [below](#functions-from-outside).
-When a helper only exists to be called back by a recursive function, it is
-folded into that function. The translator then looks for one parameter that
-every recursive call replaces by a strict part of itself, and refuses the
-definition if there is none.
+
+Of functions that call each other, the one that takes an argument apart stands
+for the recursion, and the others are folded into it. Used on its own, such a
+helper is a function without recursion that calls the first one. The translator
+then looks for one parameter that every recursive call replaces by a strict part
+of itself, and refuses the definition if there is none.
 
 The operations that Bend's compiler runs on machine words use the matching
 Rust operation: wrapping `U32` arithmetic, shifts, comparisons, and `Nat`
-addition, multiplication and division. Everything else in Base is translated.
+addition, multiplication and division. Everything else in Base is translated,
+except `Array.fork` and `Array.join`. Their two arrays share their cells, so an
+answer can depend on which of two threads writes first. A function here has one
+answer.
 
 A function that adds or multiplies `Nat`s or has a branch that an index rules
 out, itself or through a call, gets a precondition:
@@ -82,6 +87,7 @@ Rattle does not let a function that is proved to end do IO by itself. So an
 
 * `EmitA(value)`: the program is done.
 * `HaltA(code, message)`: it stopped, as with `IO.die`.
+* `ExitA(code)`: it ended the process, as with `IO.exit`.
 * One constructor for each action that Bend's runtime performs, such as
   `IOPrintA(text, next)`. The host performs it and calls
   `resume_after_...(next, answer)` for the following step.
@@ -122,28 +128,21 @@ datatype and returned to the host is refused.
 
 * Functions such as `F32.sin` have no exact definition in Bend: its answer comes
   from the platform's mathematical library. A last digit may differ.
-* `F32.pow(1.0, x)` for a NaN or infinite `x` is a NaN in Bend's JavaScript and
-  1 in its C. The target gives a NaN.
 * `F32.bits` of a NaN is always `0x7fc00000` in the target.
-* `F32.read` rounds once, and skips only ASCII spaces, as Bend's C does. The
-  JavaScript of Bend 2.0.16 rounds to 64 bits first, which can give another
-  answer right beside the middle of two floats. Later versions do not.
 * Bend stops at a `Nat` above 2^48-1. The target needs a proof that every sum
   and product stays below 2^64, and the Rust projection stops there.
-* Bend stops when a `U32` that is not a Unicode scalar value becomes a `Char`.
-  The target keeps the number, which is what the definition in Base says.
 * An array is a tree here, as in its definition. Bend's runtime keeps it flat,
   so reading and writing are slower in the target.
 
 ## Evidence
 
 `bun scripts/differential.ts` runs every accepted probe in both runtimes, on up
-to 48 generated inputs each. `bun scripts/survey.ts OUT` writes the same probes
+to 48 generated inputs each, and on every pair of samples if a function takes at
+most two plain numbers. `bun scripts/survey.ts OUT` writes the same probes
 as Rattle libraries, to see how many a real Rattle proves.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 520 of 521 such libraries as
-generated, with no axioms. The tactic does not finish `Nat.read.if`, a
-helper of `Nat.read`.
+On 2026-12-22 a bootstrapped Linux Rattle proved 617 of 617 such libraries as
+generated, with no axioms.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. Most definitions in
 `specs/` are closed. The proof for a function opens that function's definition
@@ -152,11 +151,11 @@ program is. What a precondition mentions stays open, because the tactic has to
 look into it. The proof for a law opens all that the law mentions. A program that
 uses `F32.bits` also gets a lemma, that a float which is no NaN keeps its bits.
 
-As a negative control, 21 of the libraries got one false equation in `specs/`.
+As a negative control, 23 of the libraries got one false equation in `specs/`.
 They cover lists, maps, `Nat`, `U32`, `F32` with its text, words, IO programs,
-functions from outside, types that contain each other, types chosen by a value
-and empty types. A program with laws got one false law, in both forms. Rattle
-rejected all 23, and proved each original.
+functions from outside, functions that call each other, types that contain each
+other, types chosen by a value and empty types. Two programs with laws got one
+false law, each in both forms. Rattle rejected all 27, and proved each original.
 
 The differential tests run the Rust projection, where `F32.sin` and its kind
 come from Rust's library. Rattle's own versions are proved against its models,

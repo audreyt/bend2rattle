@@ -63,7 +63,7 @@ and Rattle attributes before calling `rustc`. The files compared still
 include the Rattle contracts and AnTT definitions. Rust can warn about
 redundant parentheses and unused bindings in this projection.
 
-Reference run on macOS arm64, Bun 1.4.4, Rust 1.100.1 and Bend 2.0.16:
+Reference run on macOS arm64, Bun 1.4.4, Rust 1.100.1 and Bend 2.0.41:
 
 | Stage 0, 1 and 2 artifact | SHA-256 |
 | --- | --- |
