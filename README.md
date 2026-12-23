@@ -123,11 +123,12 @@ program. You do not have to trust it, because each translation can be checked:
 | Question | Who checks it? |
 | --- | --- |
 | Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
-| Does that definition say the same as your program? | Bend proves it. [A separate reader](docs/roundtrip.md) turns it back into laws about your Bend functions |
-| Do the laws in `laws.rt` say the same as yours? | The same reader compares them, and Bend proves that each follows from the other, apart from [three differences](docs/roundtrip.md#read-the-laws-back) |
+| Does that definition say the same as your program? | Bend proves it. [A one-tree core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) prints the exact spec text and proves its meaning; a TypeScript fallback reader handles the remaining shapes |
+| Do the laws in `laws.rt` say the same as yours? | [The law core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) proves that each follows from the other, apart from [three differences](docs/roundtrip.md#read-the-laws-back) |
 
-With `--read-back`, Bend's proofs come before you get anything. If one is missing, the
-translator writes no file. This is what the reader makes of `sum`, for each pair of
+With `--read-back`, Bend's proofs come before you get anything, and each function
+and law is labeled `core` or `reader`. If a proof is missing, the translator
+writes no file. This is what the checker proves for `sum`, for each pair of
 accounts:
 
 <!-- from transfer/roundtrip/Back.bend -->
@@ -138,16 +139,32 @@ law back_sum_1:
   {K.sum(Tuple{v0, v1}) == Nat.add(v0, v1) : Nat}
 ```
 
-The option works for 732 of the 778 small libraries, 1,032 of the 1,372 programs and
-[147 laws](docs/verification.md) of the examples. For
+The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
+`checkin`, and `press`: 103 functions and all 148 laws) and **626 of the 778**
+small libraries (`1,985` of `2,255` functions). With the fallback reader,
+`--read-back` confirms **732 of the 778** small libraries (and rejects a changed
+spec for all 732) and 1,032 of the 1,372 programs. For
 [the others](docs/roundtrip.md#results), leave it out and rely on
 [the tests](docs/verification.md), which compare the answers with Bend's own runtime.
 [AnTT itself](docs/verification.md#antt-computes-the-specs) also computes 21,627
 closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
-libraries and compares them with Bend, sharing no code with our reader; that is a
+libraries and compares them with Bend, sharing no code with our checker; that is a
 test over sampled inputs, not a proof.
-You still trust the reader, Bend's checker, and
+
+For crates checked by `core`, you trust the **1,574-line Bend core**
+(`checker/core/syntax.bend` 428 lines, `meaning.bend` 132 lines, `bin.bend` 259
+lines — 819 lines for specs — and `laws_core.bend` 755 lines for laws), the
+per-crate table of names, the contract/guard/loader checks
+(`checker/contracts.ts` 178 lines, `checker/guards.ts` 135 lines,
+`checker/book.ts` 321 lines), Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+The core does not cover `F32` floats (50 of the 106 fallback libraries), some
+multi-step IO/handle/UI continuations (30), a few dependent/mutual/`Hidden` (15)
+or closure (4) shapes, very large literal tables or unary `Nat` literals (7), or
+laws where an erased-proof record appears more than once; those fall back to the
+TypeScript reader (`checker/`). Adding the Bend core and cached AnTT raises
+`bun run verify:local` from 3m12s before to 5m36s without AnTT (~6m50s with
+cached AnTT), within the 25-minute CI limit.
 
 ## Try it
 
