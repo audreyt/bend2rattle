@@ -400,3 +400,167 @@ test("refuses mutated AST inside CoreSpec.bend and tampered src/kernel.rt contra
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 4. U32 wrap arithmetic, Word(n) + U32_to_word/U32_of_word, bit-splitting,
+//    and large numerals (positive + mutated negative controls).
+// ---------------------------------------------------------------------------
+
+test(
+  "checks U32 wrap arithmetic (add, sub, mul, div, mod, not, bit, shifts) and refuses mutations",
+  async () => {
+    const kernel = `import Base
+
+def u_add(a: U32, b: U32) -> U32:
+  U32.add(a, b)
+
+def u_sub(a: U32, b: U32) -> U32:
+  U32.sub(a, b)
+
+def u_mul(a: U32, b: U32) -> U32:
+  U32.mul(a, b)
+
+def u_div(a: U32, b: U32) -> U32:
+  U32.div(a, b)
+
+def u_mod(a: U32, b: U32) -> U32:
+  U32.mod(a, b)
+
+def u_not(a: U32) -> U32:
+  U32.not(a)
+
+def u_and(a: U32, b: U32) -> U32:
+  U32.and(a, b)
+
+def u_or(a: U32, b: U32) -> U32:
+  U32.or(a, b)
+
+def u_xor(a: U32, b: U32) -> U32:
+  U32.xor(a, b)
+
+def u_shl(a: U32) -> U32:
+  U32.shl(a)
+
+def u_shr(a: U32) -> U32:
+  U32.shr(a)
+
+def u_shln(a: U32, n: Nat) -> U32:
+  U32.shln(a, n)
+
+def u_shrn(a: U32, n: Nat) -> U32:
+  U32.shrn(a, n)
+`;
+    await withInlineCrate("u32_ops", kernel, async (crateDir, kernelPath) => {
+      const specPath = join(crateDir, "specs/Lib.antt");
+      const honestSpec = readFileSync(specPath, "utf8");
+      const honest = await checkSpecCore(engine, kernelPath, crateDir);
+      expect(honest.wholeFileChecked).toBe(true);
+      expect(honest.fallback).toEqual([]);
+      expect(honest.outside).toEqual([]);
+      expect(honest.errors).toEqual([]);
+      for (const name of [
+        "u_add", "u_sub", "u_mul", "u_div", "u_mod", "u_not",
+        "u_and", "u_or", "u_xor", "u_shl", "u_shr", "u_shln", "u_shrn",
+      ]) {
+        expect(honest.checked).toContain(name);
+      }
+
+      const mutations: [string, (s: string) => string][] = [
+        ["wrong modulus 2^31 in u_add", (s) => s.replace(/(u_add a b = [^\n]*)4294967296/, "$12147483648")],
+        ["off-by-1 in u_not", (s) => s.replace(/(u_not a = [^\n]*)4294967295/, "$14294967294")],
+        ["swapped div/mod in u_div", (s) => s.replace(/(u_div a b = [^\n]*)\//, "$1%")],
+      ];
+      for (const [label, mutate] of mutations) {
+        const mutated = mutate(honestSpec);
+        expect(mutated, `${label} must change spec`).not.toBe(honestSpec);
+        writeFileSync(specPath, mutated, "utf8");
+        const bad = await checkSpecCore(engine, kernelPath, crateDir);
+        expect(bad.errors.length, `${label} must be refused`).toBeGreaterThan(0);
+      }
+    });
+  },
+  30_000,
+);
+
+test(
+  "checks Word(n) + U32_to_word / U32_of_word and refuses mutated specs",
+  async () => {
+    const kernel = `import Base
+
+def w_not(w: Word(3n)) -> Word(3n):
+  Word.not(3n, w)
+
+def w_add(a: Word(3n), b: Word(3n)) -> Word(3n):
+  Word.add(3n, a, b)
+
+def u_min(a: U32, b: U32) -> U32:
+  U32.min(a, b)
+
+def u_lsb(x: U32) -> Bool:
+  match x:
+    case U32{WCon{b, t}}: b
+`;
+    await withInlineCrate("word_ops", kernel, async (crateDir, kernelPath) => {
+      const specPath = join(crateDir, "specs/Lib.antt");
+      const honestSpec = readFileSync(specPath, "utf8");
+      const honest = await checkSpecCore(engine, kernelPath, crateDir);
+      expect(honest.wholeFileChecked).toBe(true);
+      expect(honest.fallback).toEqual([]);
+      expect(honest.outside).toEqual([]);
+      expect(honest.errors).toEqual([]);
+      for (const name of ["w_not", "w_add", "u_min", "u_lsb", "U32_to_word", "U32_of_word", "U32_of_word_fits"]) {
+        expect(honest.checked).toContain(name);
+      }
+
+      const mutations: [string, (s: string) => string][] = [
+        ["wrong bit width in U32_to_word call", (s) => s.replace("U32_to_word (32)", "U32_to_word (31)")],
+        ["wrong multiplier in U32_of_word", (s) => s.replace("* 2) % 4294967296", "* 4) % 4294967296")],
+      ];
+      for (const [label, mutate] of mutations) {
+        const mutated = mutate(honestSpec);
+        expect(mutated, `${label} must change spec`).not.toBe(honestSpec);
+        writeFileSync(specPath, mutated, "utf8");
+        const bad = await checkSpecCore(engine, kernelPath, crateDir);
+        expect(bad.errors.length, `${label} must be refused`).toBeGreaterThan(0);
+      }
+    });
+  },
+  30_000,
+);
+
+test(
+  "checks Word bit-splitting literal table + large numerals (2^32 - 1, 2^31) and refuses mutations",
+  async () => {
+    const kernel = `import Base
+
+def edge_u32(x: U32) -> U32:
+  match x:
+    case 4294967295: 1
+    case 2147483648: 2
+    case _: 0
+`;
+    await withInlineCrate("bitsplit_ops", kernel, async (crateDir, kernelPath) => {
+      const specPath = join(crateDir, "specs/Lib.antt");
+      const honestSpec = readFileSync(specPath, "utf8");
+      const honest = await checkSpecCore(engine, kernelPath, crateDir);
+      expect(honest.wholeFileChecked).toBe(true);
+      expect(honest.fallback).toEqual([]);
+      expect(honest.outside).toEqual([]);
+      expect(honest.errors).toEqual([]);
+      expect(honest.checked).toContain("edge_u32");
+
+      const mutations: [string, (s: string) => string][] = [
+        ["off-by-1 large numeral 2^32 - 1", (s) => s.replace("4294967295", "4294967294")],
+        ["mutated default arm", (s) => s.replace("\n  (0)))", "\n  (3)))")],
+      ];
+      for (const [label, mutate] of mutations) {
+        const mutated = mutate(honestSpec);
+        expect(mutated, `${label} must change spec`).not.toBe(honestSpec);
+        writeFileSync(specPath, mutated, "utf8");
+        const bad = await checkSpecCore(engine, kernelPath, crateDir);
+        expect(bad.errors.length, `${label} must be refused`).toBeGreaterThan(0);
+      }
+    });
+  },
+  30_000,
+);

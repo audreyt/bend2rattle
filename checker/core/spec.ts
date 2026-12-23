@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expr, parseSpecs, type Clause, type Expr, type Specs } from "../antt.ts";
@@ -13,6 +13,33 @@ import { Reader } from "../reader.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, root as typeRoot } from "../types.ts";
+import {
+  bendList,
+  collectDatas,
+  collectDefs,
+  collectElimScrutineeNames,
+  collectTreeNames,
+  emitTrieHelper,
+  emitWholeFileProofs,
+  FallbackReason,
+  findLargeNumeral,
+  hasEl,
+  isStrHelperDef,
+  parseSpecFile,
+  peelPa,
+  quote,
+  renderArmsAst,
+  renderTree,
+  RULE,
+  stripLeadingImportBase,
+  treeHasSucApp,
+  U64_LIMIT,
+  unwindLhs,
+  type DataAst,
+  type DefAst,
+  type SpecFileAst,
+  type Tree,
+} from "./spec_common.ts";
 
 export interface CoreSpecResult {
   readonly wholeFileChecked: boolean;
@@ -35,51 +62,20 @@ export interface CoreSpecPreloaded {
 }
 
 const CORE_DIR = import.meta.dir;
-const RULE = "# " + "-".repeat(75);
-const CHUNK_THRESHOLD = 10_000;
-const CHUNK_TARGET = 8_000;
-const U64_LIMIT = "18446744073709551616";
 
-const quote = (s: string) =>
-  '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n") + '"';
-const bendList = (xs: string[]) => `[${xs.join(", ")}]`;
-
-// ---------------------------------------------------------------------------
-// Whole-file SpecFile AST matching checker/core/syntax.bend exactly.
-// ---------------------------------------------------------------------------
-
-type Tree =
-  | { k: "Nm"; s: string }
-  | { k: "Nu"; s: string }
-  | { k: "Ap"; f: Tree; x: Tree }
-  | { k: "ApNl"; f: Tree; x: Tree }
-  | { k: "Pa"; t: Tree }
-  | { k: "Op"; o: string; x: Tree; y: Tree }
-  | { k: "Le"; v: string; ty: string | null; x: Tree; t: Tree }
-  | { k: "El"; x: Tree; arms: { c: string; vs: string[]; body: Tree }[] };
-
-type ImpAst =
-  | { k: "ImpFrom"; mod: string; items: string[] }
-  | { k: "ImpUse"; mod: string; alias: string };
-
-type CtorAst = { name: string; fields: string[]; result: string };
-type DataAst = { name: string; ctors: CtorAst[] };
-type DefKindAst = "abbrev pub" | "unfoldable pub" | "pub";
-type EqAst = { l: Tree; r: Tree; rawL: string; rawR: string };
-type DefAst = { kind: DefKindAst; name: string; sig: string[]; eqs: EqAst[] };
-type StepAst = { name: string; params: [string, string][]; lhs: Tree; rhs: Tree; unf: string | null; eqs: { l: Tree; r: Tree }[] };
-type ItemAst =
-  | { k: "IData"; d: DataAst }
-  | { k: "IMutData"; ds: DataAst[] }
-  | { k: "IDef"; d: DefAst }
-  | { k: "IMutDef"; ds: DefAst[] }
-  | { k: "IStep"; s: StepAst };
-type SpecFileAst = { imports: ImpAst[]; items: ItemAst[] };
-
-const OP_LEVELS: Record<string, number> = {
-  "||": 1, "&&": 2, "+": 3, "-": 3, "∷": 4, "*": 5, "/": 5, "%": 5, "^": 6,
+const ARITH_OPERATORS: Record<string, [string, string]> = {
+  "+": ["Nat.add", "B.bin_add"],
+  "-": ["Nat.sub", "B.bin_sub"],
+  "*": ["Nat.mul", "B.bin_mul"],
+  "/": ["Nat.div", "B.bin_div"],
+  "%": ["Nat.mod", "B.bin_mod"],
+  "^": ["Nat.pow", "B.bin_pow"],
 };
-const RIGHT_ASSOC = new Set(["∷", "^"]);
+
+const BOOL_OPERATORS: Record<string, string> = {
+  "&&": "Bool.and",
+  "||": "Bool.or",
+};
 
 const OPERATORS: Record<string, [string, string, string]> = {
   "+": ["Nat.add", "Num", "Num"],
@@ -92,510 +88,23 @@ const OPERATORS: Record<string, [string, string, string]> = {
   "||": ["Bool.or", "Boo", "Boo"],
 };
 
-const PRIM_FUNCTIONS: Record<string, [string, string[], string]> = {
-  leb: ["Nat.is_le", ["Num", "Num"], "Boo"],
-  eqb: ["Nat.is_eq", ["Num", "Num"], "Boo"],
-  not: ["Bool.not", ["Boo"], "Boo"],
-  min: ["Nat.min", ["Num", "Num"], "Num"],
-  max: ["Nat.max", ["Num", "Num"], "Num"],
-  bit_and: ["bit_and", ["Num", "Num"], "Num"],
-  bit_or: ["bit_or", ["Num", "Num"], "Num"],
-  bit_xor: ["bit_xor", ["Num", "Num"], "Num"],
+const PRIM_CMP_FUNCTIONS: Record<string, [string, string]> = {
+  leb: ["Nat.is_le", "B.bin_is_le"],
+  ltb: ["Nat.is_lt", "B.bin_is_lt"],
+  eqb: ["Nat.is_eq", "B.bin_is_eq"],
 };
 
-function parseExprTree(text: string): Tree {
-  if (/[{}\t]|--/.test(text)) reject("a comment or brace in AnTT expression");
-  const raw = text.match(/\n[ ]*|[()\[\]]|\|\||\||[^\s()\[\]|]+/g) ?? [];
-  const tokens: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "[" && raw[i + 1] === "]") {
-      tokens.push("[]");
-      i++;
-    } else {
-      tokens.push(raw[i]!);
-    }
-  }
-  let at = 0;
-  const take = () => {
-    if (at >= tokens.length) reject(`unexpected end of expression: ${text.slice(0, 80)}`);
-    return tokens[at++]!;
-  };
+const PRIM_BIN_FUNCTIONS: Record<string, [string | null, string]> = {
+  min: ["Nat.min", "B.bin_min"],
+  max: ["Nat.max", "B.bin_max"],
+  bit_and: [null, "B.bin_and"],
+  bit_or: [null, "B.bin_or"],
+  bit_xor: [null, "B.bin_xor"],
+};
 
-  function atom(x: string | Tree): Tree {
-    if (typeof x !== "string") return x;
-    if (/^\d+$/.test(x)) return { k: "Nu", s: x };
-    return { k: "Nm", s: x };
-  }
-
-  function build(items: (string | Tree)[]): Tree {
-    if (!items.length) reject(`empty expression in: ${text.slice(0, 80)}`);
-    let loosest = Infinity;
-    for (const x of items) {
-      if (typeof x === "string" && x in OP_LEVELS) {
-        loosest = Math.min(loosest, OP_LEVELS[x]!);
-      }
-    }
-    if (loosest < Infinity) {
-      let split = -1;
-      for (let k = 0; k < items.length; k++) {
-        const tok = items[k];
-        if (typeof tok === "string" && OP_LEVELS[tok] === loosest) {
-          if (RIGHT_ASSOC.has(tok)) { split = k; break; }
-          split = k;
-        }
-      }
-      if (split <= 0 || split >= items.length - 1) reject(`dangling operator in: ${text.slice(0, 80)}`);
-      return { k: "Op", o: items[split] as string, x: build(items.slice(0, split)), y: build(items.slice(split + 1)) };
-    }
-    let tree = atom(items[0]!);
-    let i = 1;
-    while (i < items.length) {
-      if (items[i] === "\n  ") {
-        i++;
-        if (i >= items.length) reject("dangling line continuation");
-        tree = { k: "ApNl", f: tree, x: atom(items[i++]!) };
-      } else {
-        tree = { k: "Ap", f: tree, x: atom(items[i++]!) };
-      }
-    }
-    return tree;
-  }
-
-  function group(stop: Set<string>): Tree {
-    const items: (string | Tree)[] = [];
-    while (at < tokens.length && !stop.has(tokens[at]!)) {
-      const t = take();
-      if (t.startsWith("\n")) {
-        if (t !== "\n  ") reject(`unexpected continuation indent: ${JSON.stringify(t)}`);
-        items.push("\n  ");
-      } else if (t === "(") {
-        items.push({ k: "Pa", t: group(new Set([")"])) });
-        if (take() !== ")") reject("expected )");
-      } else if (t === "elim") {
-        let val: Tree;
-        if (tokens[at] === "(") {
-          take();
-          val = { k: "Pa", t: group(new Set([")"])) };
-          if (take() !== ")") reject("expected ) after elim scrutinee");
-        } else {
-          val = atom(take());
-        }
-        if (take() !== "[") reject("expected [ in elim");
-        const armList: { c: string; vs: string[]; body: Tree }[] = [];
-        let end = "|";
-        while (end === "|") {
-          const c = take();
-          const vs: string[] = [];
-          while (at < tokens.length && tokens[at] !== "↦") vs.push(take());
-          if (take() !== "↦") reject("expected ↦ in elim arm");
-          const body = group(new Set(["|", "]"]));
-          armList.push({ c, vs, body });
-          end = take();
-        }
-        if (end !== "]") reject("expected ] after elim");
-        items.push({ k: "El", x: val, arms: armList });
-      } else if (t === "let") {
-        const v = take();
-        let ty: string | null = null;
-        if (tokens[at] === ":") {
-          take();
-          const parts: string[] = [];
-          while (at < tokens.length && tokens[at] !== "=") parts.push(take());
-          ty = parts.join(" ");
-        }
-        if (take() !== "=") reject(`expected = after let ${v}`);
-        const x = group(new Set(["in"]));
-        if (take() !== "in") reject("expected in");
-        items.push({ k: "Le", v, ty, x, t: group(stop) });
-      } else {
-        items.push(t);
-      }
-    }
-    return build(items);
-  }
-
-  const tree = group(new Set());
-  if (at !== tokens.length) reject(`trailing tokens in: ${text.slice(0, 80)}`);
-  return tree;
-}
-
-function parseDataBlock(lines: string[], indent = ""): DataAst {
-  const m = new RegExp(`^${indent}pub data (\\S+) : Type 0 where$`).exec(lines[0] ?? "");
-  if (!m) reject(`bad data header: ${lines[0]}`);
-  const ctors: CtorAst[] = [];
-  for (const l of lines.slice(1)) {
-    const mc = new RegExp(`^${indent}  (\\S+) : (.+)$`).exec(l);
-    if (!mc) reject(`bad constructor line: ${l}`);
-    const parts = mc[2]!.split(" → ");
-    ctors.push({ name: mc[1]!, fields: parts.slice(0, -1), result: parts.at(-1)! });
-  }
-  return { name: m[1]!, ctors };
-}
-
-function joinContinuations(lines: string[], indent = ""): string[] {
-  const out: string[] = [];
-  for (const l of lines) {
-    if (!l.startsWith(indent)) reject(`bad indent: ${l}`);
-    const body = l.slice(indent.length);
-    if (body.startsWith("  ") && out.length) out[out.length - 1] += "\n" + body;
-    else out.push(body);
-  }
-  return out;
-}
-
-function parseDefBlock(lines: string[], indent = ""): DefAst {
-  const m = new RegExp(`^${indent}(abbrev pub|unfoldable pub|pub) (\\S+) : (.+)$`).exec(lines[0] ?? "");
-  if (!m) reject(`bad def header: ${lines[0]}`);
-  const kind = m[1]! as DefKindAst;
-  const name = m[2]!;
-  const sig = m[3]!.split(" → ");
-  const eqs: EqAst[] = [];
-  for (const body of joinContinuations(lines.slice(1), indent)) {
-    const idx = body.indexOf(" = ");
-    if (idx < 0) reject(`malformed equation in ${name}: ${body}`);
-    const rawL = body.slice(0, idx);
-    const rawR = body.slice(idx + 3);
-    eqs.push({ l: parseExprTree(rawL), r: parseExprTree(rawR), rawL, rawR });
-  }
-  return { kind, name, sig, eqs };
-}
-
-function parseStepBlock(lines: string[]): StepAst {
-  const m = /^pub (\S+) : (.+?) → (.+?) ≡ (.+)$/.exec(lines[0] ?? "");
-  if (!m) reject(`bad step header: ${lines[0]}`);
-  const [, name, paramsStr, lhsStr, rhsStr] = m;
-  const params: [string, string][] = [...paramsStr!.matchAll(/\((\S+) : ([^)]+)\)/g)].map((x) => [x[1]!, x[2]!]);
-  let idx = 1;
-  let unf: string | null = null;
-  if (idx < lines.length && lines[idx]!.startsWith("unfolding ")) {
-    unf = lines[idx]!.slice("unfolding ".length);
-    idx++;
-  }
-  const eqs: { l: Tree; r: Tree }[] = [];
-  for (const l of lines.slice(idx)) {
-    const eq = l.indexOf(" = ");
-    if (eq < 0) reject(`malformed step equation: ${l}`);
-    eqs.push({ l: parseExprTree(l.slice(0, eq)), r: parseExprTree(l.slice(eq + 3)) });
-  }
-  return { name: name!, params, lhs: parseExprTree(lhsStr!), rhs: parseExprTree(rhsStr!), unf, eqs };
-}
-
-function parseSpecFile(text: string): SpecFileAst {
-  if (/[{}\t]|--/.test(text)) reject("comment, tab, or brace in specs/Lib.antt");
-  const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  let i = 0;
-  const imports: ImpAst[] = [];
-  while (i < lines.length && lines[i] !== "") {
-    const l = lines[i]!;
-    if (l.startsWith("from ")) {
-      const m = /^from (\S+) use (.+)$/.exec(l);
-      if (!m) reject(`bad import line: ${l}`);
-      imports.push({ k: "ImpFrom", mod: m[1]!, items: m[2]!.split(", ").map((s) => s.trim()) });
-    } else if (l.startsWith("use ")) {
-      const m = /^use (\S+) as (\S+)$/.exec(l);
-      if (!m) reject(`bad use line: ${l}`);
-      imports.push({ k: "ImpUse", mod: m[1]!, alias: m[2]! });
-    } else {
-      reject(`unexpected header line before first blank line: ${l}`);
-    }
-    i++;
-  }
-  if (i >= lines.length || lines[i] !== "") reject("missing blank line after imports");
-  i++;
-  const items: ItemAst[] = [];
-  while (i < lines.length) {
-    if (lines[i] === "mutual") {
-      i++;
-      const ds: DataAst[] = [];
-      while (i < lines.length && lines[i]!.startsWith("  pub data ")) {
-        const blk: string[] = [];
-        while (i < lines.length && lines[i] !== "") blk.push(lines[i++]!);
-        ds.push(parseDataBlock(blk, "  "));
-        if (i < lines.length && lines[i] === "") i++;
-      }
-      items.push({ k: "IMutData", ds });
-    } else if (lines[i] === "abbrev mutual") {
-      i++;
-      const ds: DefAst[] = [];
-      while (i < lines.length && lines[i]!.startsWith("  pub ")) {
-        const blk: string[] = [];
-        while (i < lines.length && lines[i] !== "") blk.push(lines[i++]!);
-        ds.push(parseDefBlock(blk, "  "));
-        if (i < lines.length && lines[i] === "") i++;
-      }
-      items.push({ k: "IMutDef", ds });
-    } else {
-      const blk: string[] = [];
-      while (i < lines.length && lines[i] !== "") blk.push(lines[i++]!);
-      if (i < lines.length && lines[i] === "") i++;
-      if (!blk.length) continue;
-      const head = blk[0]!;
-      if (head.startsWith("pub data ")) items.push({ k: "IData", d: parseDataBlock(blk) });
-      else if (head.startsWith("abbrev pub ") || head.startsWith("unfoldable pub ")) items.push({ k: "IDef", d: parseDefBlock(blk) });
-      else if (head.startsWith("pub ")) items.push({ k: "IStep", s: parseStepBlock(blk) });
-      else reject(`unexpected declaration: ${head}`);
-    }
-  }
-  return { imports, items };
-}
-
-function expectedFileEntries(rawText: string): string[] {
-  const lines = rawText.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  const out: string[] = [];
-  for (const l of lines) {
-    if (l.startsWith("  ") && out.length && !l.startsWith("  pub ") && !l.includes(" : ") && !l.includes(" = ")) {
-      out[out.length - 1] += "\n" + l;
-    } else {
-      out.push(l);
-    }
-  }
-  return out;
-}
-
-function renderTree(t: Tree): string {
-  switch (t.k) {
-    case "Nm":
-    case "Nu":
-      return `${t.k}{${quote(t.s)}}`;
-    case "Ap":
-    case "ApNl":
-      return `${t.k}{${renderTree(t.f)}, ${renderTree(t.x)}}`;
-    case "Pa":
-      return `Pa{${renderTree(t.t)}}`;
-    case "Op":
-      return `Op{${quote(t.o)}, ${renderTree(t.x)}, ${renderTree(t.y)}}`;
-    case "Le": {
-      const ty = t.ty === null ? "None{}" : `Some{${quote(t.ty)}}`;
-      return `Le{${quote(t.v)}, ${ty}, ${renderTree(t.x)}, ${renderTree(t.t)}}`;
-    }
-    case "El": {
-      let armsStr = "No{}";
-      for (let i = t.arms.length - 1; i >= 0; i--) {
-        const a = t.arms[i]!;
-        armsStr = `Ar{${quote(a.c)}, ${bendList(a.vs.map(quote))}, ${renderTree(a.body)}, ${armsStr}}`;
-      }
-      return `El{${renderTree(t.x)}, ${armsStr}}`;
-    }
-  }
-}
-
-function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>): string {
-  const imps = sf.imports.map((im) =>
-    im.k === "ImpFrom"
-      ? `ImpFrom{${quote(im.mod)}, ${bendList(im.items.map(quote))}}`
-      : `ImpUse{${quote(im.mod)}, ${quote(im.alias)}}`,
-  );
-  const rData = (d: DataAst) =>
-    `DataDecl{${quote(d.name)}, ${bendList(d.ctors.map((c) => `CtorDecl{${quote(c.name)}, ${bendList(c.fields.map(quote))}, ${quote(c.result)}}`))}}`;
-  const kindMap: Record<DefKindAst, string> = { "abbrev pub": "KAbbrev{}", "unfoldable pub": "KUnfoldable{}", pub: "KPub{}" };
-  const rDef = (d: DefAst) => {
-    const eqsExpr = eqRefs?.has(d.name)
-      ? `d_${d.name}()`
-      : bendList(d.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`));
-    return `DefDecl{${kindMap[d.kind]}, ${quote(d.name)}, ${bendList(d.sig.map(quote))}, ${eqsExpr}}`;
-  };
-  const rStep = (s: StepAst) =>
-    `StepDecl{${quote(s.name)}, ${bendList(s.params.map(([v, t]) => `Param{${quote(v)}, ${quote(t)}}`))}, ${renderTree(s.lhs)}, ${renderTree(s.rhs)}, ${s.unf === null ? "None{}" : `Some{${quote(s.unf)}}`}, ${bendList(s.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`))}}`;
-  const its = sf.items.map((it) => {
-    switch (it.k) {
-      case "IData": return `IData{${rData(it.d)}}`;
-      case "IMutData": return `IMutData{${bendList(it.ds.map(rData))}}`;
-      case "IDef": return `IDef{${rDef(it.d)}}`;
-      case "IMutDef": return `IMutDef{${bendList(it.ds.map(rDef))}}`;
-      case "IStep": return `IStep{${rStep(it.s)}}`;
-    }
-  });
-  return `SpecFile{\n  ${bendList(imps)},\n  [\n    ${its.join(",\n    ")}\n  ]\n}`;
-}
-
-function collectDefs(sf: SpecFileAst): DefAst[] {
-  const out: DefAst[] = [];
-  for (const it of sf.items) {
-    if (it.k === "IDef") out.push(it.d);
-    else if (it.k === "IMutDef") out.push(...it.ds);
-  }
-  return out;
-}
-
-function collectDatas(sf: SpecFileAst): DataAst[] {
-  const out: DataAst[] = [];
-  for (const it of sf.items) {
-    if (it.k === "IData") out.push(it.d);
-    else if (it.k === "IMutData") out.push(...it.ds);
-  }
-  return out;
-}
-
-function isStrHelperDef(d: DefAst): boolean {
-  if (d.kind !== "abbrev pub") return false;
-  if (d.sig.join(",") === "List ℕ,List ℕ,Bool" && d.eqs.length === 1 &&
-      d.eqs[0]!.rawL === `${d.name} a b` && d.eqs[0]!.rawR === "text_eq a b") return true;
-  if (d.sig.join(",") === "List ℕ,Bool" && d.eqs.length === 2 &&
-      d.eqs[0]!.rawL === `${d.name} []` && d.eqs[0]!.rawR === "true" &&
-      d.eqs[1]!.rawL === `${d.name} (_ ∷ _)` && d.eqs[1]!.rawR === "false") return true;
-  return false;
-}
-
-function collectTreeNames(t: Tree, acc: Set<string>): void {
-  switch (t.k) {
-    case "Nm": acc.add(t.s); break;
-    case "Nu": break;
-    case "Ap":
-    case "ApNl": collectTreeNames(t.f, acc); collectTreeNames(t.x, acc); break;
-    case "Pa": collectTreeNames(t.t, acc); break;
-    case "Op": collectTreeNames(t.x, acc); collectTreeNames(t.y, acc); break;
-    case "Le": collectTreeNames(t.x, acc); collectTreeNames(t.t, acc); break;
-    case "El":
-      collectTreeNames(t.x, acc);
-      for (const a of t.arms) collectTreeNames(a.body, acc);
-      break;
-  }
-}
-
-function collectElimScrutineeNames(t: Tree, acc: Set<string>): void {
-  switch (t.k) {
-    case "Nm":
-    case "Nu": break;
-    case "Ap":
-    case "ApNl": collectElimScrutineeNames(t.f, acc); collectElimScrutineeNames(t.x, acc); break;
-    case "Pa": collectElimScrutineeNames(t.t, acc); break;
-    case "Op": collectElimScrutineeNames(t.x, acc); collectElimScrutineeNames(t.y, acc); break;
-    case "Le": collectElimScrutineeNames(t.x, acc); collectElimScrutineeNames(t.t, acc); break;
-    case "El": {
-      let x = t.x;
-      while (x.k === "Pa") x = x.t;
-      if (x.k === "Nm") acc.add(x.s);
-      collectElimScrutineeNames(t.x, acc);
-      for (const a of t.arms) collectElimScrutineeNames(a.body, acc);
-      break;
-    }
-  }
-}
-
-function findLargeNumeral(t: Tree, limit: bigint): string | null {
-  switch (t.k) {
-    case "Nu": return BigInt(t.s) > limit ? t.s : null;
-    case "Nm": return null;
-    case "Ap":
-    case "ApNl": return findLargeNumeral(t.f, limit) ?? findLargeNumeral(t.x, limit);
-    case "Pa": return findLargeNumeral(t.t, limit);
-    case "Op": return findLargeNumeral(t.x, limit) ?? findLargeNumeral(t.y, limit);
-    case "Le": return findLargeNumeral(t.x, limit) ?? findLargeNumeral(t.t, limit);
-    case "El": return findLargeNumeral(t.x, limit) ?? t.arms.reduce<string | null>((acc, a) => acc ?? findLargeNumeral(a.body, limit), null);
-  }
-}
-
-function treeHasSucApp(t: Tree): boolean {
-  switch (t.k) {
-    case "Nm":
-    case "Nu": return false;
-    case "Ap":
-    case "ApNl": return (t.f.k === "Nm" && t.f.s === "suc") || treeHasSucApp(t.f) || treeHasSucApp(t.x);
-    case "Pa": return treeHasSucApp(t.t);
-    case "Op": return treeHasSucApp(t.x) || treeHasSucApp(t.y);
-    case "Le": return treeHasSucApp(t.x) || treeHasSucApp(t.t);
-    case "El": return treeHasSucApp(t.x) || t.arms.some((a) => treeHasSucApp(a.body));
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Whole-file text & chunked proof emission (supports files up to 40+ KB).
-// ---------------------------------------------------------------------------
-
-const CHUNK_SOUND_LEMMAS = `law str_app_assoc:
-  for a: String
-  for b: String
-  for c: String
-  {String.append(a, String.append(b, c)) == String.append(String.append(a, b), c) : String}
-def str_app_assoc(a, b, c):
-  match a:
-    case SNil{}: {==}
-    case SCon{ch, r}:
-      %str_app_assoc(r, b, c) : {SCon{ch, String.append(r, String.append(b, c))} == SCon{ch, _} : String}
-      {==}
-
-law unlines_append:
-  for a: List<&2, String>
-  for +b: List<&2, String>
-  {unlines(List.append(&2, String, a, b)) == String.append(unlines(a), unlines(b)) : String}
-def unlines_append(a, b):
-  match a:
-    case Nil{}: {==}
-    case +l <> +r:
-      %str_app_assoc(l, String.append("\\n", unlines(r)), unlines(b)) : {String.append(l, String.append("\\n", unlines(List.append(&2, String, r, b)))) == _ : String}
-      %unlines_append(r, b) : {String.append(l, String.append("\\n", unlines(List.append(&2, String, r, b)))) == String.append(l, String.append("\\n", _)) : String}
-      {==}
-
-law unlines_flatten:
-  for cs: List<&2, List<&2, String>>
-  {unlines(List.concat(&2, String, cs)) == String.concat(map_unlines(cs)) : String}
-def unlines_flatten(cs):
-  match cs:
-    case Nil{}: {==}
-    case +c <> +r:
-      %unlines_flatten(r) : {unlines(List.append(&2, String, c, List.concat(&2, String, r))) == String.append(unlines(c), _) : String}
-      unlines_append(c, List.concat(&2, String, r))
-`;
-
-function emitWholeFileProofs(sf: SpecFileAst, specText: string, eqRefs?: ReadonlySet<string>): string[] {
-  const entries = expectedFileEntries(specText);
-  const rejoined = entries.map((e) => e + "\n").join("");
-  if (rejoined !== specText) reject("specs/Lib.antt line normalization mismatch");
-  const out: string[] = [
-    RULE,
-    "# Single syntax tree for the whole specs/Lib.antt file.",
-    RULE,
-  ];
-  if (eqRefs?.size) {
-    for (const d of collectDefs(sf)) {
-      if (!eqRefs.has(d.name)) continue;
-      const eqsExpr = bendList(d.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`));
-      out.push(`def d_${d.name}() -> List<&2, Eq>:\n  ${eqsExpr}\n`);
-    }
-  }
-  out.push(`def spec() -> SpecFile:\n  ${renderSpecFile(sf, eqRefs)}\n`);
-
-  if (specText.length <= CHUNK_THRESHOLD) {
-    out.push(
-      `def file_text() -> {show_file(spec()) == [\n    ${entries.map(quote).join(",\n    ")}\n  ] : List<&2, String>}:\n  {==}\n`,
-      `def file_text_exact() -> {unlines(show_file(spec())) == ${quote(specText)} : String}:\n  {==}\n`,
-    );
-  } else {
-    const chunks: string[][] = [];
-    let cur: string[] = [];
-    let curBytes = 0;
-    for (const entry of entries) {
-      const len = entry.length + 1;
-      if (cur.length && curBytes + len > CHUNK_TARGET) {
-        chunks.push(cur);
-        cur = [];
-        curBytes = 0;
-      }
-      cur.push(entry);
-      curBytes += len;
-    }
-    if (cur.length) chunks.push(cur);
-    const chunkStrings = chunks.map((c) => c.map((e) => e + "\n").join(""));
-    if (chunkStrings.join("") !== specText) reject("chunked spec reassembly mismatch");
-    out.push(
-      CHUNK_SOUND_LEMMAS,
-      `def file_chunks() -> List<&2, List<&2, String>>:\n  [\n    ${chunks.map((c) => `[${c.map(quote).join(", ")}]`).join(",\n    ")}\n  ]\n`,
-      `def file_text() -> {show_file(spec()) == List.concat(&2, String, file_chunks()) : List<&2, String>}:\n  {==}\n`,
-      `def file_text_chunks() -> {map_unlines(file_chunks()) == [\n    ${chunkStrings.map(quote).join(",\n    ")}\n  ] : List<&2, String>}:\n  {==}\n`,
-    );
-  }
-
-  out.push(
-    "def file_imports_ok() -> {imports_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_datas_ok() -> {datas_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_heads_ok() -> {eq_heads_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_reads_ok() -> {file_reads(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_str_helpers_ok() -> {str_helpers_ok(spec()) == True{} : Bool}:\n  {==}\n",
-  );
-  return out;
-}
+const PRIM_FUNCTIONS: Record<string, [string, string[], string]> = {
+  not: ["Bool.not", ["Boo"], "Boo"],
+};
 
 // ---------------------------------------------------------------------------
 // In-memory Bend equation discovery (untrusted hints; Bend checks everything).
@@ -622,6 +131,21 @@ function splitCommas(s: string): string[] {
   let now = "";
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!;
+    if (ch === '"') {
+      now += ch;
+      i++;
+      while (i < s.length) {
+        now += s[i]!;
+        if (s[i] === "\\" && i + 1 < s.length) {
+          i++;
+          now += s[i]!;
+        } else if (s[i] === '"') {
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
     if ("({[<".includes(ch)) depth++;
     else if (")}]>".includes(ch) && !(ch === ">" && (s[i - 1] === "-" || s[i - 1] === "="))) depth--;
     if (ch === "," && depth === 0) {
@@ -765,6 +289,102 @@ function normBendType(t: string): string {
   return t.replace(/&2\s*<&>\s*&2/g, "&2").replace(/&1\s*<&>\s*&[12]|&2\s*<&>\s*&1/g, "&1");
 }
 
+function wordWidthOf(rawType: string): string | null {
+  const t = normBendType(rawType).trim();
+  if (t === "Word.Nil") return "0n";
+  if (t.startsWith("Word.Con<") && t.endsWith(">")) return `1n+(${t.slice(9, -1).trim()})`;
+  if (t.startsWith("Word(") && t.endsWith(")")) {
+    let d = 0;
+    for (let i = 4; i < t.length; i++) {
+      if (t[i] === "(") d++;
+      else if (t[i] === ")") {
+        d--;
+        if (d === 0) return i === t.length - 1 ? t.slice(5, -1).trim() : null;
+      }
+    }
+  }
+  return null;
+}
+
+function extractWidthArg(rawType: string): string | null {
+  const direct = wordWidthOf(rawType);
+  if (direct !== null) return direct;
+  const t = normBendType(rawType).trim();
+  // Look for a unique `Word(...)` / `Word.Nil` / `Word.Con<...>` inside compound types like `Pair(Bool, Word(32n))`.
+  const idx = t.indexOf("Word");
+  if (idx < 0) return null;
+  if (t.slice(idx).startsWith("Word.Nil")) return "0n";
+  if (t.slice(idx).startsWith("Word.Con<")) {
+    let d = 0;
+    for (let i = idx + 8; i < t.length; i++) {
+      if (t[i] === "<") d++;
+      else if (t[i] === ">") {
+        d--;
+        if (d === 0) return `1n+(${t.slice(idx + 9, i).trim()})`;
+      }
+    }
+    return null;
+  }
+  if (t.slice(idx).startsWith("Word(")) {
+    let d = 0;
+    for (let i = idx + 4; i < t.length; i++) {
+      if (t[i] === "(") d++;
+      else if (t[i] === ")") {
+        d--;
+        if (d === 0) return t.slice(idx + 5, i).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function replaceFirstWordWidth(rawType: string, rep: string): string | null {
+  const t = normBendType(rawType).trim();
+  if (t === "Word.Nil") return `Word(${rep})`;
+  if (t.startsWith("Word.Con<") && t.endsWith(">")) return `Word(${rep})`;
+  const idx = t.indexOf("Word(");
+  if (idx >= 0) {
+    let d = 0;
+    for (let i = idx + 4; i < t.length; i++) {
+      if (t[i] === "(") d++;
+      else if (t[i] === ")") {
+        d--;
+        if (d === 0) return `${t.slice(0, idx)}Word(${rep})${t.slice(i + 1)}`;
+      }
+    }
+  }
+  const idxNil = t.indexOf("Word.Nil");
+  if (idxNil >= 0) return `${t.slice(0, idxNil)}Word(${rep})${t.slice(idxNil + 8)}`;
+  const idxCon = t.indexOf("Word.Con<");
+  if (idxCon >= 0) {
+    let d = 0;
+    for (let i = idxCon + 8; i < t.length; i++) {
+      if (t[i] === "<") d++;
+      else if (t[i] === ">") {
+        d--;
+        if (d === 0) return `${t.slice(0, idxCon)}Word(${rep})${t.slice(i + 1)}`;
+      }
+    }
+  }
+  return null;
+}
+
+function peelSuccWidth(w: string): string | null {
+  const s = w.trim();
+  const hit = findSucc(s);
+  if (hit && !hit[0] && !hit[2]) return hit[1].trim();
+  if (s.startsWith("1n+")) {
+    const rest = s.slice(3).trim();
+    return rest.startsWith("(") && rest.endsWith(")") ? rest.slice(1, -1).trim() : rest;
+  }
+  const m = /^(\d+)n$/.exec(s);
+  if (m) {
+    const k = Number(m[1]!);
+    if (k > 0) return `${k - 1}n`;
+  }
+  return null;
+}
+
 function isBendData(catalog: Catalog, rawType: string): boolean {
   const t = normBendType(rawType).trim();
   if (["Nat", "Bool", "Unit", "Empty", "Cmp", "U32", "Char", "F32", "String", "Set", "Image"].includes(t)) return true;
@@ -772,7 +392,7 @@ function isBendData(catalog: Catalog, rawType: string): boolean {
       t.startsWith("IO(") || t.startsWith("IO.OP<") || t.startsWith("@") || t.startsWith("&") || t.startsWith("{")) {
     return false;
   }
-  if (t.startsWith("Word(")) return true;
+  if (wordWidthOf(t) !== null) return true;
   const base = typeRoot(t);
   const key = catalog.byName.get(base);
   if (!key) return false;
@@ -793,12 +413,7 @@ function mentionsExcludedType(t: string): string | null {
   if (/\bF32\b/.test(t)) return "F32 float";
   if (t.startsWith("IO(") || t.startsWith("IO.OP<")) return "IO effect";
   if (t.startsWith("@")) return "closure / higher-order function";
-  if (t.startsWith("Word(")) return "Word(n) type";
   return null;
-}
-
-class FallbackReason extends Error {
-  constructor(reason: string) { super(reason); }
 }
 
 interface TypeInfo {
@@ -808,9 +423,15 @@ interface TypeInfo {
   elType: string;
   mirrored: boolean;
   canReify: boolean;
+  canReifyLossy: boolean;
   encName: string | null;
   decName: string | null;
   decEncName: string | null;
+  widthParam: boolean;
+  bendTemplate: string | null;
+  lenName: string | null;
+  toBendName: string | null;
+  substName: string | null;
   isData: boolean;
   isEmpty: boolean;
   variants: {
@@ -830,6 +451,13 @@ interface CtorEntry {
   result: string;
 }
 
+interface ErasedWidthRec {
+  paramName: string;
+  paramIdx: number;
+  liveIdx: number;
+  ti: TypeInfo;
+}
+
 interface FnEntry {
   antt: string;
   bend: string;
@@ -840,6 +468,7 @@ interface FnEntry {
   argCodes: string[];
   resultBend: string;
   resultCode: string;
+  erasedWidthRec: ErasedWidthRec | null;
 }
 
 interface LitEntry {
@@ -864,27 +493,69 @@ interface GuardEntry {
 }
 
 function encFor(bendType: string, anttType: string, typeByAnTT: Map<string, TypeInfo>): string | null {
-  if (bendType === "U32") return "U32.to_nat";
-  if (bendType === "Char") return "char_to_nat";
+  if (bendType === "U32") return "B.u32_to_bin";
+  if (bendType === "Char") return "B.char_to_bin";
   return typeByAnTT.get(anttType)?.encName ?? null;
 }
 
 function decFor(bendType: string, anttType: string, typeByAnTT: Map<string, TypeInfo>): string | null {
-  if (bendType === "U32") return "U32.from_nat";
-  if (bendType === "Char") return "char_from_nat";
+  if (bendType === "U32") return "B.u32_from_bin";
+  if (bendType === "Char") return "B.char_from_bin";
   return typeByAnTT.get(anttType)?.decName ?? null;
 }
 
 function decEncFor(bendType: string, anttType: string, typeByAnTT: Map<string, TypeInfo>): string | null {
-  if (bendType === "U32") return "u32_from_to";
-  if (bendType === "Char") return "char_from_to";
+  if (bendType === "U32") return "UL.u32_from_to_bin";
+  if (bendType === "Char") return "UL.char_from_to_bin";
   return typeByAnTT.get(anttType)?.decEncName ?? null;
 }
 
-function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Map<string, string>): string {
-  if (t.k === "Pa") return renderLitValue(t.t, ctorByAnTT, litVals);
+function encExpr(bendType: string, anttType: string, expr: string, typeByAnTT: Map<string, TypeInfo>): string {
+  if (bendType === "U32") return `B.u32_to_bin(${expr})`;
+  if (bendType === "Char") return `B.char_to_bin(${expr})`;
+  const ti = typeByAnTT.get(anttType);
+  if (!ti?.encName) return expr;
+  if (ti.widthParam) {
+    const w = extractWidthArg(bendType);
+    if (!w) throw new FallbackReason(`cannot extract Word width from ${bendType}`);
+    return `${ti.encName}(${w}, ${expr})`;
+  }
+  return `${ti.encName}(${expr})`;
+}
+
+function decExpr(bendType: string, anttType: string, expr: string, typeByAnTT: Map<string, TypeInfo>): string {
+  if (bendType === "U32") return `B.u32_from_bin(${expr})`;
+  if (bendType === "Char") return `B.char_from_bin(${expr})`;
+  const ti = typeByAnTT.get(anttType);
+  if (!ti?.decName) return expr;
+  if (ti.widthParam) {
+    const w = extractWidthArg(bendType);
+    if (!w) throw new FallbackReason(`cannot extract Word width from ${bendType}`);
+    return `${ti.decName}(${w}, ${expr})`;
+  }
+  return `${ti.decName}(${expr})`;
+}
+
+function decEncExpr(bendType: string, anttType: string, expr: string, typeByAnTT: Map<string, TypeInfo>): string | null {
+  if (bendType === "U32") return `UL.u32_from_to_bin(${expr})`;
+  if (bendType === "Char") return `UL.char_from_to_bin(${expr})`;
+  const ti = typeByAnTT.get(anttType);
+  if (!ti?.decEncName) return null;
+  if (ti.widthParam) {
+    const w = extractWidthArg(bendType);
+    if (!w) return null;
+    return `${ti.decEncName}(${w}, ${expr})`;
+  }
+  return `${ti.decEncName}(${expr})`;
+}
+
+function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Map<string, string>, expectedCode?: string): string {
+  if (t.k === "Pa") return renderLitValue(t.t, ctorByAnTT, litVals, expectedCode);
   if (t.k === "Nu") {
-    if (t.s.length > 5) throw new FallbackReason(`large numeral (${t.s}) in literal`);
+    if (expectedCode === "Big") {
+      return t.s.length <= 4 ? `B.nat_to_bin(${t.s}n)` : `B.dec_to_bin(${quote(t.s)})`;
+    }
+    if (t.s.length > 4) return `B.dec_to_bin(${quote(t.s)})`;
     return `${t.s}n`;
   }
   if (t.k === "Nm") {
@@ -902,7 +573,7 @@ function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Ma
     if (cur.k !== "Nm") throw new FallbackReason("non-name head in literal");
     const c = ctorByAnTT.get(cur.s);
     if (!c || c.args.length !== xs.length) throw new FallbackReason(`unknown constructor ${cur.s} in literal`);
-    return `${c.elCtor}{${xs.map((a) => renderLitValue(a, ctorByAnTT, litVals)).join(", ")}}`;
+    return `${c.elCtor}{${xs.map((a, i) => renderLitValue(a, ctorByAnTT, litVals, c.args[i])).join(", ")}}`;
   }
   throw new FallbackReason(`unsupported literal kind ${t.k}`);
 }
@@ -914,9 +585,23 @@ function findCall(s: string, head: string): [string, string[], string] | null {
     const i = s.indexOf(needle, pos);
     if (i < 0) return null;
     if (i > 0 && /[\w.]/.test(s[i - 1]!)) { pos = i + 1; continue; }
+    let inStr = false;
+    for (let k = 0; k < i; k++) {
+      if (s[k] === '"') inStr = !inStr;
+      else if (inStr && s[k] === "\\") k++;
+    }
+    if (inStr) { pos = i + 1; continue; }
     let depth = 0;
     let end = -1;
     for (let j = i + head.length; j < s.length; j++) {
+      if (s[j] === '"') {
+        j++;
+        while (j < s.length && s[j] !== '"') {
+          if (s[j] === "\\") j++;
+          j++;
+        }
+        continue;
+      }
       if (s[j] === "(") depth++;
       else if (s[j] === ")") { depth--; if (depth === 0) { end = j; break; } }
     }
@@ -926,13 +611,56 @@ function findCall(s: string, head: string): [string, string[], string] | null {
 }
 
 function findSucc(s: string): [string, string, string] | null {
-  const i = s.indexOf("(1n+");
-  if (i < 0) return null;
-  let depth = 0;
-  for (let j = i; j < s.length; j++) {
-    if (s[j] === "(") depth++;
-    else if (s[j] === ")") depth--;
-    if (depth === 0) return [s.slice(0, i), s.slice(i + 4, j), s.slice(j + 1)];
+  let pos = 0;
+  while (true) {
+    const i = s.indexOf("(1n+", pos);
+    if (i < 0) return null;
+    if (i > 0 && /[\w.]/.test(s[i - 1]!)) { pos = i + 1; continue; }
+    let inStr = false;
+    for (let k = 0; k < i; k++) {
+      if (s[k] === '"') inStr = !inStr;
+      else if (inStr && s[k] === "\\") k++;
+    }
+    if (inStr) { pos = i + 1; continue; }
+    let depth = 0;
+    let hasTopComma = false;
+    let end = -1;
+    for (let j = i; j < s.length; j++) {
+      if (s[j] === '"') {
+        j++;
+        while (j < s.length && s[j] !== '"') {
+          if (s[j] === "\\") j++;
+          j++;
+        }
+        continue;
+      }
+      if (s[j] === "(") depth++;
+      else if (s[j] === ")") { depth--; if (depth === 0) { end = j; break; } }
+      else if (s[j] === "," && depth === 1) hasTopComma = true;
+    }
+    if (end < 0) return null;
+    if (hasTopComma) { pos = i + 1; continue; }
+    return [s.slice(0, i), s.slice(i + 4, end), s.slice(end + 1)];
+  }
+}
+
+function evalSmallNat(s: string): number | null {
+  const t = s.trim();
+  const m = /^(\d+)n$/.exec(t);
+  if (m) return Number(m[1]!);
+  if (t.startsWith("(") && t.endsWith(")")) {
+    let d = 0;
+    let wraps = true;
+    for (let i = 0; i < t.length - 1; i++) {
+      if (t[i] === "(") d++;
+      else if (t[i] === ")") { d--; if (d === 0) { wraps = false; break; } }
+    }
+    if (wraps) return evalSmallNat(t.slice(1, -1));
+  }
+  const addM = /^(\d+)n\+(.+)$/.exec(t);
+  if (addM) {
+    const rhs = evalSmallNat(addM[2]!);
+    return rhs !== null ? Number(addM[1]!) + rhs : null;
   }
   return null;
 }
@@ -1055,60 +783,69 @@ function replaceVarInPat(p: Tree, vName: string, rep: Tree): [Tree, boolean] {
   return [p, false];
 }
 
-function peelPa(t: Tree): Tree {
-  let cur = t;
-  while (cur.k === "Pa") cur = cur.t;
-  return cur;
+interface GuardExpr {
+  code: string;
+  isBin: boolean;
+  ty?: string;
 }
 
-function hasEl(t: Tree): boolean {
-  switch (t.k) {
-    case "El": return true;
-    case "Pa": return hasEl(t.t);
-    case "Ap": case "ApNl": return hasEl(t.f) || hasEl(t.x);
-    case "Op": return hasEl(t.x) || hasEl(t.y);
-    case "Le": return hasEl(t.x) || hasEl(t.t);
-    default: return false;
-  }
+function guardToBin(e: GuardExpr): string {
+  return e.isBin ? e.code : `B.nat_to_bin(${e.code})`;
 }
 
-function renderArmsAst(arms: { c: string; vs: string[]; body: Tree }[]): string {
-  let s = "No{}";
-  for (let i = arms.length - 1; i >= 0; i--) {
-    const a = arms[i]!;
-    s = `Ar{${quote(a.c)}, ${bendList(a.vs.map(quote))}, ${renderTree(a.body)}, ${s}}`;
-  }
-  return s;
+function guardCoerce(e: GuardExpr, targetCode: string): string {
+  if (targetCode === "Big") return e.isBin ? e.code : `B.nat_to_bin(${e.code})`;
+  if (targetCode === "Num") return e.isBin ? `B.bin_to_nat(${e.code})` : e.code;
+  return e.code;
 }
 
 function renderGuardExpr(
   t: Tree,
   varTypes: Map<string, string>,
-  letSubst: Map<string, string>,
+  letSubst: Map<string, GuardExpr>,
   ctorByAnTT: Map<string, CtorEntry>,
   typeByCode: Map<string, TypeInfo>,
-  fnCallMap: Map<string, string>,
-  guardSet: Set<string>,
-): string {
+  fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
+  guardMap: Map<string, GuardEntry>,
+): GuardExpr {
+  const rec = (u: Tree) => renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap);
   switch (t.k) {
-    case "Pa": return renderGuardExpr(t.t, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
-    case "Nu": return `${t.s}n`;
+    case "Pa": return rec(t.t);
+    case "Nu":
+      return t.s.length > 4
+        ? { code: `B.dec_to_bin(${quote(t.s)})`, isBin: true, ty: "B.Bin" }
+        : { code: `${t.s}n`, isBin: false, ty: "Nat" };
     case "Nm": {
       const sub = letSubst.get(t.s);
       if (sub !== undefined) return sub;
-      if (varTypes.has(t.s)) return t.s;
-      if (t.s === "true") return "True{}";
-      if (t.s === "false") return "False{}";
+      const vt = varTypes.get(t.s);
+      if (vt !== undefined) return { code: t.s, isBin: vt === "B.Bin", ty: vt };
+      if (t.s === "true") return { code: "True{}", isBin: false, ty: "Bool" };
+      if (t.s === "false") return { code: "False{}", isBin: false, ty: "Bool" };
       const c = ctorByAnTT.get(t.s);
-      if (c && c.args.length === 0) return `${c.elCtor}{}`;
+      if (c && c.args.length === 0) return { code: `${c.elCtor}{}`, isBin: false, ty: typeByCode.get(c.result)!.elType };
       const f = fnCallMap.get(t.s);
-      if (f) return f;
+      if (f) return { code: f.tpl, isBin: f.resCode === "Big", ty: typeByCode.get(f.resCode)!.elType };
       throw new FallbackReason(`unsupported guard leaf ${t.s}`);
     }
     case "Op": {
-      const opInfo = OPERATORS[t.o];
-      if (!opInfo) throw new FallbackReason(`unsupported guard operator ${t.o}`);
-      return `${opInfo[0]}(${renderGuardExpr(t.x, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(t.y, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+      const lx = rec(t.x);
+      const ly = rec(t.y);
+      if (t.o in BOOL_OPERATORS) {
+        return { code: `${BOOL_OPERATORS[t.o]!}(${lx.code}, ${ly.code})`, isBin: false, ty: "Bool" };
+      }
+      const ao = ARITH_OPERATORS[t.o];
+      if (!ao) throw new FallbackReason(`unsupported guard operator ${t.o}`);
+      if (t.o === "^") {
+        if (!ly.isBin) {
+          return { code: `B.bin_pow_nat(${guardToBin(lx)}, ${ly.code})`, isBin: true, ty: "B.Bin" };
+        }
+        return { code: `B.bin_pow(${guardToBin(lx)}, ${ly.code})`, isBin: true, ty: "B.Bin" };
+      }
+      if (lx.isBin || ly.isBin) {
+        return { code: `${ao[1]}(${guardToBin(lx)}, ${guardToBin(ly)})`, isBin: true, ty: "B.Bin" };
+      }
+      return { code: `${ao[0]}(${lx.code}, ${ly.code})`, isBin: false, ty: "Nat" };
     }
     case "Ap":
     case "ApNl": {
@@ -1122,50 +859,88 @@ function renderGuardExpr(
       const h = cur.s;
       if (h === "ltb" && xs.length === 2) {
         const rhs = peelPa(xs[1]!);
+        const lx = rec(xs[0]!);
         if (rhs.k === "Nu" && rhs.s === U64_LIMIT) {
-          return `fits_u64(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+          return { code: lx.isBin ? `B.fits_u64_bin(${lx.code})` : `B.fits_u64(${lx.code})`, isBin: false, ty: "Bool" };
         }
-        return `Nat.is_lt(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[1]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+        const ly = rec(xs[1]!);
+        if (lx.isBin || ly.isBin) {
+          return { code: `B.bin_is_lt(${guardToBin(lx)}, ${guardToBin(ly)})`, isBin: false, ty: "Bool" };
+        }
+        return { code: `Nat.is_lt(${lx.code}, ${ly.code})`, isBin: false, ty: "Bool" };
+      }
+      if (h in PRIM_CMP_FUNCTIONS && xs.length === 2) {
+        const [natOp, binOp] = PRIM_CMP_FUNCTIONS[h]!;
+        const lx = rec(xs[0]!);
+        const ly = rec(xs[1]!);
+        if (lx.isBin || ly.isBin) {
+          return { code: `${binOp}(${guardToBin(lx)}, ${guardToBin(ly)})`, isBin: false, ty: "Bool" };
+        }
+        return { code: `${natOp}(${lx.code}, ${ly.code})`, isBin: false, ty: "Bool" };
+      }
+      if (h in PRIM_BIN_FUNCTIONS && xs.length === 2) {
+        const [natOp, binOp] = PRIM_BIN_FUNCTIONS[h]!;
+        const lx = rec(xs[0]!);
+        const ly = rec(xs[1]!);
+        if (lx.isBin || ly.isBin) {
+          return { code: `${binOp}(${guardToBin(lx)}, ${guardToBin(ly)})`, isBin: true, ty: "B.Bin" };
+        }
+        if (natOp) return { code: `${natOp}(${lx.code}, ${ly.code})`, isBin: false, ty: "Nat" };
+        return { code: `B.bin_to_nat(${binOp}(B.nat_to_bin(${lx.code}), B.nat_to_bin(${ly.code})))`, isBin: false, ty: "Nat" };
       }
       if (h === "cond" && xs.length === 3) {
-        return `Bool.pick(Bool, ${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[1]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[2]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+        const lc = rec(xs[0]!);
+        const lt = rec(xs[1]!);
+        const lf = rec(xs[2]!);
+        if (lt.isBin || lf.isBin) {
+          return { code: `Bool.pick(B.Bin, ${lc.code}, ${guardToBin(lt)}, ${guardToBin(lf)})`, isBin: true, ty: "B.Bin" };
+        }
+        const pickTy = lt.ty ?? lf.ty ?? "Bool";
+        return { code: `Bool.pick(${pickTy}, ${lc.code}, ${lt.code}, ${lf.code})`, isBin: false, ty: pickTy };
       }
-      if (guardSet.has(h)) {
-        return `fits_${h}(${xs.map((a) => renderGuardExpr(a, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)).join(", ")})`;
+      const ge = guardMap.get(h);
+      if (ge) {
+        const args = xs.map((a, i) => guardCoerce(rec(a), ge.argCodes[i]!));
+        return { code: `fits_${h}(${args.join(", ")})`, isBin: false, ty: "Bool" };
       }
       if (h in PRIM_FUNCTIONS) {
-        return `${PRIM_FUNCTIONS[h]![0]}(${xs.map((a) => renderGuardExpr(a, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)).join(", ")})`;
+        return { code: `${PRIM_FUNCTIONS[h]![0]}(${xs.map((a) => rec(a).code).join(", ")})`, isBin: false, ty: "Bool" };
       }
       const c = ctorByAnTT.get(h);
       if (c && c.args.length === xs.length) {
-        return `${c.elCtor}{${xs.map((a) => renderGuardExpr(a, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)).join(", ")}}`;
+        const args = xs.map((a, i) => guardCoerce(rec(a), c.args[i]!));
+        return { code: `${c.elCtor}{${args.join(", ")}}`, isBin: false, ty: typeByCode.get(c.result)!.elType };
       }
-      const fnTpl = fnCallMap.get(h);
-      if (fnTpl) {
-        const renderedArgs = xs.map((a) => renderGuardExpr(a, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet));
-        return fnTpl.replace(/\$(\d+)/g, (_, i) => renderedArgs[Number(i)]!);
+      const fnInfo = fnCallMap.get(h);
+      if (fnInfo) {
+        const renderedArgs = xs.map((a, i) => guardCoerce(rec(a), fnInfo.argCodes[i]!));
+        return {
+          code: fnInfo.tpl.replace(/\$(\d+)/g, (_, i) => renderedArgs[Number(i)]!),
+          isBin: fnInfo.resCode === "Big",
+          ty: typeByCode.get(fnInfo.resCode)!.elType,
+        };
       }
       throw new FallbackReason(`unsupported guard call ${h}`);
     }
     case "Le": {
-      const val = renderGuardExpr(t.x, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+      const val = rec(t.x);
       const nextSubst = new Map(letSubst);
       nextSubst.set(t.v, val);
-      return renderGuardExpr(t.t, varTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+      return renderGuardExpr(t.t, varTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap);
     }
     case "El": {
       const firstCtor = t.arms[0] && ctorByAnTT.get(t.arms[0].c);
       if (!firstCtor) throw new FallbackReason("unknown ctor in guard elim");
       const domCode = firstCtor.result;
       const domTy = typeByCode.get(domCode)!.elType;
-      const scrutCode = renderGuardExpr(t.x, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+      const scrutCode = rec(t.x).code;
       if (domCode === "Boo" && t.arms.length === 2) {
         const ta = t.arms.find((a) => a.c === "true" && a.vs.length === 0);
         const fa = t.arms.find((a) => a.c === "false" && a.vs.length === 0);
         if (ta && fa) {
-          const tb = renderGuardExpr(ta.body, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
-          const fb = renderGuardExpr(fa.body, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
-          return `Bool.pick(Bool, ${scrutCode}, ${tb}, ${fb})`;
+          const tb = rec(ta.body);
+          const fb = rec(fa.body);
+          return { code: `Bool.pick(Bool, ${scrutCode}, ${tb.code}, ${fb.code})`, isBin: false };
         }
       }
       const armStrs = t.arms.map((a) => {
@@ -1184,23 +959,13 @@ function renderGuardExpr(
             lamParts.push(`+${v}`);
           }
         }
-        const body = renderGuardExpr(a.body, nextTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+        const body = renderGuardExpr(a.body, nextTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
         const tag = c.elCtor.split(".").at(-1)!;
         return lamParts.length === 0 ? `${tag}: ${body}` : `${tag}: ${lamParts.join(" => ")} => ${body}`;
       });
-      return `app_el(${domTy}, Bool, ${scrutCode}, \\{${armStrs.join("; ")}})`;
+      return { code: `app_el(${domTy}, Bool, ${scrutCode}, \\{${armStrs.join("; ")}})`, isBin: false };
     }
   }
-}
-
-function unwindLhs(l: Tree): Tree[] {
-  const xs: Tree[] = [];
-  let cur = l;
-  while (cur.k === "Ap" || cur.k === "Pa") {
-    if (cur.k === "Pa") cur = cur.t;
-    else { xs.unshift(cur.x); cur = cur.f; }
-  }
-  return xs;
 }
 
 /** Expand guard clauses into Bend match cases, lifting nested `elim`s over pattern variables into flat patterns. */
@@ -1208,8 +973,8 @@ function emitGuardDefAndProof(
   g: GuardEntry,
   typeByCode: Map<string, TypeInfo>,
   ctorByAnTT: Map<string, CtorEntry>,
-  fnCallMap: Map<string, string>,
-  guardSet: Set<string>,
+  fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
+  guardMap: Map<string, GuardEntry>,
 ): { defCode: string; proofCode: string } {
   const params = g.argCodes.map((c, i) => `+a${i}: ${typeByCode.get(c)!.elType}`);
   const pNames = g.argCodes.map((_, i) => `a${i}`);
@@ -1251,7 +1016,7 @@ function emitGuardDefAndProof(
   const branches: GuardBranch[] = [];
   for (const eq of g.def.eqs) {
     for (const raw of expandClause(unwindLhs(eq.l), eq.r)) {
-      const bodyCode = renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardSet);
+      const bodyCode = renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
       branches.push({ ...raw, bodyCode });
     }
   }
@@ -1285,7 +1050,7 @@ function emitGuardDefAndProof(
   const proveNode = (
     rawNode: Tree,
     scope: ScopeVar[],
-    letSubst: Map<string, string>,
+    letSubst: Map<string, GuardExpr>,
     envItems: string[],
     inTail: boolean,
   ): string => {
@@ -1303,17 +1068,17 @@ function emitGuardDefAndProof(
           return proveComputedEl(node.x, node.v, inner.arms, scope, letSubst, envItems);
         }
       }
-      const valCode = renderGuardExpr(node.x, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+      const valExpr = renderGuardExpr(node.x, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap);
       const nextSubst = new Map(letSubst);
-      nextSubst.set(node.v, valCode);
+      nextSubst.set(node.v, valExpr);
       const nextEnv = [`Bind{${quote(node.v)}, eval(${renderTree(node.x)}, [${envItems.join(", ")}], Nil{})}`, ...envItems];
       return proveNode(node.t, scope, nextSubst, nextEnv, inTail);
     }
 
     if (node.k === "Op" && (node.o === "&&" || node.o === "||")) {
       const cong = node.o === "&&" ? "guard_and_cong" : "guard_or_cong";
-      const lCode = renderGuardExpr(node.x, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
-      const rCode = renderGuardExpr(node.y, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+      const lCode = renderGuardExpr(node.x, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
+      const rCode = renderGuardExpr(node.y, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
       const pL = hasEl(node.x) ? proveNode(node.x, scope, letSubst, envItems, false) : "{==}";
       const pR = hasEl(node.y) ? proveNode(node.y, scope, letSubst, envItems, false) : "{==}";
       const lVal = `eval(${renderTree(node.x)}, [${envItems.join(", ")}], Nil{})`;
@@ -1324,7 +1089,7 @@ function emitGuardDefAndProof(
     if (node.k === "El") {
       const sx = peelPa(node.x);
       if (sx.k === "Nm" && inTail) {
-        const bendName = letSubst.get(sx.s) ?? sx.s;
+        const bendName = letSubst.get(sx.s)?.code ?? sx.s;
         if (scope.some((v) => v.bend === bendName)) {
           return emitArmMatch(bendName, node.arms, scope, letSubst, envItems);
         }
@@ -1339,7 +1104,7 @@ function emitGuardDefAndProof(
     scrutBend: string,
     arms: { c: string; vs: string[]; body: Tree }[],
     scope: ScopeVar[],
-    letSubst: Map<string, string>,
+    letSubst: Map<string, GuardExpr>,
     envItems: string[],
   ): string => {
     const cases = arms.map((a) => {
@@ -1354,7 +1119,7 @@ function emitGuardDefAndProof(
         const argCode = c.args[i]!;
         const argTy = typeByCode.get(argCode)!.elType;
         nextScope.push({ bend: gf, code: argCode, elType: argTy });
-        nextSubst.set(v, gf);
+        nextSubst.set(v, { code: gf, isBin: argTy === "B.Bin" });
         armBinds.push(`Bind{${quote(v)}, Ok{${argCode}{}, ${gf}}}`);
         return `+${gf}`;
       });
@@ -1370,7 +1135,7 @@ function emitGuardDefAndProof(
     letVar: string | null,
     arms: { c: string; vs: string[]; body: Tree }[],
     scope: ScopeVar[],
-    letSubst: Map<string, string>,
+    letSubst: Map<string, GuardExpr>,
     envItems: string[],
   ): string => {
     if (hasEl(scrutTree)) throw new FallbackReason(`nested elim in scrutinee of guard ${g.antt}`);
@@ -1379,7 +1144,7 @@ function emitGuardDefAndProof(
     const domCode = firstCtor.result;
     const domTy = typeByCode.get(domCode)!.elType;
     const vTypes = scopeVarTypes(scope);
-    const scrutCode = renderGuardExpr(scrutTree, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+    const scrutCode = renderGuardExpr(scrutTree, vTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
     const id = ++elSerial;
     const pName = `mean_el_${g.antt}_${id}`;
     const gsVar = `b2r_gs_${id}`;
@@ -1388,8 +1153,8 @@ function emitGuardDefAndProof(
     const helperScope: ScopeVar[] = [...scope, { bend: gsVar, code: domCode, elType: domTy }];
     const helperVTypes = scopeVarTypes(helperScope);
     const helperSubst = new Map(letSubst);
-    if (letVar) helperSubst.set(letVar, gsVar);
-    const rhsEl = renderGuardExpr({ k: "El", x: { k: "Nm", s: gsVar }, arms }, helperVTypes, helperSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+    if (letVar) helperSubst.set(letVar, { code: gsVar, isBin: domTy === "B.Bin" });
+    const rhsEl = renderGuardExpr({ k: "El", x: { k: "Nm", s: gsVar }, arms }, helperVTypes, helperSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
     const pParams = helperScope.map((v) => `+${v.bend}: ${v.elType}`).join(", ");
     const pLhs = `eval_m(${renderArmsAst(arms)}, [${helperEnv.join(", ")}], EvArms{open(${sWrap})})`;
     const pRhs = `Ok{Boo{}, ${rhsEl}}`;
@@ -1472,6 +1237,39 @@ def use_reify(-A: Type, -M: Data, -dec: M -> A, -P: A -> Type, -x: A,
     case Tuple{+m, e}:
       %e : P(_)
       k(m)
+
+type Reified<A: Type, M: Data, enc: A -> M, dec: M -> A, x: A> is Type:
+  Reify{m: M, ed: {dec(m) == x : A}, ee: {m == enc(dec(m)) : M}}
+
+def use_reify_lossy(-A: Type, -M: Data, -enc: A -> M, -dec: M -> A, -P: A -> Type, -x: A,
+                    p: Reified<A, M, enc, dec, x>,
+                    k: @+m: M -> @+ee: {m == enc(dec(m)) : M} -> P(dec(m))) -> P(x):
+  match p:
+    case Reify{+m, ed, +ee}:
+      %ed : P(_)
+      k(m, ee)
+
+def dup_u32(-P: U32 -> Type, x: U32, k: @+y: U32 -> P(y)) -> P(x):
+  match x:
+    case U32{w}: k(U32{w})
+
+def dup_char(-P: Char -> Type, x: Char, k: @+y: Char -> P(y)) -> P(x):
+  match x:
+    case Chr{u}: k(Chr{u})
+
+def dup_nat(-P: Nat -> Type, x: Nat, k: @+y: Nat -> P(y)) -> P(x):
+  match x:
+    case 0n: k(0n)
+    case 1n+p: k(1n+p)
+
+def dup_word(+n: Nat, -P: Word(n) -> Type, w: Word(n), k: @+y: Word(n) -> P(y)) -> P(w):
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: k(WNil{})
+    case 1n+p:
+      match w:
+        case WCon{+b, t}: dup_word(p, y => P(WCon{b, y}), t, +yt => k(WCon{b, yt}))
 
 law sym:
   for -A: Type
@@ -1578,44 +1376,234 @@ def nat_divmod_eq(a, b):
     case 1n+bp: pair_divmod_eta(Nat.divmod.go(a, bp, 0n, 0n))
 `;
 
-const U32_BASIC_LEMMAS = `law nat_cmp_double:
-  for a: Nat
-  for b: Nat
-  {Nat.cmp(a, b) == Nat.cmp(Nat.double(a), Nat.double(b)) : Cmp}
-def nat_cmp_double(a, b):
-  match a b:
-    case 0n 0n: {==}
-    case 0n 1n+bp: {==}
-    case 1n+ap 0n: {==}
-    case 1n+ap 1n+bp: nat_cmp_double(ap, bp)
+const CORE_BIN_LEMMAS = `law val_to_bin_pick:
+  for b: Bool
+  for -x: Val
+  for -y: Val
+  {val_to_bin(Bool.pick(Val, b, x, y)) == Bool.pick(Val, b, val_to_bin(x), val_to_bin(y)) : Val}
+def val_to_bin_pick(b, x, y):
+  match b:
+    case True{}: {==}
+    case False{}: {==}
 
-law nat_cmp_d01:
-  for a: Nat
-  for b: Nat
-  {Word.cmp.fin(False{}, True{}, Nat.cmp(a, b)) == Nat.cmp(Nat.double(a), 1n+Nat.double(b)) : Cmp}
-def nat_cmp_d01(a, b):
-  match a b:
-    case 0n 0n: {==}
-    case 0n 1n+bp: {==}
-    case 1n+ap 0n: {==}
-    case 1n+ap 1n+bp: nat_cmp_d01(ap, bp)
+law bin_pow2_nat_eq:
+  for +k: Nat
+  {B.bin_pow_nat(B.bin_two(), k) == B.nat_to_bin(Nat.pow(2n, k)) : B.Bin}
+def bin_pow2_nat_eq(k):
+  Equal.trans(B.Bin, B.bin_pow_nat(B.bin_two(), k), B.bin_pow(B.bin_two(), B.nat_to_bin(k)), B.nat_to_bin(Nat.pow(2n, k)),
+    Equal.trans(B.Bin, B.bin_pow_nat(B.bin_two(), k), B.bin_pow2(k), B.bin_pow(B.bin_two(), B.nat_to_bin(k)),
+      Equal.sym(B.Bin, B.bin_pow2(k), B.bin_pow_nat(B.bin_two(), k), BL.bin_pow2_eq_pow_nat(k)),
+      BL.bin_pow2_eq_pow(k)),
+    Equal.sym(B.Bin, B.nat_to_bin(Nat.pow(2n, k)), B.bin_pow(B.bin_two(), B.nat_to_bin(k)), BL.bin_pow_nat_hom(2n, k)))
 
-law nat_cmp_d10:
-  for a: Nat
-  for b: Nat
-  {Word.cmp.fin(True{}, False{}, Nat.cmp(a, b)) == Nat.cmp(1n+Nat.double(a), Nat.double(b)) : Cmp}
-def nat_cmp_d10(a, b):
-  match a b:
-    case 0n 0n: {==}
-    case 0n 1n+bp: {==}
-    case 1n+ap 0n: {==}
-    case 1n+ap 1n+bp: nat_cmp_d10(ap, bp)
+law u32_shln_spec:
+  for +a: U32
+  for +k: Nat
+  {Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_mod(B.bin_mul(B.u32_to_bin(a), B.nat_to_bin(Nat.pow(2n, k))), B.bin_pow2(32n)), B.bin_zero()) == B.u32_to_bin(U32.shln(a, k)) : B.Bin}
+def u32_shln_spec(a, k):
+  Equal.sym(B.Bin, B.u32_to_bin(U32.shln(a, k)),
+    Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_mod(B.bin_mul(B.u32_to_bin(a), B.nat_to_bin(Nat.pow(2n, k))), B.bin_pow2(32n)), B.bin_zero()),
+    Equal.trans(B.Bin, B.u32_to_bin(U32.shln(a, k)),
+      Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_mod(B.bin_mul(B.u32_to_bin(a), B.bin_pow_nat(B.bin_two(), k)), B.bin_pow2(32n)), B.bin_zero()),
+      Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_mod(B.bin_mul(B.u32_to_bin(a), B.nat_to_bin(Nat.pow(2n, k))), B.bin_pow2(32n)), B.bin_zero()),
+      UL.u32_shln_bin_nat(a, k),
+      Equal.cong(B.Bin, B.Bin, p => Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_mod(B.bin_mul(B.u32_to_bin(a), p), B.bin_pow2(32n)), B.bin_zero()),
+        B.bin_pow_nat(B.bin_two(), k), B.nat_to_bin(Nat.pow(2n, k)), bin_pow2_nat_eq(k))))
 
-law word_cmp_fin_same:
+law u32_shrn_spec:
+  for +a: U32
+  for +k: Nat
+  {Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_div(B.u32_to_bin(a), B.nat_to_bin(Nat.pow(2n, k))), B.bin_zero()) == B.u32_to_bin(U32.shrn(a, k)) : B.Bin}
+def u32_shrn_spec(a, k):
+  Equal.sym(B.Bin, B.u32_to_bin(U32.shrn(a, k)),
+    Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_div(B.u32_to_bin(a), B.nat_to_bin(Nat.pow(2n, k))), B.bin_zero()),
+    Equal.trans(B.Bin, B.u32_to_bin(U32.shrn(a, k)),
+      Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_div(B.u32_to_bin(a), B.bin_pow_nat(B.bin_two(), k)), B.bin_zero()),
+      Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_div(B.u32_to_bin(a), B.nat_to_bin(Nat.pow(2n, k))), B.bin_zero()),
+      UL.u32_shrn_bin_nat(a, k),
+      Equal.cong(B.Bin, B.Bin, p => Bool.pick(B.Bin, Nat.is_lt(k, 32n), B.bin_div(B.u32_to_bin(a), p), B.bin_zero()),
+        B.bin_pow_nat(B.bin_two(), k), B.nat_to_bin(Nat.pow(2n, k)), bin_pow2_nat_eq(k))))
+
+law nat_add_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_to_nat(B.bin_add(B.nat_to_bin(a), b)) == Nat.add(a, B.bin_to_nat(b)) : Nat}
+def nat_add_bin_r(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_add(B.nat_to_bin(a), b)), Nat.add(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.add(a, B.bin_to_nat(b)),
+    BL.bin_to_nat_add(B.nat_to_bin(a), b),
+    Equal.cong(Nat, Nat, k => Nat.add(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_add_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_to_nat(B.bin_add(a, B.nat_to_bin(b))) == Nat.add(B.bin_to_nat(a), b) : Nat}
+def nat_add_bin_l(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_add(a, B.nat_to_bin(b))), Nat.add(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.add(B.bin_to_nat(a), b),
+    BL.bin_to_nat_add(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Nat, k => Nat.add(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_sub_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_to_nat(B.bin_sub(B.nat_to_bin(a), b)) == Nat.sub(a, B.bin_to_nat(b)) : Nat}
+def nat_sub_bin_r(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_sub(B.nat_to_bin(a), b)), Nat.sub(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.sub(a, B.bin_to_nat(b)),
+    BL.bin_to_nat_sub(B.nat_to_bin(a), b),
+    Equal.cong(Nat, Nat, k => Nat.sub(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_sub_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_to_nat(B.bin_sub(a, B.nat_to_bin(b))) == Nat.sub(B.bin_to_nat(a), b) : Nat}
+def nat_sub_bin_l(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_sub(a, B.nat_to_bin(b))), Nat.sub(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.sub(B.bin_to_nat(a), b),
+    BL.bin_to_nat_sub(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Nat, k => Nat.sub(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_mul_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_to_nat(B.bin_mul(B.nat_to_bin(a), b)) == Nat.mul(a, B.bin_to_nat(b)) : Nat}
+def nat_mul_bin_r(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_mul(B.nat_to_bin(a), b)), Nat.mul(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.mul(a, B.bin_to_nat(b)),
+    BL.bin_to_nat_mul(B.nat_to_bin(a), b),
+    Equal.cong(Nat, Nat, k => Nat.mul(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_mul_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_to_nat(B.bin_mul(a, B.nat_to_bin(b))) == Nat.mul(B.bin_to_nat(a), b) : Nat}
+def nat_mul_bin_l(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_mul(a, B.nat_to_bin(b))), Nat.mul(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.mul(B.bin_to_nat(a), b),
+    BL.bin_to_nat_mul(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Nat, k => Nat.mul(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_div_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_to_nat(B.bin_div(B.nat_to_bin(a), b)) == Nat.div(a, B.bin_to_nat(b)) : Nat}
+def nat_div_bin_r(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_div(B.nat_to_bin(a), b)), Nat.div(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.div(a, B.bin_to_nat(b)),
+    BL.bin_to_nat_div(B.nat_to_bin(a), b),
+    Equal.cong(Nat, Nat, k => Nat.div(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_div_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_to_nat(B.bin_div(a, B.nat_to_bin(b))) == Nat.div(B.bin_to_nat(a), b) : Nat}
+def nat_div_bin_l(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_div(a, B.nat_to_bin(b))), Nat.div(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.div(B.bin_to_nat(a), b),
+    BL.bin_to_nat_div(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Nat, k => Nat.div(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_mod_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_to_nat(B.bin_mod(B.nat_to_bin(a), b)) == Nat.mod(a, B.bin_to_nat(b)) : Nat}
+def nat_mod_bin_r(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_mod(B.nat_to_bin(a), b)), Nat.mod(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.mod(a, B.bin_to_nat(b)),
+    BL.bin_to_nat_mod(B.nat_to_bin(a), b),
+    Equal.cong(Nat, Nat, k => Nat.mod(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_mod_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_to_nat(B.bin_mod(a, B.nat_to_bin(b))) == Nat.mod(B.bin_to_nat(a), b) : Nat}
+def nat_mod_bin_l(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_mod(a, B.nat_to_bin(b))), Nat.mod(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.mod(B.bin_to_nat(a), b),
+    BL.bin_to_nat_mod(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Nat, k => Nat.mod(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_is_eq_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_is_eq(B.nat_to_bin(a), b) == Nat.is_eq(a, B.bin_to_nat(b)) : Bool}
+def nat_is_eq_bin_r(a, b):
+  Equal.trans(Bool, B.bin_is_eq(B.nat_to_bin(a), b), Nat.is_eq(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.is_eq(a, B.bin_to_nat(b)),
+    Equal.cong(Cmp, Bool, c => Cmp.is_eq(c), B.bin_cmp(B.nat_to_bin(a), b), Nat.cmp(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), BL.bin_cmp_to_nat(B.nat_to_bin(a), b)),
+    Equal.cong(Nat, Bool, k => Nat.is_eq(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_is_eq_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_is_eq(a, B.nat_to_bin(b)) == Nat.is_eq(B.bin_to_nat(a), b) : Bool}
+def nat_is_eq_bin_l(a, b):
+  Equal.trans(Bool, B.bin_is_eq(a, B.nat_to_bin(b)), Nat.is_eq(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.is_eq(B.bin_to_nat(a), b),
+    Equal.cong(Cmp, Bool, c => Cmp.is_eq(c), B.bin_cmp(a, B.nat_to_bin(b)), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), BL.bin_cmp_to_nat(a, B.nat_to_bin(b))),
+    Equal.cong(Nat, Bool, k => Nat.is_eq(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_is_lt_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_is_lt(B.nat_to_bin(a), b) == Nat.is_lt(a, B.bin_to_nat(b)) : Bool}
+def nat_is_lt_bin_r(a, b):
+  Equal.trans(Bool, B.bin_is_lt(B.nat_to_bin(a), b), Nat.is_lt(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.is_lt(a, B.bin_to_nat(b)),
+    Equal.cong(Cmp, Bool, c => Cmp.is_lt(c), B.bin_cmp(B.nat_to_bin(a), b), Nat.cmp(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), BL.bin_cmp_to_nat(B.nat_to_bin(a), b)),
+    Equal.cong(Nat, Bool, k => Nat.is_lt(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_is_lt_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_is_lt(a, B.nat_to_bin(b)) == Nat.is_lt(B.bin_to_nat(a), b) : Bool}
+def nat_is_lt_bin_l(a, b):
+  Equal.trans(Bool, B.bin_is_lt(a, B.nat_to_bin(b)), Nat.is_lt(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.is_lt(B.bin_to_nat(a), b),
+    Equal.cong(Cmp, Bool, c => Cmp.is_lt(c), B.bin_cmp(a, B.nat_to_bin(b)), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), BL.bin_cmp_to_nat(a, B.nat_to_bin(b))),
+    Equal.cong(Nat, Bool, k => Nat.is_lt(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_is_le_bin_r:
+  for +a: Nat
+  for +b: B.Bin
+  {B.bin_is_le(B.nat_to_bin(a), b) == Nat.is_le(a, B.bin_to_nat(b)) : Bool}
+def nat_is_le_bin_r(a, b):
+  Equal.trans(Bool, B.bin_is_le(B.nat_to_bin(a), b), Nat.is_le(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), Nat.is_le(a, B.bin_to_nat(b)),
+    Equal.cong(Cmp, Bool, c => Cmp.is_le(c), B.bin_cmp(B.nat_to_bin(a), b), Nat.cmp(B.bin_to_nat(B.nat_to_bin(a)), B.bin_to_nat(b)), BL.bin_cmp_to_nat(B.nat_to_bin(a), b)),
+    Equal.cong(Nat, Bool, k => Nat.is_le(k, B.bin_to_nat(b)), B.bin_to_nat(B.nat_to_bin(a)), a, BL.bin_to_nat_nat_to_bin(a)))
+
+law nat_is_le_bin_l:
+  for +a: B.Bin
+  for +b: Nat
+  {B.bin_is_le(a, B.nat_to_bin(b)) == Nat.is_le(B.bin_to_nat(a), b) : Bool}
+def nat_is_le_bin_l(a, b):
+  Equal.trans(Bool, B.bin_is_le(a, B.nat_to_bin(b)), Nat.is_le(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), Nat.is_le(B.bin_to_nat(a), b),
+    Equal.cong(Cmp, Bool, c => Cmp.is_le(c), B.bin_cmp(a, B.nat_to_bin(b)), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(B.nat_to_bin(b))), BL.bin_cmp_to_nat(a, B.nat_to_bin(b))),
+    Equal.cong(Nat, Bool, k => Nat.is_le(B.bin_to_nat(a), k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_is_eq_bin_bb:
+  for +a: B.Bin
+  for +b: B.Bin
+  {B.bin_is_eq(a, b) == Nat.is_eq(B.bin_to_nat(a), B.bin_to_nat(b)) : Bool}
+def nat_is_eq_bin_bb(a, b):
+  Equal.cong(Cmp, Bool, c => Cmp.is_eq(c), B.bin_cmp(a, b), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(b)), BL.bin_cmp_to_nat(a, b))
+
+law nat_is_lt_bin_bb:
+  for +a: B.Bin
+  for +b: B.Bin
+  {B.bin_is_lt(a, b) == Nat.is_lt(B.bin_to_nat(a), B.bin_to_nat(b)) : Bool}
+def nat_is_lt_bin_bb(a, b):
+  Equal.cong(Cmp, Bool, c => Cmp.is_lt(c), B.bin_cmp(a, b), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(b)), BL.bin_cmp_to_nat(a, b))
+
+law nat_is_le_bin_bb:
+  for +a: B.Bin
+  for +b: B.Bin
+  {B.bin_is_le(a, b) == Nat.is_le(B.bin_to_nat(a), B.bin_to_nat(b)) : Bool}
+def nat_is_le_bin_bb(a, b):
+  Equal.cong(Cmp, Bool, c => Cmp.is_le(c), B.bin_cmp(a, b), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(b)), BL.bin_cmp_to_nat(a, b))
+
+def word_bit_diff(d: Nat, n: Nat, a: Word(n), b: Word(n)) -> Bool:
+  match d n:
+    case 0n 1n+p:
+      match a b:
+        case WCon{ab, _} WCon{bb, _}: Bool.xor(ab, bb)
+    case 1n+dp 1n+p:
+      match a b:
+        case WCon{_, at} WCon{_, bt}: word_bit_diff(dp, p, at, bt)
+    case _ _: False{}
+
+law cmp_is_eq_fin_same:
   for b: Bool
   for c: Cmp
-  {c == Word.cmp.fin(b, b, c) : Cmp}
-def word_cmp_fin_same(b, c):
+  {Cmp.is_eq(Word.cmp.fin(b, b, c)) == Cmp.is_eq(c) : Bool}
+def cmp_is_eq_fin_same(b, c):
   match b c:
     case True{} LT{}: {==}
     case True{} EQ{}: {==}
@@ -1624,733 +1612,85 @@ def word_cmp_fin_same(b, c):
     case False{} EQ{}: {==}
     case False{} GT{}: {==}
 
-law word_cmp_nat:
-  for +n: Nat
-  for +a: Word(n)
-  for +b: Word(n)
-  {Nat.cmp(Word.to_nat(n, a), Word.to_nat(n, b)) == Word.cmp(n, a, b) : Cmp}
-def word_cmp_nat(n, a, b):
-  match n:
-    case 0n:
-      match a b:
-        case WNil{} WNil{}: {==}
-    case 1n+p:
-      match a b:
-        case WCon{False{}, +at} WCon{False{}, +bt}:
-          %nat_cmp_double(Word.to_nat(p, at), Word.to_nat(p, bt)) : {_ == Word.cmp.fin(False{}, False{}, Word.cmp(p, at, bt)) : Cmp}
-          %word_cmp_nat(p, at, bt) : {Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt)) == Word.cmp.fin(False{}, False{}, _) : Cmp}
-          %word_cmp_fin_same(False{}, Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt))) : {Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt)) == _ : Cmp}
-          {==}
-        case WCon{False{}, +at} WCon{True{}, +bt}:
-          %nat_cmp_d01(Word.to_nat(p, at), Word.to_nat(p, bt)) : {_ == Word.cmp.fin(False{}, True{}, Word.cmp(p, at, bt)) : Cmp}
-          %word_cmp_nat(p, at, bt) : {Word.cmp.fin(False{}, True{}, Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt))) == Word.cmp.fin(False{}, True{}, _) : Cmp}
-          {==}
-        case WCon{True{}, +at} WCon{False{}, +bt}:
-          %nat_cmp_d10(Word.to_nat(p, at), Word.to_nat(p, bt)) : {_ == Word.cmp.fin(True{}, False{}, Word.cmp(p, at, bt)) : Cmp}
-          %word_cmp_nat(p, at, bt) : {Word.cmp.fin(True{}, False{}, Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt))) == Word.cmp.fin(True{}, False{}, _) : Cmp}
-          {==}
-        case WCon{True{}, +at} WCon{True{}, +bt}:
-          %nat_cmp_double(Word.to_nat(p, at), Word.to_nat(p, bt)) : {_ == Word.cmp.fin(True{}, True{}, Word.cmp(p, at, bt)) : Cmp}
-          %word_cmp_nat(p, at, bt) : {Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt)) == Word.cmp.fin(True{}, True{}, _) : Cmp}
-          %word_cmp_fin_same(True{}, Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt))) : {Nat.cmp(Word.to_nat(p, at), Word.to_nat(p, bt)) == _ : Cmp}
-          {==}
-
-law u32_cmp_nat:
-  for +a: U32
-  for +b: U32
-  {Nat.cmp(U32.to_nat(a), U32.to_nat(b)) == U32.cmp(a, b) : Cmp}
-def u32_cmp_nat(a, b):
-  match a b:
-    case U32{+aw} U32{+bw}: word_cmp_nat(32n, aw, bw)
-
-law u32_is_eq_nat:
-  for +a: U32
-  for +b: U32
-  {Nat.is_eq(U32.to_nat(a), U32.to_nat(b)) == U32.is_eq(a, b) : Bool}
-def u32_is_eq_nat(a, b):
-  %u32_cmp_nat(a, b) : {Cmp.is_eq(Nat.cmp(U32.to_nat(a), U32.to_nat(b))) == Cmp.is_eq(_) : Bool}
-  {==}
-
-law u32_is_lt_nat:
-  for +a: U32
-  for +b: U32
-  {Nat.is_lt(U32.to_nat(a), U32.to_nat(b)) == U32.is_lt(a, b) : Bool}
-def u32_is_lt_nat(a, b):
-  %u32_cmp_nat(a, b) : {Cmp.is_lt(Nat.cmp(U32.to_nat(a), U32.to_nat(b))) == Cmp.is_lt(_) : Bool}
-  {==}
-
-law u32_is_le_nat:
-  for +a: U32
-  for +b: U32
-  {Nat.is_le(U32.to_nat(a), U32.to_nat(b)) == U32.is_le(a, b) : Bool}
-def u32_is_le_nat(a, b):
-  %u32_cmp_nat(a, b) : {Cmp.is_le(Nat.cmp(U32.to_nat(a), U32.to_nat(b))) == Cmp.is_le(_) : Bool}
-  {==}
-
-law u32_is_gt_nat:
-  for +a: U32
-  for +b: U32
-  {Nat.is_lt(U32.to_nat(b), U32.to_nat(a)) == U32.is_gt(a, b) : Bool}
-def u32_is_gt_nat(a, b):
-  %u32_cmp_nat(a, b) : {Nat.is_lt(U32.to_nat(b), U32.to_nat(a)) == Cmp.is_gt(_) : Bool}
-  nat_gt(U32.to_nat(a), U32.to_nat(b))
-
-law u32_is_ge_nat:
-  for +a: U32
-  for +b: U32
-  {Nat.is_le(U32.to_nat(b), U32.to_nat(a)) == U32.is_ge(a, b) : Bool}
-def u32_is_ge_nat(a, b):
-  %u32_cmp_nat(a, b) : {Nat.is_le(U32.to_nat(b), U32.to_nat(a)) == Cmp.is_ge(_) : Bool}
-  nat_ge(U32.to_nat(a), U32.to_nat(b))
-
-law u32_cmp_cond:
-  for +a: U32
-  for +b: U32
-  {Bool.pick(Cmp, Nat.is_lt(U32.to_nat(a), U32.to_nat(b)), LT{}, Bool.pick(Cmp, Nat.is_eq(U32.to_nat(a), U32.to_nat(b)), EQ{}, GT{})) == U32.cmp(a, b) : Cmp}
-def u32_cmp_cond(a, b):
-  %u32_cmp_nat(a, b) : {Bool.pick(Cmp, Nat.is_lt(U32.to_nat(a), U32.to_nat(b)), LT{}, Bool.pick(Cmp, Nat.is_eq(U32.to_nat(a), U32.to_nat(b)), EQ{}, GT{})) == _ : Cmp}
-  nat_cmp_cond(U32.to_nat(a), U32.to_nat(b))
-
-def word_from_nat(+n: Nat, k: Nat) -> Word(n):
-  match k:
-    case 0n: Word.zero(n)
-    case 1n+p: Word.inc(n, word_from_nat(n, p))
-
-law word_from_double:
-  for +p: Nat
-  for k: Nat
-  {WCon{False{}, word_from_nat(p, k)} == word_from_nat(1n+p, Nat.double(k)) : Word(1n+p)}
-def word_from_double(p, k):
-  match k:
-    case 0n: {==}
-    case 1n+kp:
-      %word_from_double(p, kp) : {WCon{False{}, Word.inc(p, word_from_nat(p, kp))} == Word.inc(1n+p, Word.inc(1n+p, _)) : Word(1n+p)}
-      {==}
-
-law word_from_to:
-  for +n: Nat
-  for +w: Word(n)
-  {word_from_nat(n, Word.to_nat(n, w)) == w : Word(n)}
-def word_from_to(n, w):
-  match n:
-    case 0n:
-      match w:
-        case WNil{}: {==}
-    case 1n+p:
-      match w:
-        case WCon{False{}, +t}:
-          %word_from_double(p, Word.to_nat(p, t)) : {_ == WCon{False{}, t} : Word(1n+p)}
-          %word_from_to(p, t) : {WCon{False{}, word_from_nat(p, Word.to_nat(p, t))} == WCon{False{}, _} : Word(1n+p)}
-          {==}
-        case WCon{True{}, +t}:
-          %word_from_double(p, Word.to_nat(p, t)) : {Word.inc(1n+p, _) == WCon{True{}, t} : Word(1n+p)}
-          %word_from_to(p, t) : {WCon{True{}, word_from_nat(p, Word.to_nat(p, t))} == WCon{True{}, _} : Word(1n+p)}
-          {==}
-
-law u32_from_nat_eq:
-  for k: Nat
-  {U32{word_from_nat(32n, k)} == U32.from_nat(k) : U32}
-def u32_from_nat_eq(k):
-  match k:
-    case 0n: {==}
-    case 1n+p:
-      %u32_from_nat_eq(p) : {U32{Word.inc(32n, word_from_nat(32n, p))} == U32.inc(_) : U32}
-      {==}
-
-law u32_from_to:
-  for +a: U32
-  {U32.from_nat(U32.to_nat(a)) == a : U32}
-def u32_from_to(a):
-  match a:
-    case U32{+w}:
-      %u32_from_nat_eq(Word.to_nat(32n, w)) : {_ == U32{w} : U32}
-      %word_from_to(32n, w) : {U32{word_from_nat(32n, Word.to_nat(32n, w))} == U32{_} : U32}
-      {==}
-
-law char_from_to:
-  for +c: Char
-  {char_from_nat(char_to_nat(c)) == c : Char}
-def char_from_to(c):
+law cmp_is_eq_fin_tf:
+  for c: Cmp
+  {Cmp.is_eq(Word.cmp.fin(True{}, False{}, c)) == False{} : Bool}
+def cmp_is_eq_fin_tf(c):
   match c:
-    case Chr{+u}:
-      %u32_from_to(u) : {Chr{U32.from_nat(U32.to_nat(u))} == Chr{_} : Char}
-      {==}
+    case LT{}: {==}
+    case EQ{}: {==}
+    case GT{}: {==}
 
-law char_is_eq_nat:
-  for +a: Char
-  for +b: Char
-  {Nat.is_eq(char_to_nat(a), char_to_nat(b)) == Char.is_eq(a, b) : Bool}
-def char_is_eq_nat(a, b):
-  match a b:
-    case Chr{+u} Chr{+v}: u32_is_eq_nat(u, v)
-`;
+law cmp_is_eq_fin_ft:
+  for c: Cmp
+  {Cmp.is_eq(Word.cmp.fin(False{}, True{}, c)) == False{} : Bool}
+def cmp_is_eq_fin_ft(c):
+  match c:
+    case LT{}: {==}
+    case EQ{}: {==}
+    case GT{}: {==}
 
-const U32_SHIFT_BIT_LEMMAS = `law div2_go_shift:
-  for n: Nat
+law word_is_eq_neq_at:
   for d: Nat
-  {1n+Nat.div.go(Nat.divmod.go(n, 1n, d, 0n)) == Nat.div.go(Nat.divmod.go(n, 1n, 1n+d, 0n)) : Nat}
-def div2_go_shift(n, d):
-  match n:
-    case 0n: {==}
-    case 1n+0n: {==}
-    case 2n+np: div2_go_shift(np, 1n+d)
-
-law div2_double:
-  for +k: Nat
-  {Nat.div(Nat.double(k), 2n) == k : Nat}
-def div2_double(k):
-  match k:
-    case 0n: {==}
-    case Succ{+kp}:
-      %div2_go_shift(Nat.double(kp), 0n) : {_ == 1n+kp : Nat}
-      %div2_double(kp) : {1n+Nat.div(Nat.double(kp), 2n) == 1n+_ : Nat}
-      {==}
-
-law div2_double_s:
-  for +k: Nat
-  {Nat.div(1n+Nat.double(k), 2n) == k : Nat}
-def div2_double_s(k):
-  match k:
-    case 0n: {==}
-    case Succ{+kp}:
-      %div2_go_shift(1n+Nat.double(kp), 0n) : {_ == 1n+kp : Nat}
-      %div2_double_s(kp) : {1n+Nat.div(1n+Nat.double(kp), 2n) == 1n+_ : Nat}
-      {==}
-
-law word_shr_pad_nat:
   for +n: Nat
-  for +w: Word(n)
-  {Word.to_nat(n, w) == Word.to_nat(1n+n, Word.shr.pad(n, w)) : Nat}
-def word_shr_pad_nat(n, w):
-  match n:
-    case 0n:
-      match w:
-        case WNil{}: {==}
-    case Succ{+p}:
-      match w:
-        case WCon{False{}, +t}:
-          %word_shr_pad_nat(p, t) : {Nat.double(Word.to_nat(p, t)) == Nat.double(_) : Nat}
-          {==}
-        case WCon{True{}, +t}:
-          %word_shr_pad_nat(p, t) : {1n+Nat.double(Word.to_nat(p, t)) == 1n+Nat.double(_) : Nat}
-          {==}
-
-law u32_shr_nat:
-  for +a: U32
-  {Nat.div(U32.to_nat(a), 2n) == U32.to_nat(U32.shr(a)) : Nat}
-def u32_shr_nat(a):
-  match a:
-    case U32{+w}:
-      match w:
-        case WCon{False{}, +t}:
-          %word_shr_pad_nat(31n, t) : {Nat.div(Nat.double(Word.to_nat(31n, t)), 2n) == _ : Nat}
-          div2_double(Word.to_nat(31n, t))
-        case WCon{True{}, +t}:
-          %word_shr_pad_nat(31n, t) : {Nat.div(1n+Nat.double(Word.to_nat(31n, t)), 2n) == _ : Nat}
-          div2_double_s(Word.to_nat(31n, t))
-
-def word_bit(+op: BitOp, n: Nat, a: Word(n), b: Word(n)) -> Word(n):
-  match op:
-    case BAnd{}: Word.and(n, a, b)
-    case BOr{}: Word.or(n, a, b)
-    case BXor{}: Word.xor(n, a, b)
-
-law bit_apply_ff:
-  for op: BitOp
-  {False{} == bit_apply(op, False{}, False{}) : Bool}
-def bit_apply_ff(op):
-  match op:
-    case BAnd{}: {==}
-    case BOr{}: {==}
-    case BXor{}: {==}
-
-law bit_go_zero:
-  for k: Nat
-  for +op: BitOp
-  {0n == bit_go(k, op, 0n, 0n) : Nat}
-def bit_go_zero(k, op):
-  match k:
-    case 0n: {==}
-    case 1n+kp:
-      %bit_apply_ff(op) : {0n == bit_cons(_, bit_go(kp, op, 0n, 0n)) : Nat}
-      %bit_go_zero(kp, op) : {0n == Nat.double(_) : Nat}
-      {==}
-
-law odd_double:
-  for x: Nat
-  {False{} == odd(Nat.double(x)) : Bool}
-def odd_double(x):
-  match x:
-    case 0n: {==}
-    case 1n+p: odd_double(p)
-
-law odd_double_s:
-  for x: Nat
-  {True{} == odd(1n+Nat.double(x)) : Bool}
-def odd_double_s(x):
-  match x:
-    case 0n: {==}
-    case 1n+p: odd_double_s(p)
-
-law half_double:
-  for x: Nat
-  {x == half(Nat.double(x)) : Nat}
-def half_double(x):
-  match x:
-    case 0n: {==}
-    case 1n+p:
-      %half_double(p) : {1n+p == 1n+_ : Nat}
-      {==}
-
-law half_double_s:
-  for x: Nat
-  {x == half(1n+Nat.double(x)) : Nat}
-def half_double_s(x):
-  match x:
-    case 0n: {==}
-    case 1n+p:
-      %half_double_s(p) : {1n+p == 1n+_ : Nat}
-      {==}
-
-law odd_bit:
-  for b: Bool
-  for x: Nat
-  {b == odd(bit_cons(b, x)) : Bool}
-def odd_bit(b, x):
-  match b:
-    case False{}: odd_double(x)
-    case True{}: odd_double_s(x)
-
-law half_bit:
-  for b: Bool
-  for x: Nat
-  {x == half(bit_cons(b, x)) : Nat}
-def half_bit(b, x):
-  match b:
-    case False{}: half_double(x)
-    case True{}: half_double_s(x)
-
-law word_to_nat_con:
-  for +p: Nat
-  for b: Bool
-  for t: Word(p)
-  {bit_cons(b, Word.to_nat(p, t)) == Word.to_nat(1n+p, WCon{b, t}) : Nat}
-def word_to_nat_con(p, b, t):
-  match b:
-    case False{}: {==}
-    case True{}: {==}
-
-law word_bit_con:
-  for op: BitOp
-  for +p: Nat
-  for ab: Bool
-  for at: Word(p)
-  for bb: Bool
-  for bt: Word(p)
-  {WCon{bit_apply(op, ab, bb), word_bit(op, p, at, bt)} == word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt}) : Word(1n+p)}
-def word_bit_con(op, p, ab, at, bb, bt):
-  match op:
-    case BAnd{}: {==}
-    case BOr{}: {==}
-    case BXor{}: {==}
-
-law le_suc_r:
-  for a: Nat
-  for b: Nat
-  for h: {Nat.is_le(a, b) == True{} : Bool}
-  {Nat.is_le(a, 1n+b) == True{} : Bool}
-def le_suc_r(a, b, h):
-  match a b:
-    case 0n 0n: {==}
-    case 0n 1n+bp: {==}
-    case 1n+ap 0n: bool_absurd({Nat.is_le(1n+ap, 1n) == True{} : Bool}, h)
-    case 1n+ap 1n+bp: le_suc_r(ap, bp, h)
-
-law le_of_double_le_suc:
-  for +x: Nat
-  for +k: Nat
-  for h: {Nat.is_le(Nat.double(x), 1n+k) == True{} : Bool}
-  {Nat.is_le(x, k) == True{} : Bool}
-def le_of_double_le_suc(x, k, h):
-  match x k:
-    case 0n 0n: {==}
-    case 0n 1n+kp: {==}
-    case Succ{+xp} 0n: bool_absurd({Nat.is_le(1n+xp, 0n) == True{} : Bool}, h)
-    case Succ{+xp} Succ{+kp}: le_of_double_le_suc(xp, kp, le_suc_r(Nat.double(xp), kp, h))
-
-law le_of_word_con:
-  for +p: Nat
-  for b: Bool
-  for +t: Word(p)
-  for +kp: Nat
-  for h: {Nat.is_le(Word.to_nat(1n+p, WCon{b, t}), 1n+kp) == True{} : Bool}
-  {Nat.is_le(Word.to_nat(p, t), kp) == True{} : Bool}
-def le_of_word_con(p, b, t, kp, h):
-  match b:
-    case False{}: le_of_double_le_suc(Word.to_nat(p, t), kp, h)
-    case True{}: le_of_double_le_suc(Word.to_nat(p, t), kp, le_suc_r(Nat.double(Word.to_nat(p, t)), kp, h))
-
-law le_refl:
-  for a: Nat
-  {Nat.is_le(a, a) == True{} : Bool}
-def le_refl(a):
-  match a:
-    case 0n: {==}
-    case 1n+p: le_refl(p)
-
-law le_max_l:
-  for a: Nat
-  for b: Nat
-  {Nat.is_le(a, Nat.max(a, b)) == True{} : Bool}
-def le_max_l(a, b):
-  match a b:
-    case 0n 0n: {==}
-    case 0n 1n+bp: {==}
-    case 1n+ap 0n: le_refl(ap)
-    case 1n+ap 1n+bp: le_max_l(ap, bp)
-
-law le_max_r:
-  for a: Nat
-  for b: Nat
-  {Nat.is_le(b, Nat.max(a, b)) == True{} : Bool}
-def le_max_r(a, b):
-  match a b:
-    case 0n 0n: {==}
-    case 0n Succ{+bp}: le_refl(bp)
-    case 1n+ap 0n: {==}
-    case 1n+ap 1n+bp: le_max_r(ap, bp)
-
-law word_bit_zero:
-  for +n: Nat
-  for +op: BitOp
   for +a: Word(n)
   for +b: Word(n)
-  for ha: {Nat.is_le(Word.to_nat(n, a), 0n) == True{} : Bool}
-  for hb: {Nat.is_le(Word.to_nat(n, b), 0n) == True{} : Bool}
-  {0n == Word.to_nat(n, word_bit(op, n, a, b)) : Nat}
-def word_bit_zero(n, op, a, b, ha, hb):
-  match n:
-    case 0n:
-      match op a b:
-        case BAnd{} WNil{} WNil{}: {==}
-        case BOr{} WNil{} WNil{}: {==}
-        case BXor{} WNil{} WNil{}: {==}
-    case Succ{+p}:
+  for h: {word_bit_diff(d, n, a, b) == True{} : Bool}
+  {Cmp.is_eq(Word.cmp(n, a, b)) == False{} : Bool}
+def word_is_eq_neq_at(d, n, a, b, h):
+  match d n:
+    case 0n 0n: bool_absurd({Cmp.is_eq(Word.cmp(0n, a, b)) == False{} : Bool}, h)
+    case 1n+dp 0n: bool_absurd({Cmp.is_eq(Word.cmp(0n, a, b)) == False{} : Bool}, h)
+    case 0n 1n+p:
       match a b:
+        case WCon{True{}, +at} WCon{False{}, +bt}: cmp_is_eq_fin_tf(Word.cmp(p, at, bt))
+        case WCon{False{}, +at} WCon{True{}, +bt}: cmp_is_eq_fin_ft(Word.cmp(p, at, bt))
+        case WCon{True{}, +at} WCon{True{}, +bt}: bool_absurd({Cmp.is_eq(Word.cmp(1n+p, WCon{True{}, at}, WCon{True{}, bt})) == False{} : Bool}, h)
+        case WCon{False{}, +at} WCon{False{}, +bt}: bool_absurd({Cmp.is_eq(Word.cmp(1n+p, WCon{False{}, at}, WCon{False{}, bt})) == False{} : Bool}, h)
+    case 1n+dp 1n+p:
+      match a b:
+        case WCon{True{}, +at} WCon{False{}, +bt}: cmp_is_eq_fin_tf(Word.cmp(p, at, bt))
+        case WCon{False{}, +at} WCon{True{}, +bt}: cmp_is_eq_fin_ft(Word.cmp(p, at, bt))
+        case WCon{True{}, +at} WCon{True{}, +bt}:
+          Equal.trans(Bool, Cmp.is_eq(Word.cmp.fin(True{}, True{}, Word.cmp(p, at, bt))), Cmp.is_eq(Word.cmp(p, at, bt)), False{},
+            cmp_is_eq_fin_same(True{}, Word.cmp(p, at, bt)), word_is_eq_neq_at(dp, p, at, bt, h))
         case WCon{False{}, +at} WCon{False{}, +bt}:
-          %word_bit_con(op, p, False{}, at, False{}, bt) : {0n == Word.to_nat(1n+p, _) : Nat}
-          %word_to_nat_con(p, bit_apply(op, False{}, False{}), word_bit(op, p, at, bt)) : {0n == _ : Nat}
-          %bit_apply_ff(op) : {0n == bit_cons(_, Word.to_nat(p, word_bit(op, p, at, bt))) : Nat}
-          %word_bit_zero(p, op, at, bt, le_of_double_le_suc(Word.to_nat(p, at), 0n, le_suc_r(Nat.double(Word.to_nat(p, at)), 0n, ha)), le_of_double_le_suc(Word.to_nat(p, bt), 0n, le_suc_r(Nat.double(Word.to_nat(p, bt)), 0n, hb))) : {0n == Nat.double(_) : Nat}
-          {==}
-        case WCon{True{}, at} b: bool_absurd({0n == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{True{}, at}, b)) : Nat}, ha)
-        case WCon{False{}, at} WCon{True{}, bt}: bool_absurd({0n == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{False{}, at}, WCon{True{}, bt})) : Nat}, hb)
+          Equal.trans(Bool, Cmp.is_eq(Word.cmp.fin(False{}, False{}, Word.cmp(p, at, bt))), Cmp.is_eq(Word.cmp(p, at, bt)), False{},
+            cmp_is_eq_fin_same(False{}, Word.cmp(p, at, bt)), word_is_eq_neq_at(dp, p, at, bt, h))
 
-law word_bit_step:
-  for +n: Nat
-  for +k: Nat
-  for +op: BitOp
-  for +a: Word(n)
-  for +b: Word(n)
-  for ha: {Nat.is_le(Word.to_nat(n, a), k) == True{} : Bool}
-  for hb: {Nat.is_le(Word.to_nat(n, b), k) == True{} : Bool}
-  {bit_go(k, op, Word.to_nat(n, a), Word.to_nat(n, b)) == Word.to_nat(n, word_bit(op, n, a, b)) : Nat}
-def word_bit_step(n, k, op, a, b, ha, hb):
-  match n:
-    case 0n:
-      match op a b:
-        case BAnd{} WNil{} WNil{}:
-          %bit_go_zero(k, BAnd{}) : {_ == 0n : Nat}
-          {==}
-        case BOr{} WNil{} WNil{}:
-          %bit_go_zero(k, BOr{}) : {_ == 0n : Nat}
-          {==}
-        case BXor{} WNil{} WNil{}:
-          %bit_go_zero(k, BXor{}) : {_ == 0n : Nat}
-          {==}
-    case Succ{+p}:
-      match k:
-        case 0n: word_bit_zero(1n+p, op, a, b, ha, hb)
-        case Succ{+kp}:
-          match a b:
-            case WCon{+ab, +at} WCon{+bb, +bt}:
-              %word_to_nat_con(p, ab, at) : {bit_cons(bit_apply(op, odd(_), odd(Word.to_nat(1n+p, WCon{bb, bt}))), bit_go(kp, op, half(_), half(Word.to_nat(1n+p, WCon{bb, bt})))) == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt})) : Nat}
-              %word_to_nat_con(p, bb, bt) : {bit_cons(bit_apply(op, odd(bit_cons(ab, Word.to_nat(p, at))), odd(_)), bit_go(kp, op, half(bit_cons(ab, Word.to_nat(p, at))), half(_))) == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt})) : Nat}
-              %odd_bit(ab, Word.to_nat(p, at)) : {bit_cons(bit_apply(op, _, odd(bit_cons(bb, Word.to_nat(p, bt)))), bit_go(kp, op, half(bit_cons(ab, Word.to_nat(p, at))), half(bit_cons(bb, Word.to_nat(p, bt))))) == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt})) : Nat}
-              %odd_bit(bb, Word.to_nat(p, bt)) : {bit_cons(bit_apply(op, ab, _), bit_go(kp, op, half(bit_cons(ab, Word.to_nat(p, at))), half(bit_cons(bb, Word.to_nat(p, bt))))) == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt})) : Nat}
-              %half_bit(ab, Word.to_nat(p, at)) : {bit_cons(bit_apply(op, ab, bb), bit_go(kp, op, _, half(bit_cons(bb, Word.to_nat(p, bt))))) == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt})) : Nat}
-              %half_bit(bb, Word.to_nat(p, bt)) : {bit_cons(bit_apply(op, ab, bb), bit_go(kp, op, Word.to_nat(p, at), _)) == Word.to_nat(1n+p, word_bit(op, 1n+p, WCon{ab, at}, WCon{bb, bt})) : Nat}
-              %word_bit_con(op, p, ab, at, bb, bt) : {bit_cons(bit_apply(op, ab, bb), bit_go(kp, op, Word.to_nat(p, at), Word.to_nat(p, bt))) == Word.to_nat(1n+p, _) : Nat}
-              %word_to_nat_con(p, bit_apply(op, ab, bb), word_bit(op, p, at, bt)) : {bit_cons(bit_apply(op, ab, bb), bit_go(kp, op, Word.to_nat(p, at), Word.to_nat(p, bt))) == _ : Nat}
-              %word_bit_step(p, kp, op, at, bt, le_of_word_con(p, ab, at, kp, ha), le_of_word_con(p, bb, bt, kp, hb)) : {bit_cons(bit_apply(op, ab, bb), bit_go(kp, op, Word.to_nat(p, at), Word.to_nat(p, bt))) == bit_cons(bit_apply(op, ab, bb), _) : Nat}
-              {==}
-
-law u32_and_nat:
-  for +a: U32
-  for +b: U32
-  {bit_and(U32.to_nat(a), U32.to_nat(b)) == U32.to_nat(U32.and(a, b)) : Nat}
-def u32_and_nat(a, b):
-  match a b:
-    case U32{+aw} U32{+bw}:
-      word_bit_step(32n, Nat.max(Word.to_nat(32n, aw), Word.to_nat(32n, bw)), BAnd{}, aw, bw, le_max_l(Word.to_nat(32n, aw), Word.to_nat(32n, bw)), le_max_r(Word.to_nat(32n, aw), Word.to_nat(32n, bw)))
-
-law u32_or_nat:
-  for +a: U32
-  for +b: U32
-  {bit_or(U32.to_nat(a), U32.to_nat(b)) == U32.to_nat(U32.or(a, b)) : Nat}
-def u32_or_nat(a, b):
-  match a b:
-    case U32{+aw} U32{+bw}:
-      word_bit_step(32n, Nat.max(Word.to_nat(32n, aw), Word.to_nat(32n, bw)), BOr{}, aw, bw, le_max_l(Word.to_nat(32n, aw), Word.to_nat(32n, bw)), le_max_r(Word.to_nat(32n, aw), Word.to_nat(32n, bw)))
-
-law u32_xor_nat:
-  for +a: U32
-  for +b: U32
-  {bit_xor(U32.to_nat(a), U32.to_nat(b)) == U32.to_nat(U32.xor(a, b)) : Nat}
-def u32_xor_nat(a, b):
-  match a b:
-    case U32{+aw} U32{+bw}:
-      word_bit_step(32n, Nat.max(Word.to_nat(32n, aw), Word.to_nat(32n, bw)), BXor{}, aw, bw, le_max_l(Word.to_nat(32n, aw), Word.to_nat(32n, bw)), le_max_r(Word.to_nat(32n, aw), Word.to_nat(32n, bw)))
-
-law add_zero_r:
-  for a: Nat
-  {a == Nat.add(a, 0n) : Nat}
-def add_zero_r(a):
-  match a:
-    case 0n: {==}
-    case 1n+p:
-      %add_zero_r(p) : {1n+p == 1n+_ : Nat}
-      {==}
-
-law add_suc_r:
-  for a: Nat
-  for b: Nat
-  {1n+Nat.add(a, b) == Nat.add(a, 1n+b) : Nat}
-def add_suc_r(a, b):
-  match a:
-    case 0n: {==}
-    case 1n+p:
-      %add_suc_r(p, b) : {2n+Nat.add(p, b) == 1n+_ : Nat}
-      {==}
-
-law divmod_go_shift_d:
-  for n: Nat
-  for m: Nat
+law u32_neq_at:
   for d: Nat
-  for r: Nat
-  {1n+Nat.div.go(Nat.divmod.go(n, m, d, r)) == Nat.div.go(Nat.divmod.go(n, m, 1n+d, r)) : Nat}
-def divmod_go_shift_d(n, m, d, r):
-  match n:
-    case 0n: {==}
-    case 1n+np:
-      match m:
-        case 0n: divmod_go_shift_d(np, r, 1n+d, 0n)
-        case 1n+mp: divmod_go_shift_d(np, mp, d, 1n+r)
-
-law div_by_1:
-  for +a: Nat
-  {Nat.div(a, 1n) == a : Nat}
-def div_by_1(a):
-  match a:
-    case 0n: {==}
-    case Succ{+ap}:
-      %divmod_go_shift_d(ap, 0n, 0n, 0n) : {_ == 1n+ap : Nat}
-      %div_by_1(ap) : {1n+Nat.div(ap, 1n) == 1n+_ : Nat}
-      {==}
-
-def div2_lhs(n: Nat, b: Bool, +m: Nat, +r: Nat, q2: Nat) -> Nat:
-  match b:
-    case False{}: Nat.div.go(Nat.divmod.go(n, Nat.add(m, 1n+Nat.add(m, r)), q2, r))
-    case True{}: Nat.div.go(Nat.divmod.go(n, m, q2, Nat.add(1n+Nat.add(m, r), r)))
-
-def div2_rhs(n: Nat, b: Bool, m: Nat, r: Nat, q2: Nat) -> Nat:
-  match b:
-    case False{}: Nat.div(Nat.div.go(Nat.divmod.go(n, m, Nat.double(q2), r)), 2n)
-    case True{}: Nat.div(Nat.div.go(Nat.divmod.go(n, m, 1n+Nat.double(q2), r)), 2n)
-
-law div2_divmod_go:
-  for n: Nat
-  for b: Bool
-  for +m: Nat
-  for +r: Nat
-  for +q2: Nat
-  {div2_lhs(n, b, m, r, q2) == div2_rhs(n, b, m, r, q2) : Nat}
-def div2_divmod_go(n, b, m, r, q2):
-  match n:
-    case 0n:
-      match b:
-        case False{}:
-          %div2_double(q2) : {_ == Nat.div(Nat.double(q2), 2n) : Nat}
-          {==}
-        case True{}:
-          %div2_double_s(q2) : {_ == Nat.div(1n+Nat.double(q2), 2n) : Nat}
-          {==}
-    case 1n+np:
-      match b:
-        case False{}:
-          match m:
-            case 0n:
-              %sym(Nat, r, Nat.add(r, 0n), add_zero_r(r)) : {Nat.div.go(Nat.divmod.go(np, r, q2, 1n+_)) == div2_rhs(np, True{}, r, 0n, q2) : Nat}
-              %sym(Nat, 1n+Nat.add(r, 0n), Nat.add(1n+Nat.add(r, 0n), 0n), add_zero_r(1n+Nat.add(r, 0n))) : {Nat.div.go(Nat.divmod.go(np, r, q2, _)) == div2_rhs(np, True{}, r, 0n, q2) : Nat}
-              div2_divmod_go(np, True{}, r, 0n, q2)
-            case Succ{+mp}:
-              %sym(Nat, 1n+Nat.add(mp, r), Nat.add(mp, 1n+r), add_suc_r(mp, r)) : {Nat.div.go(Nat.divmod.go(np, Nat.add(mp, 1n+_), q2, 1n+r)) == div2_rhs(np, False{}, mp, 1n+r, q2) : Nat}
-              div2_divmod_go(np, False{}, mp, 1n+r, q2)
-        case True{}:
-          match m:
-            case 0n:
-              %sym(Nat, 1n+Nat.add(r, r), Nat.add(r, 1n+r), add_suc_r(r, r)) : {Nat.div.go(Nat.divmod.go(np, _, 1n+q2, 0n)) == div2_rhs(np, False{}, r, 0n, 1n+q2) : Nat}
-              %sym(Nat, r, Nat.add(r, 0n), add_zero_r(r)) : {Nat.div.go(Nat.divmod.go(np, Nat.add(r, 1n+_), 1n+q2, 0n)) == div2_rhs(np, False{}, r, 0n, 1n+q2) : Nat}
-              div2_divmod_go(np, False{}, r, 0n, 1n+q2)
-            case Succ{+mp}:
-              %sym(Nat, 1n+Nat.add(1n+Nat.add(1n+mp, r), r), Nat.add(1n+Nat.add(1n+mp, r), 1n+r), add_suc_r(1n+Nat.add(1n+mp, r), r)) : {Nat.div.go(Nat.divmod.go(np, mp, q2, _)) == div2_rhs(np, True{}, mp, 1n+r, q2) : Nat}
-              %sym(Nat, 1n+Nat.add(mp, r), Nat.add(mp, 1n+r), add_suc_r(mp, r)) : {Nat.div.go(Nat.divmod.go(np, mp, q2, Nat.add(1n+_, 1n+r))) == div2_rhs(np, True{}, mp, 1n+r, q2) : Nat}
-              div2_divmod_go(np, True{}, mp, 1n+r, q2)
-
-law div_2mul:
-  for x: Nat
-  for +d: Nat
-  {Nat.div(Nat.div(x, d), 2n) == Nat.div(x, Nat.mul(2n, d)) : Nat}
-def div_2mul(x, d):
-  match d:
-    case 0n: {==}
-    case Succ{+dp}: sym(Nat, Nat.div(x, Nat.mul(2n, 1n+dp)), Nat.div(Nat.div(x, 1n+dp), 2n), div2_divmod_go(x, False{}, dp, 0n, 0n))
-
-law u32_shrn_div:
   for +a: U32
-  for +n: Nat
-  {Nat.div(U32.to_nat(a), Nat.pow(2n, n)) == U32.to_nat(U32.shrn(a, n)) : Nat}
-def u32_shrn_div(a, n):
-  match n:
-    case 0n: div_by_1(U32.to_nat(a))
-    case Succ{+p}:
-      %div_2mul(U32.to_nat(a), Nat.pow(2n, p)) : {_ == U32.to_nat(U32.shr(U32.shrn(a, p))) : Nat}
-      %sym(Nat, Nat.div(U32.to_nat(a), Nat.pow(2n, p)), U32.to_nat(U32.shrn(a, p)), u32_shrn_div(a, p)) : {Nat.div(_, 2n) == U32.to_nat(U32.shr(U32.shrn(a, p))) : Nat}
-      u32_shr_nat(U32.shrn(a, p))
+  for +b: U32
+  for h: {word_bit_diff(d, 32n, WL.u32_word(a), WL.u32_word(b)) == True{} : Bool}
+  {U32.is_eq(a, b) == False{} : Bool}
+def u32_neq_at(d, a, b, h):
+  match a b:
+    case U32{aw} U32{bw}: word_is_eq_neq_at(d, 32n, aw, bw, h)
 
-def word_shrn(+k: Nat, n: Nat, w: Word(k)) -> Word(k):
-  match n:
-    case 0n: w
-    case 1n+p: Word.shr(k, word_shrn(k, p, w))
-
-law u32_shrn_word:
-  for +w: Word(32n)
-  for +n: Nat
-  {U32{word_shrn(32n, n, w)} == U32.shrn(U32{w}, n) : U32}
-def u32_shrn_word(w, n):
-  match n:
-    case 0n: {==}
-    case Succ{+p}:
-      %u32_shrn_word(w, p) : {U32{Word.shr(32n, word_shrn(32n, p, w))} == U32.shr(_) : U32}
-      {==}
-
-law word_shr_pad_comm:
-  for +k: Nat
-  for w: Word(k)
-  {Word.shr.pad(k, Word.shr(k, w)) == Word.shr(1n+k, Word.shr.pad(k, w)) : Word(1n+k)}
-def word_shr_pad_comm(k, w):
-  match k:
-    case 0n:
-      match w:
-        case WNil{}: {==}
-    case 1n+p:
-      match w:
-        case WCon{b, t}: {==}
-
-law word_shrn_pad_comm:
-  for +k: Nat
-  for +n: Nat
-  for +w: Word(k)
-  {Word.shr.pad(k, word_shrn(k, n, w)) == word_shrn(1n+k, n, Word.shr.pad(k, w)) : Word(1n+k)}
-def word_shrn_pad_comm(k, n, w):
-  match n:
-    case 0n: {==}
-    case Succ{+p}:
-      %word_shrn_pad_comm(k, p, w) : {Word.shr.pad(k, Word.shr(k, word_shrn(k, p, w))) == Word.shr(1n+k, _) : Word(1n+k)}
-      word_shr_pad_comm(k, word_shrn(k, p, w))
-
-law word_shrn_step:
-  for +k: Nat
-  for +n: Nat
-  for +w: Word(k)
-  {word_shrn(k, n, Word.shr(k, w)) == word_shrn(k, 1n+n, w) : Word(k)}
-def word_shrn_step(k, n, w):
-  match n:
-    case 0n: {==}
-    case Succ{+p}:
-      %word_shrn_step(k, p, w) : {Word.shr(k, word_shrn(k, p, Word.shr(k, w))) == Word.shr(k, _) : Word(k)}
-      {==}
-
-law word_shrn_zero:
-  for +k: Nat
-  for +w: Word(k)
-  {0n == Word.to_nat(k, word_shrn(k, k, w)) : Nat}
-def word_shrn_zero(k, w):
-  match k:
-    case 0n:
-      match w:
-        case WNil{}: {==}
-    case Succ{+p}:
-      match w:
-        case WCon{+b, +t}:
-          %word_shrn_step(1n+p, p, WCon{b, t}) : {0n == Word.to_nat(1n+p, _) : Nat}
-          %word_shrn_pad_comm(p, p, t) : {0n == Word.to_nat(1n+p, _) : Nat}
-          %word_shr_pad_nat(p, word_shrn(p, p, t)) : {0n == _ : Nat}
-          word_shrn_zero(p, t)
-
-law u32_shrn_32:
+law u32_bin_neq_at:
+  for d: Nat
   for +a: U32
-  {0n == U32.to_nat(U32.shrn(a, 32n)) : Nat}
-def u32_shrn_32(a):
-  match a:
-    case U32{+w}:
-      %u32_shrn_word(w, 32n) : {0n == U32.to_nat(_) : Nat}
-      word_shrn_zero(32n, w)
+  for +b: U32
+  for h: {word_bit_diff(d, 32n, WL.u32_word(a), WL.u32_word(b)) == True{} : Bool}
+  {B.bin_is_eq(B.u32_to_bin(a), B.u32_to_bin(b)) == False{} : Bool}
+def u32_bin_neq_at(d, a, b, h):
+  Equal.trans(Bool, B.bin_is_eq(B.u32_to_bin(a), B.u32_to_bin(b)), U32.is_eq(a, b), False{},
+    Equal.sym(Bool, U32.is_eq(a, b), B.bin_is_eq(B.u32_to_bin(a), B.u32_to_bin(b)), UL.u32_is_eq_bin(a, b)),
+    u32_neq_at(d, a, b, h))
 
-law u32_shrn_ge32:
-  for +a: U32
-  for +r: Nat
-  {0n == U32.to_nat(U32.shrn(a, Nat.add(r, 32n))) : Nat}
-def u32_shrn_ge32(a, r):
-  match r:
-    case 0n: u32_shrn_32(a)
-    case Succ{+rp}:
-      %u32_shr_nat(U32.shrn(a, Nat.add(rp, 32n))) : {0n == _ : Nat}
-      %u32_shrn_ge32(a, rp) : {0n == Nat.div(_, 2n) : Nat}
-      {==}
-
-type NatSplit<n: Nat, k: Nat> is Type:
-  IsLt{h: {True{} == Nat.is_lt(n, k) : Bool}}
-  IsGe{r: Nat, h: {False{} == Nat.is_lt(n, k) : Bool}, eq: {Nat.add(r, k) == n : Nat}}
-
-def split_nat_step(-np: Nat, +kp: Nat, sp: NatSplit<np, kp>) -> NatSplit<1n+np, 1n+kp>:
-  match sp:
-    case IsLt{h}: IsLt{h}
-    case IsGe{+r, h, eq}: IsGe{r, h, (%add_suc_r(r, kp) : {_ == 1n+np : Nat}; %eq : {1n+Nat.add(r, kp) == 1n+_ : Nat}; {==})}
-
-def split_nat(+n: Nat, +k: Nat) -> NatSplit<n, k>:
-  match n k:
-    case 0n 0n: IsGe{0n, {==}, {==}}
-    case 0n 1n+kp: IsLt{{==}}
-    case Succ{+np} 0n: IsGe{1n+np, {==}, sym(Nat, 1n+np, Nat.add(1n+np, 0n), add_zero_r(1n+np))}
-    case Succ{+np} Succ{+kp}: split_nat_step(np, kp, split_nat(np, kp))
-
-def u32_shrn_use(+a: U32, +n: Nat, sp: NatSplit<n, 32n>) -> {Bool.pick(Nat, Nat.is_lt(n, 32n), Nat.div(U32.to_nat(a), Nat.pow(2n, n)), 0n) == U32.to_nat(U32.shrn(a, n)) : Nat}:
-  match sp:
-    case IsLt{h}:
-      %h : {Bool.pick(Nat, _, Nat.div(U32.to_nat(a), Nat.pow(2n, n)), 0n) == U32.to_nat(U32.shrn(a, n)) : Nat}
-      u32_shrn_div(a, n)
-    case IsGe{r, h, eq}:
-      %h : {Bool.pick(Nat, _, Nat.div(U32.to_nat(a), Nat.pow(2n, n)), 0n) == U32.to_nat(U32.shrn(a, n)) : Nat}
-      %eq : {0n == U32.to_nat(U32.shrn(a, _)) : Nat}
-      u32_shrn_ge32(a, r)
-
-law u32_shrn_nat:
-  for +a: U32
-  for +n: Nat
-  {Bool.pick(Nat, Nat.is_lt(n, 32n), Nat.div(U32.to_nat(a), Nat.pow(2n, n)), 0n) == U32.to_nat(U32.shrn(a, n)) : Nat}
-def u32_shrn_nat(a, n):
-  u32_shrn_use(a, n, split_nat(n, 32n))
+law str_eq_hd_neq:
+  for d: Nat
+  for +u: U32
+  for +k: U32
+  for +r1: String
+  for +r2: String
+  for h: {word_bit_diff(d, 32n, WL.u32_word(u), WL.u32_word(k)) == True{} : Bool}
+  {String.eq(SCon{Chr{B.u32_from_bin(B.u32_to_bin(u))}, r1}, SCon{Chr{k}, r2}) == False{} : Bool}
+def str_eq_hd_neq(d, u, k, r1, r2, h):
+  %Equal.sym(U32, B.u32_from_bin(B.u32_to_bin(u)), u, UL.u32_from_to_bin(u)) : {String.eq.go(r1, r2, U32.is_eq(_, k)) == False{} : Bool}
+  %Equal.sym(Bool, U32.is_eq(u, k), False{}, u32_neq_at(d, u, k, h)) : {String.eq.go(r1, r2, _) == False{} : Bool}
+  {==}
 `;
 
 // ---------------------------------------------------------------------------
@@ -2367,12 +1707,17 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   sizes: SizeEntry[];
   guards: GuardEntry[];
   defsByName: Map<string, DefAst>;
+  unpackName: string | null;
+  packName: string | null;
 } {
   if (catalog.generated.size > 0) {
-    const first = [...catalog.generated.keys()][0]!;
-    if (first.startsWith("resume_") || first.startsWith("start_")) throw new FallbackReason(`IO continuation (${first})`);
-    if (first.startsWith("apply_")) throw new FallbackReason(`closure dispatch (${first})`);
-    throw new FallbackReason(`generated helper (${first})`);
+    for (const first of catalog.generated.keys()) {
+      const m = catalog.models.get(first);
+      if (m === "unpack" || m === "pack") continue;
+      if (first.startsWith("resume_") || first.startsWith("start_")) throw new FallbackReason(`IO continuation (${first})`);
+      if (first.startsWith("apply_")) throw new FallbackReason(`closure dispatch (${first})`);
+      throw new FallbackReason(`generated helper (${first})`);
+    }
   }
 
   const allDefs = collectDefs(sf);
@@ -2381,9 +1726,14 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   const litDefNames: string[] = [];
   const sizeDefs: DefAst[] = [];
   const guardDefs: DefAst[] = [];
+  let unpackName: string | null = null;
+  let packName: string | null = null;
   for (const d of allDefs) {
     if (isStrHelperDef(d)) continue;
     if (catalog.functions.has(d.name)) continue;
+    const model = catalog.models.get(d.name);
+    if (model === "unpack") { unpackName = d.name; continue; }
+    if (model === "pack") { packName = d.name; continue; }
     if (catalog.specs.guards.has(d.name)) {
       guardDefs.push(d);
       continue;
@@ -2392,35 +1742,34 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       sizeDefs.push(d);
       continue;
     }
-    if (d.name.startsWith("lit_") && d.sig.length === 1 && d.eqs.length === 1) {
+    if ((d.name.startsWith("lit_") || d.name.startsWith("b2r_any_")) && d.sig.length === 1 && d.eqs.length === 1) {
       litDefNames.push(d.name);
       continue;
     }
+    if (d.name.endsWith("-calls") && !calledNames.has(d.name)) continue;
     if (d.name.includes("f32")) throw new FallbackReason(`F32 float helper (${d.name})`);
     if (d.name.startsWith("U32_") && (d.name.includes("word") || d.name.includes("Word"))) {
       throw new FallbackReason(`Word helper (${d.name})`);
     }
-    if (d.name.startsWith("b2r_any_")) throw new FallbackReason(`any helper (${d.name})`);
     throw new FallbackReason(`auxiliary spec definition (${d.name})`);
-  }
-
-  if (catalog.specs.data.has("Text") && !catalog.byTarget.has("Text")) {
-    catalog.byTarget.set("Text", "String");
   }
 
   let discovered = true;
   while (discovered) {
     discovered = false;
     for (const [anttType, rawBend] of [...catalog.byTarget.entries()]) {
+      if (anttType === "Word") continue;
       const bend = normBendType(rawBend);
       if (mentionsExcludedType(bend) || bend === "Empty" || bend.startsWith("&")) continue;
+      if (wordWidthOf(bend) !== null) continue;
       const base = typeRoot(bend);
       const key = catalog.byName.get(base);
       const adt = key ? catalog.source.book.tlds[key] : undefined;
       if (adt?.$ === "Def" && !["Pair", "Or", "Set"].includes(base)) continue;
       if (adt?.$ === "ADT" && adt.c.length === 0) continue;
+      const probeBend = replaceFirstWordWidth(bend, "0n") ?? bend;
       let vs;
-      try { vs = catalog.variants(bend, anttType); } catch { continue; }
+      try { vs = catalog.variants(probeBend, anttType); } catch { continue; }
       const schema = catalog.data.get(anttType);
       if (!schema) continue;
       for (const v of vs) {
@@ -2445,22 +1794,40 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       throw new FallbackReason(`IO datatype (${anttType})`);
     }
     if (/^Fn\w+To/.test(anttType)) throw new FallbackReason(`closure datatype (${anttType})`);
-    if (anttType === "Word") throw new FallbackReason("Word(n) datatype");
     if (anttType === "Hidden") throw new FallbackReason("opaque Hidden datatype");
+    if (anttType === "Word") {
+      catalog.byTarget.set("Word", "Word(0n)");
+      continue;
+    }
     if (!catalog.byTarget.has(anttType)) {
-      if (anttType === "Empty") catalog.byTarget.set("Empty", "Empty");
-      else throw new FallbackReason(`unregistered spec datatype (${anttType})`);
+      const schema = catalog.data.get(anttType);
+      if (anttType === "Empty") {
+        catalog.byTarget.set("Empty", "Empty");
+      } else if (
+        schema &&
+        schema.size === 2 &&
+        schema.get("SNil")?.length === 0 &&
+        schema.get("SCon")?.length === 2 &&
+        schema.get("SCon")![0] === "ℕ" &&
+        schema.get("SCon")![1] === anttType
+      ) {
+        catalog.byTarget.set(anttType, "String");
+      } else {
+        throw new FallbackReason(`unregistered spec datatype (${anttType})`);
+      }
     }
   }
 
   const numInfo: TypeInfo = {
     code: "Num", antt: "ℕ", bend: "Nat", elType: "Nat",
-    mirrored: false, canReify: false, encName: null, decName: null, decEncName: null,
+    mirrored: false, canReify: false, canReifyLossy: false, encName: null, decName: null, decEncName: null,
+    widthParam: false, bendTemplate: null, lenName: null, toBendName: null, substName: null,
     isData: true, isEmpty: false, variants: [],
   };
   const booInfo: TypeInfo = {
     code: "Boo", antt: "Bool", bend: "Bool", elType: "Bool",
-    mirrored: false, canReify: false, encName: null, decName: null, decEncName: null,
+    mirrored: false, canReify: false, canReifyLossy: false, encName: null, decName: null, decEncName: null,
+    widthParam: false, bendTemplate: null, lenName: null, toBendName: null, substName: null,
     isData: true, isEmpty: false, variants: [],
   };
   const types: TypeInfo[] = [numInfo, booInfo];
@@ -2473,11 +1840,37 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     isEmpty: boolean;
     hasHiddenOrProof: boolean;
     hasLossyField: boolean;
+    widthParam: boolean;
+    bendTemplate: string | null;
     variants: TypeInfo["variants"];
     deps: Set<string>;
   }>();
 
   for (const anttType of specTypes) {
+    if (anttType === "Word") {
+      rawMeta.set("Word", {
+        bend: "Word(0n)",
+        isData: true,
+        isEmpty: false,
+        hasHiddenOrProof: false,
+        hasLossyField: true,
+        widthParam: true,
+        bendTemplate: "Word($k)",
+        variants: [
+          { antt: "WNil", bend: "WNil", liveFieldAnTTs: [], liveFieldBends: [], allFields: [] },
+          {
+            antt: "WCon",
+            bend: "WCon",
+            liveFieldAnTTs: ["Bool", "Word"],
+            liveFieldBends: ["Bool", "Word($p)"],
+            allFields: [{ name: "b", type: "Bool" }, { name: "t", type: "Word($p)" }],
+          },
+        ],
+        deps: new Set(),
+      });
+      continue;
+    }
+
     const bend = normBendType(catalog.byTarget.get(anttType)!);
     const ex = mentionsExcludedType(bend);
     if (ex) throw new FallbackReason(`${ex} in datatype ${anttType}`);
@@ -2493,7 +1886,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     if (bend === "Empty" || (adt?.$ === "ADT" && adt.c.length === 0)) {
       rawMeta.set(anttType, {
         bend, isData: isBendData(catalog, bend), isEmpty: true,
-        hasHiddenOrProof: true, hasLossyField: false, variants: [], deps,
+        hasHiddenOrProof: true, hasLossyField: false, widthParam: false, bendTemplate: null, variants: [], deps,
       });
       continue;
     }
@@ -2503,50 +1896,87 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
         (adt?.$ === "Def" && !["Pair", "Or", "Set"].includes(base))) {
       throw new FallbackReason(`dependent/indexed datatype ${anttType} (${bend})`);
     }
+
+    const tpl = replaceFirstWordWidth(bend, "$k");
+    const isWidthContainer = tpl !== null && !/\bWord\b/.test(tpl.replace("Word($k)", ""));
+    const probeBend = isWidthContainer ? tpl!.replace("Word($k)", "Word(0n)") : bend;
+
     let bendVariants;
-    try { bendVariants = catalog.variants(bend, anttType); }
+    try { bendVariants = catalog.variants(probeBend, anttType); }
     catch (e) { throw new FallbackReason(`unsupported datatype ${anttType} (${message(e)})`); }
 
     let hasHiddenOrProof = false;
-    let hasLossyField = false;
+    let hasLossyField = isWidthContainer;
     const variants: TypeInfo["variants"] = [];
     for (const v of bendVariants) {
       const liveAnTTs = schema.get(v.tag)!;
       const liveBends: string[] = [];
+      let liveFieldIdx = 0;
       for (const f of v.fields) {
         if (f.erased || f.proof) { hasHiddenOrProof = true; continue; }
-        const ft = normBendType(f.type);
+        let ft = normBendType(f.type);
         const fex = mentionsExcludedType(ft);
         if (fex) throw new FallbackReason(`${fex} in ${anttType}.${v.tag}`);
         if (ft === "U32" || ft === "Char") hasLossyField = true;
+        if (isWidthContainer && liveAnTTs[liveFieldIdx] === "Word") {
+          ft = "Word($k)";
+        }
+        liveFieldIdx++;
         liveBends.push(ft);
       }
       variants.push({ antt: v.tag, bend: v.key, liveFieldAnTTs: liveAnTTs, liveFieldBends: liveBends, allFields: v.fields });
     }
-    if (bend.includes("<")) {
-      for (const arg of typeArgs(bend)) {
+    if (probeBend.includes("<")) {
+      for (const arg of typeArgs(probeBend)) {
         if (/^[a-z]\w*$/.test(arg)) throw new FallbackReason(`indexed datatype ${anttType} (${bend})`);
       }
     }
     rawMeta.set(anttType, {
-      bend, isData: isBendData(catalog, bend), isEmpty: false,
-      hasHiddenOrProof, hasLossyField, variants, deps,
+      bend: probeBend, isData: isBendData(catalog, probeBend), isEmpty: false,
+      hasHiddenOrProof, hasLossyField, widthParam: isWidthContainer, bendTemplate: isWidthContainer ? tpl : null,
+      variants, deps,
     });
   }
 
-  const ordered: string[] = [];
-  const visiting = new Set<string>();
-  const visited = new Set<string>();
-  function visit(t: string) {
-    if (visited.has(t)) return;
-    if (visiting.has(t)) throw new FallbackReason(`mutually recursive datatypes (${t})`);
-    visiting.add(t);
-    for (const d of rawMeta.get(t)!.deps) if (rawMeta.has(d)) visit(d);
-    visiting.delete(t);
-    visited.add(t);
-    ordered.push(t);
+  // Tarjan SCC ordering: allow mutually recursive SCCs ONLY when every member is a Bend-native non-mirrored Data ADT.
+  const sccIndex = new Map<string, number>();
+  const sccLow = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  let nextIdx = 0;
+  const sccs: string[][] = [];
+  function strongConnect(v: string) {
+    sccIndex.set(v, nextIdx);
+    sccLow.set(v, nextIdx);
+    nextIdx++;
+    stack.push(v);
+    onStack.add(v);
+    for (const d of rawMeta.get(v)!.deps) {
+      if (!rawMeta.has(d)) continue;
+      if (!sccIndex.has(d)) {
+        strongConnect(d);
+        sccLow.set(v, Math.min(sccLow.get(v)!, sccLow.get(d)!));
+      } else if (onStack.has(d)) {
+        sccLow.set(v, Math.min(sccLow.get(v)!, sccIndex.get(d)!));
+      }
+    }
+    if (sccLow.get(v) === sccIndex.get(v)) {
+      const comp: string[] = [];
+      while (true) {
+        const w = stack.pop()!;
+        onStack.delete(w);
+        comp.push(w);
+        if (w === v) break;
+      }
+      sccs.push(comp);
+    }
   }
-  for (const t of specTypes) visit(t);
+  for (const t of specTypes) if (!sccIndex.has(t)) strongConnect(t);
+
+  const ordered: string[] = [];
+  for (const comp of sccs) {
+    for (const t of comp) ordered.push(t);
+  }
 
   const lossyMap = new Map<string, boolean>();
   const mirroredMap = new Map<string, boolean>();
@@ -2555,7 +1985,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     let lossy = m.hasLossyField;
     for (const d of m.deps) if (lossyMap.get(d)) lossy = true;
     lossyMap.set(t, lossy);
-    let mirror = !m.isData || m.isEmpty || m.hasHiddenOrProof || lossy || m.bend === "Set" || m.bend.includes("<&>");
+    let mirror = !m.isData || m.isEmpty || m.hasHiddenOrProof || lossy || m.widthParam || m.bend === "Set" || m.bend.includes("<&>");
     for (const d of m.deps) if (mirroredMap.get(d)) mirror = true;
     mirroredMap.set(t, mirror);
   }
@@ -2567,6 +1997,11 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
         if (lossyMap.get(d) && !lossyMap.get(t)) { lossyMap.set(t, true); mirroredMap.set(t, true); changed = true; }
         if (mirroredMap.get(d) && !mirroredMap.get(t)) { mirroredMap.set(t, true); changed = true; }
       }
+    }
+  }
+  for (const comp of sccs) {
+    if (comp.length > 1 && comp.some((t) => mirroredMap.get(t))) {
+      throw new FallbackReason(`mutually recursive datatypes (${comp[0]})`);
     }
   }
 
@@ -2583,17 +2018,30 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
         if (depInfo && depInfo.mirrored && !depInfo.decName) canDec = false;
       }
     }
-    if (mirrored && !m.isData && lossy && m.bend.includes("&1")) {
-      throw new FallbackReason(`lossy linear datatype (${anttType})`);
-    }
     const nonDepEx = /^&_:(.+?) -> (.+)$/.exec(m.bend);
     const bendStr = nonDepEx && !nonDepEx[2]!.startsWith("{") ? `Pair(${nonDepEx[1]!.trim()}, ${nonDepEx[2]!.trim()})` : m.bend;
+    const isWord = anttType === "Word";
+    const canContainerSubst =
+      m.widthParam &&
+      !isWord &&
+      m.variants.length === 1 &&
+      m.variants[0]!.liveFieldAnTTs.filter((ft) => ft === "Word").length === 1 &&
+      m.variants[0]!.liveFieldAnTTs.every((ft, i) => {
+        const fb = m.variants[0]!.liveFieldBends[i]!;
+        return ft === "Word" || fb === "Bool" || fb === "Nat" || fb === "U32" || fb === "Char";
+      });
     const info: TypeInfo = {
       code, antt: anttType, bend: bendStr, elType, mirrored,
-      canReify: canDec && !lossy,
+      canReify: canDec && !lossy && !m.widthParam,
+      canReifyLossy: canDec && lossy && !m.widthParam,
       encName: mirrored ? "enc_" + anttType : null,
       decName: canDec ? "dec_" + anttType : null,
       decEncName: canDec ? "dec_enc_" + anttType : null,
+      widthParam: m.widthParam,
+      bendTemplate: m.bendTemplate,
+      lenName: isWord ? "mword_len" : canContainerSubst ? `len_${anttType}` : null,
+      toBendName: isWord ? "mword_to_word" : canContainerSubst ? `to_bend_${anttType}` : null,
+      substName: isWord ? "enc_Word_subst" : canContainerSubst ? `enc_${anttType}_subst` : null,
       isData: m.isData, isEmpty: m.isEmpty, variants: m.variants,
     };
     types.push(info);
@@ -2601,6 +2049,12 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   }
 
   const typeByCode = new Map(types.map((t) => [t.code, t]));
+  typeByCode.set("Big", {
+    code: "Big", antt: "ℕ", bend: "B.Bin", elType: "B.Bin",
+    mirrored: false, canReify: false, canReifyLossy: false, encName: null, decName: null, decEncName: null,
+    widthParam: false, bendTemplate: null, lenName: null, toBendName: null, substName: null,
+    isData: true, isEmpty: false, variants: [],
+  });
 
   const ctors: CtorEntry[] = [
     { antt: "true", bend: "True", elCtor: "True", args: [], result: "Boo" },
@@ -2618,7 +2072,9 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       continue;
     }
     for (const v of info.variants) {
-      const argCodes = v.liveFieldAnTTs.map((ft) => {
+      const argCodes = v.liveFieldAnTTs.map((ft, i) => {
+        const fb = v.liveFieldBends[i];
+        if (fb === "U32" || fb === "Char") return "Big";
         const ti = typeByAnTT.get(ft);
         if (!ti) throw new FallbackReason(`unknown field type ${ft} in ${v.antt}`);
         return ti.code;
@@ -2643,29 +2099,53 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     const resBend = normBendType(fn.result);
     const rex = mentionsExcludedType(resBend);
     if (rex) throw new FallbackReason(`${rex} result in ${anttName}`);
-    const argCodes = fn.def.types.slice(0, -1).map((t) => {
+    const argCodes = fn.def.types.slice(0, -1).map((t, i) => {
+      const pt = liveParamTypes[i];
+      if (pt === "U32" || pt === "Char") return "Big";
       const ti = typeByAnTT.get(t);
       if (!ti) throw new FallbackReason(`unknown arg type ${t} in ${anttName}`);
       return ti.code;
     });
-    const resInfo = typeByAnTT.get(fn.def.types.at(-1)!);
-    if (!resInfo) throw new FallbackReason(`unknown result type ${fn.def.types.at(-1)} in ${anttName}`);
-    if (fn.params.some((p) => !p.erased && !p.proof && new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resBend))) {
+    const resCode =
+      resBend === "U32" || resBend === "Char"
+        ? "Big"
+        : typeByAnTT.get(fn.def.types.at(-1)!)?.code;
+    if (!resCode) throw new FallbackReason(`unknown result type ${fn.def.types.at(-1)} in ${anttName}`);
+    const resNoWordWidth = replaceFirstWordWidth(resBend, "0n") ?? resBend;
+    if (fn.params.some((p) => !p.erased && !p.proof && new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resNoWordWidth))) {
       throw new FallbackReason(`dependent result type (${resBend}) in ${anttName}`);
     }
+
+    // Check whether free erased params can be recovered from a width-carrying live param (e.g. `-p: Nat` from `Word(p)`).
+    let erasedWidthRec: ErasedWidthRec | null = null;
+    const freeHidden = fn.params
+      .map((p, idx) => ({ p, idx }))
+      .filter(({ p }) => (p.erased || p.proof) && !fn.fixed.has(p.name));
+    if (freeHidden.length === 1 && freeHidden[0]!.p.erased && normBendType(freeHidden[0]!.p.type) === "Nat") {
+      const pName = freeHidden[0]!.p.name;
+      for (let li = 0; li < liveParamTypes.length; li++) {
+        const ti = typeByCode.get(argCodes[li]!)!;
+        if (ti.lenName && extractWidthArg(liveParamTypes[li]!) === pName) {
+          erasedWidthRec = { paramName: pName, paramIdx: freeHidden[0]!.idx, liveIdx: li, ti };
+          break;
+        }
+      }
+    }
+
     if (calledNames.has(anttName)) {
       for (const ac of argCodes) {
         const ti = typeByCode.get(ac)!;
         if (ti.mirrored && !ti.decName) throw new FallbackReason(`called fn ${anttName} takes non-invertible mirror ${ti.antt}`);
       }
-      if (fn.params.some((p) => (p.erased || p.proof) && !fn.fixed.has(p.name))) {
+      if (freeHidden.length > 0 && !erasedWidthRec) {
         throw new FallbackReason(`called fn ${anttName} has free erased/proof param`);
       }
     }
     fns.push({
       antt: anttName, bend: fn.callee, prefix: fn.prefix, fixed: fn.fixed,
       params: fn.params.map((p) => ({ ...p, type: normBendType(p.type) })),
-      liveParamTypes, argCodes, resultBend: resBend, resultCode: resInfo.code,
+      liveParamTypes, argCodes, resultBend: resBend, resultCode: resCode,
+      erasedWidthRec,
     });
   }
 
@@ -2677,14 +2157,16 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     const resAnTT = d.sig[0]!;
     const resInfo = typeByAnTT.get(resAnTT);
     if (!resInfo) throw new FallbackReason(`unknown lit type ${resAnTT}`);
-    const valExpr = renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals);
+    const isBigLit = resInfo.code === "Num" && findLargeNumeral(d.eqs[0]!.r, 9_999n) !== null;
+    const resCode = isBigLit ? "Big" : resInfo.code;
+    const valExpr = renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals, resCode);
     litVals.set(name, valExpr);
-    lits.push({ antt: name, resAnTT, resCode: resInfo.code, valExpr });
+    lits.push({ antt: name, resAnTT, resCode, valExpr });
   }
 
   const sizes: SizeEntry[] = [];
   for (const d of sizeDefs) {
-    const dataName = d.name.slice("b2r_size_".length);
+    const dataName = d.sig[0]!;
     const ti = typeByAnTT.get(dataName);
     if (!ti) throw new FallbackReason(`unknown b2r_size target ${dataName}`);
     sizes.push({ antt: d.name, dataName, dataCode: ti.code, def: d });
@@ -2695,12 +2177,16 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   for (const d of guardDefs) {
     const m = /^(.+?)_fits(?:_here)*$/.exec(d.name);
     const target = m?.[1];
+    if (target && target === packName) {
+      guards.push({ antt: d.name, target, argCodes: ["Num", "T_Word"], def: d });
+      continue;
+    }
     if (!target || !fnByAnTT.has(target)) throw new FallbackReason(`guard ${d.name} target not in core`);
     const fn = fnByAnTT.get(target)!;
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName };
+  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName };
 }
 
 function renderTable(
@@ -2715,26 +2201,345 @@ function renderTable(
   calledNames: Set<string>,
   schemaMap: Map<string, Map<string, string[]>>,
   usesCharOrU32: boolean,
+  usesBin: boolean,
+  unpackName: string | null,
+  packName: string | null,
 ): { tableText: string; mirrorLemmasText: string; guardProofsText: string; sizeProofsText: string } {
   const out: string[] = ["", RULE, "# Crate table (constructors, signatures, and bijections proved against spec()).", RULE];
   const mirrorLemmas: string[] = [];
-
-  if (usesCharOrU32) {
-    out.push(
-      "def char_to_nat(c: Char) -> Nat:\n  match c:\n    case Chr{u}: U32.to_nat(u)\n",
-      "def char_from_nat(n: Nat) -> Char:\n  Chr{U32.from_nat(n)}\n",
-    );
-  }
 
   for (const info of types) {
     if (!info.mirrored) continue;
     const schema = schemaMap.get(info.antt)!;
     out.push(`type ${info.elType} is Data:`);
     for (const [tag, fieldAnTTs] of schema.entries()) {
-      const flds = fieldAnTTs.map((ft, i) => `f${i}: ${typeByAnTT.get(ft)!.elType}`).join(", ");
+      const v = info.variants.find((x) => x.antt === tag);
+      const flds = fieldAnTTs.map((ft, i) => {
+        const fb = v?.liveFieldBends[i];
+        const elTy = fb === "U32" || fb === "Char" ? "B.Bin" : typeByAnTT.get(ft)!.elType;
+        return `f${i}: ${elTy}`;
+      }).join(", ");
       out.push(`  M_${tag}{${flds}}`);
     }
     out.push("");
+
+    if (info.antt === "Word") {
+      out.push(
+`def enc_Word(n: Nat, w: Word(n)) -> M_Word:
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: M_WNil{}
+    case 1n+p:
+      match w:
+        case WCon{b, t}: M_WCon{b, enc_Word(p, t)}
+
+def dec_Word(n: Nat, m: M_Word) -> Word(n):
+  match n m:
+    case 0n _: WNil{}
+    case 1n+p M_WNil{}: Word.zero(1n+p)
+    case 1n+p M_WCon{b, t}: WCon{b, dec_Word(p, t)}
+
+def mword_len(m: M_Word) -> Nat:
+  match m:
+    case M_WNil{}: 0n
+    case M_WCon{_, t}: 1n+mword_len(t)
+
+def mword_to_word(+m: M_Word) -> Word(mword_len(m)):
+  match m:
+    case M_WNil{}: WNil{}
+    case M_WCon{b, t}: WCon{b, mword_to_word(t)}
+`,
+      );
+      if (unpackName !== null) {
+        out.push(
+`def spec_m_u32_to_word(+n: Nat, +x: B.Bin) -> M_Word:
+  enc_Word(n, WL.spec_u32_to_word(n, x))
+`,
+        );
+      }
+      if (packName !== null) {
+        out.push(
+`def spec_m_u32_of_word(n: Nat, m: M_Word) -> B.Bin:
+  match n m:
+    case 0n _: B.bin_zero()
+    case 1n+p M_WNil{}: B.bin_zero()
+    case 1n+p M_WCon{b, t}:
+      B.bin_mod(B.bin_add(Bool.pick(B.Bin, b, B.bin_one(), B.bin_zero()), B.bin_mod(B.bin_mul(spec_m_u32_of_word(p, t), B.bin_two()), B.bin_pow2(32n))), B.bin_pow2(32n))
+`,
+        );
+      }
+      mirrorLemmas.push(
+`law dec_enc_Word:
+  for +n: Nat
+  for +w: Word(n)
+  {dec_Word(n, enc_Word(n, w)) == w : Word(n)}
+def dec_enc_Word(n, w):
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: {==}
+    case 1n+p:
+      match w:
+        case WCon{b, t}:
+          Equal.cong(Word(p), Word(1n+p), x => WCon{b, x}, dec_Word(p, enc_Word(p, t)), t, dec_enc_Word(p, t))
+
+law enc_Word_subst:
+  for -R: Type
+  for -f: @+k: Nat -> Word(k) -> R
+  for +n: Nat
+  for +w: Word(n)
+  {f(mword_len(enc_Word(n, w)), mword_to_word(enc_Word(n, w))) == f(n, w) : R}
+def enc_Word_subst(R, f, n, w):
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: {==}
+    case 1n+p:
+      match w:
+        case WCon{b, t}: enc_Word_subst(R, k => x => f(1n+k, WCon{b, x}), p, t)
+
+law mword_len_enc:
+  for +n: Nat
+  for +w: Word(n)
+  {mword_len(enc_Word(n, w)) == n : Nat}
+def mword_len_enc(n, w):
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: {==}
+    case 1n+p:
+      match w:
+        case WCon{_, t}: Equal.cong(Nat, Nat, k => 1n+k, mword_len(enc_Word(p, t)), p, mword_len_enc(p, t))
+
+law enc_Word_transport:
+  for +a: Nat
+  for +b: Nat
+  for e: {a == b : Nat}
+  for w: Word(a)
+  {enc_Word(b, %e : Word(_); w) == enc_Word(a, w) : M_Word}
+def enc_Word_transport(a, b, e, w):
+  %p@e : {enc_Word(_, %p : Word(_); w) == enc_Word(a, w) : M_Word}
+  {==}
+
+law enc_Word_transport_dep:
+  for +a: Nat
+  for +b: Nat
+  for e: {a == b : Nat}
+  for w: Word(a)
+  {enc_Word(b, %h@e : Word(_); w) == enc_Word(a, w) : M_Word}
+def enc_Word_transport_dep(a, b, e, w):
+  %p@e : {enc_Word(_, %h@p : Word(_); w) == enc_Word(a, w) : M_Word}
+  {==}
+`,
+      );
+      if (unpackName !== null) {
+        mirrorLemmas.push(
+`law spec_m_u32_to_word_u32:
+  for +u: U32
+  {spec_m_u32_to_word(32n, B.u32_to_bin(u)) == enc_Word(32n, WL.u32_word(u)) : M_Word}
+def spec_m_u32_to_word_u32(u):
+  Equal.cong(Word(32n), M_Word, w => enc_Word(32n, w), WL.spec_u32_to_word(32n, B.u32_to_bin(u)), WL.u32_word(u), WL.spec_u32_to_word_u32(u))
+`,
+        );
+      }
+      if (packName !== null) {
+        mirrorLemmas.push(
+`law spec_m_u32_of_word_enc:
+  for +n: Nat
+  for +w: Word(n)
+  {spec_m_u32_of_word(n, enc_Word(n, w)) == WL.spec_u32_of_word(n, w) : B.Bin}
+def spec_m_u32_of_word_enc(n, w):
+  match n:
+    case 0n:
+      match w:
+        case WNil{}: {==}
+    case 1n+p:
+      match w:
+        case WCon{b, t}:
+          Equal.cong(B.Bin, B.Bin, acc => B.bin_mod(B.bin_add(Bool.pick(B.Bin, b, B.bin_one(), B.bin_zero()), B.bin_mod(B.bin_mul(acc, B.bin_two()), B.bin_pow2(32n))), B.bin_pow2(32n)),
+            spec_m_u32_of_word(p, enc_Word(p, t)), WL.spec_u32_of_word(p, t), spec_m_u32_of_word_enc(p, t))
+
+law spec_m_u32_of_word_32:
+  for +w: Word(32n)
+  {spec_m_u32_of_word(32n, enc_Word(32n, w)) == B.word_to_bin(32n, w) : B.Bin}
+def spec_m_u32_of_word_32(w):
+  Equal.trans(B.Bin, spec_m_u32_of_word(32n, enc_Word(32n, w)), WL.spec_u32_of_word(32n, w), B.word_to_bin(32n, w),
+    spec_m_u32_of_word_enc(32n, w), WL.spec_u32_of_word_32(w))
+`,
+        );
+      }
+      if (unpackName !== null && packName !== null) {
+        mirrorLemmas.push(
+`law spec_m_u32_of_to_word:
+  for +u: U32
+  {spec_m_u32_of_word(32n, spec_m_u32_to_word(32n, B.u32_to_bin(u))) == B.u32_to_bin(u) : B.Bin}
+def spec_m_u32_of_to_word(u):
+  match u:
+    case U32{+w}:
+      Equal.trans(B.Bin, spec_m_u32_of_word(32n, spec_m_u32_to_word(32n, B.word_to_bin(32n, w))),
+        spec_m_u32_of_word(32n, enc_Word(32n, w)), B.word_to_bin(32n, w),
+        Equal.cong(M_Word, B.Bin, m => spec_m_u32_of_word(32n, m), spec_m_u32_to_word(32n, B.word_to_bin(32n, w)), enc_Word(32n, w), spec_m_u32_to_word_u32(U32{w})),
+        spec_m_u32_of_word_32(w))
+`,
+        );
+      }
+      continue;
+    }
+
+    if (info.widthParam && info.bendTemplate) {
+      const tyK = info.bendTemplate.replace("$k", "k");
+      out.push(`def ${info.encName}(k: Nat, x: ${tyK}) -> ${info.elType}:\n  match x:`);
+      for (const v of info.variants) {
+        const patVars = v.allFields.map((_, i) => `a${i}`).join(", ");
+        const liveExprs: string[] = [];
+        let liveIdx = 0;
+        for (let i = 0; i < v.allFields.length; i++) {
+          const f = v.allFields[i]!;
+          if (f.erased || f.proof) continue;
+          const ft = v.liveFieldAnTTs[liveIdx]!;
+          const fb = v.liveFieldBends[liveIdx]!.replace("$k", "k");
+          liveIdx++;
+          liveExprs.push(encExpr(fb, ft, `a${i}`, typeByAnTT));
+        }
+        out.push(`    case ${v.bend}{${patVars}}:\n      M_${v.antt}{${liveExprs.join(", ")}}`);
+      }
+      out.push("");
+
+      if (info.decName) {
+        out.push(`def ${info.decName}(k: Nat, x: ${info.elType}) -> ${tyK}:\n  match x:`);
+        for (const v of info.variants) {
+          const patVars = v.liveFieldAnTTs.map((_, i) => `a${i}`).join(", ");
+          const bendExprs = v.liveFieldAnTTs.map((ft, i) => {
+            const fb = v.liveFieldBends[i]!.replace("$k", "k");
+            return decExpr(fb, ft, `a${i}`, typeByAnTT);
+          });
+          out.push(`    case M_${v.antt}{${patVars}}:\n      ${v.bend}{${bendExprs.join(", ")}}`);
+        }
+        out.push("");
+      }
+
+      if (info.lenName && info.toBendName && info.substName) {
+        const v = info.variants[0]!;
+        const wIdx = v.liveFieldAnTTs.indexOf("Word");
+        const patVars = v.liveFieldAnTTs.map((_, i) => `a${i}`).join(", ");
+        const tyLen = info.bendTemplate.replace("$k", `${info.lenName}(m)`);
+        const toBendFields = v.liveFieldAnTTs.map((ft, i) => {
+          const fb = v.liveFieldBends[i]!;
+          if (i === wIdx) return `mword_to_word(a${i})`;
+          if (fb === "U32") return `B.u32_from_bin(a${i})`;
+          if (fb === "Char") return `B.char_from_bin(a${i})`;
+          return `a${i}`;
+        });
+        out.push(
+          `def ${info.lenName}(m: ${info.elType}) -> Nat:\n  match m:\n    case M_${v.antt}{${patVars}}: mword_len(a${wIdx})\n`,
+          `def ${info.toBendName}(+m: ${info.elType}) -> ${tyLen}:\n  match m:\n    case M_${v.antt}{${patVars}}: ${v.bend}{${toBendFields.join(", ")}}\n`,
+        );
+
+        // Emit `dec_enc_<antt>` and `enc_<antt>_subst`, duplicating linear 2nd field of `Tuple` via `dup_*`.
+        const isPairCtor = v.bend === "Tuple" && v.liveFieldAnTTs.length === 2;
+        const fieldPatVars = v.liveFieldAnTTs.map((ft, i) => (isPairCtor && i === 1 ? `a${i}` : `+a${i}`));
+        const wrapDupField = (
+          idx: number,
+          curNames: string[],
+          buildMotive: (ns: string[]) => string,
+          buildBody: (ns: string[]) => string,
+        ): string => {
+          if (!isPairCtor || idx !== 1) return buildBody(curNames);
+          const fb = v.liveFieldBends[1]!.replace("$k", "k");
+          const ft = v.liveFieldAnTTs[1]!;
+          const yv = `yb1`;
+          const dv = `db1`;
+          const mot = `${yv} => ${buildMotive([curNames[0]!, yv])}`;
+          const inner = buildBody([curNames[0]!, dv]);
+          if (ft === "Word") return `dup_word(k, ${mot}, ${curNames[1]}, +${dv} => (${inner}))`;
+          if (fb === "U32") return `dup_u32(${mot}, ${curNames[1]}, +${dv} => (${inner}))`;
+          if (fb === "Char") return `dup_char(${mot}, ${curNames[1]}, +${dv} => (${inner}))`;
+          if (fb === "Nat") return `dup_nat(${mot}, ${curNames[1]}, +${dv} => (${inner}))`;
+          return buildBody(curNames);
+        };
+
+        const initNames = v.liveFieldAnTTs.map((_, i) => `a${i}`);
+        const decEncBody = wrapDupField(
+          1,
+          initNames,
+          (ns) => `{${info.decName}(k, ${info.encName}(k, ${v.bend}{${ns.join(", ")}})) == ${v.bend}{${ns.join(", ")}} : ${tyK}}`,
+          (ns) => {
+            const lhsFields = v.liveFieldAnTTs.map((ft, i) => {
+              const fb = v.liveFieldBends[i]!.replace("$k", "k");
+              return decExpr(fb, ft, encExpr(fb, ft, ns[i]!, typeByAnTT), typeByAnTT);
+            });
+            const rhsFields = [...ns];
+            const lines: string[] = [];
+            for (let i = 0; i < v.liveFieldAnTTs.length; i++) {
+              const fb = v.liveFieldBends[i]!.replace("$k", "k");
+              const de = decEncExpr(fb, v.liveFieldAnTTs[i]!, ns[i]!, typeByAnTT);
+              if (!de) continue;
+              const motRhs = rhsFields.map((e, j) => (j === i ? "_" : e)).join(", ");
+              lines.push(`%${de} : {${v.bend}{${lhsFields.join(", ")}} == ${v.bend}{${motRhs}} : ${tyK}}`);
+              rhsFields[i] = lhsFields[i]!;
+            }
+            lines.push("{==}");
+            return lines.join("; ");
+          },
+        );
+
+        const substBody = wrapDupField(
+          1,
+          initNames,
+          (ns) => `{f(${info.lenName}(${info.encName}(k, ${v.bend}{${ns.join(", ")}})), ${info.toBendName}(${info.encName}(k, ${v.bend}{${ns.join(", ")}}))) == f(k, ${v.bend}{${ns.join(", ")}}) : R}`,
+          (ns) => {
+            const steps: string[] = [];
+            const curToBend = v.liveFieldAnTTs.map((ft, i) => {
+              const fb = v.liveFieldBends[i]!;
+              if (i === wIdx) return `mword_to_word(enc_Word(k, ${ns[i]}))`;
+              if (fb === "U32") return `B.u32_from_bin(B.u32_to_bin(${ns[i]}))`;
+              if (fb === "Char") return `B.char_from_bin(B.char_to_bin(${ns[i]}))`;
+              return ns[i]!;
+            });
+            for (let i = 0; i < v.liveFieldAnTTs.length; i++) {
+              const fb = v.liveFieldBends[i]!;
+              if (fb === "U32") {
+                const mot = curToBend.map((e, j) => (j === i ? "_" : e)).join(", ");
+                steps.push(`%Equal.sym(U32, B.u32_from_bin(B.u32_to_bin(${ns[i]})), ${ns[i]}, UL.u32_from_to_bin(${ns[i]})) : {f(mword_len(enc_Word(k, ${ns[wIdx]})), ${v.bend}{${mot}}) == f(k, ${v.bend}{${ns.join(", ")}}) : R}`);
+                curToBend[i] = ns[i]!;
+              } else if (fb === "Char") {
+                const mot = curToBend.map((e, j) => (j === i ? "_" : e)).join(", ");
+                steps.push(`%Equal.sym(Char, B.char_from_bin(B.char_to_bin(${ns[i]})), ${ns[i]}, UL.char_from_to_bin(${ns[i]})) : {f(mword_len(enc_Word(k, ${ns[wIdx]})), ${v.bend}{${mot}}) == f(k, ${v.bend}{${ns.join(", ")}}) : R}`);
+                curToBend[i] = ns[i]!;
+              }
+            }
+            const lamFields = ns.map((n, i) => (i === wIdx ? "b2r_ww" : n)).join(", ");
+            steps.push(`enc_Word_subst(R, b2r_k => b2r_ww => f(b2r_k, ${v.bend}{${lamFields}}), k, ${ns[wIdx]})`);
+            return steps.join("; ");
+          },
+        );
+
+        mirrorLemmas.push(
+`law ${info.decEncName}:
+  for +k: Nat
+  for x: ${tyK}
+  {${info.decName}(k, ${info.encName}(k, x)) == x : ${tyK}}
+def ${info.decEncName}(k, x):
+  match x:
+    case ${v.bend}{${fieldPatVars.join(", ")}}:
+      ${decEncBody}
+
+law ${info.substName}:
+  for -R: Type
+  for -f: @+kk: Nat -> ${info.bendTemplate.replace("$k", "kk")} -> R
+  for +k: Nat
+  for x: ${tyK}
+  {f(${info.lenName}(${info.encName}(k, x)), ${info.toBendName}(${info.encName}(k, x))) == f(k, x) : R}
+def ${info.substName}(R, f, k, x):
+  match x:
+    case ${v.bend}{${fieldPatVars.join(", ")}}:
+      ${substBody}
+`,
+        );
+      }
+      continue;
+    }
 
     out.push(`def ${info.encName}(x: ${info.bend}) -> ${info.elType}:\n  match x:`);
     if (!info.isEmpty) {
@@ -2820,7 +2625,9 @@ function renderTable(
         );
       } else {
         const mod = info.isData ? "+" : "";
-        lem.push(`law ${info.decEncName}:\n  for ${mod}x: ${info.bend}\n  {${info.decName}(${info.encName}(x)) == x : ${info.bend}}\ndef ${info.decEncName}(x):\n  match x:`);
+        lem.push(
+          `law ${info.decEncName}:\n  for ${mod}x: ${info.bend}\n  {${info.decName}(${info.encName}(x)) == x : ${info.bend}}\ndef ${info.decEncName}(x):\n  match x:`,
+        );
         for (const v of info.variants) {
           const patVars = v.liveFieldBends.map((fb, i) => {
             const fInfo = typeByAnTT.get(v.liveFieldAnTTs[i]!)!;
@@ -2844,6 +2651,117 @@ function renderTable(
           lem.push("      {==}");
         }
         lem.push("");
+
+        if (info.canReifyLossy && !info.isData) {
+          lem.push(`def reify_${info.antt}(x: ${info.bend}) -> Reified<${info.bend}, ${info.elType}, ${info.encName}, ${info.decName}, x>:\n  match x:`);
+          for (const v of info.variants) {
+            const patVars = v.liveFieldBends.map((fb, i) => {
+              const fInfo = typeByAnTT.get(v.liveFieldAnTTs[i]!)!;
+              return fb === "U32" || fb === "Char" || fInfo.isData ? `+a${i}` : `a${i}`;
+            }).join(", ");
+            lem.push(`    case ${v.bend}{${patVars}}:`);
+            const fieldRefs = v.liveFieldAnTTs.map((ft, i) => {
+              const fb = v.liveFieldBends[i]!;
+              const fInfo = typeByAnTT.get(ft)!;
+              const kind: "reify" | "lossy_reify" | "lossy_data" | "plain" =
+                fb === "U32" || fb === "Char"
+                  ? "lossy_data"
+                  : fInfo.canReify
+                    ? "reify"
+                    : fInfo.canReifyLossy && !fInfo.isData
+                      ? "lossy_reify"
+                      : fInfo.canReifyLossy && fInfo.isData
+                        ? "lossy_data"
+                        : "plain";
+              return { idx: i, fb, fInfo, kind };
+            });
+            const toLift = fieldRefs.filter((r) => r.kind === "reify" || r.kind === "lossy_reify");
+            const buildLossyReify = (pos: number, curArgs: string[], mirArgs: string[], eeSteps: { idx: number; expr: string }[]): string => {
+              if (pos === toLift.length) {
+                const curMir = mirArgs.map((m, j) => {
+                  const r = fieldRefs[j]!;
+                  if (r.kind === "lossy_data") {
+                    const enc = encFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    return `${enc}(${m})`;
+                  }
+                  return m;
+                });
+                const edLhs = curArgs.map((a, j) => {
+                  const r = fieldRefs[j]!;
+                  if (r.kind === "lossy_data") {
+                    const enc = encFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    const dec = decFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    return `${dec}(${enc}(${a}))`;
+                  }
+                  return a;
+                });
+                const edRhs = [...curArgs];
+                const edProofs: string[] = [];
+                for (let j = 0; j < fieldRefs.length; j++) {
+                  const r = fieldRefs[j]!;
+                  if (r.kind !== "lossy_data") continue;
+                  const de = decEncFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                  const mot = edRhs.map((e, k) => (k === j ? "_" : e)).join(", ");
+                  edProofs.push(`%${de}(${curArgs[j]}) : {${v.bend}{${edLhs.join(", ")}} == ${v.bend}{${mot}} : ${info.bend}}`);
+                  edRhs[j] = edLhs[j]!;
+                }
+                edProofs.push("{==}");
+
+                const eeRhs = curMir.map((m, j) => {
+                  const r = fieldRefs[j]!;
+                  if (r.kind === "reify" || r.kind === "lossy_reify") return `${r.fInfo.encName}(${r.fInfo.decName}(${m}))`;
+                  if (r.kind === "lossy_data") {
+                    const enc = encFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    const dec = decFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    return `${enc}(${dec}(${m}))`;
+                  }
+                  return m;
+                });
+                const eeProofs: string[] = [];
+                for (let j = 0; j < fieldRefs.length; j++) {
+                  const r = fieldRefs[j]!;
+                  if (r.kind === "plain") continue;
+                  const mot = eeRhs.map((e, k) => (k === j ? "_" : e)).join(", ");
+                  if (r.kind === "reify") {
+                    eeProofs.push(`%enc_dec_${r.fInfo.antt}(${curMir[j]}) : {M_${v.antt}{${curMir.join(", ")}} == M_${v.antt}{${mot}} : ${info.elType}}`);
+                  } else if (r.kind === "lossy_reify") {
+                    const ee = eeSteps.find((s) => s.idx === j)!.expr;
+                    eeProofs.push(`%${ee} : {M_${v.antt}{${curMir.join(", ")}} == M_${v.antt}{${mot}} : ${info.elType}}`);
+                  } else if (r.kind === "lossy_data") {
+                    const enc = encFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    const dec = decFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    const de = decEncFor(r.fb, r.fInfo.antt, typeByAnTT)!;
+                    const orig = curArgs[j]!;
+                    const step = `Equal.sym(${r.fInfo.elType === "Nat" && (r.fb === "U32" || r.fb === "Char") ? "B.Bin" : r.fb === "U32" || r.fb === "Char" ? "B.Bin" : r.fInfo.elType}, ${enc}(${dec}(${enc}(${orig}))), ${enc}(${orig}), Equal.cong(${r.fb}, ${r.fb === "U32" || r.fb === "Char" ? "B.Bin" : r.fInfo.elType}, b2r_v => ${enc}(b2r_v), ${dec}(${enc}(${orig})), ${orig}, ${de}(${orig})))`;
+                    eeProofs.push(`%${step} : {M_${v.antt}{${curMir.join(", ")}} == M_${v.antt}{${mot}} : ${info.elType}}`);
+                  }
+                  eeRhs[j] = curMir[j]!;
+                }
+                eeProofs.push("{==}");
+                const edBlock = edProofs.length === 1 ? "{==}" : `(${edProofs.join("; ")})`;
+                const eeBlock = eeProofs.length === 1 ? "{==}" : `(${eeProofs.join("; ")})`;
+                return `Reify{M_${v.antt}{${curMir.join(", ")}}, ${edBlock}, ${eeBlock}}`;
+              }
+              const r = toLift[pos]!;
+              const idx = r.idx;
+              const fInfo = r.fInfo;
+              const yVar = `ry${idx}`;
+              const mVar = `rm${idx}`;
+              const motiveArgs = curArgs.map((a, j) => (j === idx ? yVar : a));
+              const nextArgs = curArgs.map((a, j) => (j === idx ? `${fInfo.decName}(${mVar})` : a));
+              const nextMir = mirArgs.map((a, j) => (j === idx ? mVar : a));
+              const motive = `${yVar} => Reified<${info.bend}, ${info.elType}, ${info.encName}, ${info.decName}, ${v.bend}{${motiveArgs.join(", ")}}>`;
+              if (r.kind === "reify") {
+                return `use_reify(${fInfo.bend}, ${fInfo.elType}, ${fInfo.decName}, ${motive}, a${idx}, reify_${fInfo.antt}(a${idx}), ${mVar} => ${buildLossyReify(pos + 1, nextArgs, nextMir, eeSteps)})`;
+              }
+              const eeVar = `ee${idx}`;
+              return `use_reify_lossy(${fInfo.bend}, ${fInfo.elType}, ${fInfo.encName}, ${fInfo.decName}, ${motive}, a${idx}, reify_${fInfo.antt}(a${idx}), ${mVar} => ${eeVar} => ${buildLossyReify(pos + 1, nextArgs, nextMir, [...eeSteps, { idx, expr: eeVar }])})`;
+            };
+            const init = v.liveFieldAnTTs.map((_, i) => `a${i}`);
+            lem.push(`      ${buildLossyReify(0, init, [...init], [])}`);
+          }
+          lem.push("");
+        }
       }
       mirrorLemmas.push(lem.join("\n"));
     }
@@ -2853,14 +2771,14 @@ function renderTable(
   const origScalarExtra = usesCharOrU32 ? ["U32T", "ChrT"] : [];
   out.push("type Ty is Data:", "  Big{}", ...types.map((t) => `  ${t.code}{}`), ...origScalarExtra.map((c) => `  ${c}{}`), "");
   out.push(
-    "def El(t: Ty) -> Data:\n  match t:\n    case Big{}: Bits",
+    "def El(t: Ty) -> Data:\n  match t:\n    case Big{}: B.Bin",
     ...types.map((t) => `    case ${t.code}{}: ${t.elType}`),
-    ...(usesCharOrU32 ? ["    case U32T{}: Nat", "    case ChrT{}: Nat"] : []),
+    ...(usesCharOrU32 ? ["    case U32T{}: B.Bin", "    case ChrT{}: B.Bin"] : []),
     "",
   );
   out.push(
-    "def OrigTy(t: Ty) -> Type:\n  match t:\n    case Big{}: Bits",
-    ...types.map((t) => `    case ${t.code}{}: ${t.bend}`),
+    "def OrigTy(t: Ty) -> Type:\n  match t:\n    case Big{}: B.Bin",
+    ...types.map((t) => `    case ${t.code}{}: ${t.widthParam ? t.elType : t.bend}`),
     ...(usesCharOrU32 ? ["    case U32T{}: U32", "    case ChrT{}: Char"] : []),
     "",
   );
@@ -2896,100 +2814,270 @@ type Val is Data:
   Bad{}
 `);
 
-  // Structural size helpers for `b2r_size_*`.
+  // Structural size helpers for `b2r_size_*` (supports mutual sizes via a single tagged SizeKey).
   const sizeProofs: string[] = [];
   const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
+  const sizeByData = new Map(sizes.map((s) => [s.dataName, s]));
+  // Find SCCs among `sizes` to detect mutually recursive size helpers (e.g. `Rose` / `ListRose`).
+  const sizeDeps = new Map<string, Set<string>>();
   for (const s of sizes) {
-    const ti = typeByCode.get(s.dataCode)!;
+    const deps = new Set<string>();
     const schema = schemaMap.get(s.dataName)!;
-    const clauses: string[] = [];
-    for (const [cname, ftypes] of schema.entries()) {
-      const c = ctorByAnTT.get(cname)!;
-      const fnames = ftypes.map((_, i) => `f${i}`);
-      const recs = ftypes.flatMap((ft, i) => (ft === s.dataName ? [`size_${s.dataName}(${fnames[i]})`] : []));
-      let body = "1n";
-      for (const rt of recs) body = `Nat.add(${body}, ${rt})`;
-      clauses.push(`    case ${c.elCtor}{${fnames.join(", ")}}: ${body}`);
+    for (const ftypes of schema.values()) {
+      for (const ft of ftypes) if (ft !== s.dataName && sizeByData.has(ft)) deps.add(ft);
     }
-    out.push(`def size_${s.dataName}(x: ${ti.elType}) -> Nat:\n  match x:\n${clauses.join("\n")}\n`);
-    const patCases = [...schema.entries()].map(([cname, ftypes]) => {
-      const c = ctorByAnTT.get(cname)!;
-      const fnames = ftypes.map((_, i) => `a${i}`);
-      return `    case ${c.elCtor}{${fnames.join(", ")}}: {==}`;
-    }).join("\n");
-    sizeProofs.push(
-      `law sig_match_${s.antt}:\n  {def_sig(spec(), ${quote(s.antt)}) == Some{[antt_type(${s.dataCode}{}), antt_type(Num{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${s.antt}():\n  {==}\n`,
-      `law def_eqs_${s.antt}:\n  {def_eqs(spec(), ${quote(s.antt)}) == d_${s.antt}() : List<&2, Eq>}\ndef def_eqs_${s.antt}():\n  {==}\n`,
-      `law mean_${s.antt}:\n  for +x: ${ti.elType}\n  {run(d_${s.antt}(), ${quote(s.antt)}, [Ok{${s.dataCode}{}, x}]) == Ok{Num{}, size_${s.dataName}(x)} : Val}\ndef mean_${s.antt}(x):\n  match x:\n${patCases}\n`,
-      `law size_${s.dataName}_pos:\n  for +x: ${ti.elType}\n  {Nat.is_lt(0n, size_${s.dataName}(x)) == True{} : Bool}\ndef size_${s.dataName}_pos(x):\n  match x:\n${patCases}\n`,
-    );
+    sizeDeps.set(s.dataName, deps);
+  }
+  const sIdx = new Map<string, number>();
+  const sLow = new Map<string, number>();
+  const sOn = new Set<string>();
+  const sStk: string[] = [];
+  let sSeq = 0;
+  const sizeSccs: string[][] = [];
+  function sizeSc(v: string) {
+    sIdx.set(v, sSeq); sLow.set(v, sSeq); sSeq++;
+    sStk.push(v); sOn.add(v);
+    for (const d of sizeDeps.get(v) ?? []) {
+      if (!sIdx.has(d)) { sizeSc(d); sLow.set(v, Math.min(sLow.get(v)!, sLow.get(d)!)); }
+      else if (sOn.has(d)) { sLow.set(v, Math.min(sLow.get(v)!, sIdx.get(d)!)); }
+    }
+    if (sLow.get(v) === sIdx.get(v)) {
+      const comp: string[] = [];
+      while (true) { const w = sStk.pop()!; sOn.delete(w); comp.push(w); if (w === v) break; }
+      sizeSccs.push(comp);
+    }
+  }
+  for (const s of sizes) if (!sIdx.has(s.dataName)) sizeSc(s.dataName);
+
+  for (const comp of sizeSccs) {
+    if (comp.length === 1) {
+      const s = sizeByData.get(comp[0]!)!;
+      const ti = typeByCode.get(s.dataCode)!;
+      const schema = schemaMap.get(s.dataName)!;
+      const clauses: string[] = [];
+      for (const [cname, ftypes] of schema.entries()) {
+        const c = ctorByAnTT.get(cname)!;
+        const fnames = ftypes.map((_, i) => `f${i}`);
+        const recs = ftypes.flatMap((ft, i) => (ft === s.dataName ? [`size_${ft}(${fnames[i]})`] : []));
+        let body = "1n";
+        for (const rt of recs) body = `Nat.add(${body}, ${rt})`;
+        clauses.push(`    case ${c.elCtor}{${fnames.join(", ")}}: ${body}`);
+      }
+      out.push(`def size_${s.dataName}(x: ${ti.elType}) -> Nat:\n  match x:\n${clauses.join("\n")}\n`);
+      const patCases = [...schema.entries()].map(([cname, ftypes]) => {
+        const c = ctorByAnTT.get(cname)!;
+        const fnames = ftypes.map((_, i) => `a${i}`);
+        return `    case ${c.elCtor}{${fnames.join(", ")}}: {==}`;
+      }).join("\n");
+      sizeProofs.push(
+        `law sig_match_${s.antt}:\n  {def_sig(spec(), ${quote(s.antt)}) == Some{[antt_type(${s.dataCode}{}), antt_type(Num{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${s.antt}():\n  {==}\n`,
+        `law def_eqs_${s.antt}:\n  {def_eqs(spec(), ${quote(s.antt)}) == d_${s.antt}() : List<&2, Eq>}\ndef def_eqs_${s.antt}():\n  {==}\n`,
+        `law mean_${s.antt}:\n  for +x: ${ti.elType}\n  {run(d_${s.antt}(), ${quote(s.antt)}, [Ok{${s.dataCode}{}, x}]) == Ok{Num{}, size_${s.dataName}(x)} : Val}\ndef mean_${s.antt}(x):\n  match x:\n${patCases}\n`,
+        `law size_${s.dataName}_pos:\n  for +x: ${ti.elType}\n  {Nat.is_lt(0n, size_${s.dataName}(x)) == True{} : Bool}\ndef size_${s.dataName}_pos(x):\n  match x:\n${patCases}\n`,
+      );
+    } else if (comp.length === 2) {
+      // Pick Q with no self-loop (only references P), inline Q's constructors into P so size_P is purely self-recursive!
+      const hasSelfLoop = (dn: string) =>
+        [...schemaMap.get(dn)!.values()].some((fs) => fs.includes(dn));
+      const qName = !hasSelfLoop(comp[0]!) ? comp[0]! : !hasSelfLoop(comp[1]!) ? comp[1]! : null;
+      if (!qName) throw new FallbackReason(`mutually recursive size helpers (${comp.join(", ")})`);
+      const pName = comp[0] === qName ? comp[1]! : comp[0]!;
+      const sP = sizeByData.get(pName)!;
+      const sQ = sizeByData.get(qName)!;
+      const tiP = typeByCode.get(sP.dataCode)!;
+      const tiQ = typeByCode.get(sQ.dataCode)!;
+      const schemaP = schemaMap.get(pName)!;
+      const schemaQ = schemaMap.get(qName)!;
+
+      // Expand every constructor of P across all combinations of constructors for its Q-typed fields.
+      const expandP = (
+        cP: CtorEntry,
+        ftypes: string[],
+        idx: number,
+        curPats: string[],
+        curTerms: string[],
+        outClauses: { pat: string; body: string }[],
+      ) => {
+        if (idx === ftypes.length) {
+          let body = "1n";
+          for (const t of curTerms) body = `Nat.add(${body}, ${t})`;
+          outClauses.push({ pat: `${cP.elCtor}{${curPats.join(", ")}}`, body });
+          return;
+        }
+        const ft = ftypes[idx]!;
+        if (ft === qName) {
+          for (const [qCname, qFtypes] of schemaQ.entries()) {
+            const cQ = ctorByAnTT.get(qCname)!;
+            const qFnames = qFtypes.map((_, j) => `q${idx}_${j}`);
+            let qBody = "1n";
+            for (let j = 0; j < qFtypes.length; j++) {
+              if (qFtypes[j] === pName) qBody = `Nat.add(${qBody}, size_${pName}(${qFnames[j]}))`;
+            }
+            expandP(cP, ftypes, idx + 1, [...curPats, `${cQ.elCtor}{${qFnames.join(", ")}}`], [...curTerms, qBody], outClauses);
+          }
+        } else if (ft === pName) {
+          expandP(cP, ftypes, idx + 1, [...curPats, `f${idx}`], [...curTerms, `size_${pName}(f${idx})`], outClauses);
+        } else {
+          expandP(cP, ftypes, idx + 1, [...curPats, `f${idx}`], curTerms, outClauses);
+        }
+      };
+
+      const pClauses: { pat: string; body: string }[] = [];
+      for (const [cname, ftypes] of schemaP.entries()) {
+        expandP(ctorByAnTT.get(cname)!, ftypes, 0, [], [], pClauses);
+      }
+      out.push(`def size_${pName}(x: ${tiP.elType}) -> Nat:\n  match x:\n${pClauses.map((cl) => `    case ${cl.pat}: ${cl.body}`).join("\n")}\n`);
+
+      const qClauses: string[] = [];
+      for (const [cname, ftypes] of schemaQ.entries()) {
+        const c = ctorByAnTT.get(cname)!;
+        const fnames = ftypes.map((_, i) => `f${i}`);
+        const recs = ftypes.flatMap((ft, i) => (ft === pName ? [`size_${pName}(${fnames[i]})`] : []));
+        let body = "1n";
+        for (const rt of recs) body = `Nat.add(${body}, ${rt})`;
+        qClauses.push(`    case ${c.elCtor}{${fnames.join(", ")}}: ${body}`);
+      }
+      out.push(`def size_${qName}(x: ${tiQ.elType}) -> Nat:\n  match x:\n${qClauses.join("\n")}\n`);
+
+      const pPatCases = pClauses.map((cl) => `    case ${cl.pat}: {==}`).join("\n");
+      const qPatCases = [...schemaQ.entries()].map(([cname, ftypes]) => {
+        const c = ctorByAnTT.get(cname)!;
+        const fnames = ftypes.map((_, i) => `a${i}`);
+        return `    case ${c.elCtor}{${fnames.join(", ")}}: {==}`;
+      }).join("\n");
+      sizeProofs.push(
+        `law sig_match_${sP.antt}:\n  {def_sig(spec(), ${quote(sP.antt)}) == Some{[antt_type(${sP.dataCode}{}), antt_type(Num{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${sP.antt}():\n  {==}\n`,
+        `law def_eqs_${sP.antt}:\n  {def_eqs(spec(), ${quote(sP.antt)}) == d_${sP.antt}() : List<&2, Eq>}\ndef def_eqs_${sP.antt}():\n  {==}\n`,
+        `law mean_${sP.antt}:\n  for +x: ${tiP.elType}\n  {run(d_${sP.antt}(), ${quote(sP.antt)}, [Ok{${sP.dataCode}{}, x}]) == Ok{Num{}, size_${pName}(x)} : Val}\ndef mean_${sP.antt}(x):\n  match x:\n${pPatCases}\n`,
+        `law size_${pName}_pos:\n  for +x: ${tiP.elType}\n  {Nat.is_lt(0n, size_${pName}(x)) == True{} : Bool}\ndef size_${pName}_pos(x):\n  match x:\n${pPatCases}\n`,
+        `law sig_match_${sQ.antt}:\n  {def_sig(spec(), ${quote(sQ.antt)}) == Some{[antt_type(${sQ.dataCode}{}), antt_type(Num{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${sQ.antt}():\n  {==}\n`,
+        `law def_eqs_${sQ.antt}:\n  {def_eqs(spec(), ${quote(sQ.antt)}) == d_${sQ.antt}() : List<&2, Eq>}\ndef def_eqs_${sQ.antt}():\n  {==}\n`,
+        `law mean_${sQ.antt}:\n  for +x: ${tiQ.elType}\n  {run(d_${sQ.antt}(), ${quote(sQ.antt)}, [Ok{${sQ.dataCode}{}, x}]) == Ok{Num{}, size_${qName}(x)} : Val}\ndef mean_${sQ.antt}(x):\n  match x:\n${qPatCases}\n`,
+        `law size_${qName}_pos:\n  for +x: ${tiQ.elType}\n  {Nat.is_lt(0n, size_${qName}(x)) == True{} : Bool}\ndef size_${qName}_pos(x):\n  match x:\n${qPatCases}\n`,
+      );
+    } else {
+      throw new FallbackReason(`mutually recursive size helpers (${comp.join(", ")})`);
+    }
   }
 
   // Build call templates for program functions (used both in table `f_*` and in `fits_*`).
-  const fnCallTemplates = new Map<string, string>();
+  const fnCallTemplates = new Map<string, { tpl: string; argCodes: string[]; resCode: string }>();
+  if (unpackName !== null) {
+    fnCallTemplates.set(unpackName, { tpl: "spec_m_u32_to_word($0, $1)", argCodes: ["Num", "Big"], resCode: "T_Word" });
+  }
+  if (packName !== null) {
+    fnCallTemplates.set(packName, { tpl: "spec_m_u32_of_word($0, $1)", argCodes: ["Num", "T_Word"], resCode: "Big" });
+  }
   const fnEmitInfo: { f: FnEntry; canEmit: boolean; body: string }[] = [];
   for (const f of fns) {
+    const freeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
     const canEmit =
       f.argCodes.every((ac) => {
         const ti = typeByCode.get(ac)!;
         return !ti.mirrored || ti.decName !== null;
-      }) && !f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
+      }) && (!freeHidden || f.erasedWidthRec !== null);
     if (!canEmit && !calledNames.has(f.antt)) {
       fnEmitInfo.push({ f, canEmit: false, body: "" });
       continue;
+    }
+    const argSubst = new Map<string, string>();
+    const tplSubst = new Map<string, string>();
+    const rec = f.erasedWidthRec;
+    if (rec) {
+      argSubst.set(rec.paramName, `${rec.ti.lenName}(a${rec.liveIdx})`);
+      tplSubst.set(rec.paramName, `${rec.ti.lenName}($${rec.liveIdx})`);
     }
     const callArgs: string[] = [...f.prefix];
     const tplArgs: string[] = [...f.prefix];
     let liveIdx = 0;
     for (const p of f.params) {
       if (f.fixed.has(p.name)) {
-        callArgs.push(f.fixed.get(p.name)!);
-        tplArgs.push(f.fixed.get(p.name)!);
+        const fv = f.fixed.get(p.name)!;
+        callArgs.push(fv);
+        tplArgs.push(fv);
+        argSubst.set(p.name, fv);
+        tplSubst.set(p.name, fv);
+      } else if (rec && p.name === rec.paramName) {
+        callArgs.push(`${rec.ti.lenName}(a${rec.liveIdx})`);
+        tplArgs.push(`${rec.ti.lenName}($${rec.liveIdx})`);
       } else if (!p.erased && !p.proof) {
         const ac = f.argCodes[liveIdx]!;
         const ti = typeByCode.get(ac)!;
-        const dec = decFor(f.liveParamTypes[liveIdx]!, ti.antt, typeByAnTT);
-        callArgs.push(dec ? `${dec}(a${liveIdx})` : `a${liveIdx}`);
-        tplArgs.push(dec ? `${dec}($${liveIdx})` : `$${liveIdx}`);
+        if (rec && liveIdx === rec.liveIdx) {
+          callArgs.push(`${rec.ti.toBendName}(a${liveIdx})`);
+          tplArgs.push(`${rec.ti.toBendName}($${liveIdx})`);
+        } else {
+          const ptCall = subst(f.liveParamTypes[liveIdx]!, argSubst);
+          const ptTpl = subst(f.liveParamTypes[liveIdx]!, tplSubst);
+          callArgs.push(decExpr(ptCall, ti.antt, `a${liveIdx}`, typeByAnTT));
+          tplArgs.push(decExpr(ptTpl, ti.antt, `$${liveIdx}`, typeByAnTT));
+        }
+        argSubst.set(p.name, `a${liveIdx}`);
+        tplSubst.set(p.name, `$${liveIdx}`);
         liveIdx++;
       }
     }
     const resInfo = typeByCode.get(f.resultCode)!;
     const rawCall = `${f.bend}(${callArgs.join(", ")})`;
     const rawTpl = `${f.bend}(${tplArgs.join(", ")})`;
-    const resEnc = encFor(f.resultBend, resInfo.antt, typeByAnTT);
-    const body = resEnc ? `${resEnc}(${rawCall})` : rawCall;
-    fnCallTemplates.set(f.antt, resEnc ? `${resEnc}(${rawTpl})` : rawTpl);
+    const resBendCall = subst(f.resultBend, argSubst);
+    const resBendTpl = subst(f.resultBend, tplSubst);
+    const body = encExpr(resBendCall, resInfo.antt, rawCall, typeByAnTT);
+    fnCallTemplates.set(f.antt, {
+      tpl: encExpr(resBendTpl, resInfo.antt, rawTpl, typeByAnTT),
+      argCodes: f.argCodes,
+      resCode: f.resultCode,
+    });
     fnEmitInfo.push({ f, canEmit: true, body });
   }
 
   // Synthesize generic `fits_*` functions before `name` (topological order matches file order).
-  const guardSet = new Set(guards.map((g) => g.antt));
+  const guardMap = new Map(guards.map((g) => [g.antt, g]));
   if (guards.length > 0) {
     out.push("def app_el(-A: Data, -B: Type, x: A, f: A -> B) -> B:\n  f(x)\n");
   }
   const guardProofs: string[] = [];
   if (guards.length) {
     guardProofs.push(
-      `law u64_limit_exact:\n  {dec_to_bits(${quote(U64_LIMIT)}) == Some{pow2_bits(64n)} : Maybe<&2, Bits>}\ndef u64_limit_exact():\n  {==}\n`,
-      "law fits_u64_zero:\n  {fits_u64(0n) == True{} : Bool}\ndef fits_u64_zero():\n  {==}\n",
+      `law u64_limit_exact:\n  {B.dec_to_bin(${quote(U64_LIMIT)}) == B.bin_pow2(64n) : B.Bin}\ndef u64_limit_exact():\n  {==}\n`,
+      "law fits_u64_zero:\n  {B.fits_u64(0n) == True{} : Bool}\ndef fits_u64_zero():\n  {==}\n",
     );
   }
   for (const g of guards) {
-    const { defCode, proofCode } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardSet);
+    const { defCode, proofCode } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap);
     out.push(defCode);
     guardProofs.push(proofCode);
   }
 
+  if (usesBin) {
+    out.push(
+      "def match_nil(xs: List<&2, Val>, v: Val) -> Val:\n  match xs:\n    case Nil{}: v\n    case _: Bad{}\n",
+      "def with_Big(xs: List<&2, Val>, k: @+v: B.Bin -> List<&2, Val> -> Val) -> Val:\n  match xs:\n    case Con{Ok{Big{}, +b}, r}: k(b, r)\n    case Con{Ok{Num{}, n}, r}: k(B.nat_to_bin(n), r)\n    case _: Bad{}\n",
+      "def with_Num(xs: List<&2, Val>, k: @+v: Nat -> List<&2, Val> -> Val) -> Val:\n  match xs:\n    case Con{Ok{Num{}, +n}, r}: k(n, r)\n    case Con{Ok{Big{}, b}, r}: k(B.bin_to_nat(b), r)\n    case _: Bad{}\n",
+      ...types
+        .filter((t) => t.code !== "Num")
+        .map((t) => `def with_${t.code}(xs: List<&2, Val>, k: @+v: ${t.elType} -> List<&2, Val> -> Val) -> Val:\n  match xs:\n    case Con{Ok{${t.code}{}, +v}, r}: k(v, r)\n    case _: Bad{}\n`),
+    );
+  }
+
   const names: [string, string][] = [];
   const entry = (name: string, prefix: string, argCodes: string[], result: string, body: string) => {
-    let pattern = "Nil{}";
-    for (let i = argCodes.length - 1; i >= 0; i--) {
-      pattern = `Con{Ok{${argCodes[i]}{}, a${i}}, ${pattern}}`;
+    if (usesBin && argCodes.some((c) => c === "Big" || c === "Num")) {
+      let expr = `match_nil(r${argCodes.length}, Ok{${result}{}, ${body}})`;
+      for (let i = argCodes.length - 1; i >= 0; i--) {
+        const inList = i === 0 ? "xs" : `r${i}`;
+        expr = `with_${argCodes[i]!}(${inList}, +a${i} => r${i + 1} => ${expr})`;
+      }
+      out.push(`def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  ${expr}\n`);
+    } else {
+      let pattern = "Nil{}";
+      for (let i = argCodes.length - 1; i >= 0; i--) {
+        pattern = `Con{Ok{${argCodes[i]}{}, +a${i}}, ${pattern}}`;
+      }
+      out.push(
+        `def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  match xs:\n    case ${pattern}: Ok{${result}{}, ${body}}\n    case _: Bad{}\n`,
+      );
     }
-    out.push(
-      `def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  match xs:\n    case ${pattern}: Ok{${result}{}, ${body}}\n    case _: Bad{}\n`,
-    );
     names.push([name, `${prefix}_${name}`]);
   };
   const fields = (n: number) => Array.from({ length: n }, (_, i) => `a${i}`).join(", ");
@@ -2998,6 +3086,8 @@ type Val is Data:
   for (const lit of lits) entry(lit.antt, "l", [], lit.resCode, lit.valExpr);
   for (const s of sizes) entry(s.antt, "s", [s.dataCode], "Num", `size_${s.dataName}(a0)`);
   for (const g of guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
+  if (unpackName !== null) entry(unpackName, "h", ["Num", "Big"], "T_Word", "spec_m_u32_to_word(a0, a1)");
+  if (packName !== null) entry(packName, "h", ["Num", "T_Word"], "Big", "spec_m_u32_of_word(a0, a1)");
   for (const { f, canEmit, body } of fnEmitInfo) {
     if (canEmit) entry(f.antt, "f", f.argCodes, f.resultCode, body);
   }
@@ -3005,21 +3095,40 @@ type Val is Data:
     entry(name, "p", argCodes, result, `${bend}(${fields(argCodes.length)})`);
   }
 
-  out.push(`def p_ltb(xs: List<&2, Val>) -> Val:
+  for (const [name, [natOp, binOp]] of Object.entries(PRIM_CMP_FUNCTIONS)) {
+    out.push(`def p_${name}(xs: List<&2, Val>) -> Val:
   match xs:
-    case Con{Ok{Num{}, a0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, Nat.is_lt(a0, a1)}
-    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, bits_lt(nat_to_bits(a0), b1)}
-    case Con{Ok{Big{}, b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, bits_lt(b0, nat_to_bits(a1))}
-    case Con{Ok{Big{}, b0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, bits_lt(b0, b1)}
+    case Con{Ok{Num{}, a0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, ${natOp}(a0, a1)}
+    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, ${binOp}(B.nat_to_bin(a0), b1)}
+    case Con{Ok{Big{}, b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, ${binOp}(b0, B.nat_to_bin(a1))}
+    case Con{Ok{Big{}, b0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, ${binOp}(b0, b1)}
     case _: Bad{}
 `);
-  names.push(["ltb", "p_ltb"]);
+    names.push([name, `p_${name}`]);
+  }
+  for (const [name, [natOp, binOp]] of Object.entries(PRIM_BIN_FUNCTIONS)) {
+    const nnCase = natOp
+      ? `Ok{Num{}, ${natOp}(a0, a1)}`
+      : `Ok{Num{}, B.bin_to_nat(${binOp}(B.nat_to_bin(a0), B.nat_to_bin(a1)))}`;
+    out.push(`def p_${name}(xs: List<&2, Val>) -> Val:
+  match xs:
+    case Con{Ok{Num{}, a0}, Con{Ok{Num{}, a1}, Nil{}}}: ${nnCase}
+    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Big{}, ${binOp}(B.nat_to_bin(a0), b1)}
+    case Con{Ok{Big{}, b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Big{}, ${binOp}(b0, B.nat_to_bin(a1))}
+    case Con{Ok{Big{}, b0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Big{}, ${binOp}(b0, b1)}
+    case _: Bad{}
+`);
+    names.push([name, `p_${name}`]);
+  }
 
   out.push(
     "def p_cond(xs: List<&2, Val>) -> Val:\n  match xs:" +
       types
         .map((t) => `\n    case Con{Ok{Boo{}, c}, Con{Ok{${t.code}{}, x}, Con{Ok{${t.code}{}, y}, Nil{}}}}: Ok{${t.code}{}, Bool.pick(${t.elType}, c, x, y)}`)
         .join("") +
+      "\n    case Con{Ok{Boo{}, c}, Con{Ok{Big{}, x}, Con{Ok{Big{}, y}, Nil{}}}}: Ok{Big{}, Bool.pick(B.Bin, c, x, y)}" +
+      "\n    case Con{Ok{Boo{}, c}, Con{Ok{Big{}, x}, Con{Ok{Num{}, y}, Nil{}}}}: Ok{Big{}, Bool.pick(B.Bin, c, x, B.nat_to_bin(y))}" +
+      "\n    case Con{Ok{Boo{}, c}, Con{Ok{Num{}, x}, Con{Ok{Big{}, y}, Nil{}}}}: Ok{Big{}, Bool.pick(B.Bin, c, B.nat_to_bin(x), y)}" +
       "\n    case _: Bad{}\n",
   );
   names.push(["cond", "p_cond"]);
@@ -3028,72 +3137,24 @@ type Val is Data:
     "def lazy_val(b: Bool, t: Unit -> Val, f: Unit -> Val) -> Val:\n  match b:\n    case True{}: t(Unit{})\n    case False{}: f(Unit{})\n",
     "def lazy_bool(b: Bool, t: Unit -> Bool, f: Unit -> Bool) -> Bool:\n  match b:\n    case True{}: t(Unit{})\n    case False{}: f(Unit{})\n",
   );
-  const emitTrie = (
-    prefix: string,
-    retTy: string,
-    lazyFn: string,
-    extraParams: string,
-    extraArgs: string,
-    fallbackExpr: string,
-    entries: readonly [string, string][],
-  ) => {
-    let seq = 0;
-    const fresh = (tag: string) => `${prefix}_${tag}_${++seq}`;
-    const charSearch = (
-      buckets: readonly [number, readonly [string, string][]][],
-      emitBucket: (es: readonly [string, string][]) => string,
-    ): string => {
-      if (!buckets.length) return fallbackExpr;
-      if (buckets.length === 1) {
-        const [code, es] = buckets[0]!;
-        return `${lazyFn}(U32.is_eq(c, ${code}), _ => ${emitBucket(es)}, _ => ${fallbackExpr})`;
-      }
-      const mid = Math.floor(buckets.length / 2);
-      const pivot = buckets[mid]![0];
-      return `${lazyFn}(U32.is_lt(c, ${pivot}), _ => ${charSearch(buckets.slice(0, mid), emitBucket)}, _ => ${charSearch(buckets.slice(mid), emitBucket)})`;
-    };
-    const emitNode = (fnName: string, es: readonly [string, string][]): string => {
-      if (es.length <= 3) {
-        let chain = fallbackExpr;
-        for (let i = es.length - 1; i >= 0; i--) {
-          const [k, expr] = es[i]!;
-          chain = `${lazyFn}(String.eq(s, ${quote(k)}), _ => ${expr}, _ => ${chain})`;
-        }
-        out.push(`def ${fnName}(${extraParams ? extraParams + ", " : ""}+s: String) -> ${retTy}:\n  ${chain}\n`);
-        return fnName;
-      }
-      let nilExpr = fallbackExpr;
-      const byChar = new Map<number, [string, string][]>();
-      for (const [k, expr] of es) {
-        if (k === "") { nilExpr = expr; continue; }
-        const code = k.codePointAt(0) ?? 0;
-        const list = byChar.get(code) ?? [];
-        list.push([k.slice(1), expr]);
-        byChar.set(code, list);
-      }
-      const sorted = [...byChar.entries()].sort((a, b) => a[0] - b[0]);
-      const goName = fresh("go");
-      const body = charSearch(sorted, (bucket) => {
-        if (bucket.length === 1) {
-          const [rest, expr] = bucket[0]!;
-          return `${lazyFn}(String.eq(r, ${quote(rest)}), _ => ${expr}, _ => ${fallbackExpr})`;
-        }
-        const child = emitNode(fresh("n"), bucket);
-        return `${child}(${extraArgs ? extraArgs + ", " : ""}r)`;
-      });
-      out.push(`def ${goName}(${extraParams ? extraParams + ", " : ""}+c: U32, +r: String) -> ${retTy}:\n  ${body}\n`);
-      out.push(`def ${fnName}(${extraParams ? extraParams + ", " : ""}+s: String) -> ${retTy}:\n  match s:\n    case SNil{}: ${nilExpr}\n    case SCon{Chr{c}, r}: ${goName}(${extraArgs ? extraArgs + ", " : ""}c, r)\n`);
-      return fnName;
-    };
-    return emitNode(prefix, entries);
-  };
-
-  emitTrie("name_t", "Val", "lazy_val", "+xs: List<&2, Val>", "xs", "Bad{}", names.map(([n, fn]): [string, string] => [n, `${fn}(xs)`]));
+  emitTrieHelper(out, "name_t", "Val", "lazy_val", "+xs: List<&2, Val>", "xs", "Bad{}", names.map(([n, fn]): [string, string] => [n, `${fn}(xs)`]));
   out.push("def name(+s: String, +xs: List<&2, Val>) -> Val:\n  name_t(xs, s)\n");
 
-  for (const [bend, arg, result] of Object.values(OPERATORS)) {
+  for (const [sign, [natOp, binOp]] of Object.entries(ARITH_OPERATORS)) {
+    const fnName = `o_${natOp.replace(/\./g, "_")}`;
+    const nnCase = sign === "^"
+      ? "Ok{Big{}, B.bin_pow_nat(B.nat_to_bin(a0), a1)}"
+      : `Ok{Num{}, ${natOp}(a0, a1)}`;
+    const bnCase = sign === "^"
+      ? "Ok{Big{}, B.bin_pow_nat(b0, a1)}"
+      : `Ok{Big{}, ${binOp}(b0, B.nat_to_bin(a1))}`;
     out.push(
-      `def o_${bend.replace(/\./g, "_")}(x: Val, y: Val) -> Val:\n  match x y:\n    case Ok{${arg}{}, a0} Ok{${arg}{}, a1}: Ok{${result}{}, ${bend}(a0, a1)}\n    case _ _: Bad{}\n`,
+      `def ${fnName}(x: Val, y: Val) -> Val:\n  match x y:\n    case Ok{Num{}, a0} Ok{Num{}, a1}: ${nnCase}\n    case Ok{Num{}, a0} Ok{Big{}, b1}: Ok{Big{}, ${binOp}(B.nat_to_bin(a0), b1)}\n    case Ok{Big{}, b0} Ok{Num{}, a1}: ${bnCase}\n    case Ok{Big{}, b0} Ok{Big{}, b1}: Ok{Big{}, ${binOp}(b0, b1)}\n    case _ _: Bad{}\n`,
+    );
+  }
+  for (const bend of Object.values(BOOL_OPERATORS)) {
+    out.push(
+      `def o_${bend.replace(/\./g, "_")}(x: Val, y: Val) -> Val:\n  match x y:\n    case Ok{Boo{}, a0} Ok{Boo{}, a1}: Ok{Boo{}, ${bend}(a0, a1)}\n    case _ _: Bad{}\n`,
     );
   }
   let opChain = "Bad{}";
@@ -3109,7 +3170,7 @@ type Val is Data:
   }
   out.push("    case _: None{}\n");
 
-  emitTrie("is_constructor", "Bool", "lazy_bool", "", "", "False{}", ctors.map((c): [string, string] => [c.antt, "True{}"]));
+  emitTrieHelper(out, "is_constructor", "Bool", "lazy_bool", "", "", "False{}", ctors.map((c): [string, string] => [c.antt, "True{}"]));
 
   return {
     tableText: out.join("\n"),
@@ -3127,13 +3188,14 @@ function expandEncPattern(
   typeByAnTT: Map<string, TypeInfo>,
 ): string {
   const trimmed = pat.trim();
-  if (bendType === "U32") return `U32.to_nat(${trimmed})`;
+  if (bendType === "U32") return `B.u32_to_bin(${trimmed})`;
   if (bendType === "Char") {
-    if (trimmed.startsWith("Chr{") && trimmed.endsWith("}")) return `U32.to_nat(${trimmed.slice(4, -1).trim()})`;
-    return `char_to_nat(${trimmed})`;
+    if (trimmed.startsWith("Chr{") && trimmed.endsWith("}")) return `B.u32_to_bin(${trimmed.slice(4, -1).trim()})`;
+    return `B.char_to_bin(${trimmed})`;
   }
   const ti = typeByCode.get(code)!;
   if (!ti.encName) return trimmed;
+  const width = ti.widthParam ? extractWidthArg(bendType) : null;
   for (const v of ti.variants) {
     if (trimmed.startsWith(v.bend + "{") && trimmed.endsWith("}")) {
       const inner = trimmed.slice(v.bend.length + 1, -1).trim();
@@ -3144,14 +3206,22 @@ function expandEncPattern(
       for (let i = 0; i < v.allFields.length; i++) {
         if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
         const ft = v.liveFieldAnTTs[liveIdx]!;
-        const fb = v.liveFieldBends[liveIdx]!;
+        let fb = v.liveFieldBends[liveIdx]!;
         liveIdx++;
-        outFields.push(expandEncPattern(fb, typeByAnTT.get(ft)!.code, rawFields[i]!, typeByCode, typeByAnTT));
+        if (fb.includes("$p") && width) {
+          const peeled = peelSuccWidth(width);
+          if (!peeled) return encExpr(bendType, ti.antt, trimmed, typeByAnTT);
+          fb = fb.replace("$p", peeled);
+        } else if (fb.includes("$k") && width) {
+          fb = fb.replace("$k", width);
+        }
+        const fc = fb === "U32" || fb === "Char" ? "Big" : typeByAnTT.get(ft)!.code;
+        outFields.push(expandEncPattern(fb, fc, rawFields[i]!, typeByCode, typeByAnTT));
       }
       return `M_${v.antt}{${outFields.join(", ")}}`;
     }
   }
-  return `${ti.encName}(${trimmed})`;
+  return encExpr(bendType, ti.antt, trimmed, typeByAnTT);
 }
 
 function fitClauseEnv(
@@ -3211,14 +3281,21 @@ function fitClauseEnv(
       const inner = trimmed.slice(v.bend.length + 1, -1).trim();
       const rawFields = inner ? splitCommas(inner) : [];
       if (rawFields.length !== v.allFields.length) return false;
+      const width = ti.widthParam ? extractWidthArg(bendType) : null;
       let liveIdx = 0;
       const liveFields: { raw: string; fb: string; fc: string }[] = [];
       for (let i = 0; i < v.allFields.length; i++) {
         if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
         const ft = v.liveFieldAnTTs[liveIdx]!;
-        const fb = v.liveFieldBends[liveIdx]!;
+        let fb = v.liveFieldBends[liveIdx]!;
+        if (fb.includes("$p") && width) {
+          const peeled = peelSuccWidth(width);
+          if (peeled) fb = fb.replace("$p", peeled);
+        } else if (fb.includes("$k") && width) {
+          fb = fb.replace("$k", width);
+        }
         liveIdx++;
-        liveFields.push({ raw: rawFields[i]!, fb, fc: typeByAnTT.get(ft)!.code });
+        liveFields.push({ raw: rawFields[i]!, fb, fc: fb === "U32" || fb === "Char" ? "Big" : typeByAnTT.get(ft)!.code });
       }
       for (let i = subPats.length - 1; i >= 0; i--) {
         if (!fitOne(subPats[i]!, liveFields[i]!.raw, liveFields[i]!.fb, liveFields[i]!.fc)) return false;
@@ -3280,7 +3357,8 @@ function rewriteNestedDecArg(
   const de = decEncFor(bt, ti.antt, typeByAnTT);
   if (dec && trimmed.startsWith(`${dec}(`)) return null;
 
-  if (bt !== "Char" && bt !== "String") {
+  const width = ti.widthParam ? extractWidthArg(bt) : null;
+  if (bt !== "Char") {
     for (const v of ti.variants) {
       if (trimmed.startsWith(v.bend + "{") && trimmed.endsWith("}")) {
         const inner = trimmed.slice(v.bend.length + 1, -1).trim();
@@ -3290,7 +3368,13 @@ function rewriteNestedDecArg(
         for (let i = 0; i < v.allFields.length; i++) {
           if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
           const ft = v.liveFieldAnTTs[liveIdx]!;
-          const fb = v.liveFieldBends[liveIdx]!;
+          let fb = v.liveFieldBends[liveIdx]!;
+          if (fb.includes("$p") && width) {
+            const peeled = peelSuccWidth(width);
+            if (peeled) fb = fb.replace("$p", peeled);
+          } else if (fb.includes("$k") && width) {
+            fb = fb.replace("$k", width);
+          }
           liveIdx++;
           const fTi = typeByAnTT.get(ft)!;
           const beforeF = rawFields.slice(0, i).join(", ");
@@ -3306,22 +3390,64 @@ function rewriteNestedDecArg(
   }
 
   if (dec && enc && de) {
-    steps.push(`%${de}(${trimmed}) : ${makeMotive(`${prefix}_${suffix}`)}`);
-    return `${prefix}${dec}(${enc}(${trimmed}))${suffix}`;
+    const deCall = decEncExpr(bt, ti.antt, trimmed, typeByAnTT);
+    if (!deCall) return null;
+    const wrapped = decExpr(bt, ti.antt, encExpr(bt, ti.antt, trimmed, typeByAnTT), typeByAnTT);
+    steps.push(`%${deCall} : ${makeMotive(`${prefix}_${suffix}`)}`);
+    return `${prefix}${wrapped}${suffix}`;
   }
   return null;
+}
+
+function treeHasPlusOne(t: Tree): boolean {
+  const cur = peelPa(t);
+  if (cur.k === "Op") {
+    if (cur.o === "+" && peelPa(cur.y).k === "Nu" && (peelPa(cur.y) as { k: "Nu"; s: string }).s === "1") return true;
+    return treeHasPlusOne(cur.x) || treeHasPlusOne(cur.y);
+  }
+  if (cur.k === "Ap" || cur.k === "ApNl") return treeHasPlusOne(cur.f) || treeHasPlusOne(cur.x);
+  if (cur.k === "Le") return treeHasPlusOne(cur.x) || treeHasPlusOne(cur.t);
+  if (cur.k === "El") return treeHasPlusOne(cur.x) || cur.arms.some((a) => treeHasPlusOne(a.body));
+  return false;
+}
+
+function collectSucArgNames(t: Tree, out: Set<string>): void {
+  const cur = peelPa(t);
+  if (cur.k === "Ap" || cur.k === "ApNl") {
+    const app = unwindApp(cur);
+    if (app && app.head === "suc" && app.args.length === 1) {
+      const arg = peelPa(app.args[0]!);
+      if (arg.k === "Nm") out.add(arg.s);
+    }
+    collectSucArgNames(cur.f, out);
+    collectSucArgNames(cur.x, out);
+  } else if (cur.k === "Op") {
+    collectSucArgNames(cur.x, out);
+    collectSucArgNames(cur.y, out);
+  } else if (cur.k === "Le") {
+    collectSucArgNames(cur.x, out);
+    collectSucArgNames(cur.t, out);
+  } else if (cur.k === "El") {
+    collectSucArgNames(cur.x, out);
+    for (const a of cur.arms) collectSucArgNames(a.body, out);
+  }
 }
 
 function rewriteRhsSteps(
   rhsStart: string,
   makeMotive: (mid: string) => string,
-  toReify: { binder: BackLaw["binders"][number]; ti: TypeInfo; mVar: string; yVar: string }[],
+  toReify: { binder: BackLaw["binders"][number]; ti: TypeInfo; mVar: string; yVar: string; eeVar: string | null }[],
   fnSpecNames: Set<string>,
   fnHasSucApp: boolean,
   typeByCode: Map<string, TypeInfo>,
   typeByAnTT: Map<string, TypeInfo>,
   fnByBend: Map<string, FnEntry[]>,
   steps: string[],
+  unpackName: string | null = null,
+  packName: string | null = null,
+  u32ParamWordVars: ReadonlySet<string> = new Set(),
+  unpackedU32Pats: ReadonlySet<string> = new Set(),
+  sucSkipVars: ReadonlySet<string> | null = null,
 ): string {
   let rhs = rhsStart;
   const isCalledCrateFn = (bendOp: string) => {
@@ -3340,42 +3466,119 @@ function rewriteRhsSteps(
     }
   }
 
-  const liftEncs: [string, string, string, string | null][] = [];
+  const liftEncs: [string, string, string, string | null, boolean][] = [];
   for (const ti of typeByCode.values()) {
-    if (ti.encName) liftEncs.push([ti.encName, ti.bend, ti.elType, ti.code]);
+    if (ti.encName) liftEncs.push([ti.encName, ti.bend, ti.elType, ti.code, ti.widthParam]);
   }
-  liftEncs.push(["U32.to_nat", "U32", "Nat", null]);
-  liftEncs.push(["char_to_nat", "Char", "Nat", null]);
+  liftEncs.push(["B.u32_to_bin", "U32", "B.Bin", null, false]);
+  liftEncs.push(["B.char_to_bin", "Char", "B.Bin", null, false]);
+  liftEncs.push(["B.nat_to_bin", "Nat", "B.Bin", null, false]);
+  liftEncs.push(["B.bin_to_nat", "B.Bin", "Nat", null, false]);
 
-  const u32OpRules: [string, number, string, (args: string[]) => string][] = [
-    ["U32.shr", 1, "u32_shr_nat", ([a]) => `Nat.div(U32.to_nat(${a}), 2n)`],
-    ["U32.shrn", 2, "u32_shrn_nat", ([a, n]) => `Bool.pick(Nat, Nat.is_lt(${n}, 32n), Nat.div(U32.to_nat(${a}), Nat.pow(2n, ${n})), 0n)`],
-    ["U32.and", 2, "u32_and_nat", ([a, bArg]) => `bit_and(U32.to_nat(${a}), U32.to_nat(${bArg}))`],
-    ["U32.or", 2, "u32_or_nat", ([a, bArg]) => `bit_or(U32.to_nat(${a}), U32.to_nat(${bArg}))`],
-    ["U32.xor", 2, "u32_xor_nat", ([a, bArg]) => `bit_xor(U32.to_nat(${a}), U32.to_nat(${bArg}))`],
+  // All rules below rewrite `B.u32_to_bin(op(...))` -> expanded `B.Bin` term.
+  // `direct = true` means lemma already has type `{expanded == orig : B.Bin}`;
+  // `direct = false` means lemma in `u32_lemmas.bend` has type `{orig == expanded : B.Bin}`.
+  const u32OpRules: [string, number, string, boolean, (args: string[]) => string][] = [
+    ["U32.add", 2, "UL.u32_add_bin", false, ([a, bArg]) => `B.bin_mod(B.bin_add(B.u32_to_bin(${a}), B.u32_to_bin(${bArg})), B.bin_pow2(32n))`],
+    ["U32.sub", 2, "UL.u32_sub_bin", false, ([a, bArg]) => `B.bin_mod(B.bin_sub(B.bin_add(B.u32_to_bin(${a}), B.bin_pow2(32n)), B.u32_to_bin(${bArg})), B.bin_pow2(32n))`],
+    ["U32.mul", 2, "UL.u32_mul_bin", false, ([a, bArg]) => `B.bin_mod(B.bin_mul(B.u32_to_bin(${a}), B.u32_to_bin(${bArg})), B.bin_pow2(32n))`],
+    ["U32.inc", 1, "UL.u32_inc_bin", false, ([a]) => `B.bin_mod(B.bin_add(B.u32_to_bin(${a}), B.bin_one()), B.bin_pow2(32n))`],
+    ["U32.not", 1, "UL.u32_not_bin", false, ([a]) => `B.bin_sub(B.bin_ones(32n), B.u32_to_bin(${a}))`],
+    ["U32.and", 2, "UL.u32_and_bin", false, ([a, bArg]) => `B.bin_and(B.u32_to_bin(${a}), B.u32_to_bin(${bArg}))`],
+    ["U32.or", 2, "UL.u32_or_bin", false, ([a, bArg]) => `B.bin_or(B.u32_to_bin(${a}), B.u32_to_bin(${bArg}))`],
+    ["U32.xor", 2, "UL.u32_xor_bin", false, ([a, bArg]) => `B.bin_xor(B.u32_to_bin(${a}), B.u32_to_bin(${bArg}))`],
+    ["U32.shl", 1, "UL.u32_shl_bin", false, ([a]) => `B.bin_mod(B.bin_mul(B.u32_to_bin(${a}), B.bin_two()), B.bin_pow2(32n))`],
+    ["U32.shr", 1, "UL.u32_shr_bin", false, ([a]) => `B.bin_div(B.u32_to_bin(${a}), B.bin_two())`],
+    ["U32.shln", 2, "UL.u32_shln_bin_nat", false, ([a, n]) => `Bool.pick(B.Bin, Nat.is_lt(${n}, 32n), B.bin_mod(B.bin_mul(B.u32_to_bin(${a}), B.bin_pow_nat(B.bin_two(), ${n})), B.bin_pow2(32n)), B.bin_zero())`],
+    ["U32.shrn", 2, "UL.u32_shrn_bin_nat", false, ([a, n]) => `Bool.pick(B.Bin, Nat.is_lt(${n}, 32n), B.bin_div(B.u32_to_bin(${a}), B.bin_pow_nat(B.bin_two(), ${n})), B.bin_zero())`],
+    ["U32.div", 2, "UL.u32_div_bin", false, ([a, bArg]) => `Bool.pick(B.Bin, B.bin_is_eq(B.u32_to_bin(${bArg}), B.bin_zero()), B.bin_zero(), B.bin_div(B.u32_to_bin(${a}), B.u32_to_bin(${bArg})))`],
+    ["U32.mod", 2, "UL.u32_mod_bin", false, ([a, bArg]) => `Bool.pick(B.Bin, B.bin_is_eq(B.u32_to_bin(${bArg}), B.bin_zero()), B.u32_to_bin(${a}), B.bin_mod(B.u32_to_bin(${a}), B.u32_to_bin(${bArg})))`],
+    ["U32.from_nat", 1, "UL.u32_from_nat_bin", false, ([n]) => `B.bin_mod(B.nat_to_bin(${n}), B.bin_pow2(32n))`],
+    ["Char.to_u32", 1, "UL.char_to_u32_bin", false, ([c]) => `B.char_to_bin(${c})`],
   ];
 
-  const u32CmpRules: [string, string, (a: string, b: string) => string][] = [
-    ["U32.is_eq", "u32_is_eq_nat", (a, b) => `Nat.is_eq(U32.to_nat(${a}), U32.to_nat(${b}))`],
-    ["U32.is_lt", "u32_is_lt_nat", (a, b) => `Nat.is_lt(U32.to_nat(${a}), U32.to_nat(${b}))`],
-    ["U32.is_le", "u32_is_le_nat", (a, b) => `Nat.is_le(U32.to_nat(${a}), U32.to_nat(${b}))`],
-    ["U32.is_gt", "u32_is_gt_nat", (a, b) => `Nat.is_lt(U32.to_nat(${b}), U32.to_nat(${a}))`],
-    ["U32.is_ge", "u32_is_ge_nat", (a, b) => `Nat.is_le(U32.to_nat(${b}), U32.to_nat(${a}))`],
-    ["U32.cmp", "u32_cmp_cond", (a, b) => `Bool.pick(Cmp, Nat.is_lt(U32.to_nat(${a}), U32.to_nat(${b})), LT{}, Bool.pick(Cmp, Nat.is_eq(U32.to_nat(${a}), U32.to_nat(${b})), EQ{}, GT{}))`],
-    ["Char.is_eq", "char_is_eq_nat", (a, b) => `Nat.is_eq(char_to_nat(${a}), char_to_nat(${b}))`],
+  const u32CmpRules: [string, number, string, string, (args: string[]) => string][] = [
+    ["U32.is_eq", 2, "Bool", "UL.u32_is_eq_bin", ([a, bArg]) => `B.bin_is_eq(B.u32_to_bin(${a}), B.u32_to_bin(${bArg}))`],
+    ["U32.is_lt", 2, "Bool", "UL.u32_is_lt_bin", ([a, bArg]) => `B.bin_is_lt(B.u32_to_bin(${a}), B.u32_to_bin(${bArg}))`],
+    ["U32.is_le", 2, "Bool", "UL.u32_is_le_bin", ([a, bArg]) => `B.bin_is_le(B.u32_to_bin(${a}), B.u32_to_bin(${bArg}))`],
+    ["U32.is_gt", 2, "Bool", "UL.u32_is_gt_lt_bin", ([a, bArg]) => `B.bin_is_lt(B.u32_to_bin(${bArg}), B.u32_to_bin(${a}))`],
+    ["U32.is_ge", 2, "Bool", "UL.u32_is_ge_le_bin", ([a, bArg]) => `B.bin_is_le(B.u32_to_bin(${bArg}), B.u32_to_bin(${a}))`],
+    ["U32.is_zero", 1, "Bool", "UL.u32_is_zero_bin", ([a]) => `B.bin_is_eq(B.u32_to_bin(${a}), B.bin_zero())`],
+    ["U32.cmp", 2, "Cmp", "UL.u32_cmp_cond_bin", ([a, bArg]) => `Bool.pick(Cmp, B.bin_is_lt(B.u32_to_bin(${a}), B.u32_to_bin(${bArg})), LT{}, Bool.pick(Cmp, B.bin_is_eq(B.u32_to_bin(${a}), B.u32_to_bin(${bArg})), EQ{}, GT{}))`],
+    ["Char.is_eq", 2, "Bool", "UL.char_is_eq_bin", ([a, bArg]) => `B.bin_is_eq(B.char_to_bin(${a}), B.char_to_bin(${bArg}))`],
   ];
+
+  const natBinArith: [string, string, string, string, string][] = [
+    ["Nat.add", "B.bin_add", "nat_add_bin_l", "nat_add_bin_r", "BL.bin_to_nat_add"],
+    ["Nat.sub", "B.bin_sub", "nat_sub_bin_l", "nat_sub_bin_r", "BL.bin_to_nat_sub"],
+    ["Nat.mul", "B.bin_mul", "nat_mul_bin_l", "nat_mul_bin_r", "BL.bin_to_nat_mul"],
+    ["Nat.div", "B.bin_div", "nat_div_bin_l", "nat_div_bin_r", "BL.bin_to_nat_div"],
+    ["Nat.mod", "B.bin_mod", "nat_mod_bin_l", "nat_mod_bin_r", "BL.bin_to_nat_mod"],
+  ];
+
+  const natBinCmp: [string, string, string, string, string][] = [
+    ["Nat.is_eq", "B.bin_is_eq", "nat_is_eq_bin_l", "nat_is_eq_bin_r", "nat_is_eq_bin_bb"],
+    ["Nat.is_lt", "B.bin_is_lt", "nat_is_lt_bin_l", "nat_is_lt_bin_r", "nat_is_lt_bin_bb"],
+    ["Nat.is_le", "B.bin_is_le", "nat_is_le_bin_l", "nat_is_le_bin_r", "nat_is_le_bin_bb"],
+  ];
+
+  const unwrapBinToNat = (s: string): string | null => {
+    const hit = findCall(s.trim(), "B.bin_to_nat");
+    return hit && hit[0] === "" && hit[2] === "" && hit[1].length === 1 ? hit[1][0]! : null;
+  };
 
   let outerChanged = true;
   let outerGuard = 0;
-  while (outerChanged && outerGuard++ < 16) {
+  while (outerChanged && outerGuard++ < 24) {
     outerChanged = false;
     const prevRhs = rhs;
+
+    // Definitional reductions (zero proof steps): `B.char_to_bin(Chr{u})` -> `B.u32_to_bin(u)`
+    // and `B.char_to_bin(Char.from_u32(u))` -> `B.u32_to_bin(u)`.
+    while (true) {
+      const idx = rhs.indexOf("B.char_to_bin(Chr{");
+      if (idx < 0) break;
+      let depth = 0;
+      let endBrace = -1;
+      for (let j = idx + "B.char_to_bin(Chr".length; j < rhs.length; j++) {
+        if (rhs[j] === "{") depth++;
+        else if (rhs[j] === "}") { depth--; if (depth === 0) { endBrace = j; break; } }
+      }
+      if (endBrace < 0 || rhs[endBrace + 1] !== ")") break;
+      const inner = rhs.slice(idx + "B.char_to_bin(Chr{".length, endBrace).trim();
+      rhs = `${rhs.slice(0, idx)}B.u32_to_bin(${inner})${rhs.slice(endBrace + 2)}`;
+    }
+    if (!isCalledCrateFn("Char.from_u32")) {
+      while (true) {
+        const idx = rhs.indexOf("B.char_to_bin(Char.from_u32(");
+        if (idx < 0) break;
+        const inner = findCall(rhs.slice(idx + "B.char_to_bin(".length), "Char.from_u32");
+        if (!inner || inner[1].length !== 1 || !inner[2].startsWith(")")) break;
+        rhs = `${rhs.slice(0, idx)}B.u32_to_bin(${inner[1][0]})${inner[2].slice(1)}`;
+      }
+    }
 
     let pickGuard = 0;
     let pickMoved = true;
     while (pickMoved && pickGuard++ < 16) {
       pickMoved = false;
-      for (const [encFn, bendTy, elTy, tyCode] of liftEncs) {
+      for (const [encFn, bendTy, elTy, tyCode, isWP] of liftEncs) {
+        if (isWP) {
+          const hit = findCall(rhs, encFn);
+          if (!hit || hit[1].length !== 2) continue;
+          const [before, [wArg, valArg], after] = hit;
+          if (!valArg!.trim().startsWith("Bool.pick(")) continue;
+          const pickCall = findCall(valArg!.trim(), "Bool.pick");
+          if (!pickCall || pickCall[0] !== "" || pickCall[2] !== "" || pickCall[1].length !== 4) continue;
+          const [, [pickA, pickC, pickT, pickF]] = pickCall;
+          steps.push(`%pick(${pickA}, ${elTy}, ${pickC}, b2r_x => ${encFn}(${wArg}, b2r_x), ${pickT}, ${pickF}) : ${makeMotive(`${before}_${after}`)}`);
+          const tyAtW = typeByCode.get(tyCode!)!.bendTemplate!.replace("$k", wArg!);
+          const tExp = expandEncPattern(tyAtW, tyCode!, pickT!, typeByCode, typeByAnTT);
+          const fExp = expandEncPattern(tyAtW, tyCode!, pickF!, typeByCode, typeByAnTT);
+          rhs = `${before}Bool.pick(${elTy}, ${pickC}, ${tExp}, ${fExp})${after}`;
+          pickMoved = true;
+          break;
+        }
         const idx = rhs.indexOf(`${encFn}(Bool.pick(`);
         if (idx < 0) continue;
         const before = rhs.slice(0, idx);
@@ -3396,38 +3599,119 @@ function rewriteRhsSteps(
       const needle = `${r.ti.encName}(${r.ti.decName}(${r.mVar}))`;
       while (rhs.includes(needle)) {
         const idx = rhs.indexOf(needle);
-        steps.push(`%enc_dec_${r.ti.antt}(${r.mVar}) : ${makeMotive(`${rhs.slice(0, idx)}_${rhs.slice(idx + needle.length)}`)}`);
+        const step = r.eeVar ? `%${r.eeVar}` : `%enc_dec_${r.ti.antt}(${r.mVar})`;
+        steps.push(`${step} : ${makeMotive(`${rhs.slice(0, idx)}_${rhs.slice(idx + needle.length)}`)}`);
         rhs = `${rhs.slice(0, idx)}${r.mVar}${rhs.slice(idx + needle.length)}`;
+      }
+    }
+
+    // Rewrite `B.nat_to_bin(Nat.op(a, b))` -> `B.bin_op(B.nat_to_bin(a), B.nat_to_bin(b))` when an operand contains `U32.to_nat`.
+    const natToBinHoms: [string, string, string][] = [
+      ["Nat.add", "B.bin_add", "BL.bin_add_nat"],
+      ["Nat.sub", "B.bin_sub", "BL.bin_sub_nat"],
+      ["Nat.mul", "B.bin_mul", "BL.bin_mul_nat"],
+      ["Nat.div", "B.bin_div", "BL.bin_div_nat"],
+      ["Nat.mod", "B.bin_mod", "BL.bin_mod_nat"],
+    ];
+    for (const [natOp, binOp, lemName] of natToBinHoms) {
+      let pos = 0;
+      while (true) {
+        const idx = rhs.indexOf(`B.nat_to_bin(${natOp}(`, pos);
+        if (idx < 0) break;
+        const inner = findCall(rhs.slice(idx + "B.nat_to_bin(".length), natOp);
+        if (!inner || inner[1].length !== 2 || !inner[2].startsWith(")")) { pos = idx + 1; continue; }
+        const [a, bArg] = inner[1] as [string, string];
+        if (!a.includes("U32.to_nat(") && !bArg.includes("U32.to_nat(") && !a.includes("B.bin_to_nat(") && !bArg.includes("B.bin_to_nat(")) { pos = idx + 1; continue; }
+        const before = rhs.slice(0, idx);
+        const after = inner[2].slice(1);
+        const orig = `B.nat_to_bin(${natOp}(${a}, ${bArg}))`;
+        const expanded = `${binOp}(B.nat_to_bin(${a}), B.nat_to_bin(${bArg}))`;
+        steps.push(`%sym(B.Bin, ${orig}, ${expanded}, ${lemName}(${a}, ${bArg})) : ${makeMotive(`${before}_${after}`)}`);
+        rhs = `${before}${expanded}${after}`;
+        pos = 0;
+      }
+    }
+
+    // Rewrite `B.nat_to_bin(U32.to_nat(x))` -> `B.u32_to_bin(x)` directly.
+    while (true) {
+      const idx = rhs.indexOf("B.nat_to_bin(U32.to_nat(");
+      if (idx < 0) break;
+      const inner = findCall(rhs.slice(idx + "B.nat_to_bin(".length), "U32.to_nat");
+      if (!inner || inner[1].length !== 1 || !inner[2].startsWith(")")) break;
+      const [a] = inner[1];
+      const before = rhs.slice(0, idx);
+      const after = inner[2].slice(1);
+      steps.push(`%UL.u32_to_bin_nat(${a}) : ${makeMotive(`${before}_${after}`)}`);
+      rhs = `${before}B.u32_to_bin(${a})${after}`;
+    }
+
+    // For `U32.shln`/`U32.shrn` whose shift count mentions `U32.to_nat` or `B.bin_to_nat`, use `UL.u32_shln_bin`/`UL.u32_shrn_bin`
+    // BEFORE standalone `U32.to_nat` expands it!
+    for (const [shiftOp, lemName, expand] of [
+      ["U32.shln", "UL.u32_shln_bin", ([a, n]: string[]) => `Bool.pick(B.Bin, B.bin_is_lt(B.nat_to_bin(${n}), B.nat_to_bin(32n)), B.bin_mod(B.bin_mul(B.u32_to_bin(${a}), B.bin_pow(B.bin_two(), B.nat_to_bin(${n}))), B.bin_pow2(32n)), B.bin_zero())`],
+      ["U32.shrn", "UL.u32_shrn_bin", ([a, n]: string[]) => `Bool.pick(B.Bin, B.bin_is_lt(B.nat_to_bin(${n}), B.nat_to_bin(32n)), B.bin_div(B.u32_to_bin(${a}), B.bin_pow(B.bin_two(), B.nat_to_bin(${n}))), B.bin_zero())`],
+    ] as const) {
+      if (isCalledCrateFn(shiftOp)) continue;
+      let pos = 0;
+      while (true) {
+        const idx = rhs.indexOf(`B.u32_to_bin(${shiftOp}(`, pos);
+        if (idx < 0) break;
+        const innerCall = findCall(rhs.slice(idx + "B.u32_to_bin(".length), shiftOp);
+        if (!innerCall || innerCall[1].length !== 2 || !innerCall[2].startsWith(")")) { pos = idx + 1; continue; }
+        const [, callArgs, afterInner] = innerCall;
+        if (!callArgs[1]!.includes("U32.to_nat(") && !callArgs[1]!.includes("B.bin_to_nat(")) { pos = idx + 1; continue; }
+        const before = rhs.slice(0, idx);
+        const after = afterInner.slice(1);
+        const orig = `B.u32_to_bin(${shiftOp}(${callArgs.join(", ")}))`;
+        const expanded = expand(callArgs);
+        steps.push(`%sym(B.Bin, ${orig}, ${expanded}, ${lemName}(${callArgs.join(", ")})) : ${makeMotive(`${before}_${after}`)}`);
+        rhs = `${before}${expanded}${after}`;
+        pos = 0;
       }
     }
 
     let u32OpChanged = true;
     let u32OpGuard = 0;
-    while (u32OpChanged && u32OpGuard++ < 32) {
+    while (u32OpChanged && u32OpGuard++ < 48) {
       u32OpChanged = false;
-      for (const [opName, arity, lemName, expand] of u32OpRules) {
+      for (const [opName, arity, lemName, direct, expand] of u32OpRules) {
         if (isCalledCrateFn(opName)) continue;
-        const idx = rhs.indexOf(`U32.to_nat(${opName}(`);
+        const idx = rhs.indexOf(`B.u32_to_bin(${opName}(`);
         if (idx < 0) continue;
         const before = rhs.slice(0, idx);
-        const innerCall = findCall(rhs.slice(idx + "U32.to_nat(".length), opName);
+        const innerCall = findCall(rhs.slice(idx + "B.u32_to_bin(".length), opName);
         if (!innerCall || innerCall[1].length !== arity || !innerCall[2].startsWith(")")) continue;
         const [, callArgs, afterInner] = innerCall;
         const after = afterInner.slice(1);
-        steps.push(`%${lemName}(${callArgs.join(", ")}) : ${makeMotive(`${before}_${after}`)}`);
-        rhs = `${before}${expand(callArgs)}${after}`;
+        const orig = `B.u32_to_bin(${opName}(${callArgs.join(", ")}))`;
+        const expanded = expand(callArgs);
+        const proofExpr = direct
+          ? `${lemName}(${callArgs.join(", ")})`
+          : `sym(B.Bin, ${orig}, ${expanded}, ${lemName}(${callArgs.join(", ")}))`;
+        steps.push(`%${proofExpr} : ${makeMotive(`${before}_${after}`)}`);
+        rhs = `${before}${expanded}${after}`;
         u32OpChanged = true;
         break;
       }
     }
 
-    if (!fnHasSucApp) {
+    if (!fnHasSucApp || sucSkipVars !== null) {
+      let pos = 0;
       while (true) {
-        const hit = findSucc(rhs);
+        const hit = findSucc(rhs.slice(pos));
         if (!hit) break;
-        const [before, x, after] = hit;
-        steps.push(`%succ(${x}) : ${makeMotive(`${before}_${after}`)}`);
-        rhs = `${before}Nat.add(${x}, 1n)${after}`;
+        const [relBefore, x, after] = hit;
+        const absBefore = rhs.slice(0, pos) + relBefore;
+        if (
+          (sucSkipVars !== null && sucSkipVars.has(x.trim())) ||
+          (/(?:enc_|dec_|dec_enc_|Word\.|mword_)\w*\([^()]*$/.test(absBefore) && after.trimStart().startsWith(","))
+        ) {
+          pos = absBefore.length + 4;
+          continue;
+        }
+        steps.push(`%succ(${x}) : ${makeMotive(`${absBefore}_${after}`)}`);
+        rhs = `${absBefore}Nat.add(${x}, 1n)${after}`;
+        pos = 0;
       }
     }
     if (!isCalledCrateFn("Nat.double")) {
@@ -3467,18 +3751,102 @@ function rewriteRhsSteps(
         rhs = `${before}${expanded}${after}`;
       }
     }
-    for (const [opName, lemName, expand] of u32CmpRules) {
+    for (const [opName, arity, resTy, lemName, expand] of u32CmpRules) {
       if (isCalledCrateFn(opName)) continue;
       while (true) {
         const hit = findCall(rhs, opName);
+        if (!hit || hit[1].length !== arity) break;
+        const [before, callArgs, after] = hit;
+        const orig = `${opName}(${callArgs.join(", ")})`;
+        const expanded = expand(callArgs);
+        steps.push(`%sym(${resTy}, ${orig}, ${expanded}, ${lemName}(${callArgs.join(", ")})) : ${makeMotive(`${before}_${after}`)}`);
+        rhs = `${before}${expanded}${after}`;
+      }
+    }
+
+    // Lift `B.bin_to_nat` out of mixed `Nat` arithmetic & comparisons (e.g. `Nat_read_go`).
+    for (const [natOp, binOp, lemL, lemR, lemBB] of natBinArith) {
+      let pos = 0;
+      while (true) {
+        const hit = findCall(rhs.slice(pos), natOp);
         if (!hit || hit[1].length !== 2) break;
-        const [before, [a, bArg], after] = hit;
-        steps.push(`%${lemName}(${a}, ${bArg}) : ${makeMotive(`${before}_${after}`)}`);
-        rhs = `${before}${expand(a!, bArg!)}${after}`;
+        const [relBefore, [a, bArg], after] = hit;
+        const absBefore = rhs.slice(0, pos) + relBefore;
+        const ua = unwrapBinToNat(a!);
+        const ub = unwrapBinToNat(bArg!);
+        if (ua && ub) {
+          const expanded = `B.bin_to_nat(${binOp}(${ua}, ${ub}))`;
+          steps.push(`%${lemBB}(${ua}, ${ub}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        if (ua && !ub) {
+          const expanded = `B.bin_to_nat(${binOp}(${ua}, B.nat_to_bin(${bArg})))`;
+          steps.push(`%${lemL}(${ua}, ${bArg}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        if (!ua && ub) {
+          const expanded = `B.bin_to_nat(${binOp}(B.nat_to_bin(${a}), ${ub}))`;
+          steps.push(`%${lemR}(${a}, ${ub}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        pos = absBefore.length + natOp.length + 1;
+      }
+    }
+    for (const [natOp, binOp, lemL, lemR, lemBB] of natBinCmp) {
+      let pos = 0;
+      while (true) {
+        const hit = findCall(rhs.slice(pos), natOp);
+        if (!hit || hit[1].length !== 2) break;
+        const [relBefore, [a, bArg], after] = hit;
+        const absBefore = rhs.slice(0, pos) + relBefore;
+        const ua = unwrapBinToNat(a!);
+        const ub = unwrapBinToNat(bArg!);
+        if (ua && ub) {
+          const expanded = `${binOp}(${ua}, ${ub})`;
+          steps.push(`%${lemBB}(${ua}, ${ub}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        if (ua && !ub) {
+          const expanded = `${binOp}(${ua}, B.nat_to_bin(${bArg}))`;
+          steps.push(`%${lemL}(${ua}, ${bArg}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        if (!ua && ub) {
+          const expanded = `${binOp}(B.nat_to_bin(${a}), ${ub})`;
+          steps.push(`%${lemR}(${a}, ${ub}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        pos = absBefore.length + natOp.length + 1;
       }
     }
 
     // Rewrite arguments of called functions (including nested inside constructor args like MLeaf{v1, v2}!).
+    // Never rewrite inside erased/fixed `~(...)` arguments (which may contain bound lambda variables!).
+    const insideTilde = (s: string, offset: number): boolean => {
+      const stack: boolean[] = [];
+      for (let i = 0; i < offset; i++) {
+        if (s[i] === '"') {
+          i++;
+          while (i < offset && s[i] !== '"') { if (s[i] === "\\") i++; i++; }
+          continue;
+        }
+        if (s[i] === "(") stack.push(i > 0 && s[i - 1] === "~");
+        else if (s[i] === ")" && stack.length) stack.pop();
+      }
+      return stack.some(Boolean);
+    };
     let changedDec = true;
     let decGuard = 0;
     while (changedDec && decGuard++ < 64) {
@@ -3491,14 +3859,28 @@ function rewriteRhsSteps(
           if (!hit) break;
           const [relBefore, callArgs, after] = hit;
           const absBefore = rhs.slice(0, searchPos) + relBefore;
+          if (insideTilde(rhs, absBefore.length)) {
+            searchPos = absBefore.length + calleeName.length + 1;
+            continue;
+          }
+          const callSubst = new Map<string, string>();
+          {
+            let ci = entry.prefix.length;
+            for (const p of entry.params) {
+              if (callArgs[ci] !== undefined) callSubst.set(p.name, callArgs[ci]!);
+              ci++;
+            }
+          }
           let argIdx = entry.prefix.length;
           let liveIdx = 0;
           let wrappedOne = false;
           for (const p of entry.params) {
             if (entry.fixed.has(p.name) || p.erased || p.proof) { argIdx++; continue; }
             const ac = entry.argCodes[liveIdx]!;
-            const bt = entry.liveParamTypes[liveIdx]!;
+            const bt = subst(entry.liveParamTypes[liveIdx]!, callSubst);
+            const isRecArg = entry.erasedWidthRec?.liveIdx === liveIdx;
             liveIdx++;
+            if (isRecArg) { argIdx++; continue; }
             const ti = typeByCode.get(ac)!;
             const arg = callArgs[argIdx];
             if (arg) {
@@ -3523,6 +3905,185 @@ function rewriteRhsSteps(
       }
     }
 
+    // After inner arguments are rewritten to fixpoint, apply `%enc_<T>_subst` for called functions
+    // that recover an erased `-p: Nat` width from a live `Word(p)` / width-container argument.
+    let changedSubst = true;
+    let substGuard = 0;
+    while (changedSubst && substGuard++ < 32) {
+      changedSubst = false;
+      for (const [calleeName, entries] of fnByBend.entries()) {
+        const entry = entries[0]!;
+        if (!entry.erasedWidthRec) continue;
+        const rec = entry.erasedWidthRec;
+        let searchPos = 0;
+        while (true) {
+          const hit = findCall(rhs.slice(searchPos), calleeName);
+          if (!hit) break;
+          const [relBefore, callArgs, after] = hit;
+          const absBefore = rhs.slice(0, searchPos) + relBefore;
+          const callSubst = new Map<string, string>();
+          {
+            let ci = entry.prefix.length;
+            for (const p of entry.params) {
+              if (callArgs[ci] !== undefined) callSubst.set(p.name, callArgs[ci]!);
+              ci++;
+            }
+          }
+          const pArgIdx = entry.prefix.length + rec.paramIdx;
+          let recArgIdx = entry.prefix.length;
+          {
+            let li = 0;
+            for (const p of entry.params) {
+              if (!entry.fixed.has(p.name) && !p.erased && !p.proof) {
+                if (li === rec.liveIdx) break;
+                li++;
+              }
+              recArgIdx++;
+            }
+          }
+          const wArg = callArgs[pArgIdx]?.trim();
+          const recArg = callArgs[recArgIdx]?.trim();
+          if (wArg && recArg && !recArg.startsWith(`${rec.ti.toBendName}(`)) {
+            const resTi = typeByCode.get(entry.resultCode)!;
+            const encFn = resTi.widthParam ? resTi.encName : null;
+            if (encFn && absBefore.endsWith(", ") && after.startsWith(")")) {
+              const callPrefix = `${encFn}(`;
+              const encPos = absBefore.lastIndexOf(callPrefix);
+              if (encPos >= 0) {
+                const stripP = (s: string) => {
+                  let t = s.trim();
+                  while (t.startsWith("(") && t.endsWith(")")) {
+                    let d = 0, ok = true;
+                    for (let i = 0; i < t.length - 1; i++) {
+                      if (t[i] === "(") d++;
+                      else if (t[i] === ")") { d--; if (d === 0) { ok = false; break; } }
+                    }
+                    if (!ok) break;
+                    t = t.slice(1, -1).trim();
+                  }
+                  return t;
+                };
+                const resW = stripP(absBefore.slice(encPos + callPrefix.length, -2));
+                const expectedResW = extractWidthArg(subst(entry.resultBend, callSubst))?.trim();
+                const expStripped = expectedResW !== undefined ? stripP(expectedResW) : undefined;
+                const widthMatch =
+                  expStripped !== undefined &&
+                  (resW === expStripped ||
+                    (evalSmallNat(resW) !== null && evalSmallNat(resW) === evalSmallNat(expStripped)));
+                if (widthMatch) {
+                  const outerBefore = absBefore.slice(0, encPos);
+                  const outerAfter = after.slice(1);
+                  const resWWithK = extractWidthArg(subst(entry.resultBend, new Map([...callSubst, [rec.paramName, "b2r_k"]])))!;
+                  const kwArgs = callArgs.map((a, i) => (i === pArgIdx ? "b2r_k" : i === recArgIdx ? "b2r_w" : a));
+                  const lamBody = `${encFn}(${resWWithK}, ${calleeName}(${kwArgs.join(", ")}))`;
+                  const lenExpr = `${rec.ti.lenName}(${rec.ti.encName}(${wArg}, ${recArg}))`;
+                  const toBendExpr = `${rec.ti.toBendName}(${rec.ti.encName}(${wArg}, ${recArg}))`;
+                  const resWSubst = extractWidthArg(subst(entry.resultBend, new Map([...callSubst, [rec.paramName, lenExpr]])))!;
+                  const newArgs = callArgs.map((a, i) => (i === pArgIdx ? lenExpr : i === recArgIdx ? toBendExpr : a));
+                  const expanded = `${encFn}(${resWSubst}, ${calleeName}(${newArgs.join(", ")}))`;
+                  steps.push(`%${rec.ti.substName}(${resTi.elType}, b2r_k => b2r_w => ${lamBody}, ${wArg}, ${recArg}) : ${makeMotive(`${outerBefore}_${outerAfter}`)}`);
+                  rhs = `${outerBefore}${expanded}${outerAfter}`;
+                  changedSubst = true;
+                  break;
+                }
+              }
+            }
+          }
+          searchPos = absBefore.length + calleeName.length + 1;
+        }
+        if (changedSubst) break;
+      }
+    }
+
+    // Bridge `B.u32_to_bin(U32{w})` -> `spec_m_u32_of_word(32n, enc_Word(32n, w))` when the spec calls `U32_of_word`.
+    if (packName && fnSpecNames.has(packName)) {
+      let pos = 0;
+      while (true) {
+        const hit = findCall(rhs.slice(pos), "B.u32_to_bin");
+        if (!hit || hit[1].length !== 1) break;
+        const [relBefore, [uArg], after] = hit;
+        const absBefore = rhs.slice(0, pos) + relBefore;
+        const t = uArg!.trim();
+        if (t.startsWith("U32{") && t.endsWith("}") && !absBefore.endsWith("spec_m_u32_to_word(32n, ")) {
+          const wInner = t.slice(4, -1).trim();
+          if (!u32ParamWordVars.has(wInner) || unpackedU32Pats.has(t)) {
+            const expanded = `spec_m_u32_of_word(32n, enc_Word(32n, ${wInner}))`;
+            steps.push(`%spec_m_u32_of_word_32(${wInner}) : ${makeMotive(`${absBefore}_${after}`)}`);
+            rhs = `${absBefore}${expanded}${after}`;
+            pos = 0;
+            continue;
+          }
+        }
+        pos = absBefore.length + "B.u32_to_bin(".length;
+      }
+    }
+
+    // Bridge `enc_Word(32n, w)` -> `spec_m_u32_to_word(32n, B.u32_to_bin(U32{w}))` when the spec calls `U32_to_word`
+    // (unless the LHS already rewrote `U32_to_word 32 U32{w}` to `enc_Word(32n, w)`!).
+    if (unpackName && fnSpecNames.has(unpackName)) {
+      let pos = 0;
+      while (true) {
+        const hit = findCall(rhs.slice(pos), "enc_Word");
+        if (!hit || hit[1].length !== 2) break;
+        const [relBefore, [wLen, wVal], after] = hit;
+        const absBefore = rhs.slice(0, pos) + relBefore;
+        const wTrim = wVal!.trim();
+        if (
+          wLen!.trim() === "32n" &&
+          !wTrim.startsWith("WL.spec_u32_to_word(") &&
+          !absBefore.endsWith("mword_len(") &&
+          !absBefore.endsWith("mword_to_word(") &&
+          !unpackedU32Pats.has(`U32{${wTrim}}`)
+        ) {
+          const expanded = `spec_m_u32_to_word(32n, B.u32_to_bin(U32{${wTrim}}))`;
+          steps.push(`%spec_m_u32_to_word_u32(U32{${wTrim}}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
+        pos = absBefore.length + "enc_Word(".length;
+      }
+    }
+
+    // Bridge bare `B.u32_to_bin(u)` -> `spec_m_u32_of_word(32n, spec_m_u32_to_word(32n, B.u32_to_bin(u)))`
+    // when the spec calls BOTH `U32_to_word` and `U32_of_word` and `u` wasn't peeled on LHS.
+    if (unpackName && packName && fnSpecNames.has(unpackName) && fnSpecNames.has(packName)) {
+      let pos = 0;
+      while (true) {
+        const hit = findCall(rhs.slice(pos), "B.u32_to_bin");
+        if (!hit || hit[1].length !== 1) break;
+        const [relBefore, [uArg], after] = hit;
+        const absBefore = rhs.slice(0, pos) + relBefore;
+        const t = uArg!.trim();
+        if (
+          !t.startsWith("U32{") &&
+          !/^\d+$/.test(t) &&
+          !absBefore.endsWith("spec_m_u32_to_word(32n, ") &&
+          !unpackedU32Pats.has(t)
+        ) {
+          const expanded = `spec_m_u32_of_word(32n, spec_m_u32_to_word(32n, B.u32_to_bin(${t})))`;
+          steps.push(`%spec_m_u32_of_to_word(${t}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = absBefore.length + expanded.length;
+          continue;
+        }
+        pos = absBefore.length + "B.u32_to_bin(".length;
+      }
+    }
+
+    // Only rewrite standalone `U32.to_nat(x)` -> `B.bin_to_nat(B.u32_to_bin(x))` AFTER all `B.u32_to_bin` /
+    // `B.nat_to_bin` / `rewriteNestedDecArg` rewrites have reached fixpoint (prevents `B.nat_to_bin(B.bin_to_nat(...))`).
+    if (rhs === prevRhs && !isCalledCrateFn("U32.to_nat")) {
+      const hit = findCall(rhs, "U32.to_nat");
+      if (hit && hit[1].length === 1) {
+        const [before, [a], after] = hit;
+        const orig = `U32.to_nat(${a})`;
+        const expanded = `B.bin_to_nat(B.u32_to_bin(${a}))`;
+        steps.push(`%sym(Nat, ${orig}, ${expanded}, UL.u32_to_nat_bin(${a})) : ${makeMotive(`${before}_${after}`)}`);
+        rhs = `${before}${expanded}${after}`;
+      }
+    }
+
     if (rhs !== prevRhs) outerChanged = true;
   }
 
@@ -3543,6 +4104,258 @@ function extractLivePatterns(f: FnEntry, allPats: string[]): string[] {
   return out;
 }
 
+type U32BitPat =
+  | { kind: "exact"; n: number }
+  | { kind: "prefix"; bits: number[]; u32Expr: string };
+
+function parseU32BitPat(raw: string): U32BitPat | null {
+  let s = raw.trim();
+  if (s.startsWith("Chr{") && s.endsWith("}")) s = s.slice(4, -1).trim();
+  if (/^\d+$/.test(s)) return { kind: "exact", n: Number(s) };
+  if (!s.startsWith("U32{") || !s.endsWith("}")) return null;
+  let cur = s.slice(4, -1).trim();
+  const bits: number[] = [];
+  while (cur.startsWith("WCon{") && cur.endsWith("}")) {
+    const inner = cur.slice(5, -1).trim();
+    const parts = splitCommas(inner);
+    if (parts.length !== 2) return null;
+    if (parts[0] === "True{}") bits.push(1);
+    else if (parts[0] === "False{}") bits.push(0);
+    else return null;
+    cur = parts[1]!.trim();
+  }
+  if (cur === "WNil{}") {
+    let n = 0;
+    for (let i = 0; i < bits.length; i++) n += bits[i]! * 2 ** i;
+    return { kind: "exact", n };
+  }
+  return bits.length > 0 ? { kind: "prefix", bits, u32Expr: s } : null;
+}
+
+type StringPatChar = U32BitPat & { tailExpr: string };
+
+function parseStringPat(raw: string): { chars: StringPatChar[]; openTail: boolean } | null {
+  let s = raw.trim();
+  const chars: StringPatChar[] = [];
+  while (true) {
+    if (s === "SNil{}") return { chars, openTail: false };
+    if (s.startsWith('"') && s.endsWith('"')) {
+      const inner = s.slice(1, -1);
+      const cps: number[] = [];
+      for (let i = 0; i < inner.length; i++) {
+        if (inner[i] === "\\") {
+          const nxt = inner[++i];
+          if (nxt === "n") cps.push(10);
+          else if (nxt === "r") cps.push(13);
+          else if (nxt === "t") cps.push(9);
+          else if (nxt === '"' || nxt === "\\") cps.push(nxt.codePointAt(0)!);
+          else if (nxt === "u" && inner[i + 1] === "{") {
+            const end = inner.indexOf("}", i + 2);
+            if (end < 0) return null;
+            cps.push(parseInt(inner.slice(i + 2, end), 16));
+            i = end;
+          } else return null;
+        } else {
+          const cp = inner.codePointAt(i)!;
+          cps.push(cp);
+          if (cp > 0xffff) i++;
+        }
+      }
+      for (let i = 0; i < cps.length; i++) {
+        const rest = cps.slice(i + 1).reduceRight((acc, cp) => `SCon{Chr{${cp}}, ${acc}}`, "SNil{}");
+        chars.push({ kind: "exact", n: cps[i]!, tailExpr: rest });
+      }
+      return { chars, openTail: false };
+    }
+    if (s.startsWith("SCon{") && s.endsWith("}")) {
+      const parts = splitCommas(s.slice(5, -1).trim());
+      if (parts.length !== 2) return null;
+      const ch = parts[0]!.trim();
+      const tailExpr = parts[1]!.trim();
+      const bp = parseU32BitPat(ch);
+      if (!bp) return null;
+      chars.push({ ...bp, tailExpr });
+      s = tailExpr;
+      continue;
+    }
+    return { chars, openTail: true };
+  }
+}
+
+function extractTreeStringLit(t: Tree, defsByName: Map<string, DefAst>): number[] | null {
+  const cur = peelPa(t);
+  if (cur.k === "Nm") {
+    if (cur.s === "SNil") return [];
+    const d = defsByName.get(cur.s);
+    if (d && d.sig.length === 1 && d.eqs.length === 1) return extractTreeStringLit(d.eqs[0]!.r, defsByName);
+    return null;
+  }
+  if (cur.k === "Ap" || cur.k === "ApNl") {
+    const xs: Tree[] = [];
+    let h: Tree = cur;
+    while (h.k === "Ap" || h.k === "ApNl" || h.k === "Pa") {
+      if (h.k === "Pa") h = h.t;
+      else { xs.unshift(h.x); h = h.f; }
+    }
+    if (h.k === "Nm" && h.s === "SCon" && xs.length === 2) {
+      const ch = peelPa(xs[0]!);
+      if (ch.k !== "Nu") return null;
+      const rest = extractTreeStringLit(xs[1]!, defsByName);
+      return rest ? [Number(ch.s), ...rest] : null;
+    }
+  }
+  return null;
+}
+
+function unwindApp(t: Tree): { head: string; args: Tree[] } | null {
+  const xs: Tree[] = [];
+  let cur: Tree = t;
+  while (cur.k === "Ap" || cur.k === "ApNl" || cur.k === "Pa") {
+    if (cur.k === "Pa") cur = cur.t;
+    else { xs.unshift(cur.x); cur = cur.f; }
+  }
+  return cur.k === "Nm" ? { head: cur.s, args: xs } : null;
+}
+
+function buildBitSplitProof(
+  matchedR: Tree,
+  matchedEnv: { name: string; valExpr: string; bendPat: string; code: string; bendType: string }[],
+  toReify: { ti: TypeInfo; mVar: string }[],
+  rhsVal: string,
+  useValToBin: boolean,
+  typeByCode: Map<string, TypeInfo>,
+  typeByAnTT: Map<string, TypeInfo>,
+  defsByName: Map<string, DefAst>,
+): string | null {
+  const varPats = new Map<string, { bendPat: string; code: string; bendType: string }>();
+  const curEnv: string[] = [];
+  for (let i = matchedEnv.length - 1; i >= 0; i--) {
+    const e = matchedEnv[i]!;
+    varPats.set(e.name, { bendPat: e.bendPat, code: e.code, bendType: e.bendType });
+    let ve = e.valExpr;
+    for (const r of toReify) ve = ve.replaceAll(`${r.ti.encName}(${r.ti.decName}(${r.mVar}))`, r.mVar);
+    curEnv.push(`Bind{${quote(e.name)}, ${ve}}`);
+  }
+  const wrapVal = (e: string) => (useValToBin ? `val_to_bin(${e})` : e);
+  const bendStrFromCps = (cps: number[]) =>
+    cps.reduceRight((acc, cp) => `SCon{Chr{${cp}}, ${acc}}`, "SNil{}");
+
+  const rewrites: string[] = [];
+
+  function walk(t: Tree, env: string[]): boolean {
+    const node = peelPa(t);
+    if (node.k === "El") {
+      const sx = peelPa(node.x);
+      if (sx.k !== "Nm") return false;
+      const vp = varPats.get(sx.s);
+      if (!vp) return false;
+      const ti = typeByCode.get(vp.code)!;
+      const trimmed = vp.bendPat.trim();
+      for (const arm of node.arms) {
+        const v = ti.variants.find((x) => x.antt === arm.c);
+        if (!v) continue;
+        if (!trimmed.startsWith(v.bend + "{") || !trimmed.endsWith("}")) continue;
+        const rawFields = trimmed.slice(v.bend.length + 1, -1).trim();
+        const fields = rawFields ? splitCommas(rawFields) : [];
+        if (fields.length !== v.allFields.length) continue;
+        let liveIdx = 0;
+        const nextEnv = [...env];
+        for (let i = 0; i < v.allFields.length; i++) {
+          if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
+          const ft = v.liveFieldAnTTs[liveIdx]!;
+          const fb = v.liveFieldBends[liveIdx]!;
+          const fc = fb === "U32" || fb === "Char" ? "Big" : typeByAnTT.get(ft)!.code;
+          const anttVar = arm.vs[liveIdx]!;
+          liveIdx++;
+          if (anttVar !== "_") {
+            const fp = fields[i]!.trim();
+            varPats.set(anttVar, { bendPat: fp, code: fc, bendType: fb });
+            let ve = `Ok{${fc}{}, ${expandEncPattern(fb, fc, fp, typeByCode, typeByAnTT)}}`;
+            for (const r of toReify) ve = ve.replaceAll(`${r.ti.encName}(${r.ti.decName}(${r.mVar}))`, r.mVar);
+            nextEnv.unshift(`Bind{${quote(anttVar)}, ${ve}}`);
+          }
+        }
+        return walk(arm.body, nextEnv);
+      }
+      return false;
+    }
+
+    const app = unwindApp(node);
+    if (!app || app.head !== "cond" || app.args.length !== 3) return true;
+    const [testTree, thenTree, elseTree] = app.args as [Tree, Tree, Tree];
+    const testApp = unwindApp(testTree);
+    if (!testApp || testApp.args.length !== 2) return true;
+
+    const envStr = `[${env.join(", ")}]`;
+    const condMotive = `{${wrapVal(`p_cond([Ok{Boo{}, _}, eval(${renderTree(thenTree)}, ${envStr}, Nil{}), eval(${renderTree(elseTree)}, ${envStr}, Nil{})])`)} == ${rhsVal} : Val}`;
+
+    if (testApp.head === "eqb") {
+      const subj = peelPa(testApp.args[0]!);
+      const key = peelPa(testApp.args[1]!);
+      if (subj.k !== "Nm" || key.k !== "Nu") return true;
+      const vp = varPats.get(subj.s);
+      if (!vp) return true;
+      const bp = parseU32BitPat(vp.bendPat);
+      if (!bp) return true;
+      const k = Number(key.s);
+      if (bp.kind === "exact") {
+        return walk(bp.n === k ? thenTree : elseTree, env);
+      }
+      let diffBit = -1;
+      for (let d = 0; d < bp.bits.length; d++) {
+        if (bp.bits[d] !== ((k >>> d) & 1)) { diffBit = d; break; }
+      }
+      if (diffBit < 0) return false;
+      const cExpr = `B.bin_is_eq(B.u32_to_bin(${bp.u32Expr}), B.u32_to_bin(${k}))`;
+      const neq = `u32_bin_neq_at(${diffBit}n, ${bp.u32Expr}, ${k}, {==})`;
+      rewrites.push(`%Equal.sym(Bool, ${cExpr}, False{}, ${neq}) : ${condMotive}`);
+      return walk(elseTree, env);
+    }
+
+    if (testApp.head === "String_eq") {
+      const subj = peelPa(testApp.args[0]!);
+      if (subj.k !== "Nm") return true;
+      const vp = varPats.get(subj.s);
+      if (!vp) return true;
+      const sp = parseStringPat(vp.bendPat);
+      const litChars = extractTreeStringLit(testApp.args[1]!, defsByName);
+      if (!sp || !litChars) return true;
+      for (let j = 0; j < Math.max(sp.chars.length, litChars.length); j++) {
+        if (j >= sp.chars.length) {
+          if (!sp.openTail) return walk(elseTree, env);
+          return false;
+        }
+        if (j >= litChars.length) return walk(elseTree, env);
+        const ch = sp.chars[j]!;
+        const kc = litChars[j]!;
+        if (ch.kind === "exact") {
+          if (ch.n !== kc) return walk(elseTree, env);
+          continue;
+        }
+        let diffBit = -1;
+        for (let d = 0; d < ch.bits.length; d++) {
+          if (ch.bits[d] !== ((kc >>> d) & 1)) { diffBit = d; break; }
+        }
+        if (diffBit < 0) return false;
+        const strDec = typeByCode.get(vp.code)!.decName ?? "dec_Text";
+        const r1 = `${strDec}(${expandEncPattern("String", vp.code, ch.tailExpr, typeByCode, typeByAnTT)})`;
+        const r2 = bendStrFromCps(litChars.slice(j + 1));
+        const cExpr = `String.eq(SCon{Chr{B.u32_from_bin(B.u32_to_bin(${ch.u32Expr}))}, ${r1}}, SCon{Chr{${kc}}, ${r2}})`;
+        const neq = `str_eq_hd_neq(${diffBit}n, ${ch.u32Expr}, ${kc}, ${r1}, ${r2}, {==})`;
+        rewrites.push(`%Equal.sym(Bool, ${cExpr}, False{}, ${neq}) : ${condMotive}`);
+        return walk(elseTree, env);
+      }
+      if (!sp.openTail) return walk(thenTree, env);
+      return false;
+    }
+
+    return true;
+  }
+
+  if (!walk(matchedR, curEnv) || rewrites.length === 0) return null;
+  return `(${rewrites.join("; ")}; {==})`;
+}
+
 function buildCaseProof(
   catalog: Catalog,
   f: FnEntry,
@@ -3559,29 +4372,68 @@ function buildCaseProof(
   runExpr: (xs: string[]) => string,
   meanParams: { name: string; type: string; erased: boolean; proof: boolean; liveIdx: number; code: string | null }[],
   splitHelpers: string[],
+  useValToBin: boolean,
+  defsByName: Map<string, DefAst>,
+  fnResCodes: Map<string, string>,
+  litResCodes: Map<string, string>,
+  unpackName: string | null = null,
+  packName: string | null = null,
 ): string {
   const typeByAnTT = new Map<string, TypeInfo>();
-  for (const ti of typeByCode.values()) typeByAnTT.set(ti.antt, ti);
+  for (const ti of typeByCode.values()) if (ti.code !== "Big") typeByAnTT.set(ti.antt, ti);
+  const wrapVal = (e: string) => (useValToBin ? `val_to_bin(${e})` : e);
+  const outResCode = useValToBin && f.resultCode === "Num" ? "Big" : f.resultCode;
 
   let initLeft = b.left;
   let initRight = b.right;
   let initVars = [...b.variables];
+  const hiddenPatSubst = new Map<string, string>();
+  const hiddenRename = new Map<string, string>();
   {
     let idx = f.prefix.length;
     let mpIdx = 0;
     for (const p of f.params) {
-      if (f.fixed.has(p.name)) { idx++; continue; }
+      if (f.fixed.has(p.name)) {
+        hiddenPatSubst.set(p.name, f.fixed.get(p.name)!);
+        idx++;
+        continue;
+      }
       const mp = meanParams[mpIdx++]!;
       const pat = b.patterns[idx++];
-      if ((mp.erased || mp.proof) && pat && pat !== mp.name) {
-        initLeft = substVar(initLeft, pat, mp.name);
-        initRight = substVar(initRight, pat, mp.name);
-        initVars = initVars.map((v) => (v === pat ? mp.name : v));
+      if (mp.erased || mp.proof) {
+        hiddenPatSubst.set(p.name, mp.name);
+        if (pat && pat !== mp.name) {
+          hiddenRename.set(pat, mp.name);
+          initLeft = substVar(initLeft, pat, mp.name);
+          initRight = substVar(initRight, pat, mp.name);
+          initVars = initVars.map((v) => (v === pat ? mp.name : v));
+        }
       }
     }
   }
 
-  const toReify: { binder: BackLaw["binders"][number]; ti: TypeInfo; mVar: string; yVar: string }[] = [];
+  const patSubstFor = (pats: string[]): Map<string, string> => {
+    const m = new Map(hiddenPatSubst);
+    let li = 0;
+    for (const p of f.params) {
+      if (!f.fixed.has(p.name) && !p.erased && !p.proof) {
+        m.set(p.name, pats[li++]!);
+      }
+    }
+    return m;
+  };
+  const liveTypesFor = (pats: string[]): string[] => {
+    const pm = patSubstFor(pats);
+    return f.liveParamTypes.map((pt) => subst(pt, pm));
+  };
+  const resultBendFor = (pats: string[]): string => subst(f.resultBend, patSubstFor(pats));
+  const wrapResFor = (pats: string[], e: string): string => {
+    const rb = resultBendFor(pats);
+    if (outResCode === "Big" && rb === "Nat") return `B.nat_to_bin(${e})`;
+    return encExpr(rb, resInfo.antt, e, typeByAnTT);
+  };
+
+  const toReify: { binder: BackLaw["binders"][number]; ti: TypeInfo; mVar: string; yVar: string; eeVar: string | null }[] = [];
   for (const binder of b.binders) {
     if (binder.erased) continue;
     const rawBt = normBendType(binder.type);
@@ -3589,27 +4441,32 @@ function buildCaseProof(
     const bt = nonDepEx && !nonDepEx[2]!.startsWith("{") ? `Pair(${nonDepEx[1]!.trim()}, ${nonDepEx[2]!.trim()})` : rawBt;
     const ti = typeByBend.get(bt);
     if (ti && ti.canReify) {
-      toReify.push({ binder, ti, mVar: `rm_${binder.name}`, yVar: `ry_${binder.name}` });
+      toReify.push({ binder, ti, mVar: `rm_${binder.name}`, yVar: `ry_${binder.name}`, eeVar: null });
+    } else if (ti && ti.canReifyLossy && !ti.isData) {
+      toReify.push({ binder, ti, mVar: `rm_${binder.name}`, yVar: `ry_${binder.name}`, eeVar: `ee_${binder.name}` });
     }
   }
 
-  const runFn = runExpr(f.argCodes.map(() => "x")).startsWith("run_fast(") ? "run_fast" : "run";
+  const rawRunExpr = runExpr(f.argCodes.map(() => "x"));
+  const runFn = rawRunExpr.includes("run_fast(") ? "run_fast" : "run";
   const makeExpandedRun = (pats: string[]) => {
+    const lts = liveTypesFor(pats);
     const revArgs = f.argCodes
-      .map((c, i) => `Ok{${c}{}, ${expandEncPattern(f.liveParamTypes[i]!, c, pats[i]!, typeByCode, typeByAnTT)}}`)
+      .map((c, i) => `Ok{${c}{}, ${expandEncPattern(lts[i]!, c, pats[i]!, typeByCode, typeByAnTT)}}`)
       .reverse()
       .join(", ");
-    return `${runFn}(d_${f.antt}(), ${quote(f.antt)}, [${revArgs}])`;
+    return wrapVal(`${runFn}(d_${f.antt}(), ${quote(f.antt)}, [${revArgs}])`);
   };
 
-  const resEnc = encFor(f.resultBend, resInfo.antt, typeByAnTT);
-  const wrapRes = (e: string) => (resEnc ? `${resEnc}(${e})` : e);
-
   const buildInner = (curPats: string[], curLeft: string, curRight: string, curVars: string[], indent = "      "): string => {
+    const curLiveTypes = liveTypesFor(curPats);
+    const curResultBend = resultBendFor(curPats);
+    const wrapRes = (e: string) => wrapResFor(curPats, e);
+
     let matchedEnv: ReturnType<typeof fitClauseEnv> = null;
     let matchedR: Tree | null = null;
     for (const { l, r } of eqTrees) {
-      const env = fitClauseEnv(l, f.antt, curPats, f.argCodes, f.liveParamTypes, ctorByAnTT, typeByCode, typeByAnTT);
+      const env = fitClauseEnv(l, f.antt, curPats, f.argCodes, curLiveTypes, ctorByAnTT, typeByCode, typeByAnTT);
       if (env) { matchedEnv = env; matchedR = r; break; }
     }
     const topSubs = subLawsByBase.get(b.suffix) ?? [];
@@ -3625,6 +4482,7 @@ function buildCaseProof(
           elimNames.has(e.name) &&
           /^\w+$/.test(e.bendPat) &&
           typeByCode.get(e.code)!.variants.length > 0 &&
+          !typeByCode.get(e.code)!.widthParam &&
           !toReify.some((r) => r.binder.name === e.bendPat),
       );
       if (unsplit) {
@@ -3649,25 +4507,23 @@ function buildCaseProof(
 
     const steps: string[] = [];
     let lhsRun = makeExpandedRun(curPats);
-    const rhsOrig = `Ok{${f.resultCode}{}, ${wrapRes(curLeft)}}`;
+    const rhsOrig = `Ok{${outResCode}{}, ${wrapRes(curLeft)}}`;
     const clauseHasSucApp = matchedR ? treeHasSucApp(matchedR) : eqTrees.some(({ r }) => treeHasSucApp(r));
 
     for (const r of toReify) {
       const needle = `${r.ti.encName}(${r.ti.decName}(${r.mVar}))`;
       while (lhsRun.includes(needle)) {
         const idx = lhsRun.indexOf(needle);
-        steps.push(`%enc_dec_${r.ti.antt}(${r.mVar}) : {${lhsRun.slice(0, idx)}_${lhsRun.slice(idx + needle.length)} == ${rhsOrig} : Val}`);
+        const step = r.eeVar ? `%${r.eeVar}` : `%enc_dec_${r.ti.antt}(${r.mVar})`;
+        steps.push(`${step} : {${lhsRun.slice(0, idx)}_${lhsRun.slice(idx + needle.length)} == ${rhsOrig} : Val}`);
         lhsRun = `${lhsRun.slice(0, idx)}${r.mVar}${lhsRun.slice(idx + needle.length)}`;
       }
     }
 
-    const hasUnreifiedLinear = b.binders.some(
-      (v) => !v.erased && !isBendData(catalog, v.type) && !toReify.some((r) => r.binder.name === v.name),
-    );
     const rhsSteps: string[] = [];
-    if (curLeft && (b.body !== "{==}" || !hasUnreifiedLinear)) {
+    if (curLeft && b.body !== "{==}") {
       rhsSteps.push(
-        `%sym(${f.resultBend}, ${curLeft}, ${curRight}, ${b.law}(${curVars.join(", ")})) : {__LHS__ == Ok{${f.resultCode}{}, ${wrapRes("_")}} : Val}`,
+        `%sym(${curResultBend}, ${curLeft}, ${curRight}, ${b.law}(${curVars.join(", ")})) : {__LHS__ == Ok{${outResCode}{}, ${wrapRes("_")}} : Val}`,
       );
     }
 
@@ -3694,8 +4550,7 @@ function buildCaseProof(
       const domCode = firstArmCtor.result;
       const domInfo = typeByCode.get(domCode)!;
       const domBend = domInfo.bend;
-      const domEnc = encFor(domBend, domInfo.antt, typeByAnTT);
-      const wrapDom = (s: string) => (domEnc ? `${domEnc}(${s})` : s);
+      const wrapDom = (s: string) => encExpr(domBend, domInfo.antt, s, typeByAnTT);
 
       const mappedSubs = curSubs.map((s) => {
         let sl = s.left;
@@ -3730,7 +4585,7 @@ function buildCaseProof(
       const scrutSteps: string[] = [];
       const newScrut = rewriteRhsSteps(
         slot.scrut,
-        (mid) => `{${parentLhs} == Ok{${f.resultCode}{}, ${wrapRes(`${slot.prefix}${mid}${slot.suffix}`)}} : Val}`,
+        (mid) => `{${parentLhs} == Ok{${outResCode}{}, ${wrapRes(`${slot.prefix}${mid}${slot.suffix}`)}} : Val}`,
         toReify,
         fnSpecNames,
         clauseHasSucApp,
@@ -3738,6 +4593,8 @@ function buildCaseProof(
         typeByAnTT,
         fnByBend,
         scrutSteps,
+        unpackName,
+        packName,
       );
       outSteps.push(...scrutSteps);
 
@@ -3745,8 +4602,8 @@ function buildCaseProof(
       const sMod = isBendData(catalog, domBend) ? "+" : "";
       const helperParamList = [...outerParams.map((p) => `${p.mod}${p.name}: ${p.type}`), `${sMod}b2r_s: ${domBend}`].join(", ");
       const sWrap = `Ok{${domCode}{}, ${wrapDom("b2r_s")}}`;
-      const helperLhs = `eval_m(${armsStr}, ${makeEnvExpr(sWrap)}, EvArms{open(${sWrap})})`;
-      const helperRhs = `Ok{${f.resultCode}{}, ${wrapRes(`${slot.prefix}b2r_s${slot.suffix}`)}}`;
+      const helperLhs = wrapVal(`eval_m(${armsStr}, ${makeEnvExpr(sWrap)}, EvArms{open(${sWrap})})`);
+      const helperRhs = `Ok{${outResCode}{}, ${wrapRes(`${slot.prefix}b2r_s${slot.suffix}`)}}`;
 
       const helperCases: string[] = [];
       for (let i = 0; i < mappedSubs.length; i++) {
@@ -3755,10 +4612,10 @@ function buildCaseProof(
         const subDataVars = new Set(ms.orig.binders.filter((v) => !v.erased && isBendData(catalog, v.type)).map((v) => v.name));
         const patStr = convertPattern(pat, subDataVars);
         const sVal = `Ok{${domCode}{}, ${expandEncPattern(domBend, domCode, pat, typeByCode, typeByAnTT)}}`;
-        const caseLhs = `eval_m(${armsStr}, ${makeEnvExpr(sVal)}, EvArms{open(${sVal})})`;
+        const caseLhs = wrapVal(`eval_m(${armsStr}, ${makeEnvExpr(sVal)}, EvArms{open(${sVal})})`);
         const cSteps: string[] = [];
         cSteps.push(
-          `%sym(${f.resultBend}, ${ms.left}, ${ms.right}, ${ms.orig.law}(${ms.vars.join(", ")})) : {${caseLhs} == Ok{${f.resultCode}{}, ${wrapRes("_")}} : Val}`,
+          `%sym(${curResultBend}, ${ms.left}, ${ms.right}, ${ms.orig.law}(${ms.vars.join(", ")})) : {${caseLhs} == Ok{${outResCode}{}, ${wrapRes("_")}} : Val}`,
         );
         const nestedSubs = subLawsByBase.get(ms.orig.suffix);
         if (nestedSubs && nestedSubs.length > 0) {
@@ -3780,10 +4637,13 @@ function buildCaseProof(
           }
           emitSplit(ms.orig.suffix, ms.right, caseLhs, arm.body, armEnvArr, nextOuterParams, nextOuterCallArgs, cSteps);
         } else {
-          const subRhsExp = expandEncPattern(f.resultBend, f.resultCode, ms.right, typeByCode, typeByAnTT);
+          const subRhsExp =
+            outResCode === "Big" && curResultBend === "Nat"
+              ? `B.nat_to_bin(${ms.right})`
+              : expandEncPattern(curResultBend, f.resultCode, ms.right, typeByCode, typeByAnTT);
           rewriteRhsSteps(
             subRhsExp,
-            (mid) => `{${caseLhs} == Ok{${f.resultCode}{}, ${mid}} : Val}`,
+            (mid) => `{${caseLhs} == Ok{${outResCode}{}, ${mid}} : Val}`,
             toReify,
             fnSpecNames,
             clauseHasSucApp,
@@ -3791,6 +4651,8 @@ function buildCaseProof(
             typeByAnTT,
             fnByBend,
             cSteps,
+            unpackName,
+            packName,
           );
           cSteps.push("{==}");
         }
@@ -3816,6 +4678,14 @@ function buildCaseProof(
         if (reif) {
           outerParams.push({ name: reif.mVar, type: reif.ti.elType, mod: "+" });
           outerCallArgs.push(reif.mVar);
+          if (reif.eeVar) {
+            outerParams.push({
+              name: reif.eeVar,
+              type: `{${reif.mVar} == ${reif.ti.encName}(${reif.ti.decName}(${reif.mVar})) : ${reif.ti.elType}}`,
+              mod: "+",
+            });
+            outerCallArgs.push(reif.eeVar);
+          }
         } else {
           const mod = binder.erased ? "-" : isBendData(catalog, binder.type) ? "+" : "";
           outerParams.push({ name: binder.name, type: normBendType(binder.type), mod });
@@ -3826,10 +4696,54 @@ function buildCaseProof(
       return steps.join("; ");
     }
 
-    const rhsStart = expandEncPattern(f.resultBend, f.resultCode, curRight, typeByCode, typeByAnTT);
+    // Detect leading `let v = U32_to_word 32 u in ...` chains on LHS so we rewrite each to `enc_Word(32n, WL.u32_word(u))`
+    // before running `rewriteRhsSteps` (avoids unrolling 32 iterations of `spec_m_u32_to_word`).
+    const u32ParamWordVars = new Set<string>();
+    for (let i = 0; i < curPats.length; i++) {
+      if (curLiveTypes[i] === "U32") {
+        const p = curPats[i]!.trim();
+        if (p.startsWith("U32{") && p.endsWith("}")) u32ParamWordVars.add(p.slice(4, -1).trim());
+      }
+    }
+    const unpackedU32Pats = new Set<string>();
+    const lhsUnpackSteps: { v: string; uExpr: string; body: Tree; envBefore: string[] }[] = [];
+    if (unpackName && matchedR && matchedEnv) {
+      let curNode = peelPa(matchedR);
+      let envList = matchedEnv.map((e) => `Bind{${quote(e.name)}, ${e.valExpr}}`).reverse();
+      while (curNode.k === "Le") {
+        const letApp = unwindApp(curNode.x);
+        if (!letApp || letApp.head !== unpackName || letApp.args.length !== 2) break;
+        const wLit = peelPa(letApp.args[0]!);
+        const uNm = peelPa(letApp.args[1]!);
+        if (wLit.k !== "Nu" || wLit.s !== "32" || uNm.k !== "Nm") break;
+        const bound = matchedEnv.find((e) => e.name === uNm.s);
+        if (!bound || bound.bendType !== "U32") break;
+        const uExpr = bound.bendPat;
+        unpackedU32Pats.add(uExpr);
+        lhsUnpackSteps.push({ v: curNode.v, uExpr, body: curNode.t, envBefore: [...envList] });
+        envList = [`Bind{${quote(curNode.v)}, Ok{T_Word{}, enc_Word(32n, WL.u32_word(${uExpr}))}}`, ...envList];
+        curNode = peelPa(curNode.t);
+      }
+    }
+
+    const sucSkipVars: Set<string> | null = (() => {
+      if (!clauseHasSucApp || !matchedR || !matchedEnv || !treeHasPlusOne(matchedR)) return null;
+      const anttSucArgs = new Set<string>();
+      collectSucArgNames(matchedR, anttSucArgs);
+      if (anttSucArgs.size === 0) return null;
+      const bendVars = new Set<string>();
+      for (const e of matchedEnv) {
+        if (anttSucArgs.has(e.name)) bendVars.add(e.bendPat.trim());
+      }
+      return bendVars;
+    })();
+    const rhsStart =
+      outResCode === "Big" && curResultBend === "Nat"
+        ? `B.nat_to_bin(${curRight})`
+        : expandEncPattern(curResultBend, f.resultCode, curRight, typeByCode, typeByAnTT);
     const rhsFinal = rewriteRhsSteps(
       rhsStart,
-      (mid) => `{__LHS__ == Ok{${f.resultCode}{}, ${mid}} : Val}`,
+      (mid) => `{__LHS__ == Ok{${outResCode}{}, ${mid}} : Val}`,
       toReify,
       fnSpecNames,
       clauseHasSucApp,
@@ -3837,14 +4751,56 @@ function buildCaseProof(
       typeByAnTT,
       fnByBend,
       rhsSteps,
+      unpackName,
+      packName,
+      u32ParamWordVars,
+      unpackedU32Pats,
+      sucSkipVars,
     );
+    const hasWordBitSplit = b.binders.some((v) => wordWidthOf(v.type) !== null);
+    const rhsFinalVal = `Ok{${outResCode}{}, ${rhsFinal}}`;
+    const targetVal = rhsSteps.length > 0 ? rhsFinalVal : rhsOrig;
+    let lhsToFinal = "{==}";
+    if (lhsUnpackSteps.length > 0) {
+      const rwLines = lhsUnpackSteps.map((st) => {
+        const envStr = `[${st.envBefore.join(", ")}]`;
+        const motive = `{${wrapVal(`eval(${renderTree(st.body)}, Bind{${quote(st.v)}, Ok{T_Word{}, _}} <> ${envStr}, Nil{})`)} == ${targetVal} : Val}`;
+        return `%Equal.sym(M_Word, spec_m_u32_to_word(32n, B.u32_to_bin(${st.uExpr})), enc_Word(32n, WL.u32_word(${st.uExpr})), spec_m_u32_to_word_u32(${st.uExpr})) : ${motive}`;
+      });
+      lhsToFinal = `(${rwLines.join("; ")}; {==})`;
+    }
+    if (lhsToFinal === "{==}" && outResCode === "T_Word") {
+      const trM = /^\(%(\w+@)?([^;]+) : Word\(_\);\s*(.+)\)$/.exec(curRight.trim());
+      if (trM) {
+        const isDep = Boolean(trM[1]);
+        const proofExpr = trM[2]!.trim();
+        const innerWord = trM[3]!.trim();
+        const srcBinder = b.binders.find((bd) => bd.name === innerWord);
+        let srcW = srcBinder ? wordWidthOf(normBendType(srcBinder.type)) : null;
+        let dstW = wordWidthOf(curResultBend);
+        if (srcW && dstW) {
+          for (const [oldN, newN] of hiddenRename.entries()) {
+            srcW = substVar(srcW, oldN, newN);
+            dstW = substVar(dstW, oldN, newN);
+          }
+          const fnName = isDep ? "enc_Word_transport_dep" : "enc_Word_transport";
+          lhsToFinal = `Equal.cong(M_Word, Val, x => Ok{T_Word{}, x}, enc_Word(${srcW}, ${innerWord}), enc_Word(${dstW}, ${curRight}), Equal.sym(M_Word, enc_Word(${dstW}, ${curRight}), enc_Word(${srcW}, ${innerWord}), ${fnName}(${srcW}, ${dstW}, ${proofExpr}, ${innerWord})))`;
+        }
+      }
+    }
+    if (lhsToFinal === "{==}" && hasWordBitSplit && matchedR && matchedEnv) {
+      const bitProof = buildBitSplitProof(
+        matchedR, matchedEnv, toReify, targetVal, useValToBin,
+        typeByCode, typeByAnTT, defsByName,
+      );
+      if (bitProof) lhsToFinal = bitProof;
+    }
     if (rhsSteps.length > 0) {
-      const rhsFinalVal = `Ok{${f.resultCode}{}, ${rhsFinal}}`;
       const rhsProof = [...rhsSteps.map((s) => s.replaceAll("__LHS__", rhsFinalVal)), "{==}"].join("; ");
-      steps.push(`trans(Val, ${lhsRun}, ${rhsFinalVal}, ${rhsOrig}, {==}, (${rhsProof}))`);
+      steps.push(`trans(Val, ${lhsRun}, ${rhsFinalVal}, ${rhsOrig}, ${lhsToFinal}, (${rhsProof}))`);
       return steps.join("; ");
     }
-    steps.push("{==}");
+    steps.push(lhsToFinal);
     return steps.join("; ");
   };
 
@@ -3854,25 +4810,114 @@ function buildCaseProof(
     const vName = r.binder.name;
     const motivePats = curPats.map((p) => substVar(p, vName, r.yVar));
     const motiveLeft = substVar(curLeft, vName, r.yVar);
-    const motive = `${r.yVar} => {${runExpr(motivePats)} == Ok{${f.resultCode}{}, ${wrapRes(motiveLeft)}} : Val}`;
+    const motive = `${r.yVar} => {${runExpr(motivePats)} == Ok{${outResCode}{}, ${wrapResFor(motivePats, motiveLeft)}} : Val}`;
     const decExpr = `${r.ti.decName}(${r.mVar})`;
     const nextPats = curPats.map((p) => substVar(p, vName, decExpr));
     const nextLeft = substVar(curLeft, vName, decExpr);
     const nextRight = substVar(curRight, vName, decExpr);
     const nextVars = curVars.map((v) => (v === vName ? decExpr : v));
+    if (r.eeVar) {
+      return `use_reify_lossy(${r.ti.bend}, ${r.ti.elType}, ${r.ti.encName}, ${r.ti.decName}, ${motive}, ${vName}, reify_${r.ti.antt}(${vName}), ${r.mVar} => ${r.eeVar} => (${wrapReify(pos + 1, nextPats, nextLeft, nextRight, nextVars)}))`;
+    }
     return `use_reify(${r.ti.bend}, ${r.ti.elType}, ${r.ti.decName}, ${motive}, ${vName}, reify_${r.ti.antt}(${vName}), ${r.mVar} => (${wrapReify(pos + 1, nextPats, nextLeft, nextRight, nextVars)}))`;
   };
 
-  return wrapReify(0, livePats, initLeft, initRight, initVars);
+  const toDup: { name: string; dupFn: string; widthArg?: string }[] = [];
+  {
+    const patJoined = livePats.join(" ");
+    for (const binder of b.binders) {
+      if (binder.erased) continue;
+      const bt = normBendType(binder.type);
+      const ww = wordWidthOf(bt);
+      const dupFn = bt === "U32" ? "dup_u32" : bt === "Char" ? "dup_char" : bt === "Nat" ? "dup_nat" : ww ? "dup_word" : null;
+      if (!dupFn) continue;
+      if (new RegExp(`Tuple\\{[^}]*,\\s*${binder.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(patJoined)) {
+        let wArg = ww ?? undefined;
+        if (wArg) {
+          for (const [oldN, newN] of hiddenRename.entries()) wArg = substVar(wArg, oldN, newN);
+        }
+        toDup.push({ name: binder.name, dupFn, widthArg: wArg });
+      }
+    }
+  }
+
+  const wrapDup = (pos: number, curPats: string[], curLeft: string, curRight: string, curVars: string[]): string => {
+    if (pos === toDup.length) return wrapReify(0, curPats, curLeft, curRight, curVars);
+    const d = toDup[pos]!;
+    const yVar = `dy_${d.name}`;
+    const dVar = `dp_${d.name}`;
+    const motivePats = curPats.map((p) => substVar(p, d.name, yVar));
+    const motiveLeft = substVar(curLeft, d.name, yVar);
+    const motive = `${yVar} => {${runExpr(motivePats)} == Ok{${outResCode}{}, ${wrapResFor(motivePats, motiveLeft)}} : Val}`;
+    const nextPats = curPats.map((p) => substVar(p, d.name, dVar));
+    const nextLeft = substVar(curLeft, d.name, dVar);
+    const nextRight = substVar(curRight, d.name, dVar);
+    const nextVars = curVars.map((v) => (v === d.name ? dVar : v));
+    if (d.widthArg) {
+      return `dup_word(${d.widthArg}, ${motive}, ${d.name}, +${dVar} => (${wrapDup(pos + 1, nextPats, nextLeft, nextRight, nextVars)}))`;
+    }
+    return `${d.dupFn}(${motive}, ${d.name}, ${dVar} => (${wrapDup(pos + 1, nextPats, nextLeft, nextRight, nextVars)}))`;
+  };
+
+  return wrapDup(0, livePats, initLeft, initRight, initVars);
+}
+
+function renderNestedMatch(
+  scrutinees: { name: string; type: string }[],
+  rows: { pats: string[]; body: string }[],
+  indent = "  ",
+): string {
+  // Check if any later scrutinee's type mentions an earlier scrutinee's name (e.g. `a1: Word(a0)`).
+  let depCol = -1;
+  for (let i = 0; i < scrutinees.length; i++) {
+    const re = new RegExp(`\\b${scrutinees[i]!.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+    if (scrutinees.slice(i + 1).some((s) => re.test(s.type))) {
+      depCol = i;
+      break;
+    }
+  }
+  if (depCol < 0) {
+    const cases = rows.map((r) => `${indent}  case ${r.pats.join(" ")}:\n${indent}    ${r.body}`).join("\n");
+    return `${indent}match ${scrutinees.map((s) => s.name).join(" ")}:\n${cases}`;
+  }
+
+  // Group rows by structural head at `depCol` (renaming pattern vars within each group to match the first row).
+  const headKey = (pat: string) => pat.replace(/\+\w+/g, "+_");
+  const extractVars = (pat: string) => [...pat.matchAll(/\+(\w+)/g)].map((m) => m[1]!);
+  const groups = new Map<string, { canonPat: string; canonVars: string[]; subRows: { pats: string[]; body: string }[] }>();
+  for (const r of rows) {
+    const pat = r.pats[depCol]!;
+    const key = headKey(pat);
+    let grp = groups.get(key);
+    if (!grp) {
+      grp = { canonPat: pat, canonVars: extractVars(pat), subRows: [] };
+      groups.set(key, grp);
+    }
+    const rowVars = extractVars(pat);
+    let body = r.body;
+    const remPats = r.pats.filter((_, idx) => idx !== depCol);
+    for (let vi = 0; vi < rowVars.length; vi++) {
+      if (rowVars[vi] !== grp.canonVars[vi]) {
+        body = substVar(body, rowVars[vi]!, grp.canonVars[vi]!);
+      }
+    }
+    grp.subRows.push({ pats: remPats, body });
+  }
+
+  const remScrutinees = scrutinees.filter((_, idx) => idx !== depCol);
+  const branches: string[] = [];
+  for (const grp of groups.values()) {
+    const inner = remScrutinees.length === 0
+      ? `${indent}    ${grp.subRows[0]!.body}`
+      : renderNestedMatch(remScrutinees, grp.subRows, indent + "    ");
+    branches.push(`${indent}  case ${grp.canonPat}:\n${inner}`);
+  }
+  return `${indent}match ${scrutinees[depCol]!.name}:\n${branches.join("\n")}`;
 }
 
 // ---------------------------------------------------------------------------
 // Public entry point: checkSpecCore
 // ---------------------------------------------------------------------------
-
-function stripLeadingImportBase(text: string): string {
-  return text.replace(/^import Base\r?\n/, "");
-}
 
 function checkAccountOmitted(catalog: Catalog, checkedKeys: Set<string>): { name: string; reason: string }[] {
   const errs: { name: string; reason: string }[] = [];
@@ -3949,10 +4994,6 @@ export async function checkSpecCore(
 
     const syntaxSrc = readFileSync(join(CORE_DIR, "syntax.bend"), "utf8");
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
-    const markerIdx = meaningSrc.indexOf("# --- TABLE ---");
-    if (markerIdx < 0) reject("internal error: missing TABLE marker in meaning.bend");
-    const meaningTop = meaningSrc.slice(0, markerIdx);
-    const meaningBot = meaningSrc.slice(markerIdx);
 
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
       const textOnly = [
@@ -3988,7 +5029,7 @@ export async function checkSpecCore(
     const allDefs = collectDefs(sf);
     const calledNames = new Set<string>();
     for (const d of allDefs) {
-      if (isStrHelperDef(d)) continue;
+      if (isStrHelperDef(d) || d.name.endsWith("-calls")) continue;
       for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
     }
 
@@ -4000,23 +5041,7 @@ export async function checkSpecCore(
       throw e;
     }
 
-    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName } = tableData;
-
-    // Check for large numerals (> 40,000) in non-guard definitions before invoking Bend.
-    for (const f of fns) {
-      const def = defsByName.get(f.antt);
-      if (!def) reject(`missing definition ${f.antt} in SpecFile`);
-      for (const eq of def.eqs) {
-        const big = findLargeNumeral(eq.r, 40_000n);
-        if (big !== null) {
-          const reason =
-            big === "4294967296" || big === "4294967295"
-              ? `U32 wrap arithmetic (${big} in ${f.antt})`
-              : `large numeral (${big} in ${f.antt})`;
-          return await runWholeFileOnly(reason);
-        }
-      }
-    }
+    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName } = tableData;
 
     // 4. Discover Bend equations in-memory for each function.
     const known = new Map<string, BackLaw[]>();
@@ -4028,11 +5053,32 @@ export async function checkSpecCore(
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
         }
-        // Check for Word bit-splitting patterns before accepting into core.
-        for (const bl of laws) {
-          if (bl.binders.some((v) => v.type.startsWith("Word("))) {
-            return await runWholeFileOnly(`Word bit-splitting pattern in ${f.antt}`);
-          }
+        if (laws.length > 300 && laws.some((bl) => bl.binders.some((v) => wordWidthOf(v.type) !== null))) {
+          return await runWholeFileOnly(`large Word bit-split table (${laws.length} cases in ${f.antt})`);
+        }
+        if (laws.some((bl) => {
+          const ms = [...bl.right.matchAll(/\b(\d{5,})n\b/g)];
+          return ms.some((m) => BigInt(m[1]!) > 40_000n);
+        })) {
+          return await runWholeFileOnly(`large unary Nat literal in Bend source (${f.antt})`);
+        }
+        const defAst = defsByName.get(f.antt);
+        if (
+          defAst &&
+          f.argCodes.length >= 2 &&
+          defAst.eqs.some((eq) => {
+            const ps = unwindLhs(eq.l).map(peelPa);
+            const p0 = ps[0];
+            return p0?.k === "Ap" && peelPa(p0.f).k === "Nm" && (peelPa(p0.f) as { k: "Nm"; s: string }).s === "suc" &&
+              peelPa(p0.x).k === "Nm" && (peelPa(p0.x) as { k: "Nm"; s: string }).s === "zero";
+          }) &&
+          defAst.eqs.some((eq) => {
+            const ps = unwindLhs(eq.l).map(peelPa);
+            const p1 = ps[1];
+            return p1 !== undefined && (p1.k === "Ap" || (p1.k === "Nm" && (p1.s === "zero" || p1.s === "suc")));
+          })
+        ) {
+          return await runWholeFileOnly(`mixed nested Nat pattern in ${f.antt}`);
         }
         known.set(f.antt, laws);
       } catch (e) {
@@ -4055,9 +5101,6 @@ export async function checkSpecCore(
 
     // 5. Assemble the unified single-tree proof file (All.bend / CoreSpec.bend).
     const allBackLawText = [...known.values()].flat().map((b) => b.rawText).join("\n\n");
-    if (/\bU32\.(?:div|mod)\(/.test(allBackLawText)) {
-      return await runWholeFileOnly("U32.div/U32.mod (needs binary division lemma)");
-    }
     const usesU32 =
       fns.some((f) => f.resultBend === "U32" || f.liveParamTypes.includes("U32")) ||
       types.some((t) => t.variants.some((v) => v.liveFieldBends.includes("U32"))) ||
@@ -4066,12 +5109,17 @@ export async function checkSpecCore(
       fns.some((f) => f.resultBend === "Char" || f.liveParamTypes.includes("Char") || f.resultBend === "String" || f.liveParamTypes.includes("String")) ||
       types.some((t) => t.bend === "String" || t.variants.some((v) => v.liveFieldBends.includes("Char"))) ||
       /\bChar\b|\bChr\{|\bString\b/.test(allBackLawText);
-    const usesU32ShiftOrBit = /\bU32\.(?:shr|shrn|and|or|xor)\b/.test(allBackLawText);
+    const hasLargeNum =
+      fns.some((f) => (defsByName.get(f.antt)?.eqs ?? []).some((eq) => findLargeNumeral(eq.r, 9_999n) !== null)) ||
+      lits.some((l) => l.resCode === "Big");
+    const usesWordHelper = unpackName !== null || packName !== null;
+    const usesBin = usesU32 || usesChar || hasLargeNum || usesWordHelper;
+    const needU32Lemmas = usesU32 || usesChar || hasLargeNum || usesWordHelper;
 
     let tableRendered: ReturnType<typeof renderTable>;
     try {
       tableRendered = renderTable(
-        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar,
+        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar, usesBin, unpackName, packName,
       );
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -4079,25 +5127,42 @@ export async function checkSpecCore(
     }
     const { tableText, mirrorLemmasText, guardProofsText, sizeProofsText } = tableRendered;
 
+    // Copy core Bend modules directly into `workDir` (never symlink; Bend refuses symlinks).
+    copyFileSync(join(CORE_DIR, "bin.bend"), join(workDir, "bin.bend"));
+    const coreImports = ["import ./bin.bend as B"];
+    if (needU32Lemmas) {
+      copyFileSync(join(CORE_DIR, "bin_lemmas.bend"), join(workDir, "bin_lemmas.bend"));
+      copyFileSync(join(CORE_DIR, "word_lemmas.bend"), join(workDir, "word_lemmas.bend"));
+      copyFileSync(join(CORE_DIR, "u32_lemmas.bend"), join(workDir, "u32_lemmas.bend"));
+      coreImports.push(
+        "import ./bin_lemmas.bend as BL",
+        "import ./word_lemmas.bend as WL",
+        "import ./u32_lemmas.bend as UL",
+      );
+    }
+
     const eqRefs = new Set<string>([
       ...fns.map((f) => f.antt),
       ...lits.map((l) => l.antt),
       ...sizes.map((s) => s.antt),
       ...guards.map((g) => g.antt),
+      ...(unpackName ? [unpackName] : []),
+      ...(packName ? [packName] : []),
     ]);
-    const imports = source.imports.includes("import Base") ? [...source.imports] : ["import Base", ...source.imports];
+    const imports = [
+      ...(source.imports.includes("import Base") ? source.imports : ["import Base", ...source.imports]),
+      ...coreImports,
+    ];
     const out: string[] = [
       imports.join("\n") + "\n",
       stripLeadingImportBase(syntaxSrc),
-      meaningTop,
       tableText,
-      meaningBot,
+      meaningSrc,
       RULE,
       "# Proved untrusted lemmas (checked by Bend, zero axioms).",
       RULE,
       CORE_LEMMAS,
-      usesU32 || usesChar ? U32_BASIC_LEMMAS : "",
-      usesU32ShiftOrBit ? U32_SHIFT_BIT_LEMMAS : "",
+      needU32Lemmas ? CORE_BIN_LEMMAS : "",
       mirrorLemmasText,
       allBackLawText,
       ...emitWholeFileProofs(sf, specText, eqRefs),
@@ -4139,16 +5204,33 @@ export async function checkSpecCore(
 
     // Helper proofs: `lit_*` and `b2r_size_*`.
     for (const lit of lits) {
+      const litRun = lit.resCode === "Big" ? `val_to_bin(run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{}))` : `run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{})`;
       out.push(
         `law sig_match_${lit.antt}:\n  {def_sig(spec(), ${quote(lit.antt)}) == Some{[antt_type(${lit.resCode}{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${lit.antt}():\n  {==}\n`,
         `law def_eqs_${lit.antt}:\n  {def_eqs(spec(), ${quote(lit.antt)}) == d_${lit.antt}() : List<&2, Eq>}\ndef def_eqs_${lit.antt}():\n  {==}\n`,
-        `law mean_${lit.antt}:\n  {run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{}) == Ok{${lit.resCode}{}, ${lit.valExpr}} : Val}\ndef mean_${lit.antt}():\n  {==}\n`,
+        `law mean_${lit.antt}:\n  {${litRun} == Ok{${lit.resCode}{}, ${lit.valExpr}} : Val}\ndef mean_${lit.antt}():\n  {==}\n`,
       );
       checked.push(lit.antt);
     }
     if (sizeProofsText) {
       out.push(sizeProofsText);
       for (const s of sizes) checked.push(s.antt);
+    }
+    if (unpackName !== null) {
+      out.push(
+        `law sig_match_${unpackName}:\n  {def_sig(spec(), ${quote(unpackName)}) == Some{[antt_type(Num{}), antt_type(Big{}), antt_type(T_Word{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${unpackName}():\n  {==}\n`,
+        `law def_eqs_${unpackName}:\n  {def_eqs(spec(), ${quote(unpackName)}) == d_${unpackName}() : List<&2, Eq>}\ndef def_eqs_${unpackName}():\n  {==}\n`,
+        `law mean_${unpackName}:\n  for +n: Nat\n  for +x: B.Bin\n  {run(d_${unpackName}(), ${quote(unpackName)}, [Ok{Big{}, x}, Ok{Num{}, n}]) == Ok{T_Word{}, spec_m_u32_to_word(n, x)} : Val}\ndef mean_${unpackName}(n, x):\n  match n:\n    case 0n: {==}\n    case 1n+p: {==}\n`,
+      );
+      checked.push(unpackName);
+    }
+    if (packName !== null) {
+      out.push(
+        `law sig_match_${packName}:\n  {def_sig(spec(), ${quote(packName)}) == Some{[antt_type(Num{}), antt_type(T_Word{}), antt_type(Big{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${packName}():\n  {==}\n`,
+        `law def_eqs_${packName}:\n  {def_eqs(spec(), ${quote(packName)}) == d_${packName}() : List<&2, Eq>}\ndef def_eqs_${packName}():\n  {==}\n`,
+        `law mean_${packName}:\n  for +n: Nat\n  for +m: M_Word\n  {val_to_bin(run(d_${packName}(), ${quote(packName)}, [Ok{T_Word{}, m}, Ok{Num{}, n}])) == Ok{Big{}, spec_m_u32_of_word(n, m)} : Val}\ndef mean_${packName}(n, m):\n  match n m:\n    case 0n _: {==}\n    case 1n+p M_WNil{}: {==}\n    case 1n+p M_WCon{True{}, t}: {==}\n    case 1n+p M_WCon{False{}, t}: {==}\n`,
+      );
+      checked.push(packName);
     }
 
     // Signature & meaning proofs for every program function.
@@ -4159,6 +5241,8 @@ export async function checkSpecCore(
       list.push(fn);
       fnByBend.set(fn.bend, list);
     }
+    const fnResCodes = new Map(fns.map((fn) => [fn.antt, fn.resultCode]));
+    const litResCodes = new Map(lits.map((lit) => [lit.antt, lit.resCode]));
 
     out.push(RULE, "# Signature ties and meaning proofs for every function, read from spec().", RULE);
     for (const f of fns) {
@@ -4175,7 +5259,9 @@ export async function checkSpecCore(
         `law def_eqs_${f.antt}:\n  {def_eqs(spec(), ${quote(f.antt)}) == d_${f.antt}() : List<&2, Eq>}\ndef def_eqs_${f.antt}():\n  {==}\n`,
       );
       const hasFreeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
-      if (!hasFreeHidden) {
+      const hasWidthParam =
+        f.argCodes.some((ac) => typeByCode.get(ac)!.widthParam) || typeByCode.get(f.resultCode)!.widthParam;
+      if (!hasFreeHidden && !hasWidthParam) {
         const pnames = f.argCodes.map((_, i) => `a${i}`);
         const lamHead = pnames.map((p) => `${p} => `).join("");
         const callAll: string[] = [...f.prefix];
@@ -4193,7 +5279,10 @@ export async function checkSpecCore(
       let liveIdx = 0;
       for (let i = 0; i < f.params.length; i++) {
         const p = f.params[i]!;
-        if (f.fixed.has(p.name)) continue;
+        if (f.fixed.has(p.name)) {
+          paramSubst.set(p.name, f.fixed.get(p.name)!);
+          continue;
+        }
         if (!p.erased && !p.proof) {
           const pName = `a${liveIdx}`;
           meanParams.push({ name: pName, type: subst(f.liveParamTypes[liveIdx]!, paramSubst), erased: false, proof: false, liveIdx, code: f.argCodes[liveIdx]! });
@@ -4207,12 +5296,18 @@ export async function checkSpecCore(
       }
       const liveMeanParams = meanParams.filter((p) => p.liveIdx >= 0);
 
-      const wrapArg = (idx: number, e: string) => {
-        const enc = encFor(f.liveParamTypes[idx]!, typeByCode.get(f.argCodes[idx]!)!.antt, typeByAnTT);
-        return enc ? `${enc}(${e})` : e;
+      const wrapArg = (idx: number, e: string, xs: string[]) => {
+        const sm = new Map(paramSubst);
+        let li = 0;
+        for (const p of f.params) {
+          if (!f.fixed.has(p.name) && !p.erased && !p.proof) sm.set(p.name, xs[li++]!);
+        }
+        const pt = subst(f.liveParamTypes[idx]!, sm);
+        return encExpr(pt, typeByCode.get(f.argCodes[idx]!)!.antt, e, typeByAnTT);
       };
       const nonDataLive = liveMeanParams.filter((p) => !isBendData(catalog, p.type));
       const canUnpackSingleCtor = (ti: TypeInfo) =>
+        !ti.widthParam &&
         ti.variants.length === 1 &&
         ti.variants[0]!.allFields.every((fld) => !fld.erased && !fld.proof) &&
         ti.variants[0]!.liveFieldBends.every((fb) => isBendData(catalog, fb));
@@ -4224,10 +5319,20 @@ export async function checkSpecCore(
           return ti.canReify || canUnpackSingleCtor(ti);
         });
       const useFastRun = canFastRun;
+      const fnHasLargeNum = def.eqs.some((eq) => findLargeNumeral(eq.r, 9_999n) !== null);
+      const fnAllLaws = known.get(f.antt)!;
+      const fnLawText = fnAllLaws.map((b) => b.rawText).join("\n");
+      const useValToBin =
+        f.resultCode === "Big" ||
+        (f.resultCode === "Num" && (fnHasLargeNum || f.argCodes.includes("Big") || /\bU32\b|\bChar\b/.test(fnLawText)));
+      const outResCode = useValToBin && f.resultCode === "Num" ? "Big" : f.resultCode;
+      const wrapVal = (e: string) => (useValToBin ? `val_to_bin(${e})` : e);
       const revArgsExpr = (xs: string[]) =>
-        f.argCodes.map((c, i) => `Ok{${c}{}, ${wrapArg(i, xs[i]!)}}`).reverse().join(", ");
-      const runExpr = (xs: string[]) => `run(d_${f.antt}(), ${quote(f.antt)}, [${revArgsExpr(xs)}])`;
-      const runFastExpr = (xs: string[]) => `run_fast(d_${f.antt}(), ${quote(f.antt)}, [${revArgsExpr(xs)}])`;
+        f.argCodes.map((c, i) => `Ok{${c}{}, ${wrapArg(i, xs[i]!, xs)}}`).reverse().join(", ");
+      const rawRunExpr = (xs: string[]) => `run(d_${f.antt}(), ${quote(f.antt)}, [${revArgsExpr(xs)}])`;
+      const rawRunFastExpr = (xs: string[]) => `run_fast(d_${f.antt}(), ${quote(f.antt)}, [${revArgsExpr(xs)}])`;
+      const runExpr = (xs: string[]) => wrapVal(rawRunExpr(xs));
+      const runFastExpr = (xs: string[]) => wrapVal(rawRunFastExpr(xs));
       const caseRunExpr = useFastRun ? runFastExpr : runExpr;
 
       const fullCallArgs: string[] = [...f.prefix];
@@ -4238,16 +5343,23 @@ export async function checkSpecCore(
       }
 
       const resInfo = typeByCode.get(f.resultCode)!;
-      const resEnc = encFor(f.resultBend, resInfo.antt, typeByAnTT);
-      const wrapRes = (e: string) => (resEnc ? `${resEnc}(${e})` : e);
+      const resBendSub = subst(f.resultBend, paramSubst);
+      const wrapRes = (e: string) =>
+        outResCode === "Big" && resBendSub === "Nat"
+          ? `B.nat_to_bin(${e})`
+          : encExpr(resBendSub, resInfo.antt, e, typeByAnTT);
 
       const binderLines = meanParams
-        .map((p) => `  for ${p.erased ? "-" : !p.proof && isBendData(catalog, p.type) ? "+" : ""}${p.name}: ${p.type}\n`)
+        .map((p) => {
+          const liveErasedWidth = p.erased && p.type === "Nat" && hasWidthParam;
+          const mod = p.erased && !liveErasedWidth ? "-" : !p.proof && isBendData(catalog, p.type) ? "+" : "";
+          return `  for ${mod}${p.name}: ${p.type}\n`;
+        })
         .join("");
-      const rhsValExpr = `Ok{${f.resultCode}{}, ${wrapRes(`${f.bend}(${fullCallArgs.join(", ")})`)}}`;
+      const rhsValExpr = `Ok{${outResCode}{}, ${wrapRes(`${f.bend}(${fullCallArgs.join(", ")})`)}}`;
       const meanHeader = `law mean_${f.antt}:\n${binderLines}  {${runExpr(liveMeanParams.map((p) => p.name))} == ${rhsValExpr} : Val}`;
 
-      const allLaws = known.get(f.antt)!;
+      const allLaws = fnAllLaws;
       const topLaws = allLaws.filter((b) => /^\d+(?:_row\d+)?$/.test(b.suffix));
       const subLawsByBase = new Map<string, BackLaw[]>();
       for (const b of allLaws) {
@@ -4265,28 +5377,29 @@ export async function checkSpecCore(
 
       try {
         if (liveMeanParams.length === 0) {
-          const proof = buildCaseProof(catalog, f, resInfo, topLaws[0]!, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, [], runExpr, meanParams, splitHelpers);
+          const proof = buildCaseProof(catalog, f, resInfo, topLaws[0]!, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, [], runExpr, meanParams, splitHelpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
           if (splitHelpers.length) out.push(splitHelpers.join("\n"));
           out.push(meanHeader, `def mean_${f.antt}(${meanParams.map((p) => p.name).join(", ")}):\n  ${proof}\n`);
         } else {
           const scrutinees = meanParams.filter((p) => !p.erased && !p.proof);
-          const caseLines: string[] = [];
+          const matchRows: { pats: string[]; body: string }[] = [];
           for (const b of topLaws) {
             const livePats = extractLivePatterns(f, b.patterns);
             const dataVars = new Set(b.binders.filter((v) => !v.erased && isBendData(catalog, v.type)).map((v) => v.name));
-            const casePats = livePats.map((p) => convertPattern(p, dataVars)).join(" ");
+            const casePats = livePats.map((p) => convertPattern(p, dataVars));
             const emptyVar = b.binders.find((v) => {
               const k = catalog.byName.get(typeRoot(v.type));
               const d = k ? catalog.source.book.tlds[k] : null;
               return v.type === "Empty" || (d?.$ === "ADT" && d.c.length === 0);
             });
             if (emptyVar) {
-              caseLines.push(`    case ${casePats}:\n      match ${emptyVar.name}:`);
+              matchRows.push({ pats: casePats, body: `match ${emptyVar.name}:` });
               continue;
             }
-            const proof = buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, splitHelpers);
-            caseLines.push(`    case ${casePats}:\n      ${proof}`);
+            const proof = buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, splitHelpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
+            matchRows.push({ pats: casePats, body: proof });
           }
+          const matchBlock = renderNestedMatch(scrutinees, matchRows, "  ");
           if (splitHelpers.length) out.push(splitHelpers.join("\n"));
           if (useFastRun) {
             const liveNames = liveMeanParams.map((p) => p.name);
@@ -4294,8 +5407,12 @@ export async function checkSpecCore(
             const wrapBridge = (idx: number, curLive: string[], curFull: string[], curAll: string[], indent: number): string => {
               const pad = " ".repeat(indent);
               if (idx === nonDataLive.length) {
-                const curRhs = `Ok{${f.resultCode}{}, ${wrapRes(`${f.bend}(${curFull.join(", ")})`)}}`;
-                return `${pad}trans(Val, ${runExpr(curLive)}, ${runFastExpr(curLive)}, ${curRhs}, run_of_decided(d_${f.antt}(), ${quote(f.antt)}, [${revArgsExpr(curLive)}], decided_${f.antt}()), mean_fast_${f.antt}(${curAll.join(", ")}))`;
+                const curRhs = `Ok{${outResCode}{}, ${wrapRes(`${f.bend}(${curFull.join(", ")})`)}}`;
+                const stepDec = `run_of_decided(d_${f.antt}(), ${quote(f.antt)}, [${revArgsExpr(curLive)}], decided_${f.antt}())`;
+                const decBridge = useValToBin
+                  ? `Equal.cong(Val, Val, v => val_to_bin(v), ${rawRunExpr(curLive)}, ${rawRunFastExpr(curLive)}, ${stepDec})`
+                  : stepDec;
+                return `${pad}trans(Val, ${runExpr(curLive)}, ${runFastExpr(curLive)}, ${curRhs}, ${decBridge}, mean_fast_${f.antt}(${curAll.join(", ")}))`;
               }
               const p = nonDataLive[idx]!;
               const ti = typeByCode.get(p.code!)!;
@@ -4313,7 +5430,7 @@ export async function checkSpecCore(
               const decM = `${ti.decName}(${mVar})`;
               const mLive = subList(curLive, yVar);
               const mFull = subList(curFull, yVar);
-              const mRhs = `Ok{${f.resultCode}{}, ${wrapRes(`${f.bend}(${mFull.join(", ")})`)}}`;
+              const mRhs = `Ok{${outResCode}{}, ${wrapRes(`${f.bend}(${mFull.join(", ")})`)}}`;
               const motive = `${yVar} => {${runExpr(mLive)} == ${mRhs} : Val}`;
               const inner = wrapBridge(idx + 1, subList(curLive, decM), subList(curFull, decM), subList(curAll, decM), 0).trim();
               return `${pad}use_reify(${ti.bend}, ${ti.elType}, ${ti.decName}, ${motive}, ${p.name}, reify_${ti.antt}(${p.name}), ${mVar} => (${inner}))`;
@@ -4322,12 +5439,12 @@ export async function checkSpecCore(
             out.push(
               `def decided_${f.antt}() -> {all_decided(d_${f.antt}()) == True{} : Bool}:\n  {==}\n`,
               `law mean_fast_${f.antt}:\n${binderLines}  {${runFastExpr(liveNames)} == ${rhsValExpr} : Val}`,
-              `def mean_fast_${f.antt}(${allNames.join(", ")}):\n  match ${scrutinees.map((p) => p.name).join(" ")}:\n${caseLines.join("\n")}\n`,
+              `def mean_fast_${f.antt}(${allNames.join(", ")}):\n${matchBlock}\n`,
               meanHeader,
               `def mean_${f.antt}(${allNames.join(", ")}):\n${bridgeBody}\n`,
             );
           } else {
-            out.push(meanHeader, `def mean_${f.antt}(${meanParams.map((p) => p.name).join(", ")}):\n  match ${scrutinees.map((p) => p.name).join(" ")}:\n${caseLines.join("\n")}\n`);
+            out.push(meanHeader, `def mean_${f.antt}(${meanParams.map((p) => p.name).join(", ")}):\n${matchBlock}\n`);
           }
         }
       } catch (e) {

@@ -1,104 +1,6 @@
-# Binary naturals (2^64 `_fits` bounds) and bitwise ops on Nat (spliced before table).
-type Bits is Data:
-  BZ{}
-  B0{rest: Bits}
-  B1{rest: Bits}
-def bits_inc(b: Bits) -> Bits:
-  match b:
-    case BZ{}: B1{BZ{}}
-    case B0{r}: B1{r}
-    case B1{r}: B0{bits_inc(r)}
-def bits_add(a: Bits, b: Bits) -> Bits:
-  match a b:
-    case BZ{} y: y
-    case x BZ{}: x
-    case B0{x} B0{y}: B0{bits_add(x, y)}
-    case B0{x} B1{y}: B1{bits_add(x, y)}
-    case B1{x} B0{y}: B1{bits_add(x, y)}
-    case B1{x} B1{y}: B0{bits_inc(bits_add(x, y))}
-def bits_mul10(+b: Bits) -> Bits:
-  match b:
-    case BZ{}: BZ{}
-    case +x: bits_add(B0{x}, B0{B0{B0{x}}})
-def nat_to_bits(n: Nat) -> Bits:
-  match n:
-    case 0n: BZ{}
-    case 1n+p: bits_inc(nat_to_bits(p))
-def dec_to_bits_go(s: String, acc: Bits) -> Maybe<&2, Bits>:
-  match s:
-    case SNil{}: Some{acc}
-    case SCon{Chr{+u}, r}:
-      Bool.pick(Maybe<&2, Bits>, Char.is_digit(Chr{u}), dec_to_bits_go(r, bits_add(bits_mul10(acc), nat_to_bits(Nat.sub(U32.to_nat(u), 48n)))), None{})
-def dec_to_bits(s: String) -> Maybe<&2, Bits>:
-  dec_to_bits_go(s, BZ{})
-def pow2_bits(k: Nat) -> Bits:
-  match k:
-    case 0n: B1{BZ{}}
-    case 1n+p: B0{pow2_bits(p)}
-def bits_is_zero(b: Bits) -> Bool:
-  match b:
-    case BZ{}: True{}
-    case B0{r}: bits_is_zero(r)
-    case B1{_}: False{}
-def cmp_step(hi: Cmp, lo: Cmp) -> Cmp:
-  match hi:
-    case LT{}: LT{}
-    case GT{}: GT{}
-    case EQ{}: lo
-def bits_cmp(a: Bits, b: Bits) -> Cmp:
-  match a:
-    case BZ{}: Bool.pick(Cmp, bits_is_zero(b), EQ{}, LT{})
-    case B0{x}:
-      match b:
-        case BZ{}: Bool.pick(Cmp, bits_is_zero(x), EQ{}, GT{})
-        case B0{y}: bits_cmp(x, y)
-        case B1{y}: cmp_step(bits_cmp(x, y), LT{})
-    case B1{x}:
-      match b:
-        case BZ{}: GT{}
-        case B0{y}: cmp_step(bits_cmp(x, y), GT{})
-        case B1{y}: bits_cmp(x, y)
-def bits_lt(a: Bits, b: Bits) -> Bool:
-  Cmp.is_lt(bits_cmp(a, b))
-def fits_u64(n: Nat) -> Bool:
-  bits_lt(nat_to_bits(n), pow2_bits(64n))
-
-type BitOp is Data:
-  BAnd{}
-  BOr{}
-  BXor{}
-def bit_apply(op: BitOp, a: Bool, b: Bool) -> Bool:
-  match op:
-    case BAnd{}: Bool.and(a, b)
-    case BOr{}: Bool.or(a, b)
-    case BXor{}: Bool.xor(a, b)
-def odd(n: Nat) -> Bool:
-  match n:
-    case 0n: False{}
-    case 1n+0n: True{}
-    case 2n+p: odd(p)
-def half(n: Nat) -> Nat:
-  match n:
-    case 0n: 0n
-    case 1n+0n: 0n
-    case 2n+p: 1n+half(p)
-def bit_cons(b: Bool, r: Nat) -> Nat:
-  match b:
-    case True{}: 1n+Nat.double(r)
-    case False{}: Nat.double(r)
-def bit_go(k: Nat, +op: BitOp, +a: Nat, +b: Nat) -> Nat:
-  match k:
-    case 0n: 0n
-    case 1n+kp: bit_cons(bit_apply(op, odd(a), odd(b)), bit_go(kp, op, half(a), half(b)))
-def bit_and(+a: Nat, +b: Nat) -> Nat:
-  bit_go(Nat.max(a, b), BAnd{}, a, b)
-def bit_or(+a: Nat, +b: Nat) -> Nat:
-  bit_go(Nat.max(a, b), BOr{}, a, b)
-def bit_xor(+a: Nat, +b: Nat) -> Nat:
-  bit_go(Nat.max(a, b), BXor{}, a, b)
-
-# --- TABLE ---
 # Hardened operational semantics (spliced after per-crate table).
+# Binary naturals (`B.Bin`, `B.dec_to_bin`, `B.nat_to_bin`, `B.fits_u64`, ...)
+# are imported from `./bin.bend as B` with zero duplication.
 type Bind is Data:
   Bind{k: String, v: Val}
 def only0(xs: List<&2, Val>, v: Val) -> Val:
@@ -114,12 +16,6 @@ def digits_go(s: String, acc: Nat) -> Maybe<&2, Nat>:
     case SNil{}: Some{acc}
     case SCon{Chr{+u}, r}:
       Bool.pick(Maybe<&2, Nat>, Char.is_digit(Chr{u}), digits_go(r, Nat.add(Nat.mul(acc, 10n), Nat.sub(U32.to_nat(u), 48n))), None{})
-def parse_num(+s: String) -> Val:
-  Bool.pick(Val, is_number(s),
-    Bool.pick(Val, Nat.is_le(String.length(s), 5n),
-      Maybe.default(&2, Val, Maybe.map(&2, Nat, Val, n => Ok{Num{}, n}, digits_go(s, 0n)), Bad{}),
-      Maybe.default(&2, Val, Maybe.map(&2, Bits, Val, b => Ok{Big{}, b}, dec_to_bits(s)), Bad{})),
-    Bad{})
 def pick_val(b: Bool, t: Unit -> Val, f: Unit -> Val) -> Val:
   match b:
     case True{}: t(Unit{})
@@ -128,6 +24,12 @@ def pick_mb(-A: Data, b: Bool, t: Unit -> Maybe<&2, A>, f: Unit -> Maybe<&2, A>)
   match b:
     case True{}: t(Unit{})
     case False{}: f(Unit{})
+def parse_num(+s: String) -> Val:
+  pick_val(is_number(s),
+    _ => pick_val(Nat.is_le(String.length(s), 4n),
+      _ => Maybe.default(&2, Val, Maybe.map(&2, Nat, Val, n => Ok{Num{}, n}, digits_go(s, 0n)), Bad{}),
+      _ => Ok{Big{}, B.dec_to_bin(s)}),
+    _ => Bad{})
 def look(env: List<&2, Bind>, +s: String, +xs: List<&2, Val>) -> Val:
   match env:
     case Nil{}: name(s, xs)
@@ -224,3 +126,7 @@ def open_name(m: Maybe<&2, Open>) -> String:
   Maybe.default(&2, String, Maybe.map(&2, Open, String, \{Open: c => _ => c}, m), "")
 def apply_open(m: Maybe<&2, Open>) -> Val:
   Maybe.default(&2, Val, Maybe.map(&2, Open, Val, \{Open: c => fs => name(c, fs)}, m), Bad{})
+def val_to_bin(v: Val) -> Val:
+  match v:
+    case Ok{Num{}, n}: Ok{Big{}, B.nat_to_bin(n)}
+    case x: x

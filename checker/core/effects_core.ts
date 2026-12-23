@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expr, parseSpecs, type Clause, type Definition, type Expr, type Specs } from "../antt.ts";
@@ -15,65 +15,19 @@ import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
 import type { CoreSpecPreloaded, CoreSpecResult } from "./spec.ts";
+import {
+  bendList, collectDatas, collectDefs, collectTreeNames, emitTrieHelper,
+  emitWholeFileProofs, FallbackReason, findLargeNumeral, hasEl, isStrHelperDef,
+  parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE,
+  stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
+  type DataAst, type DefAst, type SpecFileAst, type Tree,
+} from "./spec_common.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
   used?: string[];
 };
 
 const CORE_DIR = import.meta.dir;
-const RULE = "# " + "-".repeat(75);
-const CHUNK_THRESHOLD = 10_000;
-const CHUNK_TARGET = 8_000;
-const U64_LIMIT = "18446744073709551616";
-
-const quote = (s: string) =>
-  '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n") + '"';
-const bendList = (xs: string[]) => `[${xs.join(", ")}]`;
-
-// ---------------------------------------------------------------------------
-// 1. Whole-file SpecFile AST matching checker/core/syntax.bend exactly.
-// ---------------------------------------------------------------------------
-
-type Tree =
-  | { k: "Nm"; s: string }
-  | { k: "Nu"; s: string }
-  | { k: "Ap"; f: Tree; x: Tree }
-  | { k: "ApNl"; f: Tree; x: Tree }
-  | { k: "Pa"; t: Tree }
-  | { k: "Op"; o: string; x: Tree; y: Tree }
-  | { k: "Le"; v: string; ty: string | null; x: Tree; t: Tree }
-  | { k: "El"; x: Tree; arms: { c: string; vs: string[]; body: Tree }[] };
-
-type ImpAst =
-  | { k: "ImpFrom"; mod: string; items: string[] }
-  | { k: "ImpUse"; mod: string; alias: string };
-
-type CtorAst = { name: string; fields: string[]; result: string };
-type DataAst = { name: string; ctors: CtorAst[] };
-type DefKindAst = "abbrev pub" | "unfoldable pub" | "pub";
-type EqAst = { l: Tree; r: Tree; rawL: string; rawR: string };
-type DefAst = { kind: DefKindAst; name: string; sig: string[]; eqs: EqAst[] };
-type StepAst = {
-  name: string;
-  params: [string, string][];
-  lhs: Tree;
-  rhs: Tree;
-  unf: string | null;
-  eqs: { l: Tree; r: Tree }[];
-};
-type ItemAst =
-  | { k: "IData"; d: DataAst }
-  | { k: "IMutData"; ds: DataAst[] }
-  | { k: "IDef"; d: DefAst }
-  | { k: "IMutDef"; ds: DefAst[] }
-  | { k: "IStep"; s: StepAst };
-type SpecFileAst = { imports: ImpAst[]; items: ItemAst[] };
-
-const OP_LEVELS: Record<string, number> = {
-  "||": 1, "&&": 2, "+": 3, "-": 3, "∷": 4, "*": 5, "/": 5, "%": 5, "^": 6,
-};
-const RIGHT_ASSOC = new Set(["∷", "^"]);
-
 const OPERATORS: Record<string, [string, string, string]> = {
   "+": ["Nat.add", "Num", "Num"],
   "-": ["Nat.sub", "Num", "Num"],
@@ -91,514 +45,13 @@ const PRIM_FUNCTIONS: Record<string, [string, string[], string]> = {
   not: ["Bool.not", ["Boo"], "Boo"],
   min: ["Nat.min", ["Num", "Num"], "Num"],
   max: ["Nat.max", ["Num", "Num"], "Num"],
-  bit_and: ["bit_and", ["Num", "Num"], "Num"],
-  bit_or: ["bit_or", ["Num", "Num"], "Num"],
-  bit_xor: ["bit_xor", ["Num", "Num"], "Num"],
 };
 
-class FallbackReason extends Error {
-  constructor(reason: string) { super(reason); }
-}
-
-function parseExprTree(text: string): Tree {
-  if (/[{}\t]|--/.test(text)) reject("a comment or brace in AnTT expression");
-  const raw = text.match(/\n[ ]*|[()\[\]]|\|\||\||[^\s()\[\]|]+/g) ?? [];
-  const tokens: string[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "[" && raw[i + 1] === "]") {
-      tokens.push("[]");
-      i++;
-    } else {
-      tokens.push(raw[i]!);
-    }
-  }
-  let at = 0;
-  const take = () => {
-    if (at >= tokens.length) reject(`unexpected end of expression: ${text.slice(0, 80)}`);
-    return tokens[at++]!;
-  };
-  const atom = (x: string | Tree): Tree =>
-    typeof x !== "string" ? x : /^\d+$/.test(x) ? { k: "Nu", s: x } : { k: "Nm", s: x };
-
-  function build(items: (string | Tree)[]): Tree {
-    if (!items.length) reject(`empty expression in: ${text.slice(0, 80)}`);
-    let loosest = Infinity;
-    for (const x of items) {
-      if (typeof x === "string" && x in OP_LEVELS) loosest = Math.min(loosest, OP_LEVELS[x]!);
-    }
-    if (loosest < Infinity) {
-      let split = -1;
-      for (let k = 0; k < items.length; k++) {
-        const tok = items[k];
-        if (typeof tok === "string" && OP_LEVELS[tok] === loosest) {
-          if (RIGHT_ASSOC.has(tok)) { split = k; break; }
-          split = k;
-        }
-      }
-      if (split <= 0 || split >= items.length - 1) reject(`dangling operator in: ${text.slice(0, 80)}`);
-      return { k: "Op", o: items[split] as string, x: build(items.slice(0, split)), y: build(items.slice(split + 1)) };
-    }
-    let tree = atom(items[0]!);
-    let i = 1;
-    while (i < items.length) {
-      if (items[i] === "\n  ") {
-        i++;
-        if (i >= items.length) reject("dangling line continuation");
-        tree = { k: "ApNl", f: tree, x: atom(items[i++]!) };
-      } else {
-        tree = { k: "Ap", f: tree, x: atom(items[i++]!) };
-      }
-    }
-    return tree;
-  }
-
-  function group(stop: Set<string>): Tree {
-    const items: (string | Tree)[] = [];
-    while (at < tokens.length && !stop.has(tokens[at]!)) {
-      const t = take();
-      if (t.startsWith("\n")) {
-        if (t !== "\n  ") reject(`unexpected continuation indent: ${JSON.stringify(t)}`);
-        items.push("\n  ");
-      } else if (t === "(") {
-        items.push({ k: "Pa", t: group(new Set([")"])) });
-        if (take() !== ")") reject("expected )");
-      } else if (t === "elim") {
-        let val: Tree;
-        if (tokens[at] === "(") {
-          take();
-          val = { k: "Pa", t: group(new Set([")"])) };
-          if (take() !== ")") reject("expected ) after elim scrutinee");
-        } else {
-          val = atom(take());
-        }
-        if (take() !== "[") reject("expected [ in elim");
-        const armList: { c: string; vs: string[]; body: Tree }[] = [];
-        let end = "|";
-        while (end === "|") {
-          const c = take();
-          const vs: string[] = [];
-          while (at < tokens.length && tokens[at] !== "↦") vs.push(take());
-          if (take() !== "↦") reject("expected ↦ in elim arm");
-          const body = group(new Set(["|", "]"]));
-          armList.push({ c, vs, body });
-          end = take();
-        }
-        if (end !== "]") reject("expected ] after elim");
-        items.push({ k: "El", x: val, arms: armList });
-      } else if (t === "let") {
-        const v = take();
-        let ty: string | null = null;
-        if (tokens[at] === ":") {
-          take();
-          const parts: string[] = [];
-          while (at < tokens.length && tokens[at] !== "=") parts.push(take());
-          ty = parts.join(" ");
-        }
-        if (take() !== "=") reject(`expected = after let ${v}`);
-        const x = group(new Set(["in"]));
-        if (take() !== "in") reject("expected in");
-        items.push({ k: "Le", v, ty, x, t: group(stop) });
-      } else {
-        items.push(t);
-      }
-    }
-    return build(items);
-  }
-
-  const tree = group(new Set());
-  if (at !== tokens.length) reject(`trailing tokens in: ${text.slice(0, 80)}`);
-  return tree;
-}
-
-function parseDataBlock(lines: string[], indent = ""): DataAst {
-  const m = new RegExp(`^${indent}pub data (\\S+) : Type 0 where$`).exec(lines[0] ?? "");
-  if (!m) reject(`bad data header: ${lines[0]}`);
-  const ctors: CtorAst[] = [];
-  for (const l of lines.slice(1)) {
-    const mc = new RegExp(`^${indent}  (\\S+) : (.+)$`).exec(l);
-    if (!mc) reject(`bad constructor line: ${l}`);
-    const parts = mc[2]!.split(" → ");
-    ctors.push({ name: mc[1]!, fields: parts.slice(0, -1), result: parts.at(-1)! });
-  }
-  return { name: m[1]!, ctors };
-}
-
-function joinContinuations(lines: string[], indent = ""): string[] {
-  const out: string[] = [];
-  for (const l of lines) {
-    if (!l.startsWith(indent)) reject(`bad indent: ${l}`);
-    const body = l.slice(indent.length);
-    if (body.startsWith("  ") && out.length) out[out.length - 1] += "\n" + body;
-    else out.push(body);
-  }
-  return out;
-}
-
-function parseDefBlock(lines: string[], indent = ""): DefAst {
-  const m = new RegExp(`^${indent}(abbrev pub|unfoldable pub|pub) (\\S+) : (.+)$`).exec(lines[0] ?? "");
-  if (!m) reject(`bad def header: ${lines[0]}`);
-  const kind = m[1]! as DefKindAst;
-  const name = m[2]!;
-  const sig = m[3]!.split(" → ");
-  const eqs: EqAst[] = [];
-  for (const body of joinContinuations(lines.slice(1), indent)) {
-    const idx = body.indexOf(" = ");
-    if (idx < 0) reject(`malformed equation in ${name}: ${body}`);
-    const rawL = body.slice(0, idx);
-    const rawR = body.slice(idx + 3);
-    eqs.push({ l: parseExprTree(rawL), r: parseExprTree(rawR), rawL, rawR });
-  }
-  return { kind, name, sig, eqs };
-}
-
-function parseStepBlock(lines: string[]): StepAst {
-  const m = /^pub (\S+) : (.+?) → (.+?) ≡ (.+)$/.exec(lines[0] ?? "");
-  if (!m) reject(`bad step header: ${lines[0]}`);
-  const [, name, paramsStr, lhsStr, rhsStr] = m;
-  const params: [string, string][] = [...paramsStr!.matchAll(/\((\S+) : ([^)]+)\)/g)].map((x) => [x[1]!, x[2]!]);
-  let idx = 1;
-  let unf: string | null = null;
-  if (idx < lines.length && lines[idx]!.startsWith("unfolding ")) {
-    unf = lines[idx]!.slice("unfolding ".length);
-    idx++;
-  }
-  const eqs: { l: Tree; r: Tree }[] = [];
-  for (const l of lines.slice(idx)) {
-    const eq = l.indexOf(" = ");
-    if (eq < 0) reject(`malformed step equation: ${l}`);
-    eqs.push({ l: parseExprTree(l.slice(0, eq)), r: parseExprTree(l.slice(eq + 3)) });
-  }
-  return { name: name!, params, lhs: parseExprTree(lhsStr!), rhs: parseExprTree(rhsStr!), unf, eqs };
-}
-
-function parseSpecFile(text: string): SpecFileAst {
-  if (/[{}\t]|--/.test(text)) reject("comment, tab, or brace in specs/Lib.antt");
-  const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  let i = 0;
-  const imports: ImpAst[] = [];
-  while (i < lines.length && lines[i] !== "") {
-    const l = lines[i]!;
-    if (l.startsWith("from ")) {
-      const m = /^from (\S+) use (.+)$/.exec(l);
-      if (!m) reject(`bad import line: ${l}`);
-      imports.push({ k: "ImpFrom", mod: m[1]!, items: m[2]!.split(", ").map((s) => s.trim()) });
-    } else if (l.startsWith("use ")) {
-      const m = /^use (\S+) as (\S+)$/.exec(l);
-      if (!m) reject(`bad use line: ${l}`);
-      imports.push({ k: "ImpUse", mod: m[1]!, alias: m[2]! });
-    } else {
-      reject(`unexpected header line before first blank line: ${l}`);
-    }
-    i++;
-  }
-  if (i >= lines.length || lines[i] !== "") reject("missing blank line after imports");
-  i++;
-  const items: ItemAst[] = [];
-  while (i < lines.length) {
-    if (lines[i] === "mutual") {
-      i++;
-      const ds: DataAst[] = [];
-      while (i < lines.length && lines[i]!.startsWith("  pub data ")) {
-        const blk: string[] = [];
-        while (i < lines.length && lines[i] !== "") blk.push(lines[i++]!);
-        ds.push(parseDataBlock(blk, "  "));
-        if (i < lines.length && lines[i] === "") i++;
-      }
-      items.push({ k: "IMutData", ds });
-    } else if (lines[i] === "abbrev mutual") {
-      i++;
-      const ds: DefAst[] = [];
-      while (i < lines.length && lines[i]!.startsWith("  pub ")) {
-        const blk: string[] = [];
-        while (i < lines.length && lines[i] !== "") blk.push(lines[i++]!);
-        ds.push(parseDefBlock(blk, "  "));
-        if (i < lines.length && lines[i] === "") i++;
-      }
-      items.push({ k: "IMutDef", ds });
-    } else {
-      const blk: string[] = [];
-      while (i < lines.length && lines[i] !== "") blk.push(lines[i++]!);
-      if (i < lines.length && lines[i] === "") i++;
-      if (!blk.length) continue;
-      const head = blk[0]!;
-      if (head.startsWith("pub data ")) items.push({ k: "IData", d: parseDataBlock(blk) });
-      else if (head.startsWith("abbrev pub ") || head.startsWith("unfoldable pub ")) items.push({ k: "IDef", d: parseDefBlock(blk) });
-      else if (head.startsWith("pub ")) items.push({ k: "IStep", s: parseStepBlock(blk) });
-      else reject(`unexpected declaration: ${head}`);
-    }
-  }
-  return { imports, items };
-}
-
-function expectedFileEntries(rawText: string): string[] {
-  const lines = rawText.split("\n");
-  if (lines.at(-1) === "") lines.pop();
-  const out: string[] = [];
-  for (const l of lines) {
-    if (l.startsWith("  ") && out.length && !l.startsWith("  pub ") && !l.includes(" : ") && !l.includes(" = ")) {
-      out[out.length - 1] += "\n" + l;
-    } else {
-      out.push(l);
-    }
-  }
-  return out;
-}
-
-function renderTree(t: Tree): string {
-  switch (t.k) {
-    case "Nm":
-    case "Nu":
-      return `${t.k}{${quote(t.s)}}`;
-    case "Ap":
-    case "ApNl":
-      return `${t.k}{${renderTree(t.f)}, ${renderTree(t.x)}}`;
-    case "Pa":
-      return `Pa{${renderTree(t.t)}}`;
-    case "Op":
-      return `Op{${quote(t.o)}, ${renderTree(t.x)}, ${renderTree(t.y)}}`;
-    case "Le": {
-      const ty = t.ty === null ? "None{}" : `Some{${quote(t.ty)}}`;
-      return `Le{${quote(t.v)}, ${ty}, ${renderTree(t.x)}, ${renderTree(t.t)}}`;
-    }
-    case "El": {
-      let armsStr = "No{}";
-      for (let i = t.arms.length - 1; i >= 0; i--) {
-        const a = t.arms[i]!;
-        armsStr = `Ar{${quote(a.c)}, ${bendList(a.vs.map(quote))}, ${renderTree(a.body)}, ${armsStr}}`;
-      }
-      return `El{${renderTree(t.x)}, ${armsStr}}`;
-    }
-  }
-}
-
-function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>): string {
-  const imps = sf.imports.map((im) =>
-    im.k === "ImpFrom"
-      ? `ImpFrom{${quote(im.mod)}, ${bendList(im.items.map(quote))}}`
-      : `ImpUse{${quote(im.mod)}, ${quote(im.alias)}}`,
-  );
-  const rData = (d: DataAst) =>
-    `DataDecl{${quote(d.name)}, ${bendList(d.ctors.map((c) => `CtorDecl{${quote(c.name)}, ${bendList(c.fields.map(quote))}, ${quote(c.result)}}`))}}`;
-  const kindMap: Record<DefKindAst, string> = { "abbrev pub": "KAbbrev{}", "unfoldable pub": "KUnfoldable{}", pub: "KPub{}" };
-  const rDef = (d: DefAst) => {
-    const eqsExpr = eqRefs?.has(d.name)
-      ? `d_${d.name}()`
-      : bendList(d.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`));
-    return `DefDecl{${kindMap[d.kind]}, ${quote(d.name)}, ${bendList(d.sig.map(quote))}, ${eqsExpr}}`;
-  };
-  const rStep = (s: StepAst) =>
-    `StepDecl{${quote(s.name)}, ${bendList(s.params.map(([v, t]) => `Param{${quote(v)}, ${quote(t)}}`))}, ${renderTree(s.lhs)}, ${renderTree(s.rhs)}, ${s.unf === null ? "None{}" : `Some{${quote(s.unf)}}`}, ${bendList(s.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`))}}`;
-  const its = sf.items.map((it) => {
-    switch (it.k) {
-      case "IData": return `IData{${rData(it.d)}}`;
-      case "IMutData": return `IMutData{${bendList(it.ds.map(rData))}}`;
-      case "IDef": return `IDef{${rDef(it.d)}}`;
-      case "IMutDef": return `IMutDef{${bendList(it.ds.map(rDef))}}`;
-      case "IStep": return `IStep{${rStep(it.s)}}`;
-    }
-  });
-  return `SpecFile{\n  ${bendList(imps)},\n  [\n    ${its.join(",\n    ")}\n  ]\n}`;
-}
-
-function collectDefs(sf: SpecFileAst): DefAst[] {
-  const out: DefAst[] = [];
-  for (const it of sf.items) {
-    if (it.k === "IDef") out.push(it.d);
-    else if (it.k === "IMutDef") out.push(...it.ds);
-  }
-  return out;
-}
-
-function collectDatas(sf: SpecFileAst): DataAst[] {
-  const out: DataAst[] = [];
-  for (const it of sf.items) {
-    if (it.k === "IData") out.push(it.d);
-    else if (it.k === "IMutData") out.push(...it.ds);
-  }
-  return out;
-}
-
-function isStrHelperDef(d: DefAst): boolean {
-  if (d.kind !== "abbrev pub") return false;
-  if (d.sig.join(",") === "List ℕ,List ℕ,Bool" && d.eqs.length === 1 &&
-      d.eqs[0]!.rawL === `${d.name} a b` && d.eqs[0]!.rawR === "text_eq a b") return true;
-  if (d.sig.join(",") === "List ℕ,Bool" && d.eqs.length === 2 &&
-      d.eqs[0]!.rawL === `${d.name} []` && d.eqs[0]!.rawR === "true" &&
-      d.eqs[1]!.rawL === `${d.name} (_ ∷ _)` && d.eqs[1]!.rawR === "false") return true;
-  return false;
-}
-
-function collectTreeNames(t: Tree, acc: Set<string>): void {
-  switch (t.k) {
-    case "Nm": acc.add(t.s); break;
-    case "Nu": break;
-    case "Ap":
-    case "ApNl": collectTreeNames(t.f, acc); collectTreeNames(t.x, acc); break;
-    case "Pa": collectTreeNames(t.t, acc); break;
-    case "Op": collectTreeNames(t.x, acc); collectTreeNames(t.y, acc); break;
-    case "Le": collectTreeNames(t.x, acc); collectTreeNames(t.t, acc); break;
-    case "El":
-      collectTreeNames(t.x, acc);
-      for (const a of t.arms) collectTreeNames(a.body, acc);
-      break;
-  }
-}
-
-function findLargeNumeral(t: Tree, limit: bigint): string | null {
-  switch (t.k) {
-    case "Nu": return BigInt(t.s) > limit ? t.s : null;
-    case "Nm": return null;
-    case "Ap":
-    case "ApNl": return findLargeNumeral(t.f, limit) ?? findLargeNumeral(t.x, limit);
-    case "Pa": return findLargeNumeral(t.t, limit);
-    case "Op": return findLargeNumeral(t.x, limit) ?? findLargeNumeral(t.y, limit);
-    case "Le": return findLargeNumeral(t.x, limit) ?? findLargeNumeral(t.t, limit);
-    case "El": return findLargeNumeral(t.x, limit) ?? t.arms.reduce<string | null>((acc, a) => acc ?? findLargeNumeral(a.body, limit), null);
-  }
-}
-
-function treeHasSucApp(t: Tree): boolean {
-  switch (t.k) {
-    case "Nm":
-    case "Nu": return false;
-    case "Ap":
-    case "ApNl": return (t.f.k === "Nm" && t.f.s === "suc") || treeHasSucApp(t.f) || treeHasSucApp(t.x);
-    case "Pa": return treeHasSucApp(t.t);
-    case "Op": return treeHasSucApp(t.x) || treeHasSucApp(t.y);
-    case "Le": return treeHasSucApp(t.x) || treeHasSucApp(t.t);
-    case "El": return treeHasSucApp(t.x) || t.arms.some((a) => treeHasSucApp(a.body));
-  }
-}
-
-function peelPa(t: Tree): Tree {
-  let cur = t;
-  while (cur.k === "Pa") cur = cur.t;
-  return cur;
-}
-
-function unwindLhs(l: Tree): Tree[] {
-  const xs: Tree[] = [];
-  let cur = l;
-  while (cur.k === "Ap" || cur.k === "Pa") {
-    if (cur.k === "Pa") cur = cur.t;
-    else { xs.unshift(cur.x); cur = cur.f; }
-  }
-  return xs;
-}
-
-function hasEl(t: Tree): boolean {
-  switch (t.k) {
-    case "El": return true;
-    case "Pa": return hasEl(t.t);
-    case "Ap": case "ApNl": return hasEl(t.f) || hasEl(t.x);
-    case "Op": return hasEl(t.x) || hasEl(t.y);
-    case "Le": return hasEl(t.x) || hasEl(t.t);
-    default: return false;
-  }
-}
-
-function renderArmsAst(armList: { c: string; vs: string[]; body: Tree }[]): string {
-  let s = "No{}";
-  for (let i = armList.length - 1; i >= 0; i--) {
-    const a = armList[i]!;
-    s = `Ar{${quote(a.c)}, ${bendList(a.vs.map(quote))}, ${renderTree(a.body)}, ${s}}`;
-  }
-  return s;
-}
-
-const CHUNK_SOUND_LEMMAS = `law str_app_assoc:
-  for a: String
-  for b: String
-  for c: String
-  {String.append(a, String.append(b, c)) == String.append(String.append(a, b), c) : String}
-def str_app_assoc(a, b, c):
-  match a:
-    case SNil{}: {==}
-    case SCon{ch, r}:
-      %str_app_assoc(r, b, c) : {SCon{ch, String.append(r, String.append(b, c))} == SCon{ch, _} : String}
-      {==}
-
-law unlines_append:
-  for a: List<&2, String>
-  for +b: List<&2, String>
-  {unlines(List.append(&2, String, a, b)) == String.append(unlines(a), unlines(b)) : String}
-def unlines_append(a, b):
-  match a:
-    case Nil{}: {==}
-    case +l <> +r:
-      %str_app_assoc(l, String.append("\\n", unlines(r)), unlines(b)) : {String.append(l, String.append("\\n", unlines(List.append(&2, String, r, b)))) == _ : String}
-      %unlines_append(r, b) : {String.append(l, String.append("\\n", unlines(List.append(&2, String, r, b)))) == String.append(l, String.append("\\n", _)) : String}
-      {==}
-
-law unlines_flatten:
-  for cs: List<&2, List<&2, String>>
-  {unlines(List.concat(&2, String, cs)) == String.concat(map_unlines(cs)) : String}
-def unlines_flatten(cs):
-  match cs:
-    case Nil{}: {==}
-    case +c <> +r:
-      %unlines_flatten(r) : {unlines(List.append(&2, String, c, List.concat(&2, String, r))) == String.append(unlines(c), _) : String}
-      unlines_append(c, List.concat(&2, String, r))
-`;
-
-function emitWholeFileProofs(sf: SpecFileAst, specText: string, eqRefs?: ReadonlySet<string>): string[] {
-  const entries = expectedFileEntries(specText);
-  const rejoined = entries.map((e) => e + "\n").join("");
-  if (rejoined !== specText) reject("specs/Lib.antt line normalization mismatch");
-  const out: string[] = [
-    RULE,
-    "# Single syntax tree for the whole specs/Lib.antt file.",
-    RULE,
-  ];
-  if (eqRefs?.size) {
-    for (const d of collectDefs(sf)) {
-      if (!eqRefs.has(d.name)) continue;
-      const eqsExpr = bendList(d.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`));
-      out.push(`def d_${d.name}() -> List<&2, Eq>:\n  ${eqsExpr}\n`);
-    }
-  }
-  out.push(`def spec() -> SpecFile:\n  ${renderSpecFile(sf, eqRefs)}\n`);
-
-  if (specText.length <= CHUNK_THRESHOLD) {
-    out.push(
-      `def file_text() -> {show_file(spec()) == [\n    ${entries.map(quote).join(",\n    ")}\n  ] : List<&2, String>}:\n  {==}\n`,
-      `def file_text_exact() -> {unlines(show_file(spec())) == ${quote(specText)} : String}:\n  {==}\n`,
-    );
-  } else {
-    const chunks: string[][] = [];
-    let cur: string[] = [];
-    let curBytes = 0;
-    for (const entry of entries) {
-      const len = entry.length + 1;
-      if (cur.length && curBytes + len > CHUNK_TARGET) {
-        chunks.push(cur);
-        cur = [];
-        curBytes = 0;
-      }
-      cur.push(entry);
-      curBytes += len;
-    }
-    if (cur.length) chunks.push(cur);
-    const chunkStrings = chunks.map((c) => c.map((e) => e + "\n").join(""));
-    if (chunkStrings.join("") !== specText) reject("chunked spec reassembly mismatch");
-    out.push(
-      CHUNK_SOUND_LEMMAS,
-      `def file_chunks() -> List<&2, List<&2, String>>:\n  [\n    ${chunks.map((c) => `[${c.map(quote).join(", ")}]`).join(",\n    ")}\n  ]\n`,
-      `def file_text() -> {show_file(spec()) == List.concat(&2, String, file_chunks()) : List<&2, String>}:\n  {==}\n`,
-      `def file_text_chunks() -> {map_unlines(file_chunks()) == [\n    ${chunkStrings.map(quote).join(",\n    ")}\n  ] : List<&2, String>}:\n  {==}\n`,
-    );
-  }
-
-  out.push(
-    "def file_imports_ok() -> {imports_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_datas_ok() -> {datas_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_heads_ok() -> {eq_heads_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_reads_ok() -> {file_reads(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_str_helpers_ok() -> {str_helpers_ok(spec()) == True{} : Bool}:\n  {==}\n",
-  );
-  return out;
-}
+const PRIM_BIT_FUNCTIONS: Record<string, string> = {
+  bit_and: "B.bin_and",
+  bit_or: "B.bin_or",
+  bit_xor: "B.bin_xor",
+};
 
 // ---------------------------------------------------------------------------
 // 2. Proved untrusted lemma libraries (checked by Bend, zero axioms).
@@ -1284,14 +737,6 @@ interface ThenHelperEntry {
 // 5. Handle slot environment model.
 // ---------------------------------------------------------------------------
 
-interface HandleSlot {
-  slotName: string;
-  antt: string;
-  bend: string;
-  isData: boolean;
-  index: number; // handle id 0, 1, ...
-}
-
 function isResourceHandleName(antt: string, schema: Map<string, string[]>): boolean {
   if (schema.size === 1 && schema.has(`${antt}Handle`)) {
     const fields = schema.get(`${antt}Handle`)!;
@@ -1634,7 +1079,7 @@ function renderGuardExpr(
       if (h === "ltb" && xs.length === 2) {
         const rhs = peelPa(xs[1]!);
         if (rhs.k === "Nu" && rhs.s === U64_LIMIT) {
-          return `fits_u64(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+          return `B.fits_u64(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
         }
         return `Nat.is_lt(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[1]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
       }
@@ -3292,7 +2737,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
   }
   if (
     closures.size > 0 &&
-    types.some((t) => t.kind === "handle" && t.bend === "Window") &&
+    types.some((t) => (t.kind === "handle" && t.bend === "Window") || t.bend.startsWith("App<")) &&
     [...closures.values()].some((cl) => io(cl.retBend) !== undefined)
   ) {
     throw new FallbackReason("App/Window multi-step UI continuation");
@@ -3642,15 +3087,6 @@ function liftIOExprToMaybe(exprStr: string, resBend: string): string {
  * Check if an AnTT expression `body` in `resume_After*` is a simple direct `Emit<X> b2r_answer`
  * or `Halt` / `Exit` or calls another action.
  */
-function getDirectEmitAnsVar(body: Tree): string | null {
-  const b = peelPa(body);
-  if (b.k === "Ap" && b.f.k === "Nm" && b.f.s.startsWith("Emit")) {
-    const arg = peelPa(b.x);
-    if (arg.k === "Nm") return arg.s;
-  }
-  return null;
-}
-
 // ---------------------------------------------------------------------------
 // 14. Table + Mirror + Semantics Rendering
 // ---------------------------------------------------------------------------
@@ -3861,67 +3297,6 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
     }
   }
   return { mirrorDefs, mirrorLemmas };
-}
-
-function emitTrieHelper(
-  out: string[],
-  prefix: string,
-  retTy: string,
-  lazyFn: string,
-  extraParams: string,
-  extraArgs: string,
-  fallbackExpr: string,
-  entries: readonly [string, string][],
-): string {
-  let seq = 0;
-  const fresh = (tag: string) => `${prefix}_${tag}_${++seq}`;
-  const charSearch = (
-    buckets: readonly [number, readonly [string, string][]][],
-    emitBucket: (es: readonly [string, string][]) => string,
-  ): string => {
-    if (!buckets.length) return fallbackExpr;
-    if (buckets.length === 1) {
-      const [code, es] = buckets[0]!;
-      return `${lazyFn}(U32.is_eq(c, ${code}), _ => ${emitBucket(es)}, _ => ${fallbackExpr})`;
-    }
-    const mid = Math.floor(buckets.length / 2);
-    const pivot = buckets[mid]![0];
-    return `${lazyFn}(U32.is_lt(c, ${pivot}), _ => ${charSearch(buckets.slice(0, mid), emitBucket)}, _ => ${charSearch(buckets.slice(mid), emitBucket)})`;
-  };
-  const emitNode = (fnName: string, es: readonly [string, string][]): string => {
-    if (es.length <= 3) {
-      let chain = fallbackExpr;
-      for (let i = es.length - 1; i >= 0; i--) {
-        const [k, exprStr] = es[i]!;
-        chain = `${lazyFn}(String.eq(s, ${quote(k)}), _ => ${exprStr}, _ => ${chain})`;
-      }
-      out.push(`def ${fnName}(${extraParams ? extraParams + ", " : ""}+s: String) -> ${retTy}:\n  ${chain}\n`);
-      return fnName;
-    }
-    let nilExpr = fallbackExpr;
-    const byChar = new Map<number, [string, string][]>();
-    for (const [k, exprStr] of es) {
-      if (k === "") { nilExpr = exprStr; continue; }
-      const code = k.codePointAt(0) ?? 0;
-      const list = byChar.get(code) ?? [];
-      list.push([k.slice(1), exprStr]);
-      byChar.set(code, list);
-    }
-    const sorted = [...byChar.entries()].sort((a, b) => a[0] - b[0]);
-    const goName = fresh("go");
-    const body = charSearch(sorted, (bucket) => {
-      if (bucket.length === 1) {
-        const [rest, exprStr] = bucket[0]!;
-        return `${lazyFn}(String.eq(r, ${quote(rest)}), _ => ${exprStr}, _ => ${fallbackExpr})`;
-      }
-      const child = emitNode(fresh("n"), bucket);
-      return `${child}(${extraArgs ? extraArgs + ", " : ""}r)`;
-    });
-    out.push(`def ${goName}(${extraParams ? extraParams + ", " : ""}+c: U32, +r: String) -> ${retTy}:\n  ${body}\n`);
-    out.push(`def ${fnName}(${extraParams ? extraParams + ", " : ""}+s: String) -> ${retTy}:\n  match s:\n    case SNil{}: ${nilExpr}\n    case SCon{Chr{c}, r}: ${goName}(${extraArgs ? extraArgs + ", " : ""}c, r)\n`);
-    return fnName;
-  };
-  return emitNode(prefix, entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -4174,10 +3549,6 @@ function rewriteEqualitySteps(
 // ---------------------------------------------------------------------------
 // 16. Main Generator: Emit EffectsCore.bend
 // ---------------------------------------------------------------------------
-
-function stripLeadingImportBase(text: string): string {
-  return text.replace(/^import Base\r?\n/, "");
-}
 
 function checkAccountOmitted(catalog: Catalog, checkedKeys: Set<string>): { name: string; reason: string }[] {
   const errs: { name: string; reason: string }[] = [];
@@ -6332,10 +5703,6 @@ export async function checkEffectsCore(
 
     const syntaxSrc = readFileSync(join(CORE_DIR, "syntax.bend"), "utf8");
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
-    const markerIdx = meaningSrc.indexOf("# --- TABLE ---");
-    if (markerIdx < 0) reject("internal error: missing TABLE marker in meaning.bend");
-    const meaningTop = meaningSrc.slice(0, markerIdx);
-    const meaningBot = meaningSrc.slice(markerIdx);
 
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
       if (opts?.wholeFileAlreadyChecked) {
@@ -6509,7 +5876,7 @@ export async function checkEffectsCore(
 
     tableLines.push("type Ty is Data:", "  Big{}", ...model.types.map((t) => `  ${t.code}{}`), ...extraTyTags.map((t) => `  ${t}`), "");
     tableLines.push(
-      "def El(t: Ty) -> Data:\n  match t:\n    case Big{}: Bits",
+      "def El(t: Ty) -> Data:\n  match t:\n    case Big{}: B.Bin",
       ...model.types.map((t) => `    case ${t.code}{}: ${t.elType}`),
       ...callRecords.map((cr) => `    case TC_${cr.fnName}{}: DCall_${cr.fnName}`),
       ...[...opaqueAnsTypes.values()].flatMap((oa) => [`    case ${oa.tyTag}{}: Nat`, `    case ${oa.emitTag}{}: Nat`]),
@@ -6849,8 +6216,8 @@ type Val is Data:
     const guardProofs: string[] = [];
     if (model.guards.length) {
       guardProofs.push(
-        `law u64_limit_exact:\n  {dec_to_bits(${quote(U64_LIMIT)}) == Some{pow2_bits(64n)} : Maybe<&2, Bits>}\ndef u64_limit_exact():\n  {==}\n`,
-        "law fits_u64_zero:\n  {fits_u64(0n) == True{} : Bool}\ndef fits_u64_zero():\n  {==}\n",
+        `law u64_limit_exact:\n  {B.dec_to_bin(${quote(U64_LIMIT)}) == B.bin_pow2(64n) : B.Bin}\ndef u64_limit_exact():\n  {==}\n`,
+        "law fits_u64_zero:\n  {B.fits_u64(0n) == True{} : Bool}\ndef fits_u64_zero():\n  {==}\n",
       );
     }
     try {
@@ -6898,13 +6265,24 @@ type Val is Data:
     for (const [name, [bend, argCodes, result]] of Object.entries(PRIM_FUNCTIONS)) {
       entry(name, "p", argCodes, result, `${bend}(${fields(argCodes.length)})`);
     }
+    for (const [name, binOp] of Object.entries(PRIM_BIT_FUNCTIONS)) {
+      tableLines.push(`def p_${name}(xs: List<&2, Val>) -> Val:
+  match xs:
+    case Con{Ok{Num{}, a0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Big{}, ${binOp}(B.nat_to_bin(a0), B.nat_to_bin(a1))}
+    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Big{}, ${binOp}(B.nat_to_bin(a0), b1)}
+    case Con{Ok{Big{}, b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Big{}, ${binOp}(b0, B.nat_to_bin(a1))}
+    case Con{Ok{Big{}, b0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Big{}, ${binOp}(b0, b1)}
+    case _: Bad{}
+`);
+      names.push([name, `p_${name}`]);
+    }
 
     tableLines.push(`def p_ltb(xs: List<&2, Val>) -> Val:
   match xs:
     case Con{Ok{Num{}, a0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, Nat.is_lt(a0, a1)}
-    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, bits_lt(nat_to_bits(a0), b1)}
-    case Con{Ok{Big{}, b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, bits_lt(b0, nat_to_bits(a1))}
-    case Con{Ok{Big{}, b0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, bits_lt(b0, b1)}
+    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, B.bin_is_lt(B.nat_to_bin(a0), b1)}
+    case Con{Ok{Big{}, b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{Boo{}, B.bin_is_lt(b0, B.nat_to_bin(a1))}
+    case Con{Ok{Big{}, b0}, Con{Ok{Big{}, b1}, Nil{}}}: Ok{Boo{}, B.bin_is_lt(b0, b1)}
     case _: Bad{}
 `);
     names.push(["ltb", "p_ltb"]);
@@ -6958,7 +6336,9 @@ type Val is Data:
       ...[...model.closures.values()].flatMap((c) => (c.dispatchDefName ? [c.dispatchDefName] : [])),
     ]);
 
-    const imports = source.imports.includes("import Base") ? [...source.imports] : ["import Base", ...source.imports];
+    copyFileSync(join(CORE_DIR, "bin.bend"), join(workDir, "bin.bend"));
+    const baseImports = source.imports.includes("import Base") ? [...source.imports] : ["import Base", ...source.imports];
+    const imports = [...baseImports, "import ./bin.bend as B"];
     const maybeIOHelpers = `def maybe_bind(-A: Type, -B: Type, m: Maybe<&1, A>, none: Unit -> B, k: A -> B) -> B:
   match m:
     case None{}: none(Unit{})
@@ -6983,9 +6363,8 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
     const out: string[] = [
       imports.join("\n") + "\n",
       stripLeadingImportBase(syntaxSrc),
-      meaningTop,
       tableLines.join("\n"),
-      meaningBot,
+      meaningSrc,
       RULE,
       "# Proved untrusted lemmas (checked by Bend, zero axioms).",
       RULE,
