@@ -31,7 +31,12 @@ function alter(body: string, result: string | undefined): [string, string] | und
   }
 }
 
-export async function challenge(engine: Engine, kernel: string, out: string) {
+export async function challenge(
+  engine: Engine,
+  kernel: string,
+  out: string,
+  runCheck: (kernel: string, out: string) => Promise<Awaited<ReturnType<typeof roundtrip>>> = (k, o) => roundtrip(engine, k, o),
+) {
   const read = (name: string) => readFileSync(join(out, name), "utf8");
   const runtime = read("src/kernel.rt");
   const probe = links(read("bend2rattle.manifest.json"), runtime).rows.find((r) => r.bend_name === "probe");
@@ -81,7 +86,7 @@ export async function challenge(engine: Engine, kernel: string, out: string) {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, f === "specs/Lib.antt" ? lines.join("\n") : read(f));
     }
-    return roundtrip(engine, kernel, changed);
+    return runCheck(kernel, changed);
   }
   const report = await check("mutant");
   const rejected = report.unread.length !== 0;

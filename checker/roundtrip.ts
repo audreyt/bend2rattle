@@ -8,6 +8,7 @@ import { Catalog, message, type Function, type Problem } from "./catalog.ts";
 import { file } from "./check.ts";
 import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
 import { crateName, lawStatements, links } from "./contracts.ts";
+import { checkEffectsCore, type EffectsCoreResult } from "./core/effects_core.ts";
 import { checkLawsCore } from "./core/laws.ts";
 import { checkSpecCore } from "./core/spec.ts";
 import { checkGuards } from "./guards.ts";
@@ -45,8 +46,9 @@ export function summary(r: Report) {
 export function formatAttribution(r: Report): string[] {
   const out: string[] = [];
   const reasons = new Map((r.fallback ?? []).map((p) => [p.name, p.reason]));
+  const general = [...new Set((r.fallback ?? []).filter((p) => !p.name.startsWith("law ")).map((p) => p.reason))].join("; ");
   for (const [name, by] of Object.entries(r.checkedBy ?? {})) {
-    const why = by === "reader" ? reasons.get(name) : undefined;
+    const why = by === "reader" ? (reasons.get(name) ?? (general || undefined)) : undefined;
     out.push(`CHECKED ${name}: ${by}${why ? ` (${why})` : ""}`);
   }
   const lws = Object.entries(r.lawsCheckedBy ?? {});
@@ -221,11 +223,25 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     let coreProofFile: string | undefined;
     if (!report.unread.length && /^from |^use /m.test(text)) {
       progress?.("spec core");
-      const coreSpec = await checkSpecCore(engine, kernel, out, {
+      let coreSpec: EffectsCoreResult = await checkSpecCore(engine, kernel, out, {
         lawsPath: laws,
         workDir: dirname(back),
         preloaded: { read, manifest, rows, specText: text, spec, source, catalog: new Catalog(source, spec, rows) },
       });
+      if (!coreSpec.errors.length && !coreSpec.outside.length && coreSpec.fallback.length) {
+        progress?.("effects core");
+        const effSpec = await checkEffectsCore(engine, kernel, out, {
+          lawsPath: laws,
+          workDir: dirname(back),
+          wholeFileAlreadyChecked: coreSpec.wholeFileChecked,
+          preloaded: { read, manifest, rows, specText: text, spec, source, catalog: new Catalog(source, spec, rows) },
+        });
+        if (effSpec.errors.length || effSpec.outside.length || (effSpec.wholeFileChecked && !effSpec.fallback.length && effSpec.checked.length)) {
+          coreSpec = effSpec;
+        } else if (effSpec.fallback.length && !effSpec.fallback.every((p) => /U32 wrap|Word|F32 float/.test(p.reason))) {
+          coreSpec = effSpec;
+        }
+      }
       if (coreSpec.errors.length) {
         report.functions = c.functions.size;
         report.unread.push(...coreSpec.errors);
@@ -247,6 +263,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
             report.checkedBy![name] = "core";
           }
           for (const h of coreSpec.checked) used.add(h);
+          for (const u of coreSpec.used ?? []) used.add(u);
         } else {
           for (const name of c.functions.keys()) {
             if (!coreSet.has(name)) (report.fallback ??= []).push({ name, reason: "not covered by spec core" });

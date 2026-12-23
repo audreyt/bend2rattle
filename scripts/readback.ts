@@ -27,10 +27,13 @@ function option(flag: string) {
 }
 const official = option("--official");
 const verdict = option("--verdict");
+const timeoutArg = option("--timeout");
+const timeoutSec = timeoutArg ? Number(timeoutArg) : official ? 20 : 60;
+if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) throw new TypeError(`invalid --timeout ${timeoutArg}`);
 const small = flags.includes("--sample");
 const mutate = flags.includes("--mutate");
 if (official ? flags.length !== 0 : flags.some((f) => !["--sample", "--mutate"].includes(f))) {
-  throw new TypeError("usage: bun scripts/readback.ts [--sample] [--mutate] | --official LIST.json [--verdict BEND_DIR]");
+  throw new TypeError("usage: bun scripts/readback.ts [--sample] [--mutate] [--timeout SEC] | --official LIST.json [--verdict BEND_DIR] [--timeout SEC]");
 }
 const dir = mkdtempSync(join(tmpdir(), "b2r-rt-"));
 console.log(`Artifacts: ${dir}`);
@@ -58,7 +61,7 @@ if (official) {
 // Do not let an expensive conversion in one untrusted example stop the survey.
 async function isolated(kernel: string, out: string): Promise<Report> {
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "../checker/roundtrip.ts"), "--kernel", kernel, "--out", out], {
-    env: { ...process.env, B2R_TRACE_CHECK: "1" }, stdout: "pipe", stderr: "pipe", timeout: 12_000,
+    env: { ...process.env, B2R_TRACE_CHECK: "1" }, stdout: "pipe", stderr: "pipe", timeout: Math.round(timeoutSec * 1000),
   });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   const totals = /^ROUNDTRIP functions=(\d+) equations=(\d+) confirmed=(\d+)(?: core=\d+ reader=\d+)?(?: laws=\d+(?: core_laws=\d+ reader_laws=\d+)?)? outside=(\d+) unread=(\d+)$/m.exec(stdout);
@@ -73,7 +76,7 @@ async function isolated(kernel: string, out: string): Promise<Report> {
   }
   if (child.signalCode === "SIGTERM") {
     const last = [...stderr.matchAll(/^CHECKING (.*)$/gm)].at(-1)?.[1] ?? "source and spec loading";
-    throw new Error(`checker timed out after 12 seconds: ${last}`);
+    throw new Error(`checker timed out after ${timeoutSec} seconds: ${last}`);
   }
   if (!totals || outside.length !== Number(totals[4]) || unread.length !== Number(totals[5]) || code !== (unread.length ? 1 : 0)) {
     throw new Error(`checker ${child.signalCode ?? code}: ${stderr.slice(0, 160)}`);
@@ -133,17 +136,18 @@ async function run({ name, kernel, out }: typeof jobs[number]) {
     return;
   }
   const before = performance.now();
+  const useIsolated = Boolean(official || !small);
   try {
-    r.report = official ? await isolated(kernel, out) : await roundtrip(engine, kernel, out);
+    r.report = useIsolated ? await isolated(kernel, out) : await roundtrip(engine, kernel, out);
     if (mutate) {
       const { challenge } = await import("./readback-mutation.ts");
-      r.mutation = await challenge(engine, kernel, out);
+      r.mutation = await challenge(engine, kernel, out, useIsolated ? isolated : undefined);
     }
   } catch (e) { r.failed = `check: ${message(e)}`; }
   finally { r.checkMs = Math.round(performance.now() - before); }
 }
 const queue = [...jobs];
-await Promise.all(Array.from({ length: official ? 8 : 1 }, async () => {
+await Promise.all(Array.from({ length: official || !small ? 8 : 1 }, async () => {
   for (let job = queue.shift(); job; job = queue.shift()) await run(job);
 }));
 const passed = (r: Result) => r.report && !r.failed && !r.report.unread.length && !r.report.outside.length &&
@@ -190,12 +194,13 @@ const verified = results.filter((r) => r.verdict?.status === "passed").length;
 const failed = results.filter((r) => r.failed?.startsWith("generation:")).length;
 const cases = results.length - failed;
 const rejected = results.filter((r) => r.mutation?.rejected && passed(r)).length;
+const coreRejected = results.filter((r) => r.mutation?.rejected && coreFull(r)).length;
 const accepted = results.filter((r) => r.mutation && !r.mutation.rejected && passed(r)).length;
 if (mutate && accepted) {
   const extra = results.filter((r) => passed(r) && r.mutation?.omissionRejected !== undefined);
   console.log(`OMISSION changed=${extra.length} rejected=${extra.filter((r) => r.mutation?.omissionRejected).length}`);
 }
-if (mutate) console.log(`MUTATION changed=${results.filter((r) => r.mutation).length} rejected=${rejected} accepted=${accepted} inconclusive=${cases - accepted - rejected}`);
+if (mutate) console.log(`MUTATION changed=${results.filter((r) => r.mutation).length} rejected=${rejected} core_rejected=${coreRejected} accepted=${accepted} inconclusive=${cases - accepted - rejected}`);
 const total = (key: "equations" | "confirmed") => results.reduce((n, r) => n + (r.report?.[key] ?? 0), 0);
 console.log(`ROUNDTRIP inputs=${jobs.length} generated=${cases} confirmed=${count} core_confirmed=${coreCount} reader_confirmed=${count - coreCount} core_functions=${fnCounts("core")} reader_functions=${fnCounts("reader")} verdict=${verdict ? verified : "off"} outside=${excluded} unread=${cases - count - excluded} generation_failed=${failed} equations=${total("equations")} confirmed_equations=${total("confirmed")} checker_seconds=${((checked - start) / 1000).toFixed(1)} seconds=${((performance.now() - start) / 1000).toFixed(1)}`);
 if (count + excluded !== cases || !cases || results.some((r) => r.failed && (!r.failed.startsWith("generation:") || r.name !== "hole")) || (verdict && verified !== count) || (mutate && rejected !== count) || ((small || official) && failed) || (small && count !== sample.length)) process.exitCode = 1;

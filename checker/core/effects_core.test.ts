@@ -1,0 +1,489 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { compiler, Source } from "../book.ts";
+import { checkEffectsCore } from "./effects_core.ts";
+
+const REPO = resolve(import.meta.dir, "../..");
+const engine = await compiler();
+
+function emitCrate(name: string, kernelPath: string, outDir: string): void {
+  const args = [
+    "bun",
+    join(REPO, "src/cli.ts"),
+    "--structural",
+    "--compiler-lock",
+    join(REPO, "bend-compiler.lock.json"),
+    "--crate-name",
+    name,
+    "--kernel",
+    kernelPath,
+    "--out",
+    outDir,
+  ];
+  const res = Bun.spawnSync(args, { cwd: REPO, stderr: "pipe", stdout: "pipe" });
+  if (res.exitCode !== 0) {
+    throw new Error(`cli.ts failed for ${name}: ${res.stderr.toString()}`);
+  }
+}
+
+async function withInlineCrate(
+  name: string,
+  kernelCode: string,
+  fn: (crateDir: string, kernelPath: string, workDir: string) => Promise<void>,
+) {
+  const root = mkdtempSync(join(tmpdir(), `b2r-eff-core-${name}-`));
+  try {
+    const kernelPath = join(root, `${name}.bend`);
+    const crateDir = join(root, "crate");
+    const workDir = join(root, "work");
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(kernelPath, kernelCode, "utf8");
+    emitCrate(name, kernelPath, crateDir);
+    await fn(crateDir, kernelPath, workDir);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Simple IO (IO.print twice): honest passes; mutated string & resume refused.
+// ---------------------------------------------------------------------------
+
+test("verifies simple IO sequence and refuses mutated string or resume_After", async () => {
+  const kernel = `import Base
+
+def probe() -> IO(Unit):
+  do IO<Unit>:
+    IO.print("a")
+    IO.print("b")
+`;
+  await withInlineCrate("io_print2", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("probe");
+    expect(honest.checked).toContain("resume_AfterUnitInUnit");
+
+    // Mutate "b" (98) -> "c" (99) inside resume_AfterUnitInUnit -> refused.
+    const badChar = honestSpec.replace("SCon (98)", "SCon (99)");
+    expect(badChar).not.toBe(honestSpec);
+    writeFileSync(specPath, badChar, "utf8");
+    const r1 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r1.errors.length).toBeGreaterThan(0);
+
+    // Mutate resume_AfterUnitInUnit to drop the second IO.print -> refused.
+    const badResume = honestSpec.replace(
+      "AfterUnitInUnit1 ↦ (IOPrintUnit ((SCon (98) (SNil))) (AfterUnitInUnit0))",
+      "AfterUnitInUnit1 ↦ (EmitUnit (b2r_answer))",
+    );
+    expect(badResume).not.toBe(honestSpec);
+    writeFileSync(specPath, badResume, "utf8");
+    const r2 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r2.errors.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Recursive IO + Frames*: honest passes; mutated resume_Frames* refused.
+// ---------------------------------------------------------------------------
+
+test("verifies recursive IO with Frames* and refuses mutated resume_Frames*", async () => {
+  const kernel = `import Base
+
+def all(xs: List<String>) -> IO(Nat):
+  match xs:
+    case Nil{}:
+      IO.pure(Nat, 0n)
+    case x <> rest:
+      do IO<Nat>:
+        IO.print(x)
+        n : Nat <- all(rest)
+        IO.pure(Nat, 1n+n)
+
+def probe(xs: List<String>) -> IO(Nat):
+  all(xs)
+`;
+  await withInlineCrate("io_frames", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("all");
+    expect(honest.checked).toContain("probe");
+    expect(honest.checked).toContain("all_into_Nat");
+    expect(honest.checked).toContain("resume_FramesNatInNat");
+    expect(honest.checked).toContain("resume_AfterUnitInNat");
+
+    // Mutate 1 -> 2 in resume_FramesNatInNat base frame -> refused.
+    const badBase = honestSpec.replace(
+      /resume_FramesNatInNat FramesNatInNat0 b2r_answer = .*/,
+      "resume_FramesNatInNat FramesNatInNat0 b2r_answer = (let b2r_local8 : ℕ = ((b2r_answer) + (2)) in (EmitNat (b2r_local8)))",
+    );
+    expect(badBase).not.toBe(honestSpec);
+    writeFileSync(specPath, badBase, "utf8");
+    const r1 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r1.errors.length).toBeGreaterThan(0);
+
+    // Mutate 1 -> 2 in resume_FramesNatInNat recursive frame -> refused.
+    const badRec = honestSpec.replace(
+      /resume_FramesNatInNat \(FramesNatInNat1 b2r_local9\) b2r_answer = .*/,
+      "resume_FramesNatInNat (FramesNatInNat1 b2r_local9) b2r_answer = (let b2r_local19 : ℕ = ((b2r_answer) + (2)) in (resume_FramesNatInNat (b2r_local9) (b2r_local19)))",
+    );
+    expect(badRec).not.toBe(honestSpec);
+    writeFileSync(specPath, badRec, "utf8");
+    const r2 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r2.errors.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Host callback handles (Call*), IO resource handles, and Hidden across IO.
+// ---------------------------------------------------------------------------
+
+test("verifies host callback handle and refuses mutated resume_After", async () => {
+  const kernel = `import Base
+
+type F is Type:
+  F{f: Nat -> Nat}
+
+def probe(f: F, x: Nat) -> Nat:
+  match f:
+    case F{g}:
+      g(x)
+`;
+  await withInlineCrate("cb_handle", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("probe");
+    expect(honest.checked).toContain("resume_AfterNatInNat");
+
+    // Mutate resume_AfterNatInNat to ignore callback reply -> refused.
+    const badResume = honestSpec.replace("EmitNat (b2r_answer)", "EmitNat (0)");
+    expect(badResume).not.toBe(honestSpec);
+    writeFileSync(specPath, badResume, "utf8");
+    const r = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r.errors.length).toBeGreaterThan(0);
+  });
+});
+
+test("verifies IO.try, File.open, and Hidden across IO, and refuses mutated IO.try halt", async () => {
+  const tryKernel = `import Base
+
+def probe(x0: IO(Result<&1, &1, Pair(U32, String), Nat>)) -> IO(Nat):
+  IO.try(Nat, x0)
+`;
+  await withInlineCrate("io_try", tryKernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+
+    // Mutate HaltNat exit code in resume_After -> refused.
+    const badHalt = honestSpec.replace("HaltNat (b2r_local7)", "HaltNat (99)");
+    expect(badHalt).not.toBe(honestSpec);
+    writeFileSync(specPath, badHalt, "utf8");
+    const r = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r.errors.length).toBeGreaterThan(0);
+  });
+
+  const fileKernel = `import Base
+
+def probe(x0: String, x1: String) -> IO(Result<&1, &1, Pair(U32, String), File>):
+  File.open(x0, x1)
+`;
+  await withInlineCrate("file_open", fileKernel, async (crateDir, kernelPath) => {
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+  });
+
+  const hiddenKernel = `import Base
+
+type Pack is Type:
+  Pack{-A: Type, x: A}
+
+def probe(p: Pack) -> IO(Pack):
+  match p:
+    case Pack{A, x}:
+      do IO<Pack>:
+        IO.print("ok")
+        IO.pure(Pack, Pack{A, x})
+`;
+  await withInlineCrate("hidden_io", hiddenKernel, async (crateDir, kernelPath) => {
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. start_* + start_*_fits (excluding *Handle): dropping exclusion is refused.
+// ---------------------------------------------------------------------------
+
+test("verifies start_* + start_*_fits and refuses dropping *Handle exclusion", async () => {
+  const kernel = `import Base
+
+def probe(b: Bool) -> IO(Unit):
+  IO.spawn(Bool, IO.pure(Bool, Bool.not(b)))
+`;
+  await withInlineCrate("start_fits", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("start_IOBool");
+    expect(honest.checked).toContain("start_IOBool_fits");
+
+    // Drop IOBoolHandle exclusion in start_IOBool_fits (false -> true) -> refused.
+    const badGuard = honestSpec.replace(
+      "IOBoolHandle b2r_unused ↦ false",
+      "IOBoolHandle b2r_unused ↦ true",
+    );
+    expect(badGuard).not.toBe(honestSpec);
+    writeFileSync(specPath, badGuard, "utf8");
+    const r = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r.errors.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Closures (stored lambda + recursive closure): mutated apply_Fn* refused.
+// ---------------------------------------------------------------------------
+
+test("verifies stored lambda and recursive closure, and refuses mutated apply_Fn*", async () => {
+  const storedKernel = `import Base
+
+type Wrap is Type:
+  Hold{f: Nat -> Nat}
+
+def probe() -> Wrap:
+  Hold{x => x}
+`;
+  await withInlineCrate("closure_stored", storedKernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("probe");
+    expect(honest.checked).toContain("apply_FnNatToNat");
+
+    // Mutate apply_FnNatToNat body (b2r_arg0 -> 0) -> refused.
+    const badApply = honestSpec.replace("FnNatToNat1 ↦ b2r_arg0", "FnNatToNat1 ↦ 0");
+    expect(badApply).not.toBe(honestSpec);
+    writeFileSync(specPath, badApply, "utf8");
+    const r = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r.errors.length).toBeGreaterThan(0);
+  });
+
+  const recClosureKernel = `import Base
+
+def sum(xs: List<Nat>, k: Nat -> Nat) -> Nat:
+  match xs:
+    case Nil{}:
+      k(0n)
+    case x <> rest:
+      sum(rest, n => k(Nat.add(n, x)))
+
+def probe(xs: List<Nat>) -> Nat:
+  sum(xs, n => n)
+`;
+  await withInlineCrate("closure_rec", recClosureKernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("sum");
+    expect(honest.checked).toContain("probe");
+    expect(honest.checked).toContain("apply_FnNatToNat");
+
+    // Mutate apply_FnNatToNat base closure (b2r_arg0 -> 1) -> refused.
+    const badBase = honestSpec.replace(
+      "apply_FnNatToNat FnNatToNat1 b2r_arg0 = b2r_arg0",
+      "apply_FnNatToNat FnNatToNat1 b2r_arg0 = 1",
+    );
+    expect(badBase).not.toBe(honestSpec);
+    writeFileSync(specPath, badBase, "utf8");
+    const r1 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r1.errors.length).toBeGreaterThan(0);
+
+    // Mutate apply_FnNatToNat recursive closure (drop addition) -> refused.
+    const badStep = honestSpec.replace(
+      /apply_FnNatToNat \(FnNatToNat2 (\S+) (\S+)\) b2r_arg0 = .*/,
+      "apply_FnNatToNat (FnNatToNat2 $1 $2) b2r_arg0 = (apply_FnNatToNat ($1) (b2r_arg0))",
+    );
+    expect(badStep).not.toBe(honestSpec);
+    writeFileSync(specPath, badStep, "utf8");
+    const r2 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r2.errors.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Indexed & dependent types (Vec<n>, Wrap<Pick>, PairNatEqProof).
+// ---------------------------------------------------------------------------
+
+test("verifies indexed Vec<n> and refuses mutated branch", async () => {
+  const kernel = `import Base
+
+type Vec<-n: Nat> is Data:
+  VNil{e: {n == 0n : Nat}}
+  VCon{-m: Nat, h: Nat, t: Vec<m>, e: {n == 1n+m : Nat}}
+
+def probe(-n: Nat, v: Vec<n>) -> Nat:
+  match v:
+    case VNil{e}:
+      0n
+    case VCon{m, h, t, e}:
+      h
+`;
+  await withInlineCrate("indexed_vec", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("probe");
+
+    // Mutate VCon branch to return 0 instead of head -> refused.
+    const badBranch = honestSpec.replace(/VCon (\S+) (\S+) ↦ \1/, "VCon $1 $2 ↦ 0");
+    expect(badBranch).not.toBe(honestSpec);
+    writeFileSync(specPath, badBranch, "utf8");
+    const r = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r.errors.length).toBeGreaterThan(0);
+  });
+});
+
+test("verifies dependent Wrap<Pick> and refuses mutated branch or weakened read_fits", async () => {
+  const kernel = `import Base
+
+type Wrap<-F: Bool -> Type> is Type:
+  Hold{b: Bool, x: F(b)}
+
+def Pick(b: Bool) -> Type:
+  match b:
+    case True{}:
+      Nat
+    case False{}:
+      Bool
+
+def make(b: Bool) -> Wrap<Pick>:
+  match b:
+    case True{}:
+      Hold{True{}, 3n}
+    case False{}:
+      Hold{False{}, False{}}
+
+def read(w: Wrap<Pick>) -> Nat:
+  match w:
+    case Hold{True{}, x}:
+      x
+    case Hold{False{}, b}:
+      Bool.pick(Nat, b, 0n, 1n)
+
+def probe(b: Bool) -> Nat:
+  read(make(b))
+`;
+  await withInlineCrate("dep_wrap_pick", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("make");
+    expect(honest.checked).toContain("read");
+    expect(honest.checked).toContain("read_fits");
+    expect(honest.checked).toContain("probe");
+
+    // Mutate read True branch -> refused.
+    const badRead = honestSpec.replace("PickNat b2r_value0 ↦ b2r_value0", "PickNat b2r_value0 ↦ 0");
+    expect(badRead).not.toBe(honestSpec);
+    writeFileSync(specPath, badRead, "utf8");
+    const r1 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r1.errors.length).toBeGreaterThan(0);
+
+    // Weaken read_fits to accept mismatched tag (PickBool on True) -> refused.
+    const badFits = honestSpec.replace("PickBool b2r_unused ↦ false", "PickBool b2r_unused ↦ true");
+    expect(badFits).not.toBe(honestSpec);
+    writeFileSync(specPath, badFits, "utf8");
+    const r2 = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(r2.errors.length).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Forged AST inside EffectsCore.bend: refused by file_reads_ok / file_text.
+// ---------------------------------------------------------------------------
+
+test("refuses lost_parentheses AST forgery inside EffectsCore.bend", async () => {
+  const kernel = `import Base
+
+def probe(x: Nat) -> IO(Nat):
+  IO.pure(Nat, Nat.mul(Nat.add(x, 1n), 2n))
+`;
+  await withInlineCrate("forged_io_ast", kernel, async (crateDir, kernelPath, workDir) => {
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir, { workDir });
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.proofFile).toBeDefined();
+
+    const proofText = readFileSync(honest.proofFile!, "utf8");
+    const sum = 'Op{"+", Pa{Nm{"x"}}, Pa{Nu{"1"}}}';
+    const oldExpr = `Pa{Op{"*", Pa{Pa{${sum}}}, Pa{Nu{"2"}}}}`;
+    const newExpr = `Pa{Op{"*", ${sum}, Pa{Nu{"2"}}}}`;
+    expect(proofText).toContain(oldExpr);
+
+    // Drop parens in BOTH AST and expected text (probe line only) -> Bend refuses at file_reads_ok.
+    const probeLine = "probe x = (let b2r_local1 : ℕ = ((((x) + (1))) * (2)) in (EmitNat (b2r_local1)))";
+    const forgedLine = "probe x = (let b2r_local1 : ℕ = ((x) + (1) * (2)) in (EmitNat (b2r_local1)))";
+    expect(proofText).toContain(probeLine);
+    const forgedProof = proofText
+      .replace(oldExpr, newExpr)
+      .replaceAll(probeLine, forgedLine);
+    const forgedPath = join(workDir, "ForgedLostParens.bend");
+    writeFileSync(forgedPath, forgedProof, "utf8");
+    const src = new Source(engine, kernelPath);
+    await expect(src.checkFile(forgedPath)).rejects.toThrow(/file_reads_ok/);
+
+    // Mutate AST without changing expected text -> Bend refuses at file_text.
+    const badTextAst = proofText.replace('Nu{"2"}', 'Nu{"3"}');
+    expect(badTextAst).not.toBe(proofText);
+    const badAstPath = join(workDir, "ForgedAstMismatch.bend");
+    writeFileSync(badAstPath, badTextAst, "utf8");
+    await expect(src.checkFile(badAstPath)).rejects.toThrow(/file_text/);
+  });
+});
