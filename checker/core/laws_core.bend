@@ -98,12 +98,17 @@ def show_law(l: Law) -> String:
     case LCond{c, s1, s2, rest}: cat([show_cl(c), show_sep(s1), "→", show_sep(s2), show_law(rest)])
 
 type RtLaw is Data:
-  RtLaw{name: String, s1: Sep, s2: Sep, lead: Sep, body: Law, trail: Sep, s3: Sep}
+  RtLaw{name: String, s1: Sep, s2: Sep, label: Maybe<&2, String>, lead: Sep, body: Law, trail: Sep, s3: Sep}
+
+def show_label(l: Maybe<&2, String>) -> String:
+  match l:
+    case None{}: ""
+    case Some{s}: cat([s, " "])
 
 def show_rt(r: RtLaw) -> String:
   match r:
-    case RtLaw{name, s1, s2, lead, body, trail, s3}:
-      cat(["#[total]", show_sep(s1), "pub fn ", name, "()", show_sep(s2), "ensures {", show_sep(lead), show_law(body), show_sep(trail), "}", show_sep(s3), "{}"])
+    case RtLaw{name, s1, s2, label, lead, body, trail, s3}:
+      cat(["#[total]", show_sep(s1), "pub fn ", name, "()", show_sep(s2), "ensures ", show_label(label), "{", show_sep(lead), show_law(body), show_sep(trail), "}", show_sep(s3), "{}"])
 
 # ---------------------------------------------------------------------------
 # 3. Syntax tree and exact printer for `LAWS.bend`
@@ -298,10 +303,15 @@ def law_reads(l: Law) -> Bool:
     case LCond{c, s1, s2, rest}:
       Bool.and(Bool.and(is_gap(s1), is_gap(s2)), Bool.and(claim_reads(c, True{}), law_reads(rest)))
 
+def label_reads(l: Maybe<&2, String>) -> Bool:
+  match l:
+    case None{}: True{}
+    case Some{s}: is_name(s)
+
 def rt_reads(r: RtLaw) -> Bool:
   match r:
-    case RtLaw{name, s1, s2, _, body, _, _}:
-      Bool.and(Bool.and(is_name(name), Bool.and(is_gap(s1), is_gap(s2))), law_reads(body))
+    case RtLaw{name, s1, s2, label, _, body, _, _}:
+      Bool.and(Bool.and(is_name(name), Bool.and(label_reads(label), Bool.and(is_gap(s1), is_gap(s2)))), law_reads(body))
 
 def are_bend_names(xs: List<&2, String>) -> Bool:
   match xs:
@@ -547,7 +557,7 @@ def says_rt(
   +ops: Ops, r: RtLaw, qs: List<&2, Bool>
 ) -> Type:
   match r:
-    case RtLaw{_, _, _, _, body, _, _}:
+    case RtLaw{_, _, _, _, _, body, _, _}:
       says_law(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~rt_ty, ~same, ~diff, ~call_name, ~op_val, ops, body, Nil{}, qs)
 
 # ---- Bend (`LAWS.bend`) semantics ----

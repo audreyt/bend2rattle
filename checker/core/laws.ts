@@ -111,6 +111,7 @@ type RtLaw = {
   readonly name: string;
   readonly s1: Sep;
   readonly s2: Sep;
+  readonly label?: string;
   readonly lead: Sep;
   readonly body: RtBody;
   readonly trail: Sep;
@@ -277,7 +278,7 @@ function parseRtClaim(toks: readonly WsTok[]): RtClaim {
   fallback("cannot parse AnTT claim");
 }
 
-function parseRtLaw(name: string, s1: string, s2: string, body: string, s3: string): RtLaw {
+function parseRtLaw(name: string, s1: string, s2: string, body: string, s3: string, label?: string): RtLaw {
   const { lead, toks, trail } = lexWs(body);
   const { parts, seps } = splitTopLevel(toks, "→");
   let node: RtBody = { tag: "LClaim", c: parseRtClaim(parts[parts.length - 1]!) };
@@ -296,7 +297,7 @@ function parseRtLaw(name: string, s1: string, s2: string, body: string, s3: stri
       node = { tag: "LCond", c: parseRtClaim(part), s1: sepBefore, s2: sepAfter, rest: node };
     }
   }
-  return { name, s1: sepFromWs(s1), s2: sepFromWs(s2), lead: sepFromWs(lead), body: node, trail: sepFromWs(trail), s3: sepFromWs(s3) };
+  return { name, s1: sepFromWs(s1), s2: sepFromWs(s2), label, lead: sepFromWs(lead), body: node, trail: sepFromWs(trail), s3: sepFromWs(s3) };
 }
 
 function showRtTerm(t: RtTerm): string {
@@ -326,7 +327,7 @@ function showRtBody(l: RtBody): string {
 }
 
 function showRtLaw(r: RtLaw): string {
-  return `#[total]${showSep(r.s1)}pub fn ${r.name}()${showSep(r.s2)}ensures {${showSep(r.lead)}${showRtBody(r.body)}${showSep(r.trail)}}${showSep(r.s3)}{}`;
+  return `#[total]${showSep(r.s1)}pub fn ${r.name}()${showSep(r.s2)}ensures ${r.label ? `${r.label} ` : ""}{${showSep(r.lead)}${showRtBody(r.body)}${showSep(r.trail)}}${showSep(r.s3)}{}`;
 }
 
 function emitRtTerm(t: RtTerm): string {
@@ -356,7 +357,8 @@ function emitRtBody(l: RtBody): string {
 }
 
 function emitRtLaw(r: RtLaw): string {
-  return `C.RtLaw{${quote(r.name)}, ${emitSep(r.s1)}, ${emitSep(r.s2)}, ${emitSep(r.lead)}, ${emitRtBody(r.body)}, ${emitSep(r.trail)}, ${emitSep(r.s3)}}`;
+  const lbl = r.label ? `Some{${quote(r.label)}}` : "None{}";
+  return `C.RtLaw{${quote(r.name)}, ${emitSep(r.s1)}, ${emitSep(r.s2)}, ${lbl}, ${emitSep(r.lead)}, ${emitRtBody(r.body)}, ${emitSep(r.trail)}, ${emitSep(r.s3)}}`;
 }
 
 // ---- LAWS.bend AST & parser ----
@@ -786,15 +788,15 @@ function checkLawAgainstBook(
 // 3. Extract verbatim law blocks, predicates, proof records, literals
 // ===========================================================================
 
-function extractRtBlocks(text: string): Map<string, { full: string; s1: string; s2: string; body: string; s3: string }> {
+function extractRtBlocks(text: string): Map<string, { full: string; s1: string; s2: string; label?: string; body: string; s3: string }> {
   // Ignore comment-only lines so `// #[total] ...` is never matched.
   const clean = text.split("\n").map((l) => (/^\s*\/\//.test(l) ? "" : l)).join("\n");
-  const out = new Map<string, { full: string; s1: string; s2: string; body: string; s3: string }>();
-  const re = /#\[total\]([ \n]+)pub fn (\w+)\(\)([ \n]+)ensures \{([^{}]*)\}([ \n]*)\{\}/g;
+  const out = new Map<string, { full: string; s1: string; s2: string; label?: string; body: string; s3: string }>();
+  const re = /#\[total\]([ \n]+)pub fn (\w+)\(\)([ \n]+)ensures (?:(\w+) )?\{([^{}]*)\}([ \n]*)\{\}/g;
   for (const m of clean.matchAll(re)) {
     const name = m[2]!;
     if (out.has(name)) reject(`duplicate law ${name}`);
-    out.set(name, { full: m[0], s1: m[1]!, s2: m[3]!, body: m[4]!, s3: m[5]! });
+    out.set(name, { full: m[0], s1: m[1]!, s2: m[3]!, label: m[4], body: m[5]!, s3: m[6]! });
   }
   return out;
 }
@@ -2250,7 +2252,7 @@ export async function checkLawsCore(
       if (!m) { m = extractRtBlocks(read(path)); rtBlockFiles.set(path, m); }
       return m;
     };
-    const rtByLaw = new Map<string, { full: string; s1: string; s2: string; body: string; s3: string; fn: string }>();
+    const rtByLaw = new Map<string, { full: string; s1: string; s2: string; label?: string; body: string; s3: string; fn: string }>();
     for (const entry of manifestObj.laws ?? []) {
       const path = entry.placement === "laws_module" ? "src/laws.rt" : "src/kernel.rt";
       const fn = entry.rattle_fn.replace(/^laws::/, "");
@@ -2288,7 +2290,7 @@ export async function checkLawsCore(
       const rtInfo = rtByLaw.get(name)!;
       const bendFull = bendBlocks.get(name)!;
       try {
-        const rt = parseRtLaw(rtInfo.fn, rtInfo.s1, rtInfo.s2, rtInfo.body, rtInfo.s3);
+        const rt = parseRtLaw(rtInfo.fn, rtInfo.s1, rtInfo.s2, rtInfo.body, rtInfo.s3, rtInfo.label);
         if (showRtLaw(rt) !== rtInfo.full) fallback(`rt verbatim mismatch on ${name}`);
         const bend = parseBendLaw(bendFull, new Set(preds.keys()));
         if (showBendLaw(bend) !== bendFull) fallback(`bend verbatim mismatch on ${name}`);
@@ -2344,14 +2346,29 @@ export async function checkLawsCore(
       return { checked, fallback: fb, outside, errors, used: [] };
     } else if (!batchRes.fallback && pairs.length === 1) {
       errors.push({ name: batchRes.failing ?? pairs[0]!.name, reason: batchRes.reason });
+    } else if (!batchRes.fallback && batchRes.failing && pairs.length > 10) {
+      errors.push({ name: batchRes.failing, reason: batchRes.reason });
+    } else if (!batchRes.fallback && batchRes.failing) {
+      errors.push({ name: batchRes.failing, reason: batchRes.reason });
+      const rest = pairs.filter((p) => p.name !== batchRes.failing);
+      const restRes = await verifyBatch(rest);
+      if (restRes.ok) {
+        for (const p of rest) checked.push(p.name);
+        for (const u of restRes.used) used.add(u);
+      } else {
+        for (const p of rest) {
+          const one = await verifyBatch([p]);
+          if (one.ok) {
+            checked.push(p.name);
+            for (const u of one.used) used.add(u);
+          } else if (one.fallback) fb.push({ name: p.name, reason: one.fallback });
+          else errors.push({ name: p.name, reason: one.reason });
+        }
+      }
     } else {
-      // Isolate per-law results when a multi-law batch fails or hits a per-law fallback.
+      // Isolate per-law results when a multi-law batch hits a per-law fallback or unnamed error.
       const passing: LawPair[] = [];
       for (const p of pairs) {
-        if (!batchRes.fallback && p.name === batchRes.failing) {
-          errors.push({ name: p.name, reason: batchRes.reason });
-          continue;
-        }
         const one = await verifyBatch([p]);
         if (one.ok) {
           checked.push(p.name);
