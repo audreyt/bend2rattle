@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { cover, expr, parseSpecs, type Clause } from "./antt.ts";
@@ -9,6 +9,7 @@ import { file } from "./check.ts";
 import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
 import { crateName, lawStatements, links } from "./contracts.ts";
 import { checkLawsCore } from "./core/laws.ts";
+import { checkSpecCore } from "./core/spec.ts";
 import { checkGuards } from "./guards.ts";
 import { readLaw } from "./laws.ts";
 import { Reader } from "./reader.ts";
@@ -216,47 +217,88 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       return report;
     }
     if (c.functions.size) report.checkedBy = {};
-    for (const [name, fn] of c.functions) {
-      progress?.(name);
-      report.functions++;
-      const before = report.confirmed;
-      const failures = report.unread.length;
-      let n = 0;
-      for (const clause of fn.def.clauses) {
-        let parts: Clause[];
-        try { parts = cases(c, clause); }
-        catch (e) { report.equations++; report.unread.push({ name, reason: message(e) }); continue; }
-        for (const row of parts) {
-          const law = `back_${name}_${++n}`;
-          report.equations++;
-          try {
-            const goal = possible(() => obligation(c, fn, row));
-            if (!goal) { report.equations--; continue; }
-            const proof = prove(c, goal, row, law);
-            for (const helper of proof.used) used.add(helper);
-            for (const pattern of row.patterns) if (pattern.head === "$word" && pattern.args[1]) used.add(pattern.args[1].head);
-            lines.push(proof.text);
-            report.equations += proof.count - 1;
-            report.confirmed += proof.count;
-          } catch (e) {
-            if (e instanceof NaNPayload) {
-              report.equations--;
-              report.outside.push({ name: law, reason: e.message });
-              for (const [model, kind] of c.models) if (kind === "bits") used.add(model);
-              continue;
-            }
-            report.unread.push({ name: law, reason: source.explain(e) });
+    let coreConfirmedAll = false;
+    let coreProofFile: string | undefined;
+    if (!report.unread.length && /^from |^use /m.test(text)) {
+      progress?.("spec core");
+      const coreSpec = await checkSpecCore(engine, kernel, out, {
+        lawsPath: laws,
+        workDir: dirname(back),
+        preloaded: { read, manifest, rows, specText: text, spec, source, catalog: new Catalog(source, spec, rows) },
+      });
+      if (coreSpec.errors.length) {
+        report.functions = c.functions.size;
+        report.unread.push(...coreSpec.errors);
+      } else if (coreSpec.outside.length) {
+        report.functions = c.functions.size;
+        report.outside.push(...coreSpec.outside);
+      } else if (coreSpec.wholeFileChecked && !coreSpec.fallback.length && coreSpec.checked.length) {
+        const coreSet = new Set(coreSpec.checked);
+        const allMappedInCore = [...c.functions.keys()].every((name) => coreSet.has(name));
+        if (allMappedInCore) {
+          coreConfirmedAll = true;
+          coreProofFile = coreSpec.proofFile;
+          report.functions = c.functions.size;
+          const eqs = coreSpec.equations ?? c.functions.size;
+          report.equations = eqs;
+          report.confirmed = eqs;
+          for (const [name, fn] of c.functions) {
+            checked.add(fn.key);
+            report.checkedBy![name] = "core";
+          }
+          for (const h of coreSpec.checked) used.add(h);
+        } else {
+          for (const name of c.functions.keys()) {
+            if (!coreSet.has(name)) (report.fallback ??= []).push({ name, reason: "not covered by spec core" });
           }
         }
+      } else if (coreSpec.fallback.length) {
+        (report.fallback ??= []).push(...coreSpec.fallback);
       }
-      if (report.confirmed === before && report.unread.length === failures && !report.outside.length) {
-        report.unread.push({ name, reason: "no reachable equation proved" });
-      }
-      if (report.confirmed > before && report.unread.length === failures) {
-        checked.add(fn.key);
-        report.checkedBy![name] = "reader";
-      } else {
-        incomplete.add(fn.key);
+    }
+    if (!coreConfirmedAll && !report.unread.length && !report.outside.length) {
+      for (const [name, fn] of c.functions) {
+        progress?.(name);
+        report.functions++;
+        const before = report.confirmed;
+        const failures = report.unread.length;
+        let n = 0;
+        for (const clause of fn.def.clauses) {
+          let parts: Clause[];
+          try { parts = cases(c, clause); }
+          catch (e) { report.equations++; report.unread.push({ name, reason: message(e) }); continue; }
+          for (const row of parts) {
+            const law = `back_${name}_${++n}`;
+            report.equations++;
+            try {
+              const goal = possible(() => obligation(c, fn, row));
+              if (!goal) { report.equations--; continue; }
+              const proof = prove(c, goal, row, law);
+              for (const helper of proof.used) used.add(helper);
+              for (const pattern of row.patterns) if (pattern.head === "$word" && pattern.args[1]) used.add(pattern.args[1].head);
+              lines.push(proof.text);
+              report.equations += proof.count - 1;
+              report.confirmed += proof.count;
+            } catch (e) {
+              if (e instanceof NaNPayload) {
+                report.equations--;
+                report.outside.push({ name: law, reason: e.message });
+                for (const [model, kind] of c.models) if (kind === "bits") used.add(model);
+                continue;
+              }
+              report.unread.push({ name: law, reason: source.explain(e) });
+            }
+          }
+        }
+        if (report.confirmed === before && report.unread.length === failures && !report.outside.length) {
+          report.unread.push({ name, reason: "no reachable equation proved" });
+        }
+        if (report.confirmed > before && report.unread.length === failures) {
+          checked.add(fn.key);
+          report.checkedBy![name] = "reader";
+        } else {
+          incomplete.add(fn.key);
+        }
       }
     }
     const statements = lawStatements(manifest, spec, read);
@@ -331,13 +373,17 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       }
     }
     if (!report.equations && !report.unread.length && !report.outside.length) reject("no runtime equations");
-    for (const p of report.outside) lines.push(`# Outside: ${p.name}: ${p.reason}`);
-    for (const p of report.expanded ?? []) lines.push(`# ${p.name}: ${p.reason}`);
-    for (const p of report.unread) lines.push(`# Unread: ${p.name.replace(/\s/g, " ")}`);
-    writeFileSync(back, lines.join("\n") + "\n");
-    if (report.confirmed) {
-      progress?.("whole proof file");
-      await source.checkFile(back);
+    if (coreConfirmedAll && coreProofFile && lines.length <= source.imports.length + 1) {
+      renameSync(coreProofFile, back);
+    } else {
+      for (const p of report.outside) lines.push(`# Outside: ${p.name}: ${p.reason}`);
+      for (const p of report.expanded ?? []) lines.push(`# ${p.name}: ${p.reason}`);
+      for (const p of report.unread) lines.push(`# Unread: ${p.name.replace(/\s/g, " ")}`);
+      writeFileSync(back, lines.join("\n") + "\n");
+      if (report.confirmed && !coreConfirmedAll) {
+        progress?.("whole proof file");
+        await source.checkFile(back);
+      }
     }
   } catch (e) {
     report.confirmed = 0;
