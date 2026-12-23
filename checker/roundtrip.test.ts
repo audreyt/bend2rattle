@@ -49,7 +49,9 @@ async function check(equations: string, kernel = source, rt = contract, links = 
     const lawsPath = lawsSource && join(dir, "LAWS.bend");
     if (lawsPath) writeFileSync(lawsPath, lawsSource);
     const report = await roundtrip(engine, path, dir, { laws: lawsPath });
-    return { report, back: readFileSync(join(dir, "roundtrip/Back.bend"), "utf8") };
+    const lawsCorePath = join(dir, "roundtrip/LawsCore.bend");
+    const lawsCore = (() => { try { return readFileSync(lawsCorePath, "utf8"); } catch { return ""; } })();
+    return { report, back: readFileSync(join(dir, "roundtrip/Back.bend"), "utf8"), lawsCore };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -57,7 +59,7 @@ async function check(equations: string, kernel = source, rt = contract, links = 
 
 test("checks both branches across line breaks", async () => {
   const { report, back } = await check(spec.replace("= n", "=\n  n"));
-  expect(report).toEqual({ functions: 1, equations: 2, confirmed: 2, unread: [], outside: [] });
+  expect(report).toEqual({ functions: 1, equations: 2, confirmed: 2, checkedBy: { pick: "reader" }, unread: [], outside: [] });
   expect(back).toContain("K.pick(False{}, n) == 0n");
 });
 
@@ -143,7 +145,7 @@ test("a function of LAWS.bend has to say the same too", async () => {
   const rt = `${contract}\n${signature("none", ["b"])}`;
   const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, row("none")], laws, { open: "(b : Bool) → specs.none b ≡ 0" });
   const { report, back } = await read(0);
-  expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, laws: 1, unread: [], outside: [] });
+  expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, laws: 1, checkedBy: { pick: "reader", none: "reader" }, lawsCheckedBy: { open: "core" }, unread: [], outside: [] });
   expect(back).toContain("{L.none(b) == K.pick(b, 0n) : Nat}");
   expect((await read(1)).report.unread.map((p) => p.name)).toEqual(["back_none_1"]);
 });
@@ -177,11 +179,12 @@ const inside = "(v : ℕ) → ltb v 10 ≡ true → specs.MkDigit v ≡ specs.Mk
 const computed = "specs.pick false 3 ≡ 0";
 
 test("a law and its translation follow from each other", async () => {
-  const { report, back } = await readLaws({ named, inside, computed });
+  const { report, back, lawsCore } = await readLaws({ named, inside, computed });
   expect(report.unread).toEqual([]);
   expect(report.laws).toBe(3);
-  // The pair and the record of LAWS.bend, from what Rattle has instead.
-  expect(back).toContain("given(b, n, Tuple{small_fst, small_snd})");
+  expect(report.lawsCheckedBy).toEqual({ named: "core", computed: "core", inside: "reader" });
+  // The pair of LAWS.bend in the one-tree core, and the fallback proof record.
+  expect(lawsCore).toContain("Tuple{v2_a, v2_b}");
   expect(back).toContain("given(L.Digit{v, digit_small})");
 });
 

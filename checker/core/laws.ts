@@ -13,7 +13,19 @@ export interface CoreLawsResult {
   readonly fallback: { name: string; reason: string }[];
   readonly outside: { name: string; reason: string }[];
   readonly errors: { name: string; reason: string }[];
+  readonly used?: string[];
   readonly proofFile?: string;
+}
+
+export interface CoreLawsPreloaded {
+  readonly read: (rel: string) => string;
+  readonly manifestText: string;
+  readonly rows: ReturnType<typeof links>;
+  readonly specText: string;
+  readonly spec: Specs;
+  readonly statements: ReturnType<typeof lawStatements>;
+  readonly source: Source;
+  readonly catalog: Catalog;
 }
 
 const CORE_PATH = join(dirname(import.meta.path), "laws_core.bend");
@@ -1076,7 +1088,7 @@ function buildLawsCoreSource(
   manifestDefs: ReadonlyMap<string, string>,
   lawsText: string,
   lawPairs: readonly LawPair[],
-): string {
+): { source: string; used: string[] } {
   const { helperDefs, preds, proofRecords } = extractLawsHelpers(lawsText);
 
   // Find every AnTT name and type referenced across the laws to check.
@@ -1950,9 +1962,10 @@ function buildLawsCoreSource(
       const liveNames = h.rec.live.map(([fn]) => fn);
       const allOpsPat = flatPat(Object.fromEntries(opsFields.map((f) => [f.name, f.name])));
       const predExpr = `mk_${h.predName}(${h.usedFields.join(", ")}, ${h.predArg})`;
+      let prCount = 0;
       const btOps = (t: BT): string => {
         switch (t.tag) {
-          case "BVar": return `P_${tname}{${liveNames.join(", ")}, rr}`;
+          case "BVar": return `P_${tname}{${liveNames.join(", ")}, rr${prCount++}}`;
           case "BNat": return `${t.s}n`;
           case "BCon": return `${t.name}{${btOps(t.args)}}`;
           case "BCall": {
@@ -1969,17 +1982,20 @@ function buildLawsCoreSource(
       const opSym = bendConcl.tag === "BPNe" ? "!=" : "==";
       const conclTy = bendConcl.ty === tname ? `P_${tname}<mk_${h.predName}(${h.usedFields.join(", ")})>` : bendConcl.ty;
       const bodyProp = `{${btOps(bendConcl.l)} ${opSym} ${btOps(bendConcl.r)} : ${conclTy}}`;
-      const pPat = `P_${tname}{${liveNames.join(", ")}, rr}`;
+      if (prCount !== 1) fallback(`proof-record binder used ${prCount} times in ${name}`);
+      let goalProp = bodyProp.replaceAll(`P_${tname}{${liveNames.join(", ")}, rr0}`, "b");
+      const unwrap = `C.epair_val(${predExpr}, @-rr0: ${predExpr} -> ${bodyProp}, proved(${liveNames.join(", ")}, r))(r)`;
+      const wrapTo = `C.EPair{h, rr0 => given(P_${tname}{${liveNames.join(", ")}, rr0})}`;
       out.push(
         `law from_rattle_${name}_go:\n` +
         opsFields.map((f) => `  for -${f.name}: ${f.sig}\n`).join("") +
         `  for proved: says_rt(${allOpsPat}, rt_${name}(), ${qsExpr})\n` +
         `  for b: P_${tname}<mk_${h.predName}(${h.usedFields.join(", ")})>\n` +
-        `  ${bodyProp.replaceAll(pPat, "b")}\n` +
+        `  ${goalProp}\n` +
         `def from_rattle_${name}_go(${opsFields.map((f) => f.name).join(", ")}, proved, b):\n` +
         `  match b:\n` +
         `    case P_${tname}{${liveNames.map((n) => `+${n}`).join(", ")}, r}:\n` +
-        `      C.epair_val(${predExpr}, @-rr: ${predExpr} -> ${bodyProp}, proved(${liveNames.join(", ")}, r))(r)\n`,
+        `      ${unwrap}\n`,
       );
       out.push(
         `law from_rattle_${name}:\n  for +ops: Ops\n  for proved: says_rt(ops, rt_${name}(), ${qsExpr})\n  says_bend(ops, bend_${name}())\n` +
@@ -1988,7 +2004,7 @@ function buildLawsCoreSource(
       out.push(
         `law to_rattle_${name}:\n  for +ops: Ops\n  for given: says_bend(ops, bend_${name}())\n  says_rt(ops, rt_${name}(), ${qsExpr})\n` +
         `def to_rattle_${name}(ops, given, ${liveNames.join(", ")}, h):\n` +
-        `  match ops:\n    case ${allOpsPat}: C.EPair{h, r => given(P_${tname}{${liveNames.join(", ")}, r})}\n`,
+        `  match ops:\n    case ${allOpsPat}: ${wrapTo}\n`,
       );
     } else if (usesSucc) {
       if (bendConcl.tag !== "BPEq" || bendConcl.r.tag !== "BSucc") fallback(`unsupported succ law ${name}`);
@@ -2170,7 +2186,7 @@ function buildLawsCoreSource(
     }
   }
 
-  return out.join("\n") + "\n";
+  return { source: out.join("\n") + "\n", used: [...literals.keys()] };
 }
 
 // ===========================================================================
@@ -2182,31 +2198,43 @@ export async function checkLawsCore(
   kernelPath: string,
   lawsPath: string,
   crateDir: string,
-  opts?: { proved?: boolean; workDir?: string },
+  opts?: { proved?: boolean; workDir?: string; preloaded?: CoreLawsPreloaded },
 ): Promise<CoreLawsResult> {
   const checked: string[] = [];
   const fb: { name: string; reason: string }[] = [];
   const outside: { name: string; reason: string }[] = [];
   const errors: { name: string; reason: string }[] = [];
+  const used = new Set<string>();
 
   const dir = opts?.workDir ?? join(crateDir, "roundtrip");
   mkdirSync(dir, { recursive: true });
   const proofPath = join(realpathSync(dir), "LawsCore.bend");
 
   try {
-    const read = (rel: string) => file(join(crateDir, rel)).toString("utf8");
-    const manifestText = read("bend2rattle.manifest.json");
-    crateName(manifestText, read);
-    const rows = links(manifestText, read("src/kernel.rt"));
-    const specText = read("specs/Lib.antt");
-    if (specText.length > 5_000_000) reject("specification exceeds reader limit");
-    const spec = parseSpecs(specText, new Set(rows.rows.map((r) => r.antt_name)));
-    rows.check(spec.data);
-    const statements = lawStatements(manifestText, spec, read);
-
-    const source = new Source(engine, kernelPath, lawsPath);
-    await source.load(proofPath);
-    const catalog = new Catalog(source, spec, rows);
+    let read: (rel: string) => string;
+    let manifestText: string;
+    let rows: ReturnType<typeof links>;
+    let specText: string;
+    let spec: Specs;
+    let statements: ReturnType<typeof lawStatements>;
+    let source: Source;
+    let catalog: Catalog;
+    if (opts?.preloaded) {
+      ({ read, manifestText, rows, specText, spec, statements, source, catalog } = opts.preloaded);
+    } else {
+      read = (rel: string) => file(join(crateDir, rel)).toString("utf8");
+      manifestText = read("bend2rattle.manifest.json");
+      crateName(manifestText, read);
+      rows = links(manifestText, read("src/kernel.rt"));
+      specText = read("specs/Lib.antt");
+      if (specText.length > 5_000_000) reject("specification exceeds reader limit");
+      spec = parseSpecs(specText, new Set(rows.rows.map((r) => r.antt_name)));
+      rows.check(spec.data);
+      statements = lawStatements(manifestText, spec, read);
+      source = new Source(engine, kernelPath, lawsPath);
+      await source.load(proofPath);
+      catalog = new Catalog(source, spec, rows);
+    }
 
     const lawsText = file(lawsPath).toString("utf8");
     const { order, blocks: bendBlocks } = extractBendLawBlocks(lawsText);
@@ -2271,48 +2299,78 @@ export async function checkLawsCore(
       }
     }
 
-    if (!pairs.length) return { checked, fallback: fb, outside, errors };
+    if (!pairs.length) return { checked, fallback: fb, outside, errors, used: [] };
 
     const manifestDefs = new Map(rows.rows.map((r) => [r.antt_name, r.bend_name]));
-    let proofSource: string;
-    try {
-      proofSource = buildLawsCoreSource(source, catalog, spec, specText, manifestDefs, lawsText, pairs);
-    } catch (e) {
-      if (e instanceof Fallback) {
-        for (const p of pairs) fb.push({ name: p.name, reason: e.message });
-        return { checked, fallback: fb, outside, errors };
-      }
-      throw e;
-    }
-
     copyFileSync(CORE_PATH, join(dirname(proofPath), "laws_core.bend"));
-    writeFileSync(proofPath, proofSource);
 
-    // Check LawsCore.bend directly with the pinned Bend compiler (against engine.base).
-    const book = forkBook(engine.base);
-    try {
-      await engine.bend.book_load(book, proofPath, "", new Map(engine.seen));
-      engine.bend.book_valid(book, engine.base.order.length);
-      if (book.hols !== 0) reject("unfinished proof file");
-      for (const [k, d] of Object.entries(book.tlds)) {
-        if (d.$ === "Def" && d.u && !(k in engine.base.tlds)) reject(`unsafe definition in proof file: ${k}`);
+    const verifyBatch = async (batch: readonly LawPair[]): Promise<{ ok: true; used: string[] } | { ok: false; fallback?: string; reason: string; failing?: string }> => {
+      let built: { source: string; used: string[] };
+      try {
+        built = buildLawsCoreSource(source, catalog, spec, specText, manifestDefs, lawsText, batch);
+      } catch (e) {
+        if (e instanceof Fallback) return { ok: false, fallback: e.message, reason: e.message };
+        throw e;
       }
-      // Confirm every expected theorem was checked.
-      for (const { name } of pairs) {
-        for (const prefix of ["text_rt_", "reads_rt_", "text_bend_", "reads_bend_", "from_rattle_", "to_rattle_", "real_from_rattle_", "real_to_rattle_"]) {
-          if (!(prefix + name in book.tlds)) reject(`missing theorem ${prefix}${name}`);
+      writeFileSync(proofPath, built.source);
+      const book = forkBook(engine.base);
+      try {
+        await engine.bend.book_load(book, proofPath, "", new Map(engine.seen));
+        engine.bend.book_valid(book, engine.base.order.length);
+        if (book.hols !== 0) reject("unfinished proof file");
+        for (const [k, d] of Object.entries(book.tlds)) {
+          if (d.$ === "Def" && d.u && !(k in engine.base.tlds)) reject(`unsafe definition in proof file: ${k}`);
         }
-        checked.push(name);
+        for (const { name } of batch) {
+          for (const prefix of ["text_rt_", "reads_rt_", "text_bend_", "reads_bend_", "from_rattle_", "to_rattle_", "real_from_rattle_", "real_to_rattle_"]) {
+            if (!(prefix + name in book.tlds)) reject(`missing theorem ${prefix}${name}`);
+          }
+        }
+        return { ok: true, used: built.used };
+      } catch (e) {
+        const reason = source.explain(e);
+        const loc = /Location:\s+(?:text_rt_|reads_rt_|text_bend_|reads_bend_|from_rattle_|to_rattle_|real_from_rattle_|real_to_rattle_)(\w+)/.exec(reason);
+        const failing = loc?.[1]?.replace(/_go$/, "");
+        return { ok: false, reason, failing: failing && batch.some((p) => p.name === failing) ? failing : undefined };
       }
-    } catch (e) {
-      const reason = source.explain(e);
-      const loc = /Location:\s+(?:text_rt_|reads_rt_|text_bend_|reads_bend_|from_rattle_|to_rattle_|real_from_rattle_|real_to_rattle_)(\w+)/.exec(reason);
-      const failing = loc?.[1]?.replace(/_go$/, "");
-      errors.push({ name: failing && pairs.some((p) => p.name === failing) ? failing : "LawsCore", reason });
+    };
+
+    const batchRes = await verifyBatch(pairs);
+    if (batchRes.ok) {
+      for (const p of pairs) checked.push(p.name);
+      for (const u of batchRes.used) used.add(u);
+    } else if (batchRes.fallback && pairs.length === 1) {
+      fb.push({ name: pairs[0]!.name, reason: batchRes.fallback });
+      return { checked, fallback: fb, outside, errors, used: [] };
+    } else if (!batchRes.fallback && pairs.length === 1) {
+      errors.push({ name: batchRes.failing ?? pairs[0]!.name, reason: batchRes.reason });
+    } else {
+      // Isolate per-law results when a multi-law batch fails or hits a per-law fallback.
+      const passing: LawPair[] = [];
+      for (const p of pairs) {
+        if (!batchRes.fallback && p.name === batchRes.failing) {
+          errors.push({ name: p.name, reason: batchRes.reason });
+          continue;
+        }
+        const one = await verifyBatch([p]);
+        if (one.ok) {
+          checked.push(p.name);
+          passing.push(p);
+          for (const u of one.used) used.add(u);
+        } else if (one.fallback) {
+          fb.push({ name: p.name, reason: one.fallback });
+        } else {
+          errors.push({ name: p.name, reason: one.reason });
+        }
+      }
+      if (passing.length) {
+        const built = buildLawsCoreSource(source, catalog, spec, specText, manifestDefs, lawsText, passing);
+        writeFileSync(proofPath, built.source);
+      }
     }
-    return { checked, fallback: fb, outside, errors, proofFile: proofPath };
+    return { checked, fallback: fb, outside, errors, used: [...used], proofFile: proofPath };
   } catch (e) {
     errors.push({ name: "crate", reason: message(e) });
-    return { checked, fallback: fb, outside, errors };
+    return { checked, fallback: fb, outside, errors, used: [] };
   }
 }

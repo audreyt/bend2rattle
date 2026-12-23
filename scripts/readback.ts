@@ -61,10 +61,16 @@ async function isolated(kernel: string, out: string): Promise<Report> {
     env: { ...process.env, B2R_TRACE_CHECK: "1" }, stdout: "pipe", stderr: "pipe", timeout: 12_000,
   });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  const totals = /^ROUNDTRIP functions=(\d+) equations=(\d+) confirmed=(\d+) outside=(\d+) unread=(\d+)$/m.exec(stdout);
+  const totals = /^ROUNDTRIP functions=(\d+) equations=(\d+) confirmed=(\d+)(?: core=\d+ reader=\d+)?(?: laws=\d+(?: core_laws=\d+ reader_laws=\d+)?)? outside=(\d+) unread=(\d+)$/m.exec(stdout);
   const unread = [...stderr.matchAll(/^UNREAD (.*?): (.*)$/gm)].map(([, name, reason]) => ({ name: name!, reason: reason! }));
   const outside = [...stderr.matchAll(/^OUTSIDE (.*?): (.*)$/gm)].map(([, name, reason]) => ({ name: name!, reason: reason! }));
   const expanded = [...stderr.matchAll(/^EXPANDED (.*?): (.*)$/gm)].map(([, name, reason]) => ({ name: name!, reason: reason! }));
+  const checkedBy: Record<string, "core" | "reader"> = {};
+  const fallback: { name: string; reason: string }[] = [];
+  for (const [, name, by, why] of stdout.matchAll(/^CHECKED (?!laws:|law )(.*?): (core|reader)(?: \((.*)\))?$/gm)) {
+    checkedBy[name!] = by as "core" | "reader";
+    if (by === "reader" && why) fallback.push({ name: name!, reason: why });
+  }
   if (child.signalCode === "SIGTERM") {
     const last = [...stderr.matchAll(/^CHECKING (.*)$/gm)].at(-1)?.[1] ?? "source and spec loading";
     throw new Error(`checker timed out after 12 seconds: ${last}`);
@@ -72,7 +78,16 @@ async function isolated(kernel: string, out: string): Promise<Report> {
   if (!totals || outside.length !== Number(totals[4]) || unread.length !== Number(totals[5]) || code !== (unread.length ? 1 : 0)) {
     throw new Error(`checker ${child.signalCode ?? code}: ${stderr.slice(0, 160)}`);
   }
-  return { functions: Number(totals[1]), equations: Number(totals[2]), confirmed: Number(totals[3]), outside, unread, expanded };
+  return {
+    functions: Number(totals[1]),
+    equations: Number(totals[2]),
+    confirmed: Number(totals[3]),
+    outside,
+    unread,
+    expanded,
+    ...(Object.keys(checkedBy).length ? { checkedBy } : {}),
+    ...(fallback.length ? { fallback } : {}),
+  };
 }
 
 // The full distribution is supplied by the caller. Never find executables
@@ -146,13 +161,31 @@ if (verdict) {
   for (const [reason, rows] of groups) console.log(`VERDICT ${reason}: ${rows.length}`);
 }
 writeFileSync(join(dir, "report.json"), JSON.stringify(results, null, 2) + "\n");
+const coreFull = (r: Result) => {
+  if (!passed(r)) return false;
+  const entries = Object.entries(r.report?.checkedBy ?? {});
+  return entries.length > 0 && entries.every(([, by]) => by === "core");
+};
 for (const r of results) {
   const error = r.report?.unread[0];
   for (const p of r.report?.outside ?? []) console.log(`OUTSIDE ${r.name}: ${p.name}: ${p.reason}`);
   if (!passed(r) && !outside(r)) console.log(`UNREAD ${r.name}: ${(r.failed ?? `${error?.name}: ${error?.reason}`).replace(/\s+/g, " ").slice(0, 210)}`);
+  if (passed(r)) {
+    const entries = Object.entries(r.report?.checkedBy ?? {});
+    const fns = entries.map(([fn, by]) => `${fn}=${by}`).join(", ");
+    if (coreFull(r)) {
+      console.log(`CORE ${r.name}: ${fns}`);
+    } else {
+      const reasons = [...new Set((r.report?.fallback ?? []).map((p) => p.reason))].join("; ");
+      console.log(`FALLBACK ${r.name}: ${fns}${reasons ? ` — ${reasons}` : ""}`);
+    }
+  }
   if (passed(r) && r.mutation && !r.mutation.rejected) console.log(`ACCEPTED MUTATION ${r.name}: ${r.mutation.kind}`);
 }
 const count = results.filter(passed).length;
+const coreCount = results.filter(coreFull).length;
+const fnCounts = (kind: "core" | "reader") =>
+  results.reduce((n, r) => n + Object.values(r.report?.checkedBy ?? {}).filter((b) => b === kind).length, 0);
 const verified = results.filter((r) => r.verdict?.status === "passed").length;
 const failed = results.filter((r) => r.failed?.startsWith("generation:")).length;
 const cases = results.length - failed;
@@ -164,5 +197,5 @@ if (mutate && accepted) {
 }
 if (mutate) console.log(`MUTATION changed=${results.filter((r) => r.mutation).length} rejected=${rejected} accepted=${accepted} inconclusive=${cases - accepted - rejected}`);
 const total = (key: "equations" | "confirmed") => results.reduce((n, r) => n + (r.report?.[key] ?? 0), 0);
-console.log(`ROUNDTRIP inputs=${jobs.length} generated=${cases} confirmed=${count} verdict=${verdict ? verified : "off"} outside=${excluded} unread=${cases - count - excluded} generation_failed=${failed} equations=${total("equations")} confirmed_equations=${total("confirmed")} checker_seconds=${((checked - start) / 1000).toFixed(1)} seconds=${((performance.now() - start) / 1000).toFixed(1)}`);
+console.log(`ROUNDTRIP inputs=${jobs.length} generated=${cases} confirmed=${count} core_confirmed=${coreCount} reader_confirmed=${count - coreCount} core_functions=${fnCounts("core")} reader_functions=${fnCounts("reader")} verdict=${verdict ? verified : "off"} outside=${excluded} unread=${cases - count - excluded} generation_failed=${failed} equations=${total("equations")} confirmed_equations=${total("confirmed")} checker_seconds=${((checked - start) / 1000).toFixed(1)} seconds=${((performance.now() - start) / 1000).toFixed(1)}`);
 if (count + excluded !== cases || !cases || results.some((r) => r.failed && (!r.failed.startsWith("generation:") || r.name !== "hole")) || (verdict && verified !== count) || (mutate && rejected !== count) || ((small || official) && failed) || (small && count !== sample.length)) process.exitCode = 1;

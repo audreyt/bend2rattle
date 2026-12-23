@@ -8,6 +8,7 @@ import { Catalog, message, type Function, type Problem } from "./catalog.ts";
 import { file } from "./check.ts";
 import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
 import { crateName, lawStatements, links } from "./contracts.ts";
+import { checkLawsCore } from "./core/laws.ts";
 import { checkGuards } from "./guards.ts";
 import { readLaw } from "./laws.ts";
 import { Reader } from "./reader.ts";
@@ -16,9 +17,50 @@ import { infer } from "./primitives.ts";
 import { reject } from "./source.ts";
 import { deepen } from "./stack.ts";
 
-export type Report = { functions: number; equations: number; confirmed: number; laws?: number; unread: Problem[]; outside: Problem[]; expanded?: Problem[] };
+export type CheckedBy = "core" | "reader";
+export type Report = {
+  functions: number;
+  equations: number;
+  confirmed: number;
+  laws?: number;
+  unread: Problem[];
+  outside: Problem[];
+  expanded?: Problem[];
+  checkedBy?: Record<string, CheckedBy>;
+  lawsCheckedBy?: Record<string, CheckedBy>;
+  fallback?: Problem[];
+};
 export function summary(r: Report) {
-  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed}${r.laws === undefined ? "" : ` laws=${r.laws}`} outside=${r.outside.length} unread=${r.unread.length}`;
+  const fns = Object.values(r.checkedBy ?? {});
+  const core = fns.filter((k) => k === "core").length;
+  const reader = fns.filter((k) => k === "reader").length;
+  const lws = Object.values(r.lawsCheckedBy ?? {});
+  const coreLaws = lws.filter((k) => k === "core").length;
+  const readerLaws = lws.filter((k) => k === "reader").length;
+  const fnPart = fns.length ? ` core=${core} reader=${reader}` : "";
+  const lawPart = r.laws === undefined ? "" : ` laws=${r.laws}${lws.length ? ` core_laws=${coreLaws} reader_laws=${readerLaws}` : ""}`;
+  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed}${fnPart}${lawPart} outside=${r.outside.length} unread=${r.unread.length}`;
+}
+export function formatAttribution(r: Report): string[] {
+  const out: string[] = [];
+  const reasons = new Map((r.fallback ?? []).map((p) => [p.name, p.reason]));
+  for (const [name, by] of Object.entries(r.checkedBy ?? {})) {
+    const why = by === "reader" ? reasons.get(name) : undefined;
+    out.push(`CHECKED ${name}: ${by}${why ? ` (${why})` : ""}`);
+  }
+  const lws = Object.entries(r.lawsCheckedBy ?? {});
+  if (lws.length) {
+    const core = lws.filter(([, b]) => b === "core").length;
+    const reader = lws.length - core;
+    out.push(`CHECKED laws: core=${core} reader=${reader}`);
+    for (const [name, by] of lws) {
+      if (by === "reader") {
+        const why = reasons.get(`law ${name}`);
+        out.push(`CHECKED law ${name}: reader${why ? ` (${why})` : ""}`);
+      }
+    }
+  }
+  return out;
 }
 
 // An inlined function has no independent contract. Follow every use back to
@@ -173,6 +215,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       writeFileSync(back, [...lines, ...c.outside.map((p) => `# Outside: ${p.name}: ${p.reason}`)].join("\n") + "\n");
       return report;
     }
+    if (c.functions.size) report.checkedBy = {};
     for (const [name, fn] of c.functions) {
       progress?.(name);
       report.functions++;
@@ -209,24 +252,55 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       if (report.confirmed === before && report.unread.length === failures && !report.outside.length) {
         report.unread.push({ name, reason: "no reachable equation proved" });
       }
-      if (report.confirmed > before && report.unread.length === failures) checked.add(fn.key);
-      else incomplete.add(fn.key);
+      if (report.confirmed > before && report.unread.length === failures) {
+        checked.add(fn.key);
+        report.checkedBy![name] = "reader";
+      } else {
+        incomplete.add(fn.key);
+      }
     }
     const statements = lawStatements(manifest, spec, read);
     if (statements.size) report.laws = 0;
     if (statements.size && !laws) report.unread.push({ name: "laws", reason: "needs --laws LAWS.bend" });
-    else for (const [name, statement] of statements) {
-      progress?.(`law ${name}`);
-      try {
-        const law = readLaw(c, name, statement);
-        lines.push(law.text);
-        for (const helper of law.used) used.add(helper);
-        if (law.less && !proved) report.outside.push({ name: `law ${name}`, reason: law.less });
-        else report.laws!++;
-      } catch (e) { report.unread.push({ name: `law ${name}`, reason: source.explain(e) }); }
+    else if (statements.size && laws) {
+      report.lawsCheckedBy = {};
+      progress?.("laws core");
+      const coreLaws = await checkLawsCore(engine, kernel, laws, out, {
+        proved,
+        workDir: dirname(back),
+        preloaded: { read, manifestText: manifest, rows, specText: text, spec, statements, source, catalog: c },
+      });
+      for (const helper of coreLaws.used ?? []) used.add(helper);
+      for (const name of coreLaws.checked) {
+        report.laws!++;
+        report.lawsCheckedBy[name] = "core";
+      }
+      for (const p of coreLaws.outside) report.outside.push({ name: `law ${p.name}`, reason: p.reason });
+      for (const p of coreLaws.errors) {
+        const label = p.name === "crate" || p.name === "LawsCore" ? p.name : `law ${p.name}`;
+        report.unread.push({ name: label, reason: p.reason });
+      }
+      for (const fb of coreLaws.fallback) {
+        const statement = statements.get(fb.name);
+        if (!statement) continue;
+        progress?.(`law ${fb.name} (reader)`);
+        (report.fallback ??= []).push({ name: `law ${fb.name}`, reason: fb.reason });
+        try {
+          const law = readLaw(c, fb.name, statement);
+          lines.push(law.text);
+          for (const helper of law.used) used.add(helper);
+          if (law.less && !proved) report.outside.push({ name: `law ${fb.name}`, reason: law.less });
+          else {
+            report.laws!++;
+            report.lawsCheckedBy[fb.name] = "reader";
+          }
+        } catch (e) { report.unread.push({ name: `law ${fb.name}`, reason: source.explain(e) }); }
+      }
     }
-    for (const [key, d] of Object.entries(source.book.tlds)) {
-      if (key.startsWith("L:") && d.$ === "Def" && d.l && !statements.has(key.slice(2))) report.unread.push({ name: `law ${key.slice(2)}`, reason: "Rattle does not prove it" });
+    if (!statements.size || !laws) {
+      for (const [key, d] of Object.entries(source.book.tlds)) {
+        if (key.startsWith("L:") && d.$ === "Def" && d.l && !statements.has(key.slice(2))) report.unread.push({ name: `law ${key.slice(2)}`, reason: "Rattle does not prove it" });
+      }
     }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);
@@ -284,6 +358,7 @@ if (import.meta.main) {
   for (const { name, reason } of report.outside) console.error(`OUTSIDE ${name}: ${reason}`);
   for (const { name, reason } of report.expanded ?? []) console.error(`EXPANDED ${name}: ${reason}`);
   for (const { name, reason } of report.unread) console.error(`UNREAD ${name}: ${reason.replace(/\s+/g, " ").slice(0, 360)}`);
+  for (const line of formatAttribution(report)) console.log(line);
   console.log(summary(report));
   if (report.unread.length || report.equations !== report.confirmed) process.exitCode = 1;
 }

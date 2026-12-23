@@ -121,7 +121,7 @@ function write(files: readonly OutputFile[], dir: string): void {
 /** Let the reader turn the specs back into laws about the source. Return them, if Bend proves them all. */
 async function readBack(files: readonly OutputFile[], kernel: string, laws: string | undefined, proved: boolean): Promise<OutputFile[]> {
   const { compiler } = await import("../checker/book.ts");
-  const { roundtrip, summary } = await import("../checker/roundtrip.ts");
+  const { formatAttribution, roundtrip, summary } = await import("../checker/roundtrip.ts");
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
   try {
     write(files, dir);
@@ -130,6 +130,7 @@ async function readBack(files: readonly OutputFile[], kernel: string, laws: stri
     if (open.length || report.confirmed !== report.equations) {
       throw new Error(["--read-back wrote nothing. Bend did not confirm:", ...open.map((p) => `  ${p.name}: ${p.reason.replace(/\s+/g, " ").slice(0, 300)}`)].join("\n"));
     }
+    for (const line of formatAttribution(report)) console.log(line);
     console.log(summary(report));
     return readdirSync(join(dir, "roundtrip")).sort().map((name) => {
       const relPath = join("roundtrip", name);
