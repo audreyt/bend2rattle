@@ -41,6 +41,7 @@ import {
   type SpecFileAst,
   type Tree,
   unreadName,
+  splitCommas,
 } from "./spec_common.ts";
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { Guards } from "./guard_proofs.ts";
@@ -129,40 +130,6 @@ interface BackLaw {
   resultType: string;
   body: string;
   rawText: string;
-}
-
-function splitCommas(s: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let now = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (ch === '"') {
-      now += ch;
-      i++;
-      while (i < s.length) {
-        now += s[i]!;
-        if (s[i] === "\\" && i + 1 < s.length) {
-          i++;
-          now += s[i]!;
-        } else if (s[i] === '"') {
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if ("({[<".includes(ch)) depth++;
-    else if (")}]>".includes(ch) && !(ch === ">" && (s[i - 1] === "-" || s[i - 1] === "="))) depth--;
-    if (ch === "," && depth === 0) {
-      out.push(now.trim());
-      now = "";
-    } else {
-      now += ch;
-    }
-  }
-  if (now.trim()) out.push(now.trim());
-  return out;
 }
 
 function parseEmittedLaws(text: string, anttName: string): BackLaw[] {

@@ -142,11 +142,11 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/meaning.bend` | 132 | Strict operational semantics, fail-closed `decided` patterns, lazy dispatch |
 | `checker/core/bin.bend` | 259 | Canonical binary naturals, `2^32`/`2^64` arithmetic, `Word(n)`/`U32`/`Char` conversions, `fits_u64` |
 | `checker/core/ranges.bend` | 310 | Numbers below `2^32` and words of the right width wherever the table decodes one |
-| `checker/core/guards.bend` | 300 | What a `_fits` guard may ask for, and where it may be false |
+| `checker/core/guards.bend` | 290 | What a `_fits` guard may ask for, and where it may be false |
 | `checker/core/f32.bend` | 210 | The table of the F32 operations, used only if a file has floats |
-| **Spec core subtotal** | **1,715** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
+| **Spec core subtotal** | **1,705** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
 | `checker/core/laws_core.bend` | 770 | One-tree law ASTs, exact printers, readability, parametric equivalence |
-| **Total trusted Bend core** | **2,485** | **All seven trusted `.bend` modules** |
+| **Total trusted Bend core** | **2,475** | **All seven trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/contracts.ts` | 178 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json` |
 | `checker/book.ts` | 334 | Runs the pinned Bend compiler and loads the original module |
@@ -169,9 +169,9 @@ the proof file.
 
 Everything else in `checker/core/` only writes proofs, or proves lemmas:
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
-(923 lines), `spec.ts` (5,708 lines), `effects_core.ts` (6,696 lines),
-`laws.ts` (2,450 lines), `spec_common.ts` (696 lines), `f32.ts` (163 lines),
-`ranges.ts` (52 lines) and `guard_proofs.ts` (92 lines). Bend rejects any bad proof from them.
+(923 lines), `spec.ts` (5,675 lines), `effects_core.ts` (6,687 lines),
+`laws.ts` (2,450 lines), `spec_common.ts` (730 lines), `f32.ts` (163 lines),
+`ranges.ts` (52 lines) and `guard_proofs.ts` (121 lines). Bend rejects any bad proof from them.
 
 ### Numbers that fit
 
@@ -199,9 +199,16 @@ each guard with the tree of its function. In each branch, the guard may ask only
 * the guard of a function that it calls there, with the same arguments.
 
 A guard also says `false` where the types leave no input, such as `WNil` for a `Word` of
-`n+1` bits. For each such guard, Bend proves that it says the same for every input of the
-original function if `false` has no value at all. One exception is in the rule itself: where
-a program starts, the guard may be false for a handle that only the host has.
+`n+1` bits. `file_rules_out` names each such guard, and no name of a function or a
+constructor makes an exception. For each guard on that list, the proof file has to have:
+
+* `never_X_fits`: for every input of the original function, the guard still has a value if
+  `false` has none. The theorem says `== Ok{Boo{}, ..}`, so a guard that has no value at all
+  does not pass.
+* For `start_X_fits`, which starts an action of the program: one `never_start_X_fits_C` for
+  each constructor `C` of that type, for all its fields, and `host_H` for the one constructor
+  `H` that is left. `host_H` says that `H` stands for no action of the original program, of
+  type `IO(..)`. Only the host has such a handle, so the guard may be false for it.
 
 ### F32
 
@@ -553,7 +560,7 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 2,485-line Bend core
+For crates checked by the Bend core (`core`), trust the 2,475-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `laws_core.bend`), the per-crate table of names, `checker/contracts.ts`,
 and `checker/book.ts` (904 lines with their imports). For crates that fall

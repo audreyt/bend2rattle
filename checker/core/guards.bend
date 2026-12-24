@@ -259,42 +259,32 @@ def guards_ok(+sf: SpecFile, functions: List<&2, String>, required: List<&2, Str
 
 # --- A guard may be false only where the types leave no input ---
 # no_false gives such an answer no value. For each guard that rules_out names, the proof file
-# shows that for the inputs of the original function this makes no difference.
+# shows that it still has one for the inputs of the original function.
 
-def no_false(t: T, +host: String) -> T:
+def no_false(t: T) -> T:
   match t:
     case Nm{+s}: pick_t(String.eq(s, "false"), _ => No{}, _ => Nm{s})
-    case Pa{u}: Pa{no_false(u, host)}
-    case Op{+o, +x, +y}: pick_t(String.eq(o, "&&"), _ => Op{o, no_false(x, host), no_false(y, host)}, _ => Op{o, x, y})
-    case Le{v, ty, x, u}: Le{v, ty, x, no_false(u, host)}
-    case El{x, arms}: El{x, no_false(arms, host)}
-    case Ar{+c, vs, +u, n}: Ar{c, vs, pick_t(String.eq(c, host), _ => u, _ => no_false(u, host)), no_false(n, host)}
-    case Ap{+f, +x}: pick_t(String.eq(head(flat(f)), "cond"), _ => Ap{no_false(f, host), no_false(x, host)}, _ => Ap{f, x})
-    case ApNl{+f, +x}: pick_t(String.eq(head(flat(f)), "cond"), _ => ApNl{no_false(f, host), no_false(x, host)}, _ => ApNl{f, x})
+    case Pa{u}: Pa{no_false(u)}
+    case Op{+o, +x, +y}: pick_t(String.eq(o, "&&"), _ => Op{o, no_false(x), no_false(y)}, _ => Op{o, x, y})
+    case Le{v, ty, x, u}: Le{v, ty, x, no_false(u)}
+    case El{x, arms}: El{x, no_false(arms)}
+    case Ar{c, vs, u, n}: Ar{c, vs, no_false(u), no_false(n)}
+    case Ap{+f, +x}: pick_t(String.eq(head(flat(f)), "cond"), _ => Ap{no_false(f), no_false(x)}, _ => Ap{f, x})
+    case ApNl{+f, +x}: pick_t(String.eq(head(flat(f)), "cond"), _ => ApNl{no_false(f), no_false(x)}, _ => ApNl{f, x})
     case u: u
-# Where a program starts, the host has a handle that no program can make.
-def starts(p: String, s: String) -> Bool:
-  match p s:
-    case SNil{} _: True{}
-    case SCon{c, r} SCon{d, q}: Bool.and(Char.is_eq(c, d), starts(r, q))
-    case _ _: False{}
-def host_of(name: String, sig: Maybe<&2, List<&2, String>>) -> String:
-  match sig:
-    case Some{Con{ty, _}}: Bool.pick(String, starts("start_", name), String.append(ty, "Handle"), "")
-    case _: ""
-def no_false_eqs(es: List<&2, Eq>, +host: String) -> List<&2, Eq>:
+def no_false_eqs(es: List<&2, Eq>) -> List<&2, Eq>:
   match es:
     case Nil{}: []
-    case Eq{l, r} <> q: Eq{l, no_false(r, host)} <> no_false_eqs(q, host)
-def loses(es: List<&2, Eq>, +host: String) -> Bool:
+    case Eq{l, r} <> q: Eq{l, no_false(r)} <> no_false_eqs(q)
+def loses(es: List<&2, Eq>) -> Bool:
   match es:
     case Nil{}: False{}
-    case Eq{_, +r} <> q: Bool.or(Bool.not(t_eq(flat(r), flat(no_false(r, host)))), loses(q, host))
+    case Eq{_, +r} <> q: Bool.or(Bool.not(t_eq(flat(r), flat(no_false(r)))), loses(q))
 def rules_out_go(names: List<&2, String>, +sf: SpecFile) -> List<&2, String>:
   match names:
     case Nil{}: []
     case +name <> r:
       +rest = rules_out_go(r, sf)
-      Bool.pick(List<&2, String>, loses(def_eqs(sf, name), host_of(name, def_sig(sf, name))), name <> rest, rest)
+      Bool.pick(List<&2, String>, loses(def_eqs(sf, name)), name <> rest, rest)
 def rules_out(+sf: SpecFile, functions: List<&2, String>) -> List<&2, String>:
   rules_out_go(guards_of(file_defs(sf), all_def_names(file_defs(sf)), functions), sf)

@@ -127,6 +127,70 @@ test("a guard is false only where the types leave no input", async () => {
   });
 }, 120_000);
 
+test("no name of a function or a constructor lets a guard be false", async () => {
+  const foo = (name: string) => `type Foo is Data:
+  FooHandle{n: Nat}
+  FooOther{}
+
+def ${name}(x: Foo) -> Nat:
+  match x:
+    case FooHandle{n}: Nat.add(n, 3n)
+    case FooOther{}: 0n
+`;
+  const sum = /(FooHandle \w+ ↦ )\(ltb [^|]*\(18446744073709551616\)\)/;
+  for (const [name, cases] of [
+    ["start_it", [[sum, "$1false"], [/(FooOther ↦ )true/, "$1false"]]],
+    ["begin_it", [[sum, "$1false"]]],
+  ] as const) {
+    await withCrate(foo(name), async (crate, kernel, spec) => {
+      const honest = await checkSpecCore(engine, kernel, crate);
+      expect(honest.errors).toEqual([]);
+      expect(honest.checked).toContain(name);
+      await bendSays(kernel, spec, [name], [`${name}_fits`], true, []);
+      for (const [from, to] of cases) {
+        const changed = spec.replace(from, to);
+        expect(changed, name).not.toBe(spec);
+        await bendSays(kernel, changed, [name], [`${name}_fits`], true, [`${name}_fits`]);
+        writeFileSync(join(crate, "specs/Lib.antt"), changed);
+        expect((await checkSpecCore(engine, kernel, crate)).errors.length, `${name}: ${to}`).toBeGreaterThan(0);
+      }
+    });
+  }
+}, 120_000);
+
+test("a handle of the user is no handle of the host, also next to IO.spawn", async () => {
+  await withCrate(`type Server is Data:
+  ServerHandle{port: Nat}
+  ServerOff{}
+
+def start_server(s: Server) -> Nat:
+  match s:
+    case ServerHandle{port}: Nat.add(port, 3n)
+    case ServerOff{}: 0n
+
+def say(n: Nat) -> IO(Unit):
+  match n:
+    case 0n: IO.print("a")
+    case 1n+_: IO.print("b")
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    IO.spawn(Unit, say(1n))
+    say(start_server(ServerHandle{1n}))
+`, async (crate, kernel, spec) => {
+    const honest = await checkEffectsCore(engine, kernel, crate);
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.checked).toContain("start_server");
+    expect(spec).toContain("start_IOUnit_fits");
+    const changed = spec.replace(/(start_server_fits .*ServerHandle \w+ ↦ )\(ltb [^|]*\(18446744073709551616\)\)/, "$1false");
+    expect(changed).not.toBe(spec);
+    writeFileSync(join(crate, "specs/Lib.antt"), changed);
+    const wrong = await checkEffectsCore(engine, kernel, crate);
+    expect(wrong.errors.map((p) => p.reason).join("\n")).toContain("same_start_server_fits");
+  });
+}, 120_000);
+
 test("only the handle of the host may be ruled out where a program starts", async () => {
   await withCrate(`def wait() -> IO(Unit):
   IO.print("a")
@@ -143,7 +207,7 @@ def main() -> IO(Unit):
     expect(changed).not.toBe(spec);
     writeFileSync(join(crate, "specs/Lib.antt"), changed);
     const wrong = await checkEffectsCore(engine, kernel, crate);
-    expect(wrong.fallback.map((p) => p.reason)).toContain("the guard of start_IOUnit rules out an input");
+    expect(wrong.errors.map((p) => p.reason).join("\n")).toContain("never_start_IOUnit_fits_M_IOUnit1");
     expect((await roundtrip(engine, kernel, crate)).unread.length).toBeGreaterThan(0);
   });
 }, 120_000);

@@ -22,6 +22,7 @@ import {
   stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
   type DataAst, type DefAst, type SpecFileAst, type Tree,
   unreadName,
+  splitCommas,
 } from "./spec_common.ts";
 import { Guards } from "./guard_proofs.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
@@ -390,25 +391,6 @@ def char_is_eq_nat(a, b):
 
 function normBendType(t: string): string {
   return t.replace(/&2\s*<&>\s*&2/g, "&2").replace(/&1\s*<&>\s*&[12]|&2\s*<&>\s*&1/g, "&1").trim();
-}
-
-function splitCommas(s: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let now = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if ("({[<".includes(ch)) depth++;
-    else if (")}]>".includes(ch) && !(ch === ">" && (s[i - 1] === "-" || s[i - 1] === "="))) depth--;
-    if (ch === "," && depth === 0) {
-      out.push(now.trim());
-      now = "";
-    } else {
-      now += ch;
-    }
-  }
-  if (now.trim()) out.push(now.trim());
-  return out;
 }
 
 function isBendData(catalog: Catalog, rawType: string): boolean {
@@ -4674,7 +4656,16 @@ function emitEffectsAndProofs(
           `def mean_${cl.dispatchDefName}_${lc.tag}(${fNames.join(", ")}):\n  {==}\n`,
         );
       }
+      if (guarded.of(cl.dispatchDefName)) {
+        out.push(guarded.showActions(cl.dispatchDefName, `T_${cl.antt}`, cl.localCtors.map((lc) => ({
+          constructor: `M_${lc.tag}`, fields: lc.fieldAnTTs.map((ft) => model.typeByAnTT.get(ft)!.elType),
+        }))));
+      }
       if (cl.hasHandle && cl.handleCtor) {
+        const none = hNoneArgs().map((h) => `, ${h}`).join("");
+        out.push(
+          `law host_${cl.handleCtor}:\n  for +id: Nat\n  {dec_${cl.antt}(M_${cl.handleCtor}{id}${none}) == None{} : Maybe<&1, IO(${sm.resBend})>}\ndef host_${cl.handleCtor}(id):\n  match id:\n    case 0n: {==}\n    case 1n+_: {==}\n`,
+        );
         if (cl.fitsDefName) {
           coveredArms.add(`${cl.dispatchDefName}:${cl.handleCtor}`);
           out.push(
