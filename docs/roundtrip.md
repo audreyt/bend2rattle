@@ -369,7 +369,7 @@ bun scripts/readback.ts --mutate
 bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 ```
 
-CI runs the 123 checker tests and the 18-library sample. The full surveys measure
+CI runs the 137 checker tests and the 18-library sample. The full surveys measure
 coverage; expect a nonzero exit if a generated crate is unread, a mutation
 survives, or a requested kernel verdict is missing. `LIST.json` is an array of
 paths to local `.bend` files. The driver writes under the printed `Artifacts:`
@@ -428,7 +428,7 @@ image, so only the missing equation can fail there.
 
 ## Results
 
-On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
+On 2026-12-24, at commit 697cd2d, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
 
 * **Examples (`transfer`, `laws`, `lists`, `checkin`, `press`)**: the Bend core
   checks every function (**103 of 103**, 262 equations) and every law
@@ -436,7 +436,7 @@ On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
 * **Sample (`bun scripts/readback.ts --sample --mutate`)**: 18 of 18 confirmed,
   **17 of 18** in the Bend core (`27` core functions, `2` fallback functions for
   `a list of hidden values`), and 18 of 18 mutations rejected (`17` in core) in
-  9.0 seconds.
+  8.7 seconds.
 * **Red-team checks and forgeries**: the core refuses all red-team syntax,
   import, scoping, guard, contract, and law attacks, direct AST forgeries
   (`lost_parentheses`, `number_as_pattern`, `constructor_as_input`, and law
@@ -447,17 +447,17 @@ On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
 | --- | --- | --- |
 | Translated | 778 | 1,372 |
 | Read in full, and Bend proved every equation | 732 | 1,032 |
-| Checked in full by the Bend core | 667 (2,031 of 2,254 functions) | 374 |
-| Checked by the fallback TypeScript reader | 65 (223 functions, each named with reason) | 658 |
+| Checked in full by the Bend core | 667 (2,031 of 2,256 functions) | 374 |
+| Checked by the fallback TypeScript reader | 65 (225 functions, each named with reason) | 658 |
 | Outside the comparison | 29 | 37 |
 | Not read in full | 17 | 303 |
-| Equations proved | 9,792 of 9,805 | 22,201 of 24,135 |
+| Equations proved | 9,794 of 9,808 | 22,559 of 24,514 |
 | Mutations rejected (`--mutate`) | 732 of 732 (667 of 667 in core) | — |
 | Time limit for each | 60 seconds | 20 seconds |
-| Whole survey | 143.3 seconds, with mutations | 383.0 seconds |
+| Whole survey | 161.5 seconds, with mutations | 389.9 seconds |
 
 Before the Bend core, the reader alone confirmed more of Bend's own programs. All
-four runs below had the same machine, limit and number of workers:
+five runs below had the same machine, limit and number of workers:
 
 | Commit | Confirmed | Not read in full |
 | --- | ---: | ---: |
@@ -465,6 +465,7 @@ four runs below had the same machine, limit and number of workers:
 | e2e5bf2, with the core | 820 | 515 |
 | 1b77cd0, with F32 and programs without `import Base` | 986 | 349 |
 | 12f8401, with the shapes below | 1,032 | 303 |
+| 697cd2d, with the guards in Bend | 1,032 | 303 |
 
 So 8 programs are still lost. The core needs more than 20 seconds for each of them. At
 1b77cd0 it also refused 46 correct programs, because the generator wrote proofs that Bend

@@ -144,7 +144,7 @@ law back_sum_1:
 
 The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
 `checkin`, and `press`: 103 functions and all 148 laws) and **667 of the 778**
-small libraries (`2,031` of `2,254` functions). With the fallback reader,
+small libraries (`2,031` of `2,256` functions). With the fallback reader,
 `--read-back` confirms **732 of the 778** small libraries (and rejects a changed
 spec for all 732) and **1,032 of the 1,372** programs. A refusal does not have to mean an
 error: for 8 of the other programs the core needs more than 20 seconds. For
