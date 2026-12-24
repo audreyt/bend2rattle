@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (2026-12-24)
+## 0.1.0 (2026-12-25)
 
 The first release. bend2rattle takes a program in [Bend 2](https://github.com/bendlang/bend)
 and laws about it, and writes them in [Rattle](https://github.com/anthropics/rattle).

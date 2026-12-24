@@ -59,8 +59,10 @@ anything of ours. This needs npm 11.15 or later, an account with a second factor
 2. In an empty directory, write a `package.json` with the name, the repository and the version
    `0.0.0-setup.0`, and run `npm stage publish --access public --tag setup`. npm creates the package
    with a placeholder, version `0.0.0-stage`.
-3. Reject this stage with `npm stage reject STAGE_ID`. Nobody needs it.
-4. Let npm trust the workflow, but only to stage:
+3. Let npm trust the workflow, but only to stage:
    `npm trust github bend2rattle --repo audreyt/bend2rattle --file release.yml --env npm --allow-stage-publish`.
    This expires if the workflow does not use it within two days.
-5. Under "Publishing access" in the settings of the package on npm, disallow tokens.
+4. Under "Publishing access" in the settings of the package on npm, disallow tokens.
+5. Make the first release. Only when it is public, reject the empty stage with
+   `npm stage reject STAGE_ID`. If you reject it while it is all that the package has, npm unpublishes the
+   package, forgets whom it trusts, and refuses the name for 24 hours.
