@@ -1927,6 +1927,11 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
   }
 
   // Reject F32 arithmetic or Word(n) or large numerals (> 40,000 in non-guards).
+  for (const n of calledNames) {
+    if (/^b2r_(?:arith|bits|float|compare|convert|integer|numbers|core)\./.test(n)) {
+      throw new FallbackReason(`F32 float operation (${n})`);
+    }
+  }
   for (const d of allDefs) {
     if (isStrHelperDef(d)) continue;
     if (catalog.specs.guards.has(d.name)) continue;
@@ -1940,20 +1945,11 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
         );
       }
     }
-    if (d.name.includes("f32") || d.name.startsWith("F32_")) {
-      throw new FallbackReason(`F32 float helper (${d.name})`);
-    }
     if (d.name.startsWith("U32_") && (d.name.includes("word") || d.name.includes("Word"))) {
       throw new FallbackReason(`Word helper (${d.name})`);
     }
     if (d.name.startsWith("b2r_any_")) {
       throw new FallbackReason(`any helper (${d.name})`);
-    }
-  }
-  // Check if any def calls b2r_arith / b2r_bits / b2r_float / b2r_compare / b2r_convert
-  for (const n of calledNames) {
-    if (/^b2r_(?:arith|bits|float|compare|convert|integer|numbers|core)\./.test(n)) {
-      throw new FallbackReason(`IEEE/integer runtime primitive (${n})`);
     }
   }
 

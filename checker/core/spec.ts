@@ -40,6 +40,7 @@ import {
   type SpecFileAst,
   type Tree,
 } from "./spec_common.ts";
+import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
   readonly wholeFileChecked: boolean;
@@ -410,7 +411,6 @@ function isBendData(catalog: Catalog, rawType: string): boolean {
 }
 
 function mentionsExcludedType(t: string): string | null {
-  if (/\bF32\b/.test(t)) return "F32 float";
   if (t.startsWith("IO(") || t.startsWith("IO.OP<")) return "IO effect";
   if (t.startsWith("@")) return "closure / higher-order function";
   return null;
@@ -565,6 +565,8 @@ function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Ma
     if (prev !== undefined) return prev;
     throw new FallbackReason(`unsupported literal leaf ${t.s}`);
   }
+  const float = f32Literal(t);
+  if (float) return float;
   if (t.k === "Ap") {
     const xs: Tree[] = [];
     let cur: Tree = t;
@@ -808,6 +810,8 @@ function renderGuardExpr(
   fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
   guardMap: Map<string, GuardEntry>,
 ): GuardExpr {
+  const float = f32Literal(t);
+  if (float) return { code: float, isBin: false, ty: "F32" };
   const rec = (u: Tree) => renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap);
   switch (t.k) {
     case "Pa": return rec(t.t);
@@ -975,6 +979,7 @@ function emitGuardDefAndProof(
   ctorByAnTT: Map<string, CtorEntry>,
   fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
   guardMap: Map<string, GuardEntry>,
+  eqsOf: (name: string) => string,
 ): { defCode: string; proofCode: string } {
   const params = g.argCodes.map((c, i) => `+a${i}: ${typeByCode.get(c)!.elType}`);
   const pNames = g.argCodes.map((_, i) => `a${i}`);
@@ -1177,7 +1182,7 @@ function emitGuardDefAndProof(
     proofLines.push(...proofHelpers);
     proofLines.push(
       `law sig_match_${g.antt}:\n  {def_sig(spec(), ${quote(g.antt)}) == Some{antt_sig(SigTy{${sigArgs}, Boo{}})} : Maybe<&2, List<&2, String>>}\ndef sig_match_${g.antt}():\n  {==}\n`,
-      `law def_eqs_${g.antt}:\n  {def_eqs(spec(), ${quote(g.antt)}) == d_${g.antt}() : List<&2, Eq>}\ndef def_eqs_${g.antt}():\n  {==}\n`,
+      `law def_eqs_${g.antt}:\n  {def_eqs(spec(), ${quote(g.antt)}) == ${eqsOf(g.antt)} : List<&2, Eq>}\ndef def_eqs_${g.antt}():\n  {==}\n`,
       `law mean_${g.antt}:\n  {run(d_${g.antt}(), ${quote(g.antt)}, []) == Ok{Boo{}, fits_${g.antt}()} : Val}\ndef mean_${g.antt}():\n  ${indentBlock(bp, 2)}\n`,
     );
   } else {
@@ -1185,7 +1190,7 @@ function emitGuardDefAndProof(
     proofLines.push(...proofHelpers);
     proofLines.push(
       `law sig_match_${g.antt}:\n  {def_sig(spec(), ${quote(g.antt)}) == Some{antt_sig(SigTy{${sigArgs}, Boo{}})} : Maybe<&2, List<&2, String>>}\ndef sig_match_${g.antt}():\n  {==}\n`,
-      `law def_eqs_${g.antt}:\n  {def_eqs(spec(), ${quote(g.antt)}) == d_${g.antt}() : List<&2, Eq>}\ndef def_eqs_${g.antt}():\n  {==}\n`,
+      `law def_eqs_${g.antt}:\n  {def_eqs(spec(), ${quote(g.antt)}) == ${eqsOf(g.antt)} : List<&2, Eq>}\ndef def_eqs_${g.antt}():\n  {==}\n`,
       `law mean_${g.antt}:\n${binders}  {run(d_${g.antt}(), ${quote(g.antt)}, [${revVals}]) == Ok{Boo{}, fits_${g.antt}(${pNames.join(", ")})} : Val}`,
       `def mean_${g.antt}(${pNames.join(", ")}):\n  match ${pNames.join(" ")}:\n${bodyCases.join("\n")}\n`,
     );
@@ -1709,11 +1714,12 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   defsByName: Map<string, DefAst>;
   unpackName: string | null;
   packName: string | null;
+  bitsName: string | null;
 } {
   if (catalog.generated.size > 0) {
     for (const first of catalog.generated.keys()) {
       const m = catalog.models.get(first);
-      if (m === "unpack" || m === "pack") continue;
+      if (m) continue;
       if (first.startsWith("resume_") || first.startsWith("start_")) throw new FallbackReason(`IO continuation (${first})`);
       if (first.startsWith("apply_")) throw new FallbackReason(`closure dispatch (${first})`);
       throw new FallbackReason(`generated helper (${first})`);
@@ -1728,12 +1734,14 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   const guardDefs: DefAst[] = [];
   let unpackName: string | null = null;
   let packName: string | null = null;
+  let bitsName: string | null = null;
   for (const d of allDefs) {
     if (isStrHelperDef(d)) continue;
     if (catalog.functions.has(d.name)) continue;
     const model = catalog.models.get(d.name);
     if (model === "unpack") { unpackName = d.name; continue; }
     if (model === "pack") { packName = d.name; continue; }
+    if (model === "bits") { bitsName = d.name; continue; }
     if (catalog.specs.guards.has(d.name)) {
       guardDefs.push(d);
       continue;
@@ -1747,7 +1755,6 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       continue;
     }
     if (d.name.endsWith("-calls") && !calledNames.has(d.name)) continue;
-    if (d.name.includes("f32")) throw new FallbackReason(`F32 float helper (${d.name})`);
     if (d.name.startsWith("U32_") && (d.name.includes("word") || d.name.includes("Word"))) {
       throw new FallbackReason(`Word helper (${d.name})`);
     }
@@ -1832,6 +1839,12 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   };
   const types: TypeInfo[] = [numInfo, booInfo];
   const typeByAnTT = new Map<string, TypeInfo>([["ℕ", numInfo], ["Bool", booInfo]]);
+
+  if (sf.imports.some((i) => i.k === "ImpUse" && i.alias === "b2r_float")) {
+    const f32Info: TypeInfo = { ...numInfo, code: "F32T", antt: F32_TYPE, bend: "F32", elType: "F32" };
+    types.push(f32Info);
+    typeByAnTT.set(F32_TYPE, f32Info);
+  }
 
   const specTypes = [...catalog.specs.data.keys()].filter((t) => t !== "Bool" && t !== "ℕ");
   const rawMeta = new Map<string, {
@@ -2063,7 +2076,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     { antt: "suc", bend: "Succ", elCtor: "Succ", args: ["Num"], result: "Num" },
   ];
   for (const info of types) {
-    if (info.code === "Num" || info.code === "Boo") continue;
+    if (["Num", "Boo", "F32T"].includes(info.code)) continue;
     const schema = catalog.data.get(info.antt)!;
     if (info.isEmpty) {
       for (const [tag] of schema.entries()) {
@@ -2186,7 +2199,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName };
+  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName, bitsName };
 }
 
 function renderTable(
@@ -2204,6 +2217,9 @@ function renderTable(
   usesBin: boolean,
   unpackName: string | null,
   packName: string | null,
+  bitsName: string | null,
+  f32Src: string | null,
+  eqsOf: (name: string) => string,
 ): { tableText: string; mirrorLemmasText: string; guardProofsText: string; sizeProofsText: string } {
   const out: string[] = ["", RULE, "# Crate table (constructors, signatures, and bijections proved against spec()).", RULE];
   const mirrorLemmas: string[] = [];
@@ -2968,6 +2984,10 @@ type Val is Data:
   if (packName !== null) {
     fnCallTemplates.set(packName, { tpl: "spec_m_u32_of_word($0, $1)", argCodes: ["Num", "T_Word"], resCode: "Big" });
   }
+  if (bitsName !== null) {
+    fnCallTemplates.set(bitsName, { tpl: "B.u32_to_bin(F32.bits($0))", argCodes: ["F32T"], resCode: "Big" });
+  }
+  if (f32Src !== null) for (const [name, call] of f32Calls) fnCallTemplates.set(name, call);
   const fnEmitInfo: { f: FnEntry; canEmit: boolean; body: string }[] = [];
   for (const f of fns) {
     const freeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
@@ -3044,7 +3064,7 @@ type Val is Data:
     );
   }
   for (const g of guards) {
-    const { defCode, proofCode } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap);
+    const { defCode, proofCode } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap, eqsOf);
     out.push(defCode);
     guardProofs.push(proofCode);
   }
@@ -3088,6 +3108,7 @@ type Val is Data:
   for (const g of guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
   if (unpackName !== null) entry(unpackName, "h", ["Num", "Big"], "T_Word", "spec_m_u32_to_word(a0, a1)");
   if (packName !== null) entry(packName, "h", ["Num", "T_Word"], "Big", "spec_m_u32_of_word(a0, a1)");
+  if (bitsName !== null) entry(bitsName, "h", ["F32T"], "Big", "B.u32_to_bin(F32.bits(a0))");
   for (const { f, canEmit, body } of fnEmitInfo) {
     if (canEmit) entry(f.antt, "f", f.argCodes, f.resultCode, body);
   }
@@ -3138,7 +3159,8 @@ type Val is Data:
     "def lazy_bool(b: Bool, t: Unit -> Bool, f: Unit -> Bool) -> Bool:\n  match b:\n    case True{}: t(Unit{})\n    case False{}: f(Unit{})\n",
   );
   emitTrieHelper(out, "name_t", "Val", "lazy_val", "+xs: List<&2, Val>", "xs", "Bad{}", names.map(([n, fn]): [string, string] => [n, `${fn}(xs)`]));
-  out.push("def name(+s: String, +xs: List<&2, Val>) -> Val:\n  name_t(xs, s)\n");
+  if (f32Src === null) out.push("def name(+s: String, +xs: List<&2, Val>) -> Val:\n  name_t(xs, s)\n");
+  else out.push(f32Src, "def name(+s: String, +xs: List<&2, Val>) -> Val:\n  lazy_val(f32_op(s), _ => f32_name(s, xs), _ => name_t(xs, s))\n");
 
   for (const [sign, [natOp, binOp]] of Object.entries(ARITH_OPERATORS)) {
     const fnName = `o_${natOp.replace(/\./g, "_")}`;
@@ -3762,6 +3784,14 @@ function rewriteRhsSteps(
         steps.push(`%sym(${resTy}, ${orig}, ${expanded}, ${lemName}(${callArgs.join(", ")})) : ${makeMotive(`${before}_${after}`)}`);
         rhs = `${before}${expanded}${after}`;
       }
+    }
+
+    while (true) {
+      const hit = findCall(rhs, "U32.to_f32");
+      if (!hit || hit[1].length !== 1) break;
+      const [before, [a], after] = hit;
+      steps.push(`%f32_of_u32(${a}) : ${makeMotive(`${before}_${after}`)}`);
+      rhs = `${before}f32_of_bin(B.u32_to_bin(${a}))${after}`;
     }
 
     // Lift `B.bin_to_nat` out of mixed `Nat` arithmetic & comparisons (e.g. `Nat_read_go`).
@@ -4994,6 +5024,8 @@ export async function checkSpecCore(
 
     const syntaxSrc = readFileSync(join(CORE_DIR, "syntax.bend"), "utf8");
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
+    let f32: F32Spec | undefined;
+    const eqsOf = (name: string) => (f32?.has(name) ? `f32_eqs(d_${name}())` : `d_${name}()`);
 
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
       const textOnly = [
@@ -5029,7 +5061,14 @@ export async function checkSpecCore(
     if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
 
     // 3. Collect names referenced in equations and check semantic eligibility.
-    const allDefs = collectDefs(sf);
+    try {
+      f32 = F32Spec.read(sf);
+    } catch (e) {
+      if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
+      throw e;
+    }
+    const read = f32?.file ?? sf;
+    const allDefs = collectDefs(read);
     const calledNames = new Set<string>();
     for (const d of allDefs) {
       if (isStrHelperDef(d) || d.name.endsWith("-calls")) continue;
@@ -5038,13 +5077,13 @@ export async function checkSpecCore(
 
     let tableData: ReturnType<typeof buildTable>;
     try {
-      tableData = buildTable(catalog, sf, calledNames);
+      tableData = buildTable(catalog, read, calledNames);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
 
-    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName, bitsName } = tableData;
 
     // 4. Discover Bend equations in-memory for each function.
     const known = new Map<string, BackLaw[]>();
@@ -5055,6 +5094,11 @@ export async function checkSpecCore(
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
+        }
+        if (f32) {
+          const text = laws.map((bl) => bl.rawText).join("\n");
+          if (/F32\{|\{F32:/.test(text)) return await runWholeFileOnly(TAKEN_APART);
+          f32.choose(f.antt, laws.map((bl) => bl.right).join("\n"));
         }
         if (laws.length > 300 && laws.some((bl) => bl.binders.some((v) => wordWidthOf(v.type) !== null))) {
           return await runWholeFileOnly(`large Word bit-split table (${laws.length} cases in ${f.antt})`);
@@ -5085,10 +5129,8 @@ export async function checkSpecCore(
         }
         known.set(f.antt, laws);
       } catch (e) {
-        if (e instanceof NaNPayload) {
-          outside.push({ name: f.antt, reason: e.message });
-          return await runWholeFileOnly();
-        }
+        if (e instanceof NaNPayload) return await runWholeFileOnly(TAKEN_APART);
+        if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
         errors.push({ name: f.antt, reason: source.explain(e) });
         return { wholeFileChecked: false, checked, fallback, outside, errors };
       }
@@ -5116,13 +5158,14 @@ export async function checkSpecCore(
       fns.some((f) => (defsByName.get(f.antt)?.eqs ?? []).some((eq) => findLargeNumeral(eq.r, 9_999n) !== null)) ||
       lits.some((l) => l.resCode === "Big");
     const usesWordHelper = unpackName !== null || packName !== null;
-    const usesBin = usesU32 || usesChar || hasLargeNum || usesWordHelper;
-    const needU32Lemmas = usesU32 || usesChar || hasLargeNum || usesWordHelper;
+    const usesBin = usesU32 || usesChar || hasLargeNum || usesWordHelper || f32 !== undefined;
+    const needU32Lemmas = usesBin;
 
     let tableRendered: ReturnType<typeof renderTable>;
     try {
       tableRendered = renderTable(
-        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar, usesBin, unpackName, packName,
+        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar, usesBin, unpackName, packName, bitsName,
+        f32 ? readFileSync(join(CORE_DIR, "f32.bend"), "utf8") : null, eqsOf,
       );
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -5151,6 +5194,7 @@ export async function checkSpecCore(
       ...guards.map((g) => g.antt),
       ...(unpackName ? [unpackName] : []),
       ...(packName ? [packName] : []),
+      ...(bitsName ? [bitsName] : []),
     ]);
     const imports = [
       ...(source.imports.includes("import Base") ? source.imports : ["import Base", ...source.imports]),
@@ -5166,9 +5210,11 @@ export async function checkSpecCore(
       RULE,
       CORE_LEMMAS,
       needU32Lemmas ? CORE_BIN_LEMMAS : "",
+      f32 ? F32_LEMMAS : "",
       mirrorLemmasText,
       allBackLawText,
-      ...emitWholeFileProofs(sf, specText, eqRefs),
+      ...emitWholeFileProofs(sf, specText, eqRefs, read, eqsOf),
+      f32 ? F32_FILE_PROOF : "",
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
     ];
 
@@ -5210,7 +5256,7 @@ export async function checkSpecCore(
       const litRun = lit.resCode === "Big" ? `val_to_bin(run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{}))` : `run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{})`;
       out.push(
         `law sig_match_${lit.antt}:\n  {def_sig(spec(), ${quote(lit.antt)}) == Some{[antt_type(${lit.resCode}{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${lit.antt}():\n  {==}\n`,
-        `law def_eqs_${lit.antt}:\n  {def_eqs(spec(), ${quote(lit.antt)}) == d_${lit.antt}() : List<&2, Eq>}\ndef def_eqs_${lit.antt}():\n  {==}\n`,
+        `law def_eqs_${lit.antt}:\n  {def_eqs(spec(), ${quote(lit.antt)}) == ${eqsOf(lit.antt)} : List<&2, Eq>}\ndef def_eqs_${lit.antt}():\n  {==}\n`,
         `law mean_${lit.antt}:\n  {${litRun} == Ok{${lit.resCode}{}, ${lit.valExpr}} : Val}\ndef mean_${lit.antt}():\n  {==}\n`,
       );
       checked.push(lit.antt);
@@ -5236,6 +5282,15 @@ export async function checkSpecCore(
       checked.push(packName);
     }
 
+    if (bitsName !== null) {
+      out.push(
+        `law sig_match_${bitsName}:\n  {def_sig(spec(), ${quote(bitsName)}) == Some{[antt_type(F32T{}), antt_type(Big{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${bitsName}():\n  {==}\n`,
+        `law def_eqs_${bitsName}:\n  {def_eqs(spec(), ${quote(bitsName)}) == ${eqsOf(bitsName)} : List<&2, Eq>}\ndef def_eqs_${bitsName}():\n  {==}\n`,
+        `law mean_${bitsName}:\n  for +x: F32\n  {run(d_${bitsName}(), ${quote(bitsName)}, [Ok{F32T{}, x}]) == Ok{Big{}, B.u32_to_bin(F32.bits(x))} : Val}\ndef mean_${bitsName}(x):\n  {==}\n`,
+      );
+      checked.push(bitsName);
+    }
+
     // Signature & meaning proofs for every program function.
     const typeByBend = new Map(types.map((t) => [t.bend, t]));
     const fnByBend = new Map<string, FnEntry[]>();
@@ -5259,7 +5314,7 @@ export async function checkSpecCore(
       out.push(
         `def sig_${f.antt}() -> SigTy:\n  SigTy{${bendList(sigArgCodes.map((c) => `${c}{}`))}, ${sigRetCode}{}}\n`,
         `law sig_match_${f.antt}:\n  {def_sig(spec(), ${quote(f.antt)}) == Some{antt_sig(sig_${f.antt}())} : Maybe<&2, List<&2, String>>}\ndef sig_match_${f.antt}():\n  {==}\n`,
-        `law def_eqs_${f.antt}:\n  {def_eqs(spec(), ${quote(f.antt)}) == d_${f.antt}() : List<&2, Eq>}\ndef def_eqs_${f.antt}():\n  {==}\n`,
+        `law def_eqs_${f.antt}:\n  {def_eqs(spec(), ${quote(f.antt)}) == ${eqsOf(f.antt)} : List<&2, Eq>}\ndef def_eqs_${f.antt}():\n  {==}\n`,
       );
       const hasFreeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
       const hasWidthParam =
