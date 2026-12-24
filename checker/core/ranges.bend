@@ -3,11 +3,15 @@
 # AnTT has one type for all numbers, but the table keeps only 32 bits of one. So
 # a place that needs a small number takes a number that is small by its form.
 # `rg_of` in the table says what each name needs and gives. What is unknown fails.
+# Every ℕ there is Whole{}, Low{} or Code{}: a Nat, a U32 or a Char. A `typed_` def
+# takes its types from the table, so Bend refuses it if the original has another one.
 type Width is Data:
   Wd{base: String, n: Nat}
 type Rg is Data:
   Free{}
+  Whole{}
   Low{}
+  Code{}
   Wide{w: Width}
   Own{}
   Tail{}
@@ -73,20 +77,25 @@ def rg_fill(r: Rg, +whole: Width, args: List<&2, Arg>) -> Rg:
 
 # --- What a term gives, or None if a place in it could get too large a number ---
 
-def rg_both(a: Rg, b: Rg) -> Rg:
+def rg_small(r: Rg) -> Bool:
+  match r:
+    case Low{}: True{}
+    case Code{}: True{}
+    case _: False{}
+def rg_wide_both(a: Rg, b: Rg) -> Rg:
   match a b:
-    case Low{} Low{}: Low{}
     case Wide{+v} Wide{+w}: Bool.pick(Rg, wd_eq(v, w), Wide{v}, Free{})
     case _ _: Free{}
+def rg_both(+a: Rg, +b: Rg) -> Rg:
+  Bool.pick(Rg, Bool.and(rg_small(a), rg_small(b)), Low{}, rg_wide_both(a, b))
 def rg_least(a: Rg, b: Rg) -> Rg:
-  match a b:
-    case Low{} _: Low{}
-    case _ Low{}: Low{}
-    case _ _: Free{}
+  Bool.pick(Rg, Bool.or(rg_small(a), rg_small(b)), Low{}, Free{})
 def rg_fits(r: Rg, need: Rg) -> Bool:
   match r need:
     case _ Free{}: True{}
-    case Low{} Low{}: True{}
+    case _ Whole{}: True{}
+    case r Low{}: rg_small(r)
+    case r Code{}: rg_small(r)
     case Wide{_} Own{}: True{}
     case Wide{v} Wide{w}: wd_eq(v, w)
     case _ _: False{}
@@ -223,8 +232,14 @@ def bd_names(env: List<&2, Bd>) -> List<&2, String>:
   match env:
     case Nil{}: Nil{}
     case Bd{v, _} <> r: v <> bd_names(r)
+def rg_no_width(env: List<&2, Bd>) -> Bool:
+  match env:
+    case Nil{}: True{}
+    case Bd{_, Wide{_}} <> _: False{}
+    case _ <> r: rg_no_width(r)
+# Only a width mentions a name. For the rest the first of two equal names counts, as in `look`.
 def rg_body(r: T, +env: List<&2, Bd>) -> Bool:
-  Bool.and(no_dups(bd_names(env)), Maybe.is_some(&2, Rg, rg_term(r, env, Nil{})))
+  Bool.and(Bool.or(rg_no_width(env), no_dups(bd_names(env))), Maybe.is_some(&2, Rg, rg_term(r, env, Nil{})))
 def rg_eqs(es: List<&2, Eq>, +needs: List<&2, Rg>) -> Bool:
   match es:
     case Nil{}: True{}
@@ -232,8 +247,64 @@ def rg_eqs(es: List<&2, Eq>, +needs: List<&2, Rg>) -> Bool:
       +ps = rg_inputs(l, Nil{})
       +given = rg_given(needs, ps, 0n)
       Bool.and(rg_body(r, rg_env(given, ps, given)), rg_eqs(rest, needs))
+def rg_needs(+f: String) -> List<&2, Rg>:
+  Maybe.default(&2, List<&2, Rg>, Maybe.map(&2, Rgs, List<&2, Rg>, \{Rgs: needs => _ => _ => needs}, rg_of(f)), Nil{})
 def rg_def(d: Rd) -> Bool:
   Rd{name, eqs} = d
-  rg_eqs(eqs, Maybe.default(&2, List<&2, Rg>, Maybe.map(&2, Rgs, List<&2, Rg>, \{Rgs: needs => _ => _ => needs}, rg_of(name)), Nil{}))
-def ranges_ok(ds: List<&2, Rd>) -> Bool:
-  List.all(&2, Rd, d => rg_def(d), ds)
+  rg_eqs(eqs, rg_needs(name))
+
+# --- The table against the signatures of the file ---
+
+def rg_type(r: Rg, other: Type) -> Type:
+  match r:
+    case Whole{}: Nat
+    case Low{}: U32
+    case Code{}: Char
+    case _: other
+def rg_at(rs: List<&2, Rg>, i: Nat) -> Rg:
+  match rs i:
+    case Nil{} _: Free{}
+    case r <> _ 0n: r
+    case _ <> rest 1n+p: rg_at(rest, p)
+def rg_gives(+f: String) -> Rg:
+  Maybe.default(&2, Rg, Maybe.map(&2, Rgs, Rg, \{Rgs: _ => _ => ret => ret}, rg_of(f)), Free{})
+def rg_says(antt: String, r: Rg) -> Bool:
+  match r:
+    case Free{}: Bool.not(str_in(antt, ["ℕ", "Word"]))
+    case Whole{}: String.eq(antt, "ℕ")
+    case Low{}: String.eq(antt, "ℕ")
+    case Code{}: String.eq(antt, "ℕ")
+    case _: Bool.not(String.eq(antt, "ℕ"))
+def rg_all_say(ts: List<&2, String>, rs: List<&2, Rg>) -> Bool:
+  match ts rs:
+    case Nil{} Nil{}: True{}
+    case t <> ts r <> rs: Bool.and(rg_says(t, r), rg_all_say(ts, rs))
+    case _ _: False{}
+def rg_same(as: List<&2, Rg>, bs: List<&2, Rg>) -> Bool:
+  match as bs:
+    case Whole{} <> r Whole{} <> q: rg_same(r, q)
+    case Low{} <> r Low{} <> q: rg_same(r, q)
+    case Code{} <> r Code{} <> q: rg_same(r, q)
+    case Whole{} <> _ _: False{}
+    case Low{} <> _ _: False{}
+    case Code{} <> _ _: False{}
+    case _ <> r _ <> q: rg_same(r, q)
+    case Nil{} Nil{}: True{}
+    case _ _: False{}
+def rg_ctor(c: CtorDecl) -> Bool:
+  match c:
+    case CtorDecl{+name, +fields, _}:
+      Bool.and(rg_all_say(fields, rg_needs(name)), Bool.and(rg_all_say(fields, rg_fields(name)), rg_same(rg_needs(name), rg_fields(name))))
+def rg_ctors(cs: List<&2, CtorDecl>) -> Bool:
+  List.all(&2, CtorDecl, c => rg_ctor(c), cs)
+def rg_data(d: DataDecl) -> Bool:
+  DataDecl{_, cs} = d
+  rg_ctors(cs)
+def rg_signatures(ds: List<&2, Rd>, +sf: SpecFile) -> Bool:
+  match ds:
+    case Nil{}: True{}
+    case Rd{+name, _} <> r:
+      Bool.and(rg_all_say(Maybe.default(&2, List<&2, String>, def_sig(sf, name), Nil{}), List.append(&2, Rg, rg_needs(name), [rg_gives(name)])), rg_signatures(r, sf))
+def ranges_ok(+sf: SpecFile, +ds: List<&2, Rd>) -> Bool:
+  Bool.and(List.all(&2, DataDecl, d => rg_data(d), file_datas(sf)),
+    Bool.and(rg_signatures(ds, sf), List.all(&2, Rd, d => rg_def(d), ds)))

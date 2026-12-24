@@ -14,8 +14,8 @@ import { Reader } from "../reader.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
-import { FREE, LOW, ofType, rangeProofs, type Range } from "./ranges.ts";
-import type { CoreSpecPreloaded, CoreSpecResult } from "./spec.ts";
+import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, type Range } from "./ranges.ts";
+import { typedConstructors, type CoreSpecPreloaded, type CoreSpecResult } from "./spec.ts";
 import {
   bendList, collectDatas, collectDefs, collectTreeNames, emitTrieHelper,
   emitWholeFileProofs, FallbackReason, findLargeNumeral, hasEl, isStrHelperDef,
@@ -3582,6 +3582,7 @@ function emitEffectsAndProofs(
   preEmittedPureClosures: Set<string>,
   preferSucc: boolean,
   out: string[],
+  typedOut: string[],
   checked: string[],
   coveredArms: Set<string>,
 ): void {
@@ -5086,6 +5087,7 @@ function emitEffectsAndProofs(
     }
     const callK = `${f.bend}(${fullCallArgs.join(", ")})`;
     const substResBend = subst(f.resultBend, paramSubst);
+    if (def.sig.includes("ℕ")) typedOut.push(typed(f.antt, "rg_needs", meanParams.filter((p) => !p.isFrame), substResBend, callK));
 
     // Check if any parameter is a handle, closure, or record holding a handle/Hidden!
     const paramHasHandle = liveMeanParams.some((p) => !p.isFrame && p.antt !== null && containsHandle(p.antt, model));
@@ -5666,9 +5668,13 @@ function tableRanges(model: CrateModel, text: string): Range[] {
     }
     return !seen;
   };
+  // Bend compares the type of a function or a constructor of the source, so an alias can count as a Nat first.
+  const kind = (code: string | undefined, bend: string, unknown = LOW) => (code !== "Num" ? FREE : ofType(bend) === FREE ? unknown : ofType(bend));
+  const codeOf = (antt: string) => model.typeByAnTT.get(antt)?.code;
   const out: Range[] = [
-    ...model.lits.map((l) => ({ name: l.antt, args: [], ret: FREE })),
-    ...[...model.sizes, ...model.hides].map((d) => ({ name: d.antt, args: [FREE], ret: FREE })),
+    ...model.lits.map((l) => ({ name: l.antt, args: [], ret: kind(l.resCode, "Nat") })),
+    ...model.sizes.map((s) => ({ name: s.antt, args: [FREE], ret: WHOLE })),
+    ...model.hides.map((h) => ({ name: h.antt, args: [FREE], ret: FREE })),
   ];
   const variants = new Map<string, readonly string[]>(model.types.flatMap((t): (readonly [string, readonly string[]])[] => [
     ...(t.kind === "std" || t.kind === "indexed" ? t.variants.map((v) => [v.antt, v.liveFieldBends] as const) : []),
@@ -5681,19 +5687,22 @@ function tableRanges(model: CrateModel, text: string): Range[] {
   for (const c of model.ctors) {
     if (["Boo", "Num"].includes(c.result)) continue;
     const known = variants.get(c.antt) ?? actions.get(c.antt) ?? [];
-    const args = c.args.map((code, i) => (code !== "Num" ? FREE : known[i] ? ofType(known[i]) : wraps(`M_${c.antt}`, i) ? LOW : FREE));
+    const args = c.args.map((code, i) => kind(code, known[i] || (code === "Num" && !wraps(`M_${c.antt}`, i) ? "Nat" : "U32"), variants.has(c.antt) ? WHOLE : LOW));
     out.push({ name: c.antt, args, fields: args, ret: FREE });
   }
-  for (const f of model.fns) out.push({ name: f.antt, args: [...f.liveParamTypes.map(ofType), ...(f.frame ? [FREE] : [])], ret: ofType(f.resultBend) });
-  for (const c of model.closures.values()) {
-    if (c.dispatchDefName) out.push({ name: c.dispatchDefName, args: [FREE, ...c.argBends.map(ofType)], ret: c.stepAnTT ? FREE : ofType(c.retBend) });
+  for (const f of model.fns) {
+    out.push({ name: f.antt, args: [...f.liveParamTypes.map((t, i) => kind(f.argCodes[i], t, WHOLE)), ...(f.frame ? [FREE] : [])], ret: kind(f.resultCode, f.resultBend, WHOLE) });
   }
-  for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, ofType(a.ansBend)], ret: FREE });
+  for (const c of model.closures.values()) {
+    if (!c.dispatchDefName) continue;
+    out.push({ name: c.dispatchDefName, args: [FREE, ...c.argAnTTs.map((a, i) => kind(codeOf(a), c.argBends[i] ?? ""))], ret: c.stepAnTT ? FREE : kind(codeOf(c.retAnTT), c.retBend) });
+  }
+  for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, kind(codeOf(a.ansAnTT), a.ansBend)], ret: FREE });
   for (const h of model.thenHelpers) {
-    out.push({ name: h.antt, args: h.argCodes.map((code, i) => (code === "Num" && wraps(`MkCall_${h.antt}`, i) ? LOW : FREE)), ret: FREE });
+    out.push({ name: h.antt, args: h.argCodes.map((code, i) => kind(code, code === "Num" && !wraps(`MkCall_${h.antt}`, i) ? "Nat" : "U32")), ret: FREE });
   }
   const byName = new Map(out.map((r) => [r.name, r]));
-  for (const g of model.guards) out.push({ name: g.antt, args: byName.get(g.target)?.args ?? g.argCodes.map((code) => (code === "Num" ? LOW : FREE)), ret: FREE });
+  for (const g of model.guards) out.push({ name: g.antt, args: byName.get(g.target)?.args ?? g.argCodes.map((code) => kind(code, "U32")), ret: FREE });
   return out;
 }
 
@@ -6485,9 +6494,10 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
     // and meaning proofs for every function and dispatch!
     // Remove pre-emitted pure closures from re-emission inside emitEffectsAndProofs by filtering in place:
     const coveredArms = new Set<string>(usedByReader);
+    const typedOut = model.types.filter((t) => t.kind === "std").flatMap(typedConstructors);
     try {
       const effectsOut: string[] = [];
-      emitEffectsAndProofs(model, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, effectsOut, checked, coveredArms);
+      emitEffectsAndProofs(model, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, effectsOut, typedOut, checked, coveredArms);
       out.push(...effectsOut);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -6534,7 +6544,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
       for (const g of model.guards) checked.push(g.antt);
     }
 
-    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(model, out.join("\n")), eqRefs));
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(model, out.join("\n")), eqRefs), ...typedOut);
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
     for (const [genName, origin] of catalog.generated.entries()) {

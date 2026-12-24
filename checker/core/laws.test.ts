@@ -111,6 +111,18 @@ def hidden_cond_in_type_rejected(): {==}
 law arrow_in_type_rejected:
   {is_bend_type("Nat -> Nat") == False{} : Bool}
 def arrow_in_type_rejected(): {==}
+
+law character_read:
+  {term_reads(Ap{Nm{"SCon"}, Sp{1n}, Nu{"97"}}, 0n) == True{} : Bool}
+def character_read(): {==}
+
+law character_above_32_bits_rejected:
+  {term_reads(Ap{Nm{"SCon"}, Sp{1n}, Nu{"4294967393"}}, 0n) == False{} : Bool}
+def character_above_32_bits_rejected(): {==}
+
+law computed_character_rejected:
+  {term_reads(Ap{Nm{"specs.SCon"}, Sp{1n}, Pa{Op{"*", Sp{1n}, Nu{"99999"}, Sp{1n}, Nu{"99999"}}}}, 0n) == False{} : Bool}
+def computed_character_rejected(): {==}
 `, "", {});
   engine.bend.book_valid(check, done);
 });

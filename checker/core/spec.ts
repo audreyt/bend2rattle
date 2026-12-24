@@ -40,7 +40,7 @@ import {
   type SpecFileAst,
   type Tree,
 } from "./spec_common.ts";
-import { FREE, LOW, ofType, rangeProofs, wide, widthOf, type Range } from "./ranges.ts";
+import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
@@ -2203,6 +2203,18 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName, bitsName };
 }
 
+export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "variants">): string[] {
+  return variants.filter((v) => v.liveFieldAnTTs.includes("ℕ")).map((v) => {
+    const names = new Map<string, string>();
+    const binders = v.allFields.map((f, i) => {
+      const binder = { name: `x${i}`, type: subst(normBendType(f.type), names), erased: f.erased ?? false, proof: f.proof ?? false };
+      names.set(f.name, binder.name);
+      return binder;
+    });
+    return typed(v.antt, "rg_fields", binders, bend, `${v.bend}{${binders.map((b) => b.name).join(", ")}}`);
+  });
+}
+
 /** What the crate table decodes: numbers of 32 bits, and words whose width something else gives. */
 function tableRanges(
   { types, typeByCode, fns, lits, sizes, guards, unpackName, packName, bitsName }: ReturnType<typeof buildTable>,
@@ -2230,7 +2242,8 @@ function tableRanges(
     for (const p of f.params) if (!f.fixed.has(p.name) && !p.erased && !p.proof) inputs.set(p.name, `#${live++}`);
     if (f.erasedWidthRec) inputs.set(f.erasedWidthRec.paramName, `#len${f.erasedWidthRec.liveIdx}`);
     const of = (bend: string, code: string) =>
-      typeByCode.get(code)!.widthParam ? widthOf(subst(extractWidthArg(bend) ?? "?", f.fixed), inputs) : ofType(bend);
+      typeByCode.get(code)!.widthParam ? widthOf(subst(extractWidthArg(bend) ?? "?", f.fixed), inputs)
+        : code === "Num" ? WHOLE : ofType(bend);
     const range = {
       name: f.antt,
       args: f.liveParamTypes.map((t, i) => (f.erasedWidthRec?.liveIdx === i ? "Own{}" : of(t, f.argCodes[i]!))),
@@ -2239,11 +2252,11 @@ function tableRanges(
     byFn.set(f.antt, range);
     out.push(range);
   }
-  for (const lit of lits) out.push({ name: lit.antt, args: [], ret: FREE });
-  for (const s of sizes) out.push({ name: s.antt, args: [FREE], ret: FREE });
-  for (const g of guards) out.push({ name: g.antt, args: byFn.get(g.target)?.args ?? [FREE, "Own{}"], ret: FREE });
-  if (unpackName !== null) out.push({ name: unpackName, args: [FREE, FREE], ret: wide("#0") });
-  if (packName !== null) out.push({ name: packName, args: [FREE, "Own{}"], ret: LOW });
+  for (const lit of lits) out.push({ name: lit.antt, args: [], ret: lit.resAnTT === "ℕ" ? WHOLE : FREE });
+  for (const s of sizes) out.push({ name: s.antt, args: [s.dataName === "Word" ? "Own{}" : FREE], ret: WHOLE });
+  for (const g of guards) out.push({ name: g.antt, args: byFn.get(g.target)?.args ?? [WHOLE, "Own{}"], ret: FREE });
+  if (unpackName !== null) out.push({ name: unpackName, args: [WHOLE, WHOLE], ret: wide("#0") });
+  if (packName !== null) out.push({ name: packName, args: [WHOLE, "Own{}"], ret: LOW });
   if (bitsName !== null) out.push({ name: bitsName, args: [FREE], ret: LOW });
   return types.some((t) => t.code === "F32T") ? [...out, ...f32Ranges] : out;
 }
@@ -3501,6 +3514,12 @@ function collectSucArgNames(t: Tree, out: Set<string>): void {
   }
 }
 
+/** The instance of a generic function that a call names with its fixed arguments. */
+function instance(entries: readonly FnEntry[], callArgs: readonly string[]): FnEntry {
+  const names = (f: FnEntry) => f.params.every((p, i) => !f.fixed.has(p.name) || callArgs[f.prefix.length + i]?.trim() === f.fixed.get(p.name));
+  return entries.find(names) ?? entries[0]!;
+}
+
 function rewriteRhsSteps(
   rhsStart: string,
   makeMotive: (mid: string) => string,
@@ -3928,12 +3947,12 @@ function rewriteRhsSteps(
     while (changedDec && decGuard++ < 64) {
       changedDec = false;
       for (const [calleeName, entries] of fnByBend.entries()) {
-        const entry = entries[0]!;
         let searchPos = 0;
         while (true) {
           const hit = findCall(rhs.slice(searchPos), calleeName);
           if (!hit) break;
           const [relBefore, callArgs, after] = hit;
+          const entry = instance(entries, callArgs);
           const absBefore = rhs.slice(0, searchPos) + relBefore;
           if (insideTilde(rhs, absBefore.length)) {
             searchPos = absBefore.length + calleeName.length + 1;
@@ -5272,6 +5291,7 @@ export async function checkSpecCore(
     const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
     for (const d of datas) {
       const ti = typeByAnTT.get(d.name)!;
+      out.push(...typedConstructors(ti));
       out.push(
         `law data_count_${d.name}:\n  {data_ctor_count(spec(), ${quote(d.name)}) == Some{${d.ctors.length}n} : Maybe<&2, Nat>}\ndef data_count_${d.name}():\n  {==}\n`,
       );
@@ -5450,6 +5470,7 @@ export async function checkSpecCore(
 
       const resInfo = typeByCode.get(f.resultCode)!;
       const resBendSub = subst(f.resultBend, paramSubst);
+      if (def.sig.includes("ℕ")) out.push(typed(f.antt, "rg_needs", meanParams, resBendSub, `${f.bend}(${fullCallArgs.join(", ")})`));
       const wrapRes = (e: string) =>
         outResCode === "Big" && resBendSub === "Nat"
           ? `B.nat_to_bin(${e})`

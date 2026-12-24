@@ -37,7 +37,7 @@ async function withProof(kernelCode: string, check: typeof checkSpecCore, fn: (p
 function answers(rows: readonly (readonly [boolean, string, string])[]): string {
   return rows.map(([ok, left, right], i) => {
     const name = left.split(" ")[0]!;
-    return `def asked_${i}() -> {ranges_ok([Rd{"${name}", [Eq{${renderTree(parseExprTree(left))}, ${renderTree(parseExprTree(right))}}]}]) == ${ok ? "True" : "False"}{} : Bool}:\n  {==}\n`;
+    return `def asked_${i}() -> {rg_def(Rd{"${name}", [Eq{${renderTree(parseExprTree(left))}, ${renderTree(parseExprTree(right))}}]}) == ${ok ? "True" : "False"}{} : Bool}:\n  {==}\n`;
   }).join("");
 }
 
@@ -98,6 +98,33 @@ test("Bend refuses a number that does not fit its place, without the generator i
       [false, "largest", "(unknown (1))"],
       [false, "largest", "(half)"],
     ]));
+  });
+}, 60_000);
+
+test("Bend compares the kind of each number in the table with the original module", async () => {
+  await withProof(`def half(x: U32) -> U32:
+  U32.shr(x)
+`, checkSpecCore, async (proof, ask) => {
+    const row = "Some{Rgs{[Low{}], [], Low{}}}";
+    expect(proof.split(row)).toHaveLength(2);
+    const lie = (kind: string) => proof.replace(row, `Some{Rgs{[${kind}{}], [], Low{}}}`);
+    await ask(proof);
+    await expect(ask(lie("Free"))).rejects.toThrow(/file_ranges_ok/);
+    await expect(ask(lie("Whole"))).rejects.toThrow(/typed_half/);
+    await expect(ask(proof.replace(row, "Some{Rgs{[Low{}], [], Whole{}}}"))).rejects.toThrow(/typed_half/);
+  });
+  await withProof(`type Box is Data:
+  Box{n: U32}
+
+def open(b: Box) -> U32:
+  match b:
+    case Box{n}: n
+`, checkSpecCore, async (proof, ask) => {
+    const row = "Some{Rgs{[Low{}], [Low{}], Free{}}}";
+    expect(proof.split(row)).toHaveLength(2);
+    await ask(proof);
+    await expect(ask(proof.replace(row, "Some{Rgs{[Whole{}], [Low{}], Free{}}}"))).rejects.toThrow(/file_ranges_ok/);
+    await expect(ask(proof.replace(row, "Some{Rgs{[Whole{}], [Whole{}], Free{}}}"))).rejects.toThrow(/typed_/);
   });
 }, 60_000);
 

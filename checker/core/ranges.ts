@@ -1,13 +1,23 @@
-// Tells ranges.bend which numbers and words the crate table decodes. The table
-// here has to name each decoder as the crate table does. Bend runs the check.
+// Tells ranges.bend which numbers and words the crate table decodes. Bend runs
+// the check, and compares the kind of each number with the original module.
 import { emitTrieHelper, quote } from "./spec_common.ts";
 
 export interface Range { name: string; args: string[]; fields?: string[]; ret: string }
 
 export const FREE = "Free{}";
 export const LOW = "Low{}";
+export const WHOLE = "Whole{}";
 export const wide = (base: string, n = 0) => `Wide{Wd{${quote(base)}, ${n}n}}`;
-export const ofType = (bend: string) => (bend === "U32" || bend === "Char" ? LOW : FREE);
+export const ofType = (bend: string) => ({ Nat: WHOLE, U32: LOW, Char: "Code{}" })[bend] ?? FREE;
+
+export interface Binder { name: string; type: string; erased: boolean; proof: boolean }
+/** A def with the types of the table. Bend takes it only if the original has the same ones. */
+export function typed(name: string, side: "rg_needs" | "rg_fields", binders: readonly Binder[], result: string, body: string): string {
+  let live = 0;
+  const of = (b: Binder) => (b.erased || b.proof ? b.type : `rg_type(rg_at(${side}(${quote(name)}), ${live++}n), ${b.type})`);
+  const params = binders.map((b) => `${b.erased ? "-" : ""}${b.name}: ${of(b)}`).join(", ");
+  return `def typed_${name}(${params}) -> ${side === "rg_needs" ? `rg_type(rg_gives(${quote(name)}), ${result})` : result}:\n  ${body}\n`;
+}
 
 /** A width of the source, over the inputs that `inputs` names. An unknown width fits nowhere. */
 export function widthOf(source: string, inputs: ReadonlyMap<string, string>): string {
@@ -27,7 +37,7 @@ export function widthOf(source: string, inputs: ReadonlyMap<string, string>): st
 
 const builtin: Range[] = [
   { name: "true", args: [], ret: FREE }, { name: "false", args: [], ret: FREE }, { name: "zero", args: [], ret: LOW },
-  { name: "suc", args: [FREE], fields: [FREE], ret: FREE },
+  { name: "suc", args: [WHOLE], fields: [WHOLE], ret: WHOLE },
 ];
 
 export function rangeProofs(source: string, ranges: readonly Range[], checked: Iterable<string>): string[] {
@@ -37,6 +47,6 @@ export function rangeProofs(source: string, ranges: readonly Range[], checked: I
   emitTrieHelper(out, "rg_of", "Maybe<&2, Rgs>", "lazy_rgs", "", "", "None{}", [...builtin, ...ranges].map((r): [string, string] =>
     [r.name, `Some{Rgs{[${r.args.join(", ")}], [${(r.fields ?? []).join(", ")}], ${r.ret}}}`]));
   out.push(`# --- Widths${rules}`);
-  out.push(`def file_ranges_ok() -> {ranges_ok([${[...checked].map((name) => `Rd{${quote(name)}, d_${name}()}`).join(", ")}]) == True{} : Bool}:\n  {==}\n`);
+  out.push(`def file_ranges_ok() -> {ranges_ok(spec(), [${[...checked].map((name) => `Rd{${quote(name)}, d_${name}()}`).join(", ")}]) == True{} : Bool}:\n  {==}\n`);
   return out;
 }
