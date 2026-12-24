@@ -389,11 +389,11 @@ to see how many a real Rattle proves.
 nobody wrote with this translator in mind. [Bend's own programs](official.md)
 has the result, with a reason for each program that is left out.
 
-On 2026-12-22 a bootstrapped Linux Rattle proved 778 of 778 such libraries as
-generated, with no axioms. Of the libraries made from the programs in Bend's
-repository it proved 1,349 of 1,362. For the other 13, among them a 3D game and
-two ray tracers, its tactic finds no proof, and a checked build then fails.
-Ten were not tried, nine of them for their size.
+On 2026-12-24 a bootstrapped Linux Rattle proved 778 of 778 such libraries as
+generated, with no axioms. Of the 1,372 libraries made from the programs in Bend's
+repository it proved 1,354, one of them only when it ran alone. For 16, among them a
+3D game and two ray tracers, its tactic finds no proof, and a checked build then fails.
+Two very large benchmarks ran out of memory, with a limit of 16 GB for all jobs.
 
 The translator writes the proofs too, in `proofs/Lib.antt`. The proof for a
 function usually opens just its own definition in `specs/` and calls Rattle's

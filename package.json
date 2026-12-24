@@ -1,15 +1,40 @@
 {
   "name": "bend2rattle",
   "version": "0.1.0",
-  "description": "Translate the full Bend 2 language to Rattle and AnTT, with a self-reproducing emission core",
-  "packageManager": "bun@1.4.4",
-  "private": true,
-  "type": "module",
+  "description": "Translate programs and laws from Bend 2 into Rattle, and have Bend check each translation",
+  "keywords": ["bend", "rattle", "antt", "compiler", "formal-verification", "proof"],
+  "homepage": "https://github.com/audreyt/bend2rattle#readme",
+  "bugs": "https://github.com/audreyt/bend2rattle/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audreyt/bend2rattle.git"
+  },
   "license": "CC0-1.0",
+  "author": "Audrey Tang",
+  "type": "module",
+  "bin": {
+    "bend2rattle": "src/cli.ts"
+  },
+  "files": [
+    "src",
+    "checker",
+    "bend-compiler.lock.json",
+    "CHANGELOG.md",
+    "NOTICE",
+    "!**/*.test.ts"
+  ],
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "os": ["darwin", "linux"],
+  "packageManager": "bun@1.4.4",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "test": "bun run build:example && bun test ./src ./examples/press",
     "check": "bun check --no-script",
-    "setup": "bun examples/press/build.ts --setup",
+    "setup": "bun src/cli.ts setup",
     "setup:antt": "bun scripts/antt-eval.ts --setup",
     "prove:example": "bun examples/press/build.ts --check",
     "build:example": "bun examples/press/build.ts --write",

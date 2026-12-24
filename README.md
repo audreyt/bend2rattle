@@ -111,8 +111,8 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | [Every form in Bend's syntax reference and every definition in its library](docs/coverage.md), 629 in all | None is refused. 618 give the same answers as Bend, 10 hold only proofs, and 1 is an unfinished program that Bend refuses to run too |
 | [Every program in Bend's own repository](docs/official.md) that has something to run, 1,388 in all | 1,372 are translated. The other 16 cannot be shown to terminate, or need endlessly many types |
 | The 1,089 of these that have a plain `main` | 1,036 gave the same answer as Bend, and none gave another. 53 could not be compared |
-| Rattle on Linux, with 778 small test libraries | It proved all of them, with no axioms |
-| Rattle on Linux, with 1,362 libraries made from Bend's programs | It proved 1,349. For 13 its tactic finds no proof |
+| Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms |
+| Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic finds no proof, and 2 ran out of memory |
 | 49 libraries with one false equation or law | Rattle rejected all of them |
 | [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
 | `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 986, 355 of them with the Bend core alone. It refuses 46 more that are correct |
@@ -158,9 +158,9 @@ For crates checked by `core`, you trust the **2,183-line Bend core**
 (`checker/core/syntax.bend` 504 lines, `meaning.bend` 132 lines, `bin.bend` 259
 lines, `ranges.bend` 310 lines, `f32.bend` 210 lines — 1,415 lines for specs — and
 `laws_core.bend` 768 lines for laws), the per-crate table of names, the
-contract/guard/loader checks
-(`checker/contracts.ts` 178 lines, `checker/guards.ts` 135 lines,
-`checker/book.ts` 334 lines), Bend's checker, and
+contract/guard/loader checks (`checker/contracts.ts`, `checker/guards.ts` and
+`checker/book.ts`, 2,782 lines of TypeScript with all that they import, much of it
+shared with the reader), Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 Bend cannot compute `F32`, so `f32.bend` is
 [a table that you trust](docs/roundtrip.md#f32). The core does not cover an `F32` taken
@@ -174,8 +174,21 @@ cached AnTT), within the 25-minute CI limit.
 
 ## Try it
 
-You need [Bun](https://bun.sh) 1.4.4 and Bash. This takes a few seconds, and does not
-need Rattle:
+You need [Bun](https://bun.sh) 1.4.4 or later and Bash, on macOS or Linux. You do not need
+Rattle for this:
+
+```sh
+bun add --global bend2rattle
+bend2rattle setup
+bend2rattle --structural --read-back --kernel kernel.bend --crate-name example --out out/example
+```
+
+`kernel.bend` is your program. If you have laws, add `--laws LAWS.bend --laws-module`, and either
+`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and
+[a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification). You can
+[check the package](docs/RELEASING.md#check-a-release) that you downloaded.
+
+For the example at the top, take the source:
 
 ```sh
 git clone https://github.com/audreyt/bend2rattle
@@ -186,15 +199,7 @@ bash scripts/transfer.sh
 ```
 
 It prints a directory. Look at `transfer/src/laws.rt` and
-`transfer/roundtrip/Back.bend` there. For a program of your own:
-
-```sh
-bun src/cli.ts --structural --read-back --compiler-lock bend-compiler.lock.json \
-  --kernel kernel.bend --crate-name example --out out/example
-```
-
-If you have laws, add `--laws LAWS.bend --laws-module`, and either
-`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and [a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification).
+`transfer/roundtrip/Back.bend` there. In the source, write `bun src/cli.ts` for `bend2rattle`.
 
 ## Laws for a language model
 

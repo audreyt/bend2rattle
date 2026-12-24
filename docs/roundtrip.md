@@ -136,6 +136,13 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/guards.ts` | 135 | Checks that `_fits` guards ask only for `u64` room and callee preconditions |
 | `checker/book.ts` | 334 | Runs the pinned Bend compiler and loads the original module |
 
+These three TypeScript files import others. Together that is 17 files with 2,782 lines, and
+`guards.ts` accounts for most of it: it parses `specs/Lib.antt` again with `antt.ts`, and
+uses parts of the fallback reader (`clauses.ts`, `catalog.ts`, `reader.ts`) to compare a guard
+with its function. So `core` does not yet mean that the reader plays no part. It plays none in
+what a function computes, but it does in which inputs its contract covers. An error there could let a
+guard pass that rules out too much, and the contract would then promise less than it seems to.
+
 `spec.ts`, `effects_core.ts` and `laws.ts` write the table into each proof file.
 Bend compares it with the signatures in the specification, and for each number it
 checks whether the original function or constructor has a `Nat`, a `U32` or a `Char`
@@ -497,7 +504,7 @@ The comparison applies where the target preconditions hold.
 For crates checked by the Bend core (`core`), trust the 2,183-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin.bend`, `ranges.bend`, `f32.bend`,
 `laws_core.bend`), the per-crate table of names, and `checker/contracts.ts`,
-`checker/guards.ts`, and `checker/book.ts` (647 lines in total). For crates that fall
+`checker/guards.ts`, and `checker/book.ts` (2,782 lines with their imports). For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text
