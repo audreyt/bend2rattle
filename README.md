@@ -113,6 +113,7 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | The 1,089 of these that have a plain `main` | 1,036 gave the same answer as Bend, and none gave another. 53 could not be compared |
 | Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms |
 | Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic finds no proof, and 2 ran out of memory |
+| The 778 small libraries, each with one change in its specification, on 2026-12-24 | Rattle rejected 777. The other one still means the same |
 | 49 libraries with one false equation or law | Rattle rejected all of them |
 | [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
 | `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 1,032, 374 of them with the Bend core alone. For 8 more, the core needs over 20 seconds |

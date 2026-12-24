@@ -27,22 +27,21 @@ you need it only for the last step, the proofs.
   it proves 13 laws about lists and trees this way, among them that a sort is right.
 * **Real proofs.** Rattle proved all 778 small test libraries that this version writes, and 1,354 of the
   1,372 made from Bend's programs, with no axioms. For 16 of the others its tactic finds no proof, and 2
-  very large ones ran out of memory. In an earlier run it rejected all 49 that had a false equation or law.
+  very large ones ran out of memory. Then we changed the specification of each small library once. Rattle
+  rejected 777 of them, and the other one still means the same.
 * **A check of each translation.** With `--read-back`, Bend proves that the result says the
   same as your program, or nothing is written. This works for 732 of the 778 small libraries, and
-  for 986 of the 1,372 programs with 20 seconds for each. For each function and law, the output names
+  for 1,032 of the 1,372 programs with 20 seconds for each. For each function and law, the output names
   what checked it: `core`, a small checker in Bend, or `reader`, an older one in TypeScript. The core
-  checks 667 of the small libraries and 355 of the programs alone. We changed each of the 732 libraries
+  checks 667 of the small libraries and 374 of the programs alone. We changed each of the 732 libraries
   once, and all 732 changed ones were refused.
 
 ### Before you rely on it
 
 * **No proof says that the translator is right for every program.** That is what `--read-back`
   is for. Without it, you have our tests.
-* **`--read-back` refuses some correct programs.** It then says why, and writes nothing. For Bend's own
-  programs, that is 46 which the reader alone would confirm, among them small ones that print the time.
-  Others are too large, or use what neither checker covers. Without the option you get the translation,
-  but no such proof.
+* **`--read-back` refuses some correct programs.** It then says why, and writes nothing. Most are too
+  large, or use what neither checker covers. Without the option you get the translation, but no such proof.
 * **You still trust something, and it is more than we want.** For `core`, that is 2,185 lines of Bend
   (1,205 for a program without laws and floats), a table for each program that Bend checks in part, and
   up to 2,782 lines of TypeScript. Most of those check that a precondition asks only for room in a `u64`,
