@@ -151,9 +151,9 @@ closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
 libraries and compares them with Bend, sharing no code with our checker; that is a
 test over sampled inputs, not a proof.
 
-For crates checked by `core`, you trust the **1,574-line Bend core**
+For crates checked by `core`, you trust the **1,576-line Bend core**
 (`checker/core/syntax.bend` 428 lines, `meaning.bend` 132 lines, `bin.bend` 259
-lines — 819 lines for specs — and `laws_core.bend` 755 lines for laws), the
+lines (819 lines for specs) and `laws_core.bend` 757 lines for laws), the
 per-crate table of names, the contract/guard/loader checks
 (`checker/contracts.ts` 178 lines, `checker/guards.ts` 135 lines,
 `checker/book.ts` 321 lines), Bend's checker, and
@@ -161,7 +161,8 @@ per-crate table of names, the contract/guard/loader checks
 The core does not cover `F32` floats (50 of the 106 fallback libraries), some
 multi-step IO/handle/UI continuations (30), a few dependent/mutual/`Hidden` (15)
 or closure (4) shapes, very large literal tables or unary `Nat` literals (7), or
-laws where an erased-proof record appears more than once; those fall back to the
+[some laws](docs/roundtrip.md#what-the-core-does-not-do), including ones where an
+erased-proof record appears more than once. Those fall back to the
 TypeScript reader (`checker/`). Adding the Bend core and cached AnTT raises
 `bun run verify:local` from 3m12s before to 5m36s without AnTT (~6m50s with
 cached AnTT), within the 25-minute CI limit.
