@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { parseSpecs, type Specs } from "../antt.ts";
 import { Source, type Book, type Engine } from "../book.ts";
 import { Catalog, message } from "../catalog.ts";
-import { file } from "../check.ts";
+import { file } from "../pins.ts";
 import { crateName, lawStatements, links } from "../contracts.ts";
 import { reject } from "../source.ts";
 import { args, io, live } from "../types.ts";

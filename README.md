@@ -144,7 +144,7 @@ law back_sum_1:
 
 The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
 `checkin`, and `press`: 103 functions and all 148 laws) and **667 of the 778**
-small libraries (`2,031` of `2,254` functions). With the fallback reader,
+small libraries (`2,031` of `2,256` functions). With the fallback reader,
 `--read-back` confirms **732 of the 778** small libraries (and rejects a changed
 spec for all 732) and **1,032 of the 1,372** programs. A refusal does not have to mean an
 error: for 8 of the other programs the core needs more than 20 seconds. For
@@ -155,13 +155,12 @@ closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
 libraries and compares them with Bend, sharing no code with our checker; that is a
 test over sampled inputs, not a proof.
 
-For crates checked by `core`, you trust the **2,185-line Bend core**
+For crates checked by `core`, you trust the **2,475-line Bend core**
 (`checker/core/syntax.bend` 504 lines, `meaning.bend` 132 lines, `bin.bend` 259
-lines, `ranges.bend` 310 lines, `f32.bend` 210 lines — 1,415 lines for specs — and
-`laws_core.bend` 770 lines for laws), the per-crate table of names, the
-contract/guard/loader checks (`checker/contracts.ts`, `checker/guards.ts` and
-`checker/book.ts`, 2,782 lines of TypeScript with all that they import, and 116 more for laws,
-much of it shared with the reader), Bend's checker, and
+lines, `ranges.bend` 310 lines, `guards.bend` 290 lines, `f32.bend` 210 lines —
+1,705 lines for specs — and `laws_core.bend` 770 lines for laws), the per-crate table
+of names, the contract and loader checks (`checker/contracts.ts` and `checker/book.ts`,
+904 lines of TypeScript with all that they import, and 837 more for laws), Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 Bend cannot compute `F32`, so `f32.bend` is
 [a table that you trust](docs/roundtrip.md#f32). The core does not cover an `F32` taken

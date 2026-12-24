@@ -4,11 +4,10 @@ import { join } from "node:path";
 import { expr, parseSpecs, type Clause, type Definition, type Expr, type Specs } from "../antt.ts";
 import { Source, subst, TOO_LARGE, type Engine, type Term } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
-import { file } from "../check.ts";
+import { file } from "../pins.ts";
 import { arms, bind, cases, obligation, possible, reduce, select, type Scope } from "../clauses.ts";
 import { crateName, links } from "../contracts.ts";
 import { action as resolveEffectAction } from "../effects.ts";
-import { checkGuards } from "../guards.ts";
 import { infer } from "../primitives.ts";
 import { Reader } from "../reader.ts";
 import { reject } from "../source.ts";
@@ -23,7 +22,9 @@ import {
   stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
   type DataAst, type DefAst, type SpecFileAst, type Tree,
   unreadName,
+  splitCommas,
 } from "./spec_common.ts";
+import { Guards } from "./guard_proofs.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
@@ -390,25 +391,6 @@ def char_is_eq_nat(a, b):
 
 function normBendType(t: string): string {
   return t.replace(/&2\s*<&>\s*&2/g, "&2").replace(/&1\s*<&>\s*&[12]|&2\s*<&>\s*&1/g, "&1").trim();
-}
-
-function splitCommas(s: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let now = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if ("({[<".includes(ch)) depth++;
-    else if (")}]>".includes(ch) && !(ch === ">" && (s[i - 1] === "-" || s[i - 1] === "="))) depth--;
-    if (ch === "," && depth === 0) {
-      out.push(now.trim());
-      now = "";
-    } else {
-      now += ch;
-    }
-  }
-  if (now.trim()) out.push(now.trim());
-  return out;
 }
 
 function isBendData(catalog: Catalog, rawType: string): boolean {
@@ -3629,6 +3611,7 @@ function emitEffectsAndProofs(
   opaqueAnsTypes: Map<string, { tyTag: string; emitTag: string; stepAnTT: string; bend: string; antt: string }>,
   preEmittedPureClosures: Set<string>,
   preferSucc: boolean,
+  guarded: Guards,
   out: string[],
   typedOut: string[],
   checked: string[],
@@ -4673,7 +4656,16 @@ function emitEffectsAndProofs(
           `def mean_${cl.dispatchDefName}_${lc.tag}(${fNames.join(", ")}):\n  {==}\n`,
         );
       }
+      if (guarded.of(cl.dispatchDefName)) {
+        out.push(guarded.showActions(cl.dispatchDefName, `T_${cl.antt}`, cl.localCtors.map((lc) => ({
+          constructor: `M_${lc.tag}`, fields: lc.fieldAnTTs.map((ft) => model.typeByAnTT.get(ft)!.elType),
+        }))));
+      }
       if (cl.hasHandle && cl.handleCtor) {
+        const none = hNoneArgs().map((h) => `, ${h}`).join("");
+        out.push(
+          `law host_${cl.handleCtor}:\n  for +id: Nat\n  {dec_${cl.antt}(M_${cl.handleCtor}{id}${none}) == None{} : Maybe<&1, IO(${sm.resBend})>}\ndef host_${cl.handleCtor}(id):\n  match id:\n    case 0n: {==}\n    case 1n+_: {==}\n`,
+        );
         if (cl.fitsDefName) {
           coveredArms.add(`${cl.dispatchDefName}:${cl.handleCtor}`);
           out.push(
@@ -5347,6 +5339,11 @@ function emitEffectsAndProofs(
         .join("");
 
       const paramNames = thmBinders.map((b) => b.name);
+      const neverFalse = (proof: string) => {
+        if (guarded.of(f.antt)) out.push(guarded.show(f.antt, binderLines, paramNames, revArgs, proof));
+      };
+      if (guarded.of(f.antt) && f.resultBend === "Empty") neverFalse(`  Empty.absurd(${guarded.goal(f.antt, revArgs)}, ${rhsBendExpr})`);
+      const flag = thmBinders.find((b) => !b.erased && !b.proof && b.type === "Bool");
 
       // Compute proof body!
       const buildSimpleProof = (curLhs: string, curRhs: string, curBinders: typeof thmBinders): string => {
@@ -5450,6 +5447,7 @@ function emitEffectsAndProofs(
           return lp !== undefined && (lp.includes("{") || lp.includes("1n+") || /^\d+n$/.test(lp));
         });
         if (!hasCtorPat) {
+          neverFalse(flag ? `  match ${flag.name}:\n    case True{}: {==}\n    case False{}: {==}` : "  {==}");
           const proofBody = buildSimpleProof(lhsExpr, rhsExpr, thmBinders);
           out.push(
             `law ${thmName}:\n${binderLines}  {${lhsExpr} == ${rhsExpr} : ${eqType}}`,
@@ -5661,6 +5659,7 @@ function emitEffectsAndProofs(
         }
       }
 
+      neverFalse(`  match ${scrutParams.map((s) => s.name).join(" ")}:\n${caseLines.map((c) => `${c.split("\n")[0]}\n      {==}`).join("\n")}`);
       out.push(
         `law ${thmName}:\n${binderLines}  {${lhsExpr} == ${rhsExpr} : ${eqType}}`,
         `def ${thmName}(${paramNames.join(", ")}):\n  match ${scrutParams.map((s) => s.name).join(" ")}:\n${caseLines.join("\n")}\n`,
@@ -5866,12 +5865,6 @@ export async function checkEffectsCore(
       return await runWholeFileOnly();
     }
 
-    const guardErrors = checkGuards(catalog, rows.guarded.values());
-    if (guardErrors.length) {
-      errors.push(...guardErrors);
-      return { wholeFileChecked: false, checked, fallback, outside, errors };
-    }
-
     const taken = source.nameOfBase();
     if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
 
@@ -5883,6 +5876,7 @@ export async function checkEffectsCore(
       for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
     }
 
+    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()]);
     let model: CrateModel;
     try {
       containerTypes(catalog, signatureTypes(catalog));
@@ -6592,8 +6586,9 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
     const coveredArms = new Set<string>(usedByReader);
     const typedOut = model.types.filter((t) => t.kind === "std").flatMap(typedConstructors);
     try {
+      out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
       const effectsOut: string[] = [];
-      emitEffectsAndProofs(model, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, effectsOut, typedOut, checked, coveredArms);
+      emitEffectsAndProofs(model, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, guarded, effectsOut, typedOut, checked, coveredArms);
       out.push(...effectsOut);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -6655,6 +6650,13 @@ def guard_or_cong(a, b, c, d, pa, pb):
     }
     if (errors.length) {
       return { wholeFileChecked: false, checked: [], fallback, outside, errors };
+    }
+
+    try {
+      out.push(...guarded.proofs());
+    } catch (e) {
+      if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
+      throw e;
     }
 
     // 8. Check the unified proof file with Bend!

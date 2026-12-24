@@ -2,7 +2,7 @@ import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { cacheKey, file, pins, sha256 } from "./check.ts";
+import { cacheKey, file, pins, sha256 } from "./pins.ts";
 import { reject } from "./source.ts";
 
 // The pinned checker's public book, not the translator's lowered terms.

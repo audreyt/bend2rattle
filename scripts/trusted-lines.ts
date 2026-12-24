@@ -9,9 +9,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
 const REPO = resolve(import.meta.dir, "..");
-const SPECS = ["syntax", "meaning", "bin", "ranges", "f32"].map((f) => `checker/core/${f}.bend`);
+const SPECS = ["syntax", "meaning", "bin", "ranges", "guards", "f32"].map((f) => `checker/core/${f}.bend`);
 const BEND = [...SPECS, "checker/core/laws_core.bend"];
-const TYPESCRIPT = ["checker/contracts.ts", "checker/guards.ts", "checker/book.ts"];
+const TYPESCRIPT = ["checker/contracts.ts", "checker/book.ts"];
 // checkLawAgainstBook in checker/core/laws.ts compares the types in a law with the original module.
 const FOR_LAWS = [...TYPESCRIPT, "checker/catalog.ts"];
 
@@ -53,7 +53,7 @@ const documents: Record<string, Rule[]> = {
   "README.md": [
     [/`(?:checker\/core\/)?(\w+\.bend)`\s([\d,]+)\s+lines/g, inCore],
     [/you trust the \*\*([\d,]+)-line Bend core\*\*/g, () => sum(bend)],
-    [/— ([\d,]+) lines for specs —/g, () => sum(SPECS)],
+    [/—\s([\d,]+) lines for specs —/g, () => sum(SPECS)],
     [/([\d,]+) lines of TypeScript with all that they import/g, () => sum(typescript)],
     [/and ([\d,]+) more for laws/g, () => lawLines],
   ],

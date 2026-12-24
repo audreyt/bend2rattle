@@ -107,6 +107,8 @@ For specifications, one `SpecFile` tree in Bend proves:
   `U32`, `Char`, `Word(n)`, and `2^64` bounds.
 * `file_ranges_ok`: every number that the table turns into a `U32` or a `Char` is
   below `2^32`, and every `Word` has the right width. See [numbers](#numbers-that-fit).
+* `file_guards_ok` and `file_rules_out`: no `_fits` guard rules out more inputs than its
+  function needs. See [guards](#guards).
 * `file_f32_names_ok`, if the file has floats: all eight IEEE modules are there under
   their own names, and nothing in the file hides a name that the [F32 table](#f32) uses.
 
@@ -140,24 +142,22 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/meaning.bend` | 132 | Strict operational semantics, fail-closed `decided` patterns, lazy dispatch |
 | `checker/core/bin.bend` | 259 | Canonical binary naturals, `2^32`/`2^64` arithmetic, `Word(n)`/`U32`/`Char` conversions, `fits_u64` |
 | `checker/core/ranges.bend` | 310 | Numbers below `2^32` and words of the right width wherever the table decodes one |
+| `checker/core/guards.bend` | 290 | What a `_fits` guard may ask for, and where it may be false |
 | `checker/core/f32.bend` | 210 | The table of the F32 operations, used only if a file has floats |
-| **Spec core subtotal** | **1,415** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
+| **Spec core subtotal** | **1,705** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
 | `checker/core/laws_core.bend` | 770 | One-tree law ASTs, exact printers, readability, parametric equivalence |
-| **Total trusted Bend core** | **2,185** | **All six trusted `.bend` modules** |
+| **Total trusted Bend core** | **2,475** | **All seven trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/contracts.ts` | 178 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json` |
-| `checker/guards.ts` | 135 | Checks that `_fits` guards ask only for `u64` room and callee preconditions |
 | `checker/book.ts` | 334 | Runs the pinned Bend compiler and loads the original module |
 
-These three TypeScript files import others. Together that is 17 files with 2,782 lines, and
-`guards.ts` accounts for most of it: it parses `specs/Lib.antt` again with `antt.ts`, and
-uses parts of the fallback reader (`clauses.ts`, `catalog.ts`, `reader.ts`) to compare a guard
-with its function. So `core` does not yet mean that the reader plays no part. It plays none in
-what a function computes, but it does in which inputs its contract covers. An error there could let a
-guard pass that rules out too much, and the contract would then promise less than it seems to.
+These two TypeScript files import others. Together that is 5 files with 904 lines. Most of
+them parse the text of `src/kernel.rt` and `src/laws.rt`, or run the pinned Bend.
 
-For laws, add 116 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
-compares its types with the original module. What it uses for that is already in the count above.
+For laws, add 837 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
+compares its types with the original module, and it uses `checker/catalog.ts` for that, which
+belongs to the reader. So for a function that is `core`, nothing of the reader is trusted, but
+for a law this part still is.
 
 `spec.ts`, `effects_core.ts` and `laws.ts` write the table into each proof file.
 Bend compares it with the signatures in the specification, and for each number it
@@ -169,9 +169,9 @@ the proof file.
 
 Everything else in `checker/core/` only writes proofs, or proves lemmas:
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
-(923 lines), `spec.ts` (5,693 lines), `effects_core.ts` (6,685 lines),
-`laws.ts` (2,450 lines), `spec_common.ts` (695 lines), `f32.ts` (163 lines) and
-`ranges.ts` (52 lines). Bend rejects any bad proof from them.
+(923 lines), `spec.ts` (5,675 lines), `effects_core.ts` (6,687 lines),
+`laws.ts` (2,450 lines), `spec_common.ts` (730 lines), `f32.ts` (163 lines),
+`ranges.ts` (52 lines) and `guard_proofs.ts` (121 lines). Bend rejects any bad proof from them.
 
 ### Numbers that fit
 
@@ -187,6 +187,28 @@ accepted a proof file that somebody had forged for `half 4294979641` where the p
 says `half(12345)`. No crate got through `--read-back` that way, as far as we know,
 because the generator refused such a number. But this document said that nobody has to
 trust the generator, and that was wrong.
+
+### Guards
+
+Rattle proves nothing about an input that a `_fits` guard rules out. So a guard that asks
+for too much makes a contract say less than it seems to. `guards.bend` compares the tree of
+each guard with the tree of its function. In each branch, the guard may ask only for
+
+* a sum or a product that the function computes in any case in that branch, to be below
+  `2^64`, and
+* the guard of a function that it calls there, with the same arguments.
+
+A guard also says `false` where the types leave no input, such as `WNil` for a `Word` of
+`n+1` bits. `file_rules_out` names each such guard, and no name of a function or a
+constructor makes an exception. For each guard on that list, the proof file has to have:
+
+* `never_X_fits`: for every input of the original function, the guard still has a value if
+  `false` has none. The theorem says `== Ok{Boo{}, ..}`, so a guard that has no value at all
+  does not pass.
+* For `start_X_fits`, which starts an action of the program: one `never_start_X_fits_C` for
+  each constructor `C` of that type, for all its fields, and `host_H` for the one constructor
+  `H` that is left. `host_H` says that `H` stands for no action of the original program, of
+  type `IO(..)`. Only the host has such a handle, so the guard may be false for it.
 
 ### F32
 
@@ -287,7 +309,7 @@ nothing, and the reader gets the crate without that check. The output says
   for unread helpers. A recursive call becomes a call to the original Bend
   function, not a recursive expansion of its body.
 * A contract says nothing about an input that its `requires` rules out. So
-  `checker/guards.ts` checks each of them. It may ask only that a sum or a
+  `checker/guards.ts` checks each of them, if the crate is for the reader. It may ask only that a sum or a
   product that the function computes fits in a `u64`, and that a call meets the
   condition of the function it calls. It may rule out a case only if the types in
   Bend make it impossible.
@@ -358,7 +380,7 @@ bun scripts/readback.ts --mutate
 bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 ```
 
-CI runs the 120 checker tests and the 18-library sample. The full surveys measure
+CI runs the 137 checker tests and the 18-library sample. The full surveys measure
 coverage; expect a nonzero exit if a generated crate is unread, a mutation
 survives, or a requested kernel verdict is missing. `LIST.json` is an array of
 paths to local `.bend` files. The driver writes under the printed `Artifacts:`
@@ -417,7 +439,7 @@ image, so only the missing equation can fail there.
 
 ## Results
 
-On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
+On 2026-12-24, at commit 697cd2d, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
 
 * **Examples (`transfer`, `laws`, `lists`, `checkin`, `press`)**: the Bend core
   checks every function (**103 of 103**, 262 equations) and every law
@@ -425,7 +447,7 @@ On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
 * **Sample (`bun scripts/readback.ts --sample --mutate`)**: 18 of 18 confirmed,
   **17 of 18** in the Bend core (`27` core functions, `2` fallback functions for
   `a list of hidden values`), and 18 of 18 mutations rejected (`17` in core) in
-  9.0 seconds.
+  8.7 seconds.
 * **Red-team checks and forgeries**: the core refuses all red-team syntax,
   import, scoping, guard, contract, and law attacks, direct AST forgeries
   (`lost_parentheses`, `number_as_pattern`, `constructor_as_input`, and law
@@ -436,17 +458,17 @@ On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
 | --- | --- | --- |
 | Translated | 778 | 1,372 |
 | Read in full, and Bend proved every equation | 732 | 1,032 |
-| Checked in full by the Bend core | 667 (2,031 of 2,254 functions) | 374 |
-| Checked by the fallback TypeScript reader | 65 (223 functions, each named with reason) | 658 |
+| Checked in full by the Bend core | 667 (2,031 of 2,256 functions) | 374 |
+| Checked by the fallback TypeScript reader | 65 (225 functions, each named with reason) | 658 |
 | Outside the comparison | 29 | 37 |
 | Not read in full | 17 | 303 |
-| Equations proved | 9,792 of 9,805 | 22,201 of 24,135 |
+| Equations proved | 9,794 of 9,808 | 22,559 of 24,514 |
 | Mutations rejected (`--mutate`) | 732 of 732 (667 of 667 in core) | — |
 | Time limit for each | 60 seconds | 20 seconds |
-| Whole survey | 143.3 seconds, with mutations | 383.0 seconds |
+| Whole survey | 161.5 seconds, with mutations | 389.9 seconds |
 
 Before the Bend core, the reader alone confirmed more of Bend's own programs. All
-four runs below had the same machine, limit and number of workers:
+five runs below had the same machine, limit and number of workers:
 
 | Commit | Confirmed | Not read in full |
 | --- | ---: | ---: |
@@ -454,6 +476,7 @@ four runs below had the same machine, limit and number of workers:
 | e2e5bf2, with the core | 820 | 515 |
 | 1b77cd0, with F32 and programs without `import Base` | 986 | 349 |
 | 12f8401, with the shapes below | 1,032 | 303 |
+| 697cd2d, with the guards in Bend | 1,032 | 303 |
 
 So 8 programs are still lost. The core needs more than 20 seconds for each of them. At
 1b77cd0 it also refused 46 correct programs, because the generator wrote proofs that Bend
@@ -537,11 +560,10 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 2,185-line Bend core
+For crates checked by the Bend core (`core`), trust the 2,475-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin.bend`, `ranges.bend`, `f32.bend`,
-`laws_core.bend`), the per-crate table of names, and `checker/contracts.ts`,
-`checker/guards.ts`, and `checker/book.ts` (2,782 lines with their imports). For laws, also trust
-`checkLawAgainstBook` in `checker/core/laws.ts`. For crates that fall
+`guards.bend`, `laws_core.bend`), the per-crate table of names, `checker/contracts.ts`,
+and `checker/book.ts` (904 lines with their imports). For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text

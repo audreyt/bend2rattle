@@ -4,10 +4,9 @@ import { dirname, join } from "node:path";
 import { expr, parseSpecs, type Clause, type Expr, type Specs } from "../antt.ts";
 import { Source, subst, TOO_LARGE, type Engine } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
-import { file } from "../check.ts";
+import { file } from "../pins.ts";
 import { arms, bind, cases, obligation, possible, select } from "../clauses.ts";
 import { crateName, links } from "../contracts.ts";
-import { checkGuards } from "../guards.ts";
 import { infer } from "../primitives.ts";
 import { Reader } from "../reader.ts";
 import { reject } from "../source.ts";
@@ -42,8 +41,10 @@ import {
   type SpecFileAst,
   type Tree,
   unreadName,
+  splitCommas,
 } from "./spec_common.ts";
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
+import { Guards } from "./guard_proofs.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
@@ -129,40 +130,6 @@ interface BackLaw {
   resultType: string;
   body: string;
   rawText: string;
-}
-
-function splitCommas(s: string): string[] {
-  const out: string[] = [];
-  let depth = 0;
-  let now = "";
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i]!;
-    if (ch === '"') {
-      now += ch;
-      i++;
-      while (i < s.length) {
-        now += s[i]!;
-        if (s[i] === "\\" && i + 1 < s.length) {
-          i++;
-          now += s[i]!;
-        } else if (s[i] === '"') {
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-    if ("({[<".includes(ch)) depth++;
-    else if (")}]>".includes(ch) && !(ch === ">" && (s[i - 1] === "-" || s[i - 1] === "="))) depth--;
-    if (ch === "," && depth === 0) {
-      out.push(now.trim());
-      now = "";
-    } else {
-      now += ch;
-    }
-  }
-  if (now.trim()) out.push(now.trim());
-  return out;
 }
 
 function parseEmittedLaws(text: string, anttName: string): BackLaw[] {
@@ -5174,12 +5141,6 @@ export async function checkSpecCore(
       return await runWholeFileOnly();
     }
 
-    const guardErrors = checkGuards(catalog, rows.guarded.values());
-    if (guardErrors.length) {
-      errors.push(...guardErrors);
-      return { wholeFileChecked: false, checked, fallback, outside, errors };
-    }
-
     const taken = source.nameOfBase();
     if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
 
@@ -5347,6 +5308,8 @@ export async function checkSpecCore(
     ];
 
     out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(tableData), eqRefs));
+    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()]);
+    out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
 
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
     const datas = collectDatas(sf);
@@ -5410,6 +5373,10 @@ export async function checkSpecCore(
         `law def_eqs_${packName}:\n  {def_eqs(spec(), ${quote(packName)}) == d_${packName}() : List<&2, Eq>}\ndef def_eqs_${packName}():\n  {==}\n`,
         `law mean_${packName}:\n  for +n: Nat\n  for +m: M_Word\n  {val_to_bin(run(d_${packName}(), ${quote(packName)}, [Ok{T_Word{}, m}, Ok{Num{}, n}])) == Ok{Big{}, spec_m_u32_of_word(n, m)} : Val}\ndef mean_${packName}(n, m):\n  match n m:\n    case 0n _: {==}\n    case 1n+p M_WNil{}: {==}\n    case 1n+p M_WCon{True{}, t}: {==}\n    case 1n+p M_WCon{False{}, t}: {==}\n`,
       );
+      if (guarded.of(packName)) {
+        out.push(guarded.show(packName, "  for +n: Nat\n  for +w: Word(n)\n", ["n", "w"], "Ok{T_Word{}, enc_Word(n, w)}, Ok{Num{}, n}",
+          "  match n w:\n    case 0n WNil{}: {==}\n    case 1n+p WCon{b, t}: {==}"));
+      }
       checked.push(packName);
     }
 
@@ -5590,6 +5557,11 @@ export async function checkSpecCore(
             matchRows.push(...hoistSplit({ pats: casePats, body: proof }));
           }
           const matchBlock = renderNestedMatch(scrutinees, matchRows, "  ");
+          if (guarded.of(f.antt) && f.resultBend !== "Empty") {
+            const rows = matchRows.map((r) => ({ pats: r.pats, body: /^match \w+:$/.test(r.body) ? r.body : "{==}" }));
+            const byBits = unpackName && scrutinees.length === 1 ? guarded.showBits(f.antt, unpackName, rows.map((r) => r.pats[0]!)) : null;
+            out.push(byBits ?? guarded.show(f.antt, binderLines, meanParams.map((p) => p.name), revArgsExpr(liveMeanParams.map((p) => p.name)), renderNestedMatch(scrutinees, rows, "  ")));
+          }
           if (splitHelpers.length) out.push(splitHelpers.join("\n"));
           if (useFastRun) {
             const liveNames = liveMeanParams.map((p) => p.name);
@@ -5641,6 +5613,10 @@ export async function checkSpecCore(
         if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
         throw e;
       }
+      if (guarded.of(f.antt) && f.resultBend === "Empty") {
+        const args = revArgsExpr(liveMeanParams.map((p) => p.name));
+        out.push(guarded.show(f.antt, binderLines, meanParams.map((p) => p.name), args, `  Empty.absurd(${guarded.goal(f.antt, args)}, ${f.bend}(${fullCallArgs.join(", ")}))`));
+      }
       checked.push(f.antt);
     }
 
@@ -5675,6 +5651,12 @@ def guard_or_cong(a, b, c, d, pa, pb):
       for (const g of guards) checked.push(g.antt);
     }
 
+    try {
+      out.push(...guarded.proofs());
+    } catch (e) {
+      if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
+      throw e;
+    }
     writeFileSync(proofFile, out.join("\n"), "utf8");
     try {
       await source.checkFile(proofFile);
