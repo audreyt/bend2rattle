@@ -14,6 +14,7 @@ import { Reader } from "../reader.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
+import { FREE, LOW, ofType, rangeProofs, type Range } from "./ranges.ts";
 import type { CoreSpecPreloaded, CoreSpecResult } from "./spec.ts";
 import {
   bendList, collectDatas, collectDefs, collectTreeNames, emitTrieHelper,
@@ -5641,6 +5642,61 @@ function emitEffectsAndProofs(
   }
 }
 
+function closing(text: string, open: number): number {
+  for (let i = open, depth = 0; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** What the decoders in `text` make of each number: a U32 or a Char has 32 bits. */
+function tableRanges(model: CrateModel, text: string): Range[] {
+  // Free only if every decoder of this field is there and none of them cuts it.
+  const cases = text.split(/\n(?= {4}case |def |law |type )/).filter((c) => c.startsWith("    case "));
+  const wraps = (head: string, i: number) => {
+    let seen = false;
+    for (const c of cases) {
+      const at = c.indexOf(`${head}{`);
+      const end = at < 0 ? -1 : closing(c, at + head.length);
+      if (end < 0 || end > c.indexOf("\n")) continue;
+      const name = splitCommas(c.slice(at + head.length + 1, end))[i]?.trim().replace(/^\+/, "");
+      if (name === "_" || /^[a-z]\w*$/.test(name ?? "") && !c.includes(`from_nat(${name})`)) seen = true;
+      else return true;
+    }
+    return !seen;
+  };
+  const out: Range[] = [
+    ...model.lits.map((l) => ({ name: l.antt, args: [], ret: FREE })),
+    ...[...model.sizes, ...model.hides].map((d) => ({ name: d.antt, args: [FREE], ret: FREE })),
+  ];
+  const variants = new Map<string, readonly string[]>(model.types.flatMap((t): (readonly [string, readonly string[]])[] => [
+    ...(t.kind === "std" || t.kind === "indexed" ? t.variants.map((v) => [v.antt, v.liveFieldBends] as const) : []),
+    ...t.familyCases.map((c) => [c.ctorAnTT, [c.fieldBend]] as const),
+    ...(t.handleCtorAnTT ? [[t.handleCtorAnTT, ["Nat"]] as const] : []),
+  ]));
+  const actions = new Map([...model.steps.values()].flatMap((s) => s.actions.map((a) => [a.ctorAnTT,
+    a.kind === "halt" || a.kind === "exit" ? ["U32"] : a.kind === "emit" ? [s.resBend]
+      : a.kind === "continue" ? [model.frames.get(a.framesAnTT ?? "")?.ansBend ?? "U32"] : a.kind === "call_handle" ? ["", ...a.callArgBends ?? []] : a.liveArgBends ?? []] as const)));
+  for (const c of model.ctors) {
+    if (["Boo", "Num"].includes(c.result)) continue;
+    const known = variants.get(c.antt) ?? actions.get(c.antt) ?? [];
+    const args = c.args.map((code, i) => (code !== "Num" ? FREE : known[i] ? ofType(known[i]) : wraps(`M_${c.antt}`, i) ? LOW : FREE));
+    out.push({ name: c.antt, args, fields: args, ret: FREE });
+  }
+  for (const f of model.fns) out.push({ name: f.antt, args: [...f.liveParamTypes.map(ofType), ...(f.frame ? [FREE] : [])], ret: ofType(f.resultBend) });
+  for (const c of model.closures.values()) {
+    if (c.dispatchDefName) out.push({ name: c.dispatchDefName, args: [FREE, ...c.argBends.map(ofType)], ret: c.stepAnTT ? FREE : ofType(c.retBend) });
+  }
+  for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, ofType(a.ansBend)], ret: FREE });
+  for (const h of model.thenHelpers) {
+    out.push({ name: h.antt, args: h.argCodes.map((code, i) => (code === "Num" && wraps(`MkCall_${h.antt}`, i) ? LOW : FREE)), ret: FREE });
+  }
+  const byName = new Map(out.map((r) => [r.name, r]));
+  for (const g of model.guards) out.push({ name: g.antt, args: byName.get(g.target)?.args ?? g.argCodes.map((code) => (code === "Num" ? LOW : FREE)), ret: FREE });
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // 17. Public entry point: checkEffectsCore
 // ---------------------------------------------------------------------------
@@ -5995,7 +6051,8 @@ type Val is Data:
 
     // Build call templates for non-deferred program functions + `apply_Fn*` + `hide_*`!
     const fnCallTemplates = new Map<string, string>();
-    const fnEmitInfo: { name: string; argCodes: string[]; resultCode: string; body: string }[] = [];
+    // With `when`, the entry is only for the arguments that the function has a case for.
+    const fnEmitInfo: { name: string; argCodes: string[]; resultCode: string; body: string; when?: string }[] = [];
 
     for (const cl of model.closures.values()) {
       if (cl.dispatchDefName && preEmittedPureClosures.has(cl.antt)) {
@@ -6044,7 +6101,7 @@ type Val is Data:
                   `def m_${f.antt}(b: Bool, a1: ${model.typeByAnTT.get(argAnTTs[1]!)!.elType}) -> ${resTi.elType}:\n  match b:\n    case True{}: ${f.bend}(${[...f.prefix, "True{}", "{==}", dec1].join(", ")})\n    case False{}: ${defVal}\n`,
                 );
                 fnCallTemplates.set(f.antt, `m_${f.antt}($0, $1)`);
-                fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `m_${f.antt}(a0, a1)` });
+                fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `m_${f.antt}(a0, a1)`, when: "a0" });
               }
             }
           }
@@ -6081,9 +6138,10 @@ type Val is Data:
           if (defVal) {
             tableLines.push(
               `def m_${f.antt}(b: Bool, x: ${famTi.elType}) -> ${resTi.elType}:\n  match b x:\n${mCases.join("\n")}\n    case _ _: ${defVal}\n`,
+              `def has_${f.antt}(b: Bool, x: ${famTi.elType}) -> Bool:\n  match b x:\n${famTi.familyCases.map((fc) => `    case ${fc.idxPat} M_${fc.ctorAnTT}{_}: True{}`).join("\n")}\n    case _ _: False{}\n`,
             );
             fnCallTemplates.set(f.antt, `m_${f.antt}($0, $1)`);
-            fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `m_${f.antt}(a0, a1)` });
+            fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `m_${f.antt}(a0, a1)`, when: `has_${f.antt}(a0, a1)` });
             continue;
           }
         }
@@ -6103,9 +6161,10 @@ type Val is Data:
           if (defVal) {
             tableLines.push(
               `def m_${f.antt}(w: ${wTi.elType}) -> ${resTi.elType}:\n  match w:\n${mCases.join("\n")}\n    case _: ${defVal}\n`,
+              `def has_${f.antt}(w: ${wTi.elType}) -> Bool:\n  match w:\n${famTi.familyCases.map((fc) => `    case M_${ex.ctorAnTT}{${fc.idxPat}, M_${fc.ctorAnTT}{_}}: True{}`).join("\n")}\n    case _: False{}\n`,
             );
             fnCallTemplates.set(f.antt, `m_${f.antt}($0)`);
-            fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `m_${f.antt}(a0)` });
+            fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `m_${f.antt}(a0)`, when: `has_${f.antt}(a0)` });
             continue;
           }
         }
@@ -6232,13 +6291,14 @@ type Val is Data:
 
     // Emit `name` dispatch table!
     const names: [string, string][] = [];
-    const entry = (name: string, prefix: string, argCodes: string[], result: string, body: string, extraCases: string[] = []) => {
+    const entry = (name: string, prefix: string, argCodes: string[], result: string, body: string, extraCases: string[] = [], when?: string) => {
+      const value = `Ok{${result}{}, ${body}}`;
       let pattern = "Nil{}";
       for (let i = argCodes.length - 1; i >= 0; i--) {
         pattern = `Con{Ok{${argCodes[i]}{}, +a${i}}, ${pattern}}`;
       }
       tableLines.push(
-        `def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  match xs:\n    case ${pattern}: Ok{${result}{}, ${body}}\n${extraCases.map((c) => `    ${c}\n`).join("")}    case _: Bad{}\n`,
+        `def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  match xs:\n    case ${pattern}: ${when ? `Bool.pick(Val, ${when}, ${value}, Bad{})` : value}\n${extraCases.map((c) => `    ${c}\n`).join("")}    case _: Bad{}\n`,
       );
       names.push([name, `${prefix}_${name}`]);
     };
@@ -6260,7 +6320,7 @@ type Val is Data:
     for (const s of model.sizes) entry(s.antt, "s", [s.dataCode], "Num", `size_${s.dataName}(a0)`);
     for (const g of model.guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
     for (const cr of callRecords) entry(cr.fnName, "k", cr.argCodes, `TC_${cr.fnName}`, `MkCall_${cr.fnName}{${fields(cr.argCodes.length)}}`);
-    for (const fe of fnEmitInfo) entry(fe.name, "f", fe.argCodes, fe.resultCode, fe.body);
+    for (const fe of fnEmitInfo) entry(fe.name, "f", fe.argCodes, fe.resultCode, fe.body, [], fe.when);
     for (const [name, [bend, argCodes, result]] of Object.entries(PRIM_FUNCTIONS)) {
       entry(name, "p", argCodes, result, `${bend}(${fields(argCodes.length)})`);
     }
@@ -6473,6 +6533,8 @@ def guard_or_cong(a, b, c, d, pa, pb):
       );
       for (const g of model.guards) checked.push(g.antt);
     }
+
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(model, out.join("\n")), eqRefs));
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
     for (const [genName, origin] of catalog.generated.entries()) {

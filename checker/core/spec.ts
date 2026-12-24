@@ -40,7 +40,8 @@ import {
   type SpecFileAst,
   type Tree,
 } from "./spec_common.ts";
-import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, TAKEN_APART } from "./f32.ts";
+import { FREE, LOW, ofType, rangeProofs, wide, widthOf, type Range } from "./ranges.ts";
+import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
   readonly wholeFileChecked: boolean;
@@ -2200,6 +2201,51 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   }
 
   return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName, bitsName };
+}
+
+/** What the crate table decodes: numbers of 32 bits, and words whose width something else gives. */
+function tableRanges(
+  { types, typeByCode, fns, lits, sizes, guards, unpackName, packName, bitsName }: ReturnType<typeof buildTable>,
+): Range[] {
+  const out: Range[] = [];
+  for (const info of types) {
+    if (info.antt === "Word") {
+      out.push({ name: "WNil", args: [], ret: wide("") }, { name: "WCon", args: [FREE, "Own{}"], fields: [FREE, "Tail{}"], ret: wide("#len1", 1) });
+      continue;
+    }
+    for (const v of info.variants) {
+      const first = v.liveFieldBends.findIndex((fb) => fb.includes("$k"));
+      out.push({
+        name: v.antt,
+        args: v.liveFieldBends.map((fb, i) => (!fb.includes("$k") ? ofType(fb) : i === first ? "Own{}" : wide(`#len${first}`))),
+        fields: v.liveFieldBends.map((fb) => (fb.includes("$k") ? wide("#w") : ofType(fb))),
+        ret: !info.widthParam ? FREE : first < 0 ? wide("*") : wide(`#len${first}`),
+      });
+    }
+  }
+  const byFn = new Map<string, Range>();
+  for (const f of fns) {
+    const inputs = new Map<string, string>();
+    let live = 0;
+    for (const p of f.params) if (!f.fixed.has(p.name) && !p.erased && !p.proof) inputs.set(p.name, `#${live++}`);
+    if (f.erasedWidthRec) inputs.set(f.erasedWidthRec.paramName, `#len${f.erasedWidthRec.liveIdx}`);
+    const of = (bend: string, code: string) =>
+      typeByCode.get(code)!.widthParam ? widthOf(subst(extractWidthArg(bend) ?? "?", f.fixed), inputs) : ofType(bend);
+    const range = {
+      name: f.antt,
+      args: f.liveParamTypes.map((t, i) => (f.erasedWidthRec?.liveIdx === i ? "Own{}" : of(t, f.argCodes[i]!))),
+      ret: of(f.resultBend, f.resultCode),
+    };
+    byFn.set(f.antt, range);
+    out.push(range);
+  }
+  for (const lit of lits) out.push({ name: lit.antt, args: [], ret: FREE });
+  for (const s of sizes) out.push({ name: s.antt, args: [FREE], ret: FREE });
+  for (const g of guards) out.push({ name: g.antt, args: byFn.get(g.target)?.args ?? [FREE, "Own{}"], ret: FREE });
+  if (unpackName !== null) out.push({ name: unpackName, args: [FREE, FREE], ret: wide("#0") });
+  if (packName !== null) out.push({ name: packName, args: [FREE, "Own{}"], ret: LOW });
+  if (bitsName !== null) out.push({ name: bitsName, args: [FREE], ret: LOW });
+  return types.some((t) => t.code === "F32T") ? [...out, ...f32Ranges] : out;
 }
 
 function renderTable(
@@ -5217,6 +5263,8 @@ export async function checkSpecCore(
       f32 ? F32_FILE_PROOF : "",
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
     ];
+
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(tableData), eqRefs));
 
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
     const datas = collectDatas(sf);

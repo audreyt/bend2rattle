@@ -1,5 +1,6 @@
 // Finds the trees of the F32 table (f32.bend) in a specification. Nothing here
 // is trusted: Bend puts each tree back and compares it with the file.
+import { FREE, LOW } from "./ranges.ts";
 import { collectDefs, FallbackReason, parseExprTree, type SpecFileAst, type Tree } from "./spec_common.ts";
 
 export const F32_TYPE = "b2r_float.Float";
@@ -52,6 +53,8 @@ const SOURCE: Record<string, RegExp> = {
 
 export const f32Calls = [...operations].filter(([name]) => name !== "#lit").map(([name, { args, bend, from, to }]) =>
   [name, { tpl: bend, argCodes: Array.from({ length: args }, () => from), resCode: to }] as const);
+
+export const f32Ranges = [...operations].map(([name, { args, to }]) => ({ name, args: Array.from({ length: args }, () => FREE), ret: to === "Big" ? LOW : FREE }));
 
 export function f32Literal(t: Tree): string | null {
   return t.k === "Ap" && t.f.k === "Nm" && t.f.s === "#lit" && t.x.k === "Nu" ? `F32{B.word_from_bin(32n, B.dec_to_bin("${t.x.s}"))}` : null;
