@@ -1,0 +1,175 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { compiler, Source } from "../book.ts";
+import { checkEffectsCore } from "./effects_core.ts";
+import { checkSpecCore } from "./spec.ts";
+import { parseExprTree, renderTree } from "./spec_common.ts";
+
+const REPO = resolve(import.meta.dir, "../..");
+const engine = await compiler();
+
+/** The honest proof file of a kernel, and a way to ask Bend about a changed copy of it. */
+async function withProof(kernelCode: string, check: typeof checkSpecCore, fn: (proof: string, ask: (file: string) => Promise<void>) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "b2r-core-ranges-"));
+  try {
+    const [kernel, crate, workDir] = [join(root, "numbers.bend"), join(root, "crate"), join(root, "work")];
+    mkdirSync(workDir);
+    writeFileSync(kernel, `import Base\n\n${kernelCode}`);
+    const made = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "numbers", "--kernel", kernel, "--out", crate], { cwd: REPO, stderr: "pipe" });
+    if (made.exitCode) throw new Error(made.stderr.toString());
+    const honest = await check(engine, kernel, crate, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    await fn(readFileSync(honest.proofFile!, "utf8"), async (file) => {
+      const path = join(workDir, "Asked.bend");
+      writeFileSync(path, file);
+      await new Source(engine, kernel).checkFile(path);
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** Laws that Bend settles by computing: whether each equation keeps its numbers in range. */
+function answers(rows: readonly (readonly [boolean, string, string])[]): string {
+  return rows.map(([ok, left, right], i) => {
+    const name = left.split(" ")[0]!;
+    return `def asked_${i}() -> {rg_def(Rd{"${name}", [Eq{${renderTree(parseExprTree(left))}, ${renderTree(parseExprTree(right))}}]}) == ${ok ? "True" : "False"}{} : Bool}:\n  {==}\n`;
+  }).join("");
+}
+
+const numbers = `def half(x: U32) -> U32:
+  U32.shr(x)
+
+def largest() -> U32:
+  half(4294967295)
+
+def sum(a: U32, b: U32) -> U32:
+  half(U32.add(a, b))
+
+def twice(n: Nat) -> Nat:
+  Nat.min(n, 9n)
+
+def first(s: String) -> U32:
+  match s:
+    case SNil{}: 0
+    case SCon{c, r}: Char.to_u32(c)
+
+def text() -> U32:
+  first("ab")
+
+def flip(w: Word(3n)) -> Word(3n):
+  Word.not(3n, w)
+
+def flips(n: Nat, w: Word(n)) -> Word(n):
+  Word.not(n, w)
+`;
+
+test("Bend refuses a number that does not fit its place, without the generator in front", async () => {
+  await withProof(numbers, checkSpecCore, async (proof, ask) => {
+    const literal = (n: string) => proof.replaceAll("4294967295", n).replaceAll(`K.half(${n})`, "K.half(4294967295)");
+    expect(proof).toContain('Nu{"4294967295"}');
+    await ask(proof);
+    await expect(ask(literal("4294967296"))).rejects.toThrow(/file_ranges_ok/);
+    await expect(ask(literal("8589934591"))).rejects.toThrow(/file_ranges_ok/);
+
+    await ask(proof + answers([
+      [true, "largest", "(half (4294967295))"],
+      [false, "largest", "(half (4294967296))"],
+      [true, "sum a b", "(half ((((a) + (b)) % 4294967296)))"],
+      [false, "sum a b", "(half (((a) + (b))))"],
+      [false, "sum a b", "(half (((a) * (b))))"],
+      [false, "sum a b", "(half ((((a) + (b)) % 8589934592)))"],
+      [false, "sum a b", "((half (((a) + (b)))) % 4294967296)"],
+      [true, "sum a b", "(half ((cond (ltb (a) (b)) (a) (b))))"],
+      [false, "sum a b", "(half ((cond (ltb (a) (b)) (a) (((a) + (b))))))"],
+      [true, "sum a b", "(half (((a) / (b))))"],
+      [false, "sum a b", "let c = ((a) + (b)) in (half (c))"],
+      [false, "twice n", "(half (n))"],
+      [false, "twice (suc n)", "(half (n))"],
+      [true, "text", "(first ((SCon (97) (SNil))))"],
+      [false, "text", "(first ((SCon (4294967296) (SNil))))"],
+      [true, "first (SCon c r)", "(first ((SCon (c) (r))))"],
+      [false, "first (SCon c r)", "(first ((SCon (((c) + (1))) (r))))"],
+      [false, "first s", "(elim (s) [ SNil ↦ 0 | SCon c r ↦ (half (((c) + (c)))) ])"],
+      [false, "largest", "(unknown (1))"],
+      [false, "largest", "(half)"],
+    ]));
+  });
+}, 60_000);
+
+test("Bend compares the kind of each number in the table with the original module", async () => {
+  await withProof(`def half(x: U32) -> U32:
+  U32.shr(x)
+`, checkSpecCore, async (proof, ask) => {
+    const row = "Some{Rgs{[Low{}], [], Low{}}}";
+    expect(proof.split(row)).toHaveLength(2);
+    const lie = (kind: string) => proof.replace(row, `Some{Rgs{[${kind}{}], [], Low{}}}`);
+    await ask(proof);
+    await expect(ask(lie("Free"))).rejects.toThrow(/file_ranges_ok/);
+    await expect(ask(lie("Whole"))).rejects.toThrow(/typed_half/);
+    await expect(ask(proof.replace(row, "Some{Rgs{[Low{}], [], Whole{}}}"))).rejects.toThrow(/typed_half/);
+  });
+  await withProof(`type Box is Data:
+  Box{n: U32}
+
+def open(b: Box) -> U32:
+  match b:
+    case Box{n}: n
+`, checkSpecCore, async (proof, ask) => {
+    const row = "Some{Rgs{[Low{}], [Low{}], Free{}}}";
+    expect(proof.split(row)).toHaveLength(2);
+    await ask(proof);
+    await expect(ask(proof.replace(row, "Some{Rgs{[Whole{}], [Low{}], Free{}}}"))).rejects.toThrow(/file_ranges_ok/);
+    await expect(ask(proof.replace(row, "Some{Rgs{[Whole{}], [Whole{}], Free{}}}"))).rejects.toThrow(/typed_/);
+  });
+}, 60_000);
+
+test("Bend refuses a word of another width", async () => {
+  await withProof(numbers, checkSpecCore, async (proof, ask) => {
+    await ask(proof + answers([
+      [true, "flip w", "(Word_not (3) (w))"],
+      [false, "flip w", "(Word_not (2) (w))"],
+      [false, "flip w", "(Word_not (4) (w))"],
+      [true, "flip w", "(Word_not (3) ((WCon (true) ((WCon (true) ((WCon (true) (WNil))))))))"],
+      [false, "flip w", "(Word_not (3) ((WCon (true) (WNil))))"],
+      [true, "flips n w", "(Word_not (n) (w))"],
+      [false, "flips n w", "(Word_not ((suc n)) (w))"],
+      [true, "flips (suc n) (WCon b w)", "(Word_not (n) (w))"],
+      [false, "flips n w", "let n = 3 in (Word_not (n) (w))"],
+      [true, "flips n w", "(elim (n) [ zero ↦ WNil | suc p ↦ (Word_not ((suc p)) (w)) ])"],
+      [false, "flips n w", "(elim (n) [ zero ↦ WNil | suc p ↦ (Word_not (p) (w)) ])"],
+      [false, "flips n n", "(Word_not (n) (n))"],
+    ]));
+  });
+}, 60_000);
+
+test("Bend refuses a large number in an IO request, and an argument of another case", async () => {
+  await withProof(`type T is Data:
+  A{}
+
+def stop(x: U32) -> IO(Unit):
+  IO.exit(x)
+
+def Pick(b: Bool) -> Data:
+  match b:
+    case True{}: Nat
+    case False{}: Bool
+
+def use(b: Bool, x: Pick(b)) -> Nat:
+  match b:
+    case True{}: x
+    case False{}: Bool.pick(Nat, x, 1n, 0n)
+
+def one() -> Nat:
+  use(True{}, 1n)
+`, checkEffectsCore as typeof checkSpecCore, async (proof, ask) => {
+    await ask(proof + answers([
+      [true, "stop x", "(ExitUnit (x))"],
+      [false, "stop x", "(ExitUnit (((x) + (1))))"],
+    ]) + `def other_case() -> {f_k_use([Ok{Boo{}, True{}}, Ok{T_Pick{}, M_PickBool{True{}}}]) == Bad{} : Val}:\n  {==}\n`);
+  });
+}, 60_000);

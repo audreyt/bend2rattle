@@ -261,6 +261,30 @@ def two(n: Nat) -> Nat:
   });
 });
 
+test("a name has the characters that Base calls letters and digits", async () => {
+  const work = mkdtempSync(join(tmpdir(), "b2r-core-names-"));
+  try {
+    const kernelPath = join(work, "kernel.bend");
+    writeFileSync(kernelPath, "import Base\n\ndef id(n: Nat) -> Nat:\n  n\n");
+    const codes = [...Array.from({ length: 300 }, (_, i) => i), 8469, 65000, 1114111, 4294967295].join(", ");
+    writeFileSync(join(work, "Names.bend"), `${readFileSync(join(REPO, "checker/core/syntax.bend"), "utf8")}
+def expected(+c: Char) -> NameChar:
+  Bool.pick(NameChar, Bool.or(Char.is_alpha(c), Bool.or(Char.is_digit(c), Char.is_eq(c, '_'))), Letter{},
+    Bool.pick(NameChar, Bool.or(Char.is_eq(c, '-'), Char.is_eq(c, '.')), Joint{}, Other{}))
+def each(cs: List<&2, U32>, expect: Bool) -> List<&2, NameChar>:
+  match cs expect:
+    case Nil{} _: Nil{}
+    case c <> r True{}: expected(Chr{c}) <> each(r, True{})
+    case c <> r False{}: name_char(Chr{c}) <> each(r, False{})
+def same() -> {each([${codes}], False{}) == each([${codes}], True{}) : List<&2, NameChar>}:
+  {==}
+`);
+    await new Source(engine, kernelPath).checkFile(join(work, "Names.bend"));
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 3. Red-team finds & mutations (each next to an honest version that passes).
 // ---------------------------------------------------------------------------
@@ -564,3 +588,32 @@ def edge_u32(x: U32) -> U32:
   },
   30_000,
 );
+
+test("checks a program without Base, and leaves one with a name of Base to the reader", async () => {
+  const kernel = (type: string) => `type ${type} is Data:
+  Red{}
+  Green{}
+
+def next(l: ${type}) -> ${type}:
+  match l:
+    case Red{}: Green{}
+    case Green{}: Red{}
+`;
+  await withInlineCrate("light", kernel("Light"), async (crateDir, kernelPath) => {
+    const honest = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.checked).toContain("next");
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    const changed = spec.replace("Red ↦ Green", "Red ↦ Red");
+    expect(changed).not.toBe(spec);
+    writeFileSync(specPath, changed, "utf8");
+    expect((await checkSpecCore(engine, kernelPath, crateDir)).errors.length).toBeGreaterThan(0);
+  });
+  await withInlineCrate("own_bool", kernel("Bool"), async (crateDir, kernelPath) => {
+    const own = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(own.checked).toEqual([]);
+    expect(own.fallback[0]?.reason).toBe("Bool has another meaning in Base");
+  });
+});

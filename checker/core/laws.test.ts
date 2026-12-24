@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { compiler, type Book } from "../book.ts";
+import { roundtrip } from "../roundtrip.ts";
 import { checkLawsCore } from "./laws.ts";
 
 const REPO = resolve(dirname(import.meta.path), "../..");
@@ -111,6 +112,18 @@ def hidden_cond_in_type_rejected(): {==}
 law arrow_in_type_rejected:
   {is_bend_type("Nat -> Nat") == False{} : Bool}
 def arrow_in_type_rejected(): {==}
+
+law character_read:
+  {term_reads(Ap{Nm{"SCon"}, Sp{1n}, Nu{"97"}}, 0n) == True{} : Bool}
+def character_read(): {==}
+
+law character_above_32_bits_rejected:
+  {term_reads(Ap{Nm{"SCon"}, Sp{1n}, Nu{"4294967393"}}, 0n) == False{} : Bool}
+def character_above_32_bits_rejected(): {==}
+
+law computed_character_rejected:
+  {term_reads(Ap{Nm{"specs.SCon"}, Sp{1n}, Pa{Op{"*", Sp{1n}, Nu{"99999"}, Sp{1n}, Nu{"99999"}}}}, 0n) == False{} : Bool}
+def computed_character_rejected(): {==}
 `, "", {});
   engine.bend.book_valid(check, done);
 });
@@ -542,3 +555,116 @@ test("refuses red/own/law-for-every-function when unproved", async () => {
   expect(res.outside.length).toBe(1);
   expect(res.outside[0]!.reason).toContain("Rattle does not have every");
 });
+
+// ===========================================================================
+// 5. Shapes: every primitive that a law can use, and shapes for the reader
+// ===========================================================================
+
+function writeLaws(tag: string, kernelCode: string, lawsCode: string) {
+  const dir = join(scratch, tag);
+  mkdirSync(dir, { recursive: true });
+  const [kernel, laws, crate] = [join(dir, "kernel.bend"), join(dir, "LAWS.bend"), join(dir, "crate")];
+  writeFileSync(kernel, `import Base\n\n${kernelCode}`);
+  writeFileSync(laws, `import Base\nimport ./kernel.bend as K\n\n${lawsCode}`);
+  translate(tag, kernel, laws, crate);
+  return { kernel, laws, crate, rt: join(crate, "src/laws.rt") };
+}
+const pull = `type Pull is Data:
+  Pull{up: Nat, down: Nat}
+
+def pair(p: Pull) -> Nat & Nat:
+  match p:
+    case Pull{u, d}: (u, d)
+
+def swap(p: Pull) -> Nat & Nat:
+  match p:
+    case Pull{u, d}: (d, u)
+`;
+
+test("the law core judges every primitive of its table, Nat.min and a pair", async () => {
+  const laws: Record<string, string> = {
+    at_most: "{Nat.is_le(n, n) == Nat.is_le(n, n) : Bool}",
+    below: "{Nat.is_lt(n, m) == Nat.is_lt(n, m) : Bool}",
+    equal: "{Nat.is_eq(n, m) == Nat.is_eq(n, m) : Bool}",
+    at_least: "{Nat.is_ge(n, m) == True{} : Bool}",
+    above: "{Nat.is_gt(n, m) == True{} : Bool}",
+    negated: "{Bool.not(Nat.is_le(n, m)) == True{} : Bool}",
+    least: "{Nat.min(n, 0n) == Nat.min(n, 0n) : Nat}",
+    greatest: "{Nat.max(n, m) == Nat.max(n, m) : Nat}",
+    sum: "{Nat.add(n, m) == Nat.add(n, m) : Nat}",
+    difference: "{Nat.sub(n, m) == Nat.sub(n, m) : Nat}",
+    product: "{Nat.mul(n, m) == Nat.mul(n, m) : Nat}",
+    both: "{Bool.and(Nat.is_le(n, m), Nat.is_le(m, n)) == True{} : Bool}",
+    either: "{Bool.or(Nat.is_le(n, m), Nat.is_le(m, n)) == True{} : Bool}",
+  };
+  const text = Object.entries(laws).map(([name, claim]) => `law ${name}:\n  for n: Nat\n  for m: Nat\n  ${claim}\n`);
+  text.push("law paired:\n  for p: K.Pull\n  {K.pair(p) == K.pair(p) : Nat & Nat}\n");
+  const at = writeLaws("shapes", pull, text.join("\n"));
+  const good = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+  expect(good.errors).toEqual([]);
+  expect(good.fallback.map((f) => f.name)).toEqual(["above"]);
+  expect([...good.checked, "above"].toSorted()).toEqual([...Object.keys(laws), "paired"].toSorted());
+  expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread).toEqual([]);
+
+  const honest = readFileSync(at.rt, "utf8");
+  for (const [label, from, to] of [
+    ["max for min", "min n 0 ≡", "max n 0 ≡"],
+    ["another number under min", "min n 0 ≡", "min n 1 ≡"],
+    ["a swapped pair", "pair p ≡", "swap p ≡"],
+    ["another pair", "pair p ≡", "TupleNatNat 0 0 ≡"],
+  ] as const) {
+    expect(honest, label).toContain(from);
+    writeFileSync(at.rt, honest.replace(from, to));
+    const core = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+    expect(core.errors.length, `${label} is an error of the core`).toBeGreaterThan(0);
+    const all = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+    expect(all.unread.length, `${label} is refused`).toBeGreaterThan(0);
+  }
+}, 120_000);
+
+test("the reader gets the laws that the core cannot judge, and still refuses wrong ones", async () => {
+  const at = writeLaws("unjudged", `${pull}
+def first(xs: Maybe<&1, Nat>) -> Nat:
+  match xs:
+    case None{}: 0n
+    case Some{x}: x
+
+def capped(n: Nat, m: Nat) -> Nat:
+  Nat.min(n, m)
+`, `law quotient:
+  for n: Nat
+  {Nat.div(n, 2n) == Nat.div(n, 2n) : Nat}
+
+law linear:
+  {K.first(Some{3n}) == 3n : Nat}
+
+law several:
+  {[K.capped(3n, 4n), K.capped(5n, 4n)] == [3n, 4n] : List<&2, Nat>}
+
+law successor:
+  for n: Nat
+  {K.capped(1n+n, 0n) == K.capped(1n+n, 0n) : Nat}
+
+law kept:
+  for n: Nat
+  for m: Nat
+  {K.capped(n, m) == K.capped(n, m) : Nat}
+`);
+  const core = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+  expect(core.errors).toEqual([]);
+  expect(core.checked).toContain("kept");
+  expect(core.fallback).toEqual([
+    { name: "linear", reason: "a function has another type in the law core than in the crate" },
+    { name: "successor", reason: "unsupported succ law successor" },
+  ]);
+  const all = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+  expect(all.unread).toEqual([]);
+  expect(all.laws).toBe(5);
+
+  const honest = readFileSync(at.rt, "utf8");
+  for (const [from, to] of [["first (SomeNat 3) ≡ 3", "first (SomeNat 3) ≡ 4"], ["capped 5 4", "capped 5 3"]] as const) {
+    expect(honest).toContain(from);
+    writeFileSync(at.rt, honest.replace(from, to));
+    expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread.length, to).toBeGreaterThan(0);
+  }
+}, 120_000);

@@ -335,7 +335,7 @@ export function renderTree(t: Tree): string {
   }
 }
 
-export function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>): string {
+export function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>, eqsOf = (name: string) => `d_${name}()`): string {
   const imps = sf.imports.map((im) =>
     im.k === "ImpFrom"
       ? `ImpFrom{${quote(im.mod)}, ${bendList(im.items.map(quote))}}`
@@ -346,7 +346,7 @@ export function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>): s
   const kindMap: Record<DefKindAst, string> = { "abbrev pub": "KAbbrev{}", "unfoldable pub": "KUnfoldable{}", pub: "KPub{}" };
   const rDef = (d: DefAst) => {
     const eqsExpr = eqRefs?.has(d.name)
-      ? `d_${d.name}()`
+      ? eqsOf(d.name)
       : bendList(d.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`));
     return `DefDecl{${kindMap[d.kind]}, ${quote(d.name)}, ${bendList(d.sig.map(quote))}, ${eqsExpr}}`;
   };
@@ -433,7 +433,7 @@ export function findLargeNumeral(t: Tree, limit: bigint): string | null {
     case "Nu": return BigInt(t.s) > limit ? t.s : null;
     case "Nm": return null;
     case "Ap":
-    case "ApNl": return findLargeNumeral(t.f, limit) ?? findLargeNumeral(t.x, limit);
+    case "ApNl": return t.f.k === "Nm" && t.f.s === "#lit" ? null : findLargeNumeral(t.f, limit) ?? findLargeNumeral(t.x, limit);
     case "Pa": return findLargeNumeral(t.t, limit);
     case "Op": return findLargeNumeral(t.x, limit) ?? findLargeNumeral(t.y, limit);
     case "Le": return findLargeNumeral(t.x, limit) ?? findLargeNumeral(t.t, limit);
@@ -529,7 +529,10 @@ def unlines_flatten(cs):
       unlines_append(c, List.concat(&2, String, r))
 `;
 
-export function emitWholeFileProofs(sf: SpecFileAst, specText: string, eqRefs?: ReadonlySet<string>): string[] {
+/** `f32` has the definitions as the F32 table writes them, and `eqsOf` puts the file's own trees back. */
+export function emitWholeFileProofs(
+  sf: SpecFileAst, specText: string, eqRefs?: ReadonlySet<string>, f32 = sf, eqsOf?: (name: string) => string,
+): string[] {
   const entries = expectedFileEntries(specText);
   const rejoined = entries.map((e) => e + "\n").join("");
   if (rejoined !== specText) reject("specs/Lib.antt line normalization mismatch");
@@ -539,13 +542,13 @@ export function emitWholeFileProofs(sf: SpecFileAst, specText: string, eqRefs?: 
     RULE,
   ];
   if (eqRefs?.size) {
-    for (const d of collectDefs(sf)) {
+    for (const d of collectDefs(f32)) {
       if (!eqRefs.has(d.name)) continue;
       const eqsExpr = bendList(d.eqs.map((e) => `Eq{${renderTree(e.l)}, ${renderTree(e.r)}}`));
       out.push(`def d_${d.name}() -> List<&2, Eq>:\n  ${eqsExpr}\n`);
     }
   }
-  out.push(`def spec() -> SpecFile:\n  ${renderSpecFile(sf, eqRefs)}\n`);
+  out.push(`def spec() -> SpecFile:\n  ${renderSpecFile(sf, eqRefs, eqsOf)}\n`);
 
   if (specText.length <= CHUNK_THRESHOLD) {
     out.push(

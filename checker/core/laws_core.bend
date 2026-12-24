@@ -275,13 +275,26 @@ def left_level(+o: String) -> Nat:
 def right_level(+o: String) -> Nat:
   Bool.pick(Nat, str_in(o, ["∷", "^"]), level(o), 1n+level(o))
 
+# A character of a text is below 2^32: the crate table keeps only 32 bits of it.
+def is_char_code(t: T) -> Bool:
+  match t:
+    case Pa{u}: is_char_code(u)
+    case Nu{s}: Nat.is_le(String.length(s), 9n)
+    case _: False{}
+
+def char_fits(f: T, x: T) -> Bool:
+  match f:
+    case Pa{u}: char_fits(u, x)
+    case Nm{s}: Bool.or(Bool.not(str_in(s, ["SCon", "specs.SCon"])), is_char_code(x))
+    case _: True{}
+
 def term_reads(t: T, +at: Nat) -> Bool:
   match t:
     case Nm{+s}: Bool.or(is_rt_ref(s), String.eq(s, "[]"))
     case Nu{s}: is_number(s)
     case Pa{u}: term_reads(u, 0n)
-    case Ap{f, sep, x}:
-      Bool.and(Bool.and(is_gap(sep), Nat.is_le(at, 7n)), Bool.and(term_reads(f, 7n), term_reads(x, 8n)))
+    case Ap{+f, sep, +x}:
+      Bool.and(Bool.and(char_fits(f, x), Bool.and(is_gap(sep), Nat.is_le(at, 7n))), Bool.and(term_reads(f, 7n), term_reads(x, 8n)))
     case Op{+o, s1, x, s2, y}:
       Bool.and(Bool.and(is_gap(s1), is_gap(s2)),
       Bool.and(Bool.and(Nat.is_gt(level(o), 0n), Nat.is_le(at, level(o))),

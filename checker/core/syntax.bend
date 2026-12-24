@@ -339,12 +339,88 @@ def is_number(s: String) -> Bool:
   match s:
     case SNil{}: False{}
     case SCon{+c, +r}: Bool.and(Char.is_digit(c), Bool.and(all_digits(r), Bool.or(Bool.not(Char.is_eq(c, '0')), String.eq(r, ""))))
+# A comparison of two characters takes Bend 32 steps, so look each one up at once.
+type NameChar is Data:
+  Letter{}
+  Joint{}
+  Other{}
+def name_char(c: Char) -> NameChar:
+  match c:
+    case 'a': Letter{}
+    case 'b': Letter{}
+    case 'c': Letter{}
+    case 'd': Letter{}
+    case 'e': Letter{}
+    case 'f': Letter{}
+    case 'g': Letter{}
+    case 'h': Letter{}
+    case 'i': Letter{}
+    case 'j': Letter{}
+    case 'k': Letter{}
+    case 'l': Letter{}
+    case 'm': Letter{}
+    case 'n': Letter{}
+    case 'o': Letter{}
+    case 'p': Letter{}
+    case 'q': Letter{}
+    case 'r': Letter{}
+    case 's': Letter{}
+    case 't': Letter{}
+    case 'u': Letter{}
+    case 'v': Letter{}
+    case 'w': Letter{}
+    case 'x': Letter{}
+    case 'y': Letter{}
+    case 'z': Letter{}
+    case 'A': Letter{}
+    case 'B': Letter{}
+    case 'C': Letter{}
+    case 'D': Letter{}
+    case 'E': Letter{}
+    case 'F': Letter{}
+    case 'G': Letter{}
+    case 'H': Letter{}
+    case 'I': Letter{}
+    case 'J': Letter{}
+    case 'K': Letter{}
+    case 'L': Letter{}
+    case 'M': Letter{}
+    case 'N': Letter{}
+    case 'O': Letter{}
+    case 'P': Letter{}
+    case 'Q': Letter{}
+    case 'R': Letter{}
+    case 'S': Letter{}
+    case 'T': Letter{}
+    case 'U': Letter{}
+    case 'V': Letter{}
+    case 'W': Letter{}
+    case 'X': Letter{}
+    case 'Y': Letter{}
+    case 'Z': Letter{}
+    case '0': Letter{}
+    case '1': Letter{}
+    case '2': Letter{}
+    case '3': Letter{}
+    case '4': Letter{}
+    case '5': Letter{}
+    case '6': Letter{}
+    case '7': Letter{}
+    case '8': Letter{}
+    case '9': Letter{}
+    case '_': Letter{}
+    case '-': Joint{}
+    case '.': Joint{}
+    case _: Other{}
+def name_rest(k: NameChar, joint: Bool, rest: Bool -> Bool) -> Bool:
+  match k joint:
+    case Letter{} _: rest(False{})
+    case Joint{} False{}: rest(True{})
+    case _ _: False{}
 def is_name_rest(s: String, +joint: Bool) -> Bool:
   match s:
     case SNil{}: Bool.not(joint)
-    case SCon{+c, r}:
-      +j = Bool.or(Char.is_eq(c, '-'), Char.is_eq(c, '.'))
-      Bool.and(Bool.or(Bool.or(Char.is_alpha(c), Bool.or(Char.is_digit(c), Char.is_eq(c, '_'))), Bool.and(Bool.not(joint), j)), is_name_rest(r, j))
+    case SCon{c, r}: name_rest(name_char(c), joint, j => is_name_rest(r, j))
 def is_name(s: String) -> Bool:
   match s:
     case SNil{}: False{}
