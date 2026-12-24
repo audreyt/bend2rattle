@@ -29,17 +29,24 @@ you need it only for the last step, the proofs.
   PENDING made from Bend's programs, with no axioms. In an earlier run it rejected all 49 that had a
   false equation or law.
 * **A check of each translation.** With `--read-back`, Bend proves that the result says the
-  same as your program, or nothing is written. This works for PENDING of the 778 small libraries
-  and PENDING of the 1,372 programs. For each function and law, the output names what checked it:
-  `core`, a small checker in Bend, or `reader`, an older one in TypeScript. The core checks
-  PENDING of the small libraries alone.
+  same as your program, or nothing is written. This works for 732 of the 778 small libraries, and
+  for 986 of the 1,372 programs with 20 seconds for each. For each function and law, the output names
+  what checked it: `core`, a small checker in Bend, or `reader`, an older one in TypeScript. The core
+  checks 667 of the small libraries and 355 of the programs alone. We changed each of the 732 libraries
+  once, and all 732 changed ones were refused.
 
 ### Before you rely on it
 
 * **No proof says that the translator is right for every program.** That is what `--read-back`
   is for. Without it, you have our tests.
-* **You still trust something.** For `core`, that is PENDING lines of Bend, a table of names and
-  PENDING lines of TypeScript. For `reader`, it is that reader. In both cases it is also Bend's checker and
+* **`--read-back` refuses some correct programs.** It then says why, and writes nothing. For Bend's own
+  programs, that is 46 which the reader alone would confirm, among them small ones that print the time.
+  Others are too large, or use what neither checker covers. Without the option you get the translation,
+  but no such proof.
+* **You still trust something, and it is more than we want.** For `core`, that is 2,183 lines of Bend
+  (1,205 for a program without laws and floats), a table for each program that Bend checks in part, and
+  up to 2,782 lines of TypeScript. Most of those check that a precondition asks only for room in a `u64`,
+  and share code with the reader. For `reader`, it is that reader. In both cases it is also Bend's checker and
   [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
   The [whole list](https://github.com/audreyt/bend2rattle/blob/v0.1.0/docs/roundtrip.md#what-is-trusted-now)
   is in the documentation.
@@ -52,9 +59,11 @@ you need it only for the last step, the proofs.
 * **The command is the interface.** The modules inside the package can change at any time.
 
 If you used a checkout of `main` from 23 December 2026 on: its core did not check that a `U32`
-or a `Char` is below 2^32, so it could accept a specification with a number that is too large.
-The TypeScript around it refused the one that we made. This release checks it in Bend
-(PENDING: commit).
+or a `Char` is below 2^32, so Bend accepted a forged proof for a specification with a number that is
+too large. The TypeScript around it refused the one that we made, and we know of no translation that was
+confirmed wrongly. This release checks it in Bend (fa63918 and 8c8226c). The same `main` also refused
+correct programs without `import Base`, and many correct laws, such as one with `Nat.min`. This release
+accepts them.
 
 ### Check what you downloaded
 
