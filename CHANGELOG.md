@@ -1,0 +1,72 @@
+# Changelog
+
+## 0.1.0 (PENDING: date)
+
+The first release. bend2rattle takes a program in [Bend 2](https://github.com/bendlang/bend)
+and laws about it, and writes them in [Rattle](https://github.com/anthropics/rattle).
+Rattle proves the laws, down to the bytes of an x86-64 executable. Bend proves that the
+translation says the same as your program.
+
+```sh
+bun add --global bend2rattle
+bend2rattle setup
+bend2rattle --structural --read-back --kernel kernel.bend --crate-name example --out example
+```
+
+You need [Bun](https://bun.sh) 1.4.4 or later and Bash, on macOS or Linux. `setup` downloads
+the source of Bend 2.0.41 and checks each file. Rattle itself runs on x86-64 Linux only, and
+you need it only for the last step, the proofs.
+
+### What works
+
+* **The whole of Bend 2.** None of the 629 forms and library definitions that we tried is
+  refused. Of the 1,388 programs in Bend's own repository that have something to run, 1,372
+  are translated. The other 16 cannot be shown to terminate, or need endlessly many types.
+* **Laws, often without a proof.** The translator sets up the induction, and Rattle's tactic
+  does the rest. In [one example](https://github.com/audreyt/bend2rattle/tree/v0.1.0/examples/lists)
+  it proves 13 laws about lists and trees this way, among them that a sort is right.
+* **Real proofs.** Rattle proved PENDING of the 778 small test libraries and PENDING of the PENDING made
+  from Bend's programs, with no axioms. It rejected all 49 that had a false equation or law.
+* **A check of each translation.** With `--read-back`, Bend proves that the result says the
+  same as your program, or nothing is written. This works for PENDING of the 778 small libraries
+  and PENDING of the 1,372 programs. For each function and law, the output names what checked it:
+  `core`, a small checker in Bend, or `reader`, an older one in TypeScript. The core checks
+  PENDING of the small libraries alone.
+
+### Before you rely on it
+
+* **No proof says that the translator is right for every program.** That is what `--read-back`
+  is for. Without it, you have our tests.
+* **You still trust something.** For `core`, that is PENDING lines of Bend, a table of names and
+  PENDING lines of TypeScript. For `reader`, it is that reader. In both cases it is also Bend's checker and
+  [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+  The [whole list](https://github.com/audreyt/bend2rattle/blob/v0.1.0/docs/roundtrip.md#what-is-trusted-now)
+  is in the documentation.
+* **Floats are the weakest part.** For F32, the core has a fixed table of what each operation is
+  called on both sides. Nobody proved that table. `min`, `max`, `clamp`, `lerp`, `square`, `hypot`,
+  `round` and `to_nat` still need the reader.
+* **Laws are about the program, not about the world.** A host carries out the IO, and no proof
+  covers it.
+* **Only for source code that you trust**, and only with Bend 2.0.41.
+* **The command is the interface.** The modules inside the package can change at any time.
+
+If you used a checkout of `main` from 23 December 2026 on: its core did not check that a `U32`
+or a `Char` is below 2^32, so it could accept a specification with a number that is too large.
+The TypeScript around it refused the one that we made. This release checks it in Bend
+(PENDING: commit).
+
+### Check what you downloaded
+
+The package is built on GitHub, on three kinds of machine that have to agree on every byte.
+GitHub signs where it came from:
+
+```sh
+curl -LO https://registry.npmjs.org/bend2rattle/-/bend2rattle-0.1.0.tgz
+gh attestation verify bend2rattle-0.1.0.tgz --repo audreyt/bend2rattle
+```
+
+Or [build it yourself](https://github.com/audreyt/bend2rattle/blob/v0.1.0/docs/RELEASING.md#check-a-release)
+and compare. A signature says where a package was built. It does not say that the program is right.
+
+Found a wrong translation that passes `--read-back`? That is the most useful
+[report](https://github.com/audreyt/bend2rattle/issues) you can send.

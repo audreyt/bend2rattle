@@ -3,6 +3,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -27,4 +28,5 @@ jobs:
       - run: bun run setup
       - run: bun run setup:antt
       - run: bun run check
+      - run: bash scripts/package.sh out/package
       - run: bun run verify:local

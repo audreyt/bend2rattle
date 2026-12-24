@@ -168,8 +168,21 @@ cached AnTT), within the 25-minute CI limit.
 
 ## Try it
 
-You need [Bun](https://bun.sh) 1.4.4 and Bash. This takes a few seconds, and does not
-need Rattle:
+You need [Bun](https://bun.sh) 1.4.4 or later and Bash, on macOS or Linux. You do not need
+Rattle for this:
+
+```sh
+bun add --global bend2rattle
+bend2rattle setup
+bend2rattle --structural --read-back --kernel kernel.bend --crate-name example --out out/example
+```
+
+`kernel.bend` is your program. If you have laws, add `--laws LAWS.bend --laws-module`, and either
+`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and
+[a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification). You can
+[check the package](docs/RELEASING.md#check-a-release) that you downloaded.
+
+For the example at the top, take the source:
 
 ```sh
 git clone https://github.com/audreyt/bend2rattle
@@ -180,15 +193,7 @@ bash scripts/transfer.sh
 ```
 
 It prints a directory. Look at `transfer/src/laws.rt` and
-`transfer/roundtrip/Back.bend` there. For a program of your own:
-
-```sh
-bun src/cli.ts --structural --read-back --compiler-lock bend-compiler.lock.json \
-  --kernel kernel.bend --crate-name example --out out/example
-```
-
-If you have laws, add `--laws LAWS.bend --laws-module`, and either
-`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and [a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification).
+`transfer/roundtrip/Back.bend` there. In the source, write `bun src/cli.ts` for `bend2rattle`.
 
 ## Laws for a language model
 
