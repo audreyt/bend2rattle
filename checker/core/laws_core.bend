@@ -344,6 +344,8 @@ def is_type_rest(s: String) -> Bool:
 def is_bend_type(s: String) -> Bool:
   match s:
     case SNil{}: False{}
+    case SCon{Chr{43}, +r}:
+      Bool.and(Bool.or(String.starts_with(r, "List<"), String.starts_with(r, "Maybe<")), is_type_rest(r))
     case SCon{c, r}: Bool.and(Char.is_alpha(c), is_type_rest(r))
 
 def is_plain(s: String) -> Bool:

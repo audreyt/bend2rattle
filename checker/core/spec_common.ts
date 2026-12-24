@@ -1,6 +1,8 @@
 // Shared whole-file SpecFile AST, parser, renderer, and trie dispatch helpers
 // used by both checker/core/spec.ts and checker/core/effects_core.ts.
+import type { Catalog } from "../catalog.ts";
 import { reject } from "../source.ts";
+import { args, label, live } from "../types.ts";
 
 export const RULE = "# " + "-".repeat(75);
 export const CHUNK_THRESHOLD = 10_000;
@@ -15,6 +17,34 @@ export class FallbackReason extends Error {
   constructor(reason: string) {
     super(reason);
   }
+}
+
+export function* signatureTypes(catalog: Catalog, names: Iterable<string> = catalog.functions.keys()) {
+  for (const name of names) {
+    const fn = catalog.functions.get(name);
+    if (!fn) continue;
+    for (const p of fn.params) if (live(p) && !fn.fixed.has(p.name)) yield p.type;
+    yield fn.result;
+  }
+}
+
+// AnTT drops container quantities. A core table can only give each target
+// one Bend type. Never let the last signature silently choose it for all.
+export function containerTypes(catalog: Catalog, types: Iterable<string>) {
+  const found = new Map<string, string>();
+  // Bend says whether two spellings are one type, such as `&2 <&> &2` and `&2`.
+  const same = (a: string, b: string) => a === b ||
+    !catalog.source.tryLaw(`law same_type:\n  for x: ${a}\n  {x == x : ${b}}\ndef same_type(x):\n  {==}\n`);
+  const note = (ty: string) => {
+    if (!/^(List|Maybe)</.test(ty)) return;
+    const target = label(ty);
+    const old = found.get(target);
+    if (old && !same(old, ty)) throw new FallbackReason(`different Bend types for ${target}: ${old} and ${ty}`);
+    if (!old) found.set(target, ty);
+    for (const part of args(ty)) note(part);
+  };
+  for (const ty of types) note(ty);
+  return found;
 }
 
 export type Tree =
@@ -572,11 +602,18 @@ export function emitWholeFileProofs(
     if (cur.length) chunks.push(cur);
     const chunkStrings = chunks.map((c) => c.map((e) => e + "\n").join(""));
     if (chunkStrings.join("") !== specText) reject("chunked spec reassembly mismatch");
+    // Chunk boundaries cannot split an equation. On a long line, compare every
+    // character in Bend instead of nesting a definitional equality per character.
+    const oversized = chunkStrings.some((s) => s.length > CHUNK_TARGET);
+    const equal = (a: string, b: string) => oversized
+      ? `str_list_eq(${a}, ${b}) == True{} : Bool`
+      : `${a} == ${b} : List<&2, String>`;
+    const expected = `[\n    ${chunkStrings.map(quote).join(",\n    ")}\n  ]`;
     out.push(
       CHUNK_SOUND_LEMMAS,
       `def file_chunks() -> List<&2, List<&2, String>>:\n  [\n    ${chunks.map((c) => `[${c.map(quote).join(", ")}]`).join(",\n    ")}\n  ]\n`,
-      `def file_text() -> {show_file(spec()) == List.concat(&2, String, file_chunks()) : List<&2, String>}:\n  {==}\n`,
-      `def file_text_chunks() -> {map_unlines(file_chunks()) == [\n    ${chunkStrings.map(quote).join(",\n    ")}\n  ] : List<&2, String>}:\n  {==}\n`,
+      `def file_text() -> {${equal("show_file(spec())", "List.concat(&2, String, file_chunks())")}}:\n  {==}\n`,
+      `def file_text_chunks() -> {${equal("map_unlines(file_chunks())", expected)}}:\n  {==}\n`,
     );
   }
 

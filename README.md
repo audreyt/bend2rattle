@@ -154,10 +154,10 @@ closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
 libraries and compares them with Bend, sharing no code with our checker; that is a
 test over sampled inputs, not a proof.
 
-For crates checked by `core`, you trust the **2,183-line Bend core**
+For crates checked by `core`, you trust the **2,185-line Bend core**
 (`checker/core/syntax.bend` 504 lines, `meaning.bend` 132 lines, `bin.bend` 259
 lines, `ranges.bend` 310 lines, `f32.bend` 210 lines — 1,415 lines for specs — and
-`laws_core.bend` 768 lines for laws), the per-crate table of names, the
+`laws_core.bend` 770 lines for laws), the per-crate table of names, the
 contract/guard/loader checks (`checker/contracts.ts`, `checker/guards.ts` and
 `checker/book.ts`, 2,782 lines of TypeScript with all that they import, much of it
 shared with the reader), Bend's checker, and

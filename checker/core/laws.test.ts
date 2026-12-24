@@ -124,6 +124,10 @@ def character_above_32_bits_rejected(): {==}
 law computed_character_rejected:
   {term_reads(Ap{Nm{"specs.SCon"}, Sp{1n}, Pa{Op{"*", Sp{1n}, Nu{"99999"}, Sp{1n}, Nu{"99999"}}}}, 0n) == False{} : Bool}
 def computed_character_rejected(): {==}
+
+law plus_only_marks_a_container:
+  {[is_bend_type("+List<Nat>"), is_bend_type("+Nat -> Nat"), is_bend_type("+List<{a == b : Nat}>")] == [True{}, False{}, False{}] : List<&2, Bool>}
+def plus_only_marks_a_container(): {==}
 `, "", {});
   engine.bend.book_valid(check, done);
 });
@@ -166,6 +170,79 @@ for (const [ex, count] of [
     }
   }, 60_000);
 }
+
+for (const [shape, kernelBody, claim, by] of [
+  ["linear containers", "def wrap(xs: List<Nat>) -> Maybe<List<Nat>>:\n  Some{xs}",
+    "for xs: List<Nat>\n  {K.wrap(xs) == Some{xs} : Maybe<List<Nat>>}", "core"],
+  ["a linear list inside a record", "type Bag is Type:\n  Bag{items: List<Nat>}\n\ndef keep(b: Bag) -> Bag:\n  b",
+    "for b: K.Bag\n  {K.keep(b) == b : K.Bag}", "core"],
+  ["pair notation", "def bounds(n: Nat) -> Nat & Nat:\n  (0n, n)",
+    "for n: Nat\n  {K.bounds(n) == Tuple{0n, n} : Nat & Nat}", "core"],
+  ["minimum", "def cap(n: Nat) -> Nat:\n  Nat.min(n, 3n)",
+    "for n: Nat\n  {K.cap(n) == Nat.min(n, 3n) : Nat}", "core"],
+  ["polymorphic choice", "def bit(b: Bool) -> Nat:\n  Bool.pick(Nat, b, 1n, 0n)",
+    "for b: Bool\n  {K.bit(b) == Bool.pick(Nat, b, 1n, 0n) : Nat}", "reader"],
+  ["split string literal", 'def label() -> String:\n  "abcdefghijklmnopqrstuvwxyz"',
+    '{K.label() == "abcdefghijklmnopqrstuvwxyz" : String}', "core"],
+  ["large natural", "def keep(n: Nat) -> Nat:\n  n",
+    "{K.keep(35000n) == 35000n : Nat}", "reader"],
+  ["a linear number under a successor", "def bump(n: Nat) -> Nat:\n  Nat.add(n, 1n)",
+    "for n: Nat\n  {K.bump(n) == 1n+n : Nat}", "core"],
+  ["a linear list under a successor", "def size(xs: List<Nat>) -> Nat:\n  List.length(&1, Nat, xs)\n\ndef grow(xs: List<Nat>) -> Nat:\n  Nat.add(size(xs), 1n)",
+    "for xs: List<Nat>\n  {K.grow(xs) == 1n+K.size(xs) : Nat}", "reader"],
+  ["character argument", "def keep(c: Char) -> Char:\n  c",
+    "for c: Char\n  {K.keep(c) == c : Char}", "reader"],
+  ["shared list notation", "def keep(xs: +List<Nat>) -> +List<Nat>:\n  xs",
+    "for xs: +List<Nat>\n  {K.keep(xs) == xs : +List<Nat>}", "core"],
+  ["successor inside a call", "def keep(n: Nat) -> Nat:\n  n",
+    "for +n: Nat\n  {K.keep(1n+n) == 1n+n : Nat}", "reader"],
+] as const) {
+  test(`reads back ${shape}`, async () => {
+    const dir = mkdtempSync(join(scratch, "law-"));
+    const kernel = join(dir, "kernel.bend"), laws = join(dir, "LAWS.bend");
+    writeFileSync(kernel, `import Base\n\n${kernelBody}\n`);
+    writeFileSync(laws, `import Base\nimport ./kernel.bend as K\n\nlaw check_it:\n  ${claim}\n`);
+    translate("x", kernel, laws, dir);
+    const report = await roundtrip(engine, kernel, dir, { laws });
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.lawsCheckedBy).toEqual({ check_it: by });
+  });
+}
+
+test("separates incompatible tables without losing or retrying a refused law", async () => {
+  const dir = mkdtempSync(join(scratch, "mixed-"));
+  const kernel = join(dir, "kernel.bend"), laws = join(dir, "LAWS.bend");
+  writeFileSync(kernel, `import Base
+
+def take(xs: List<Nat>) -> List<Nat>:
+  xs
+
+def share(xs: +List<Nat>) -> +List<Nat>:
+  xs
+`);
+  writeFileSync(laws, `import Base
+import ./kernel.bend as K
+
+law once:
+  for xs: List<Nat>
+  {K.take(xs) == xs : List<Nat>}
+
+law many:
+  for xs: +List<Nat>
+  {K.share(xs) == xs : +List<Nat>}
+`);
+  translate("x", kernel, laws, dir);
+  const check = () => roundtrip(engine, kernel, dir, { laws });
+  expect(await check()).toMatchObject({ lawsCheckedBy: { once: "core", many: "core" }, unread: [], outside: [] });
+  const path = join(dir, "src/laws.rt");
+  const rt = readFileSync(path, "utf8");
+  expect(rt).toContain("share xs ≡ xs");
+  writeFileSync(path, rt.replace("share xs ≡ xs", "xs ≡ xs"));
+  const changed = await check();
+  expect(changed.unread.map((p) => p.name)).toEqual(["law many"]);
+  expect(changed.lawsCheckedBy).toEqual({ once: "core" });
+});
 
 // ===========================================================================
 // 3. Mutated-law negative controls (each against passing honest examples)
@@ -652,11 +729,8 @@ law kept:
 `);
   const core = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
   expect(core.errors).toEqual([]);
-  expect(core.checked).toContain("kept");
-  expect(core.fallback).toEqual([
-    { name: "linear", reason: "a function has another type in the law core than in the crate" },
-    { name: "successor", reason: "unsupported succ law successor" },
-  ]);
+  expect(core.checked.toSorted()).toEqual(["kept", "linear", "quotient", "several"]);
+  expect(core.fallback).toEqual([{ name: "successor", reason: "unsupported succ law successor" }]);
   const all = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
   expect(all.unread).toEqual([]);
   expect(all.laws).toBe(5);

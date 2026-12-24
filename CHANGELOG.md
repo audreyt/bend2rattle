@@ -43,7 +43,7 @@ you need it only for the last step, the proofs.
   programs, that is 46 which the reader alone would confirm, among them small ones that print the time.
   Others are too large, or use what neither checker covers. Without the option you get the translation,
   but no such proof.
-* **You still trust something, and it is more than we want.** For `core`, that is 2,183 lines of Bend
+* **You still trust something, and it is more than we want.** For `core`, that is 2,185 lines of Bend
   (1,205 for a program without laws and floats), a table for each program that Bend checks in part, and
   up to 2,782 lines of TypeScript. Most of those check that a precondition asks only for room in a `u64`,
   and share code with the reader. For `reader`, it is that reader. In both cases it is also Bend's checker and

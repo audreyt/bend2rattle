@@ -17,9 +17,9 @@ import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize 
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, type Range } from "./ranges.ts";
 import { typedConstructors, type CoreSpecPreloaded, type CoreSpecResult } from "./spec.ts";
 import {
-  bendList, collectDatas, collectDefs, collectTreeNames, emitTrieHelper,
+  bendList, collectDatas, collectDefs, collectTreeNames, containerTypes, emitTrieHelper,
   emitWholeFileProofs, FallbackReason, findLargeNumeral, hasEl, isStrHelperDef,
-  parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE,
+  parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE, signatureTypes,
   stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
   type DataAst, type DefAst, type SpecFileAst, type Tree,
 } from "./spec_common.ts";
@@ -5819,6 +5819,7 @@ export async function checkEffectsCore(
 
     let model: CrateModel;
     try {
+      containerTypes(catalog, signatureTypes(catalog));
       model = buildExtendedModel(catalog, sf, calledNames);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);

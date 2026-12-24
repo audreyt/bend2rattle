@@ -1,12 +1,14 @@
-import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseSpecs, type Specs } from "../antt.ts";
-import { Source, TOO_LARGE, type Book, type Engine } from "../book.ts";
+import { Source, type Book, type Engine } from "../book.ts";
 import { Catalog, message } from "../catalog.ts";
 import { file } from "../check.ts";
 import { crateName, lawStatements, links } from "../contracts.ts";
 import { reject } from "../source.ts";
-import { io } from "../types.ts";
+import { args, io, live } from "../types.ts";
+import { isBendData } from "./spec.ts";
+import { containerTypes, FallbackReason as Fallback, signatureTypes } from "./spec_common.ts";
 
 export interface CoreLawsResult {
   readonly checked: string[];
@@ -35,9 +37,9 @@ const ANTT_PRIMS: Readonly<Record<string, readonly [string, readonly string[], s
   leb: ["Nat.is_le", ["Num", "Num"], "Boo"],
   ltb: ["Nat.is_lt", ["Num", "Num"], "Boo"],
   eqb: ["Nat.is_eq", ["Num", "Num"], "Boo"],
-  not: ["Bool.not", ["Boo"], "Boo"],
   min: ["Nat.min", ["Num", "Num"], "Num"],
   max: ["Nat.max", ["Num", "Num"], "Num"],
+  not: ["Bool.not", ["Boo"], "Boo"],
 };
 
 const ANTT_OPS: Readonly<Record<string, readonly [string, string, string, string]>> = {
@@ -48,7 +50,6 @@ const ANTT_OPS: Readonly<Record<string, readonly [string, string, string, string
   "||": ["Bool.or", "Boo", "Boo", "o_or"],
 };
 
-class Fallback extends Error {}
 function fallback(reason: string): never { throw new Fallback(reason); }
 
 function quote(s: string): string {
@@ -909,10 +910,18 @@ function collectRtNames(body: RtBody, refs: Set<string>, types: Set<string>): vo
   visitBody(body, new Set());
 }
 
-function collectTemplateCalls(trees: readonly BendLaw[]): Map<string, readonly string[]> {
+function collectBendUses(trees: readonly BendLaw[]) {
   const found = new Map<string, readonly string[]>();
+  const annotations = new Set<string>();
   const visitBt = (t: BT) => {
+    // The law interpreter counts a numeral up from its digits, with a call
+    // for each step. With Bend 2.0.41 on Bun 1.4.4 it reads 6000 and runs out
+    // of stack at 7000 (9999 and 20000 with the deeper stack of the CLI).
+    // The reader hands Bend the literal itself.
+    if (t.tag === "BNat" && Number(t.s) > 4000) fallback("large unary Nat in law");
     if (t.tag === "BCall") {
+      // cond omits the type argument. Ops only has monomorphic calls.
+      if (t.name === "Bool.pick") fallback("polymorphic Bool.pick");
       if (t.tpls.length) found.set(t.name, t.tpls);
       visitBt(t.args);
     } else if (t.tag === "BSucc") visitBt(t.x);
@@ -925,17 +934,17 @@ function collectTemplateCalls(trees: readonly BendLaw[]): Map<string, readonly s
   const visitProp = (p: BProp) => {
     switch (p.tag) {
       case "BPPred": visitBt(p.args); break;
-      case "BPEq": case "BPNe": visitBt(p.l); visitBt(p.r); break;
+      case "BPEq": case "BPNe": annotations.add(p.ty); visitBt(p.l); visitBt(p.r); break;
       case "BPAnd": case "BPOrBar": case "BPOrCall": visitProp(p.a); visitProp(p.b); break;
     }
   };
   const visitLaw = (b: BLaw) => {
     if (b.tag === "BLawEnd") visitProp(b.prop);
-    else if (b.tag === "BLawForVal") visitLaw(b.rest);
+    else if (b.tag === "BLawForVal") { annotations.add(b.ty); visitLaw(b.rest); }
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
-  return found;
+  return { tplCalls: found, annotations };
 }
 
 // ===========================================================================
@@ -1029,8 +1038,6 @@ interface TypeEntry {
   readonly kind: "builtin" | "string" | "kernel" | "laws_adt" | "proof_record" | "list" | "maybe" | "pair";
   readonly elem?: string;
   readonly rec?: ProofRecordInfo;
-  /** Other ways to write `bend`. */
-  readonly sugar?: readonly string[];
 }
 
 interface FuncEntry {
@@ -1114,6 +1121,14 @@ function buildLawsCoreSource(
       for (const ctors of spec.data.values()) for (const c of [name!, `Mk${name}`]) if (ctors.has(c)) usedNames.add(c);
     }
   }
+  const { tplCalls, annotations } = collectBendUses(lawPairs.map((p) => p.bend));
+
+  // Keep the original spelling for the exact printer, but look up the
+  // quantity Bend assigned to List<T>, +List<T> and explicit forms alike.
+  const spellings = new Map<string, string>();
+  for (const ty of annotations) {
+    if (/^\+?(List|Maybe)</.test(ty)) spellings.set(ty, source.normalize(ty, []));
+  }
 
   // Collect all AnTT types needed.
   const neededTypes = new Set<string>(["ℕ", "Bool"]);
@@ -1141,6 +1156,21 @@ function buildLawsCoreSource(
     if (key.startsWith("K:")) kernelAdts.set(key.slice(2), decl.c.map((c) => c.k.slice(2)));
     else if (key.startsWith("L:")) lawsAdts.set(key.slice(2), decl.c.map((c) => c.k.slice(2)));
   }
+
+  // AnTT drops container quantities. Take them from what this batch uses in
+  // Bend: function signatures, law annotations and record fields.
+  const batchTypes = [...signatureTypes(catalog, usedNames), ...[...annotations].map((t) => spellings.get(t) ?? t)];
+  for (const [ns, adts] of [["K", kernelAdts], ["L", lawsAdts]] as const) {
+    for (const tname of neededTypes) {
+      const decl = adts.has(tname) ? source.book.tlds[`${ns}:${tname}`] : undefined;
+      if (decl?.$ !== "ADT" || decl.n) continue;
+      for (const c of decl.c) for (const p of source.signature(c.T).params) if (live(p)) batchTypes.push(p.type);
+    }
+  }
+  for (const ty of batchTypes) {
+    if (/\b(Char|U32)\b/.test(ty)) fallback(`the law core reads ℕ as Nat, not ${ty}`);
+  }
+  const containers = containerTypes(catalog, batchTypes);
 
   const usedCodes = new Set(["Bad", "Num", "Boo"]);
   const makeCode = (name: string) => {
@@ -1190,6 +1220,11 @@ function buildLawsCoreSource(
   }
 
   // Pass 2: List*, Maybe*, Pair* (iterate until fixed point)
+  const container = (name: string, kind: string, elem: string) => {
+    const ty = containers.get(name);
+    if (!ty || !ty.startsWith(`${kind}<`) || args(ty)[1] !== elem) fallback(`no Bend type for ${name}`);
+    return ty;
+  };
   for (let progress = true; progress;) {
     progress = false;
     for (const tname of [...neededTypes].sort()) {
@@ -1202,24 +1237,22 @@ function buildLawsCoreSource(
       if (entries.length === 2 && nilC.length === 1 && conC.length === 1) {
         const elemCode = tyByAntt.get(conC[0]![1][0]!);
         if (!elemCode) continue;
-        const elemBend = types.get(elemCode)!.bend;
+        const bend = container(tname, "List", types.get(elemCode)!.el);
         const code = makeCode(tname);
         tyByAntt.set(tname, code);
         types.set(code, {
-          code, antt: tname, bend: `List<&2, ${elemBend}>`, el: `List<&2, ${elemBend}>`,
-          realEl: `List<&2, ${elemBend}>`, kind: "list", elem: elemCode,
+          code, antt: tname, bend, el: bend, realEl: bend, kind: "list", elem: elemCode,
         });
         listTypes.push({ code, elem: elemCode, nilC: nilC[0]![0], conC: conC[0]![0] });
         progress = true;
       } else if (entries.length === 2 && nilC.length === 1 && someC.length === 1) {
         const elemCode = tyByAntt.get(someC[0]![1][0]!);
         if (!elemCode) continue;
-        const elemBend = types.get(elemCode)!.bend;
+        const bend = container(tname, "Maybe", types.get(elemCode)!.el);
         const code = makeCode(tname);
         tyByAntt.set(tname, code);
         types.set(code, {
-          code, antt: tname, bend: `Maybe<&2, ${elemBend}>`, el: `Maybe<&2, ${elemBend}>`,
-          realEl: `Maybe<&2, ${elemBend}>`, kind: "maybe", elem: elemCode,
+          code, antt: tname, bend, el: bend, realEl: bend, kind: "maybe", elem: elemCode,
         });
         maybeTypes.push({ code, elem: elemCode, noneC: nilC[0]![0], someC: someC[0]![0] });
         progress = true;
@@ -1229,11 +1262,12 @@ function buildLawsCoreSource(
         if (!c0 || !c1) continue;
         const b0 = types.get(c0)!.bend;
         const b1 = types.get(c1)!.bend;
+        spellings.set(`${b0} & ${b1}`, `Pair(${b0}, ${b1})`);
         const code = makeCode(tname);
         tyByAntt.set(tname, code);
         types.set(code, {
           code, antt: tname, bend: `Pair(${b0}, ${b1})`, el: `Pair(${b0}, ${b1})`,
-          realEl: `Pair(${b0}, ${b1})`, kind: "pair", sugar: [`${b0} & ${b1}`],
+          realEl: `Pair(${b0}, ${b1})`, kind: "pair",
         });
         progress = true;
       }
@@ -1305,23 +1339,29 @@ function buildLawsCoreSource(
   const litEqs = new Map<string, string>();
   for (const m of specText.matchAll(/^(lit_\w+) = (.*)$/gm)) litEqs.set(m[1]!, m[2]!.trim());
 
-  const tplCalls = collectTemplateCalls(lawPairs.map((p) => p.bend));
-
   // Classify used specs.defs into string literals and functions.
   const literals = new Map<string, { valStr: string; rhs: string; tree: RtTerm }>();
   const funcs = new Map<string, FuncEntry>();
-  for (const anttName of [...usedNames].sort()) {
+  // A long string continues in another literal, named at its end.
+  const litText = (name: string, seen: readonly string[] = []): string => {
+    const rhs = litEqs.get(name);
+    if (rhs === undefined || seen.includes(name)) fallback(`malformed string literal ${name}`);
+    const next = /\blit_\w+\b/.exec(rhs)?.[0];
+    const text = [...rhs.matchAll(/\b(\d+)\b/g)].map((m) => String.fromCharCode(Number(m[1]!))).join("");
+    return next ? text + litText(next, [...seen, name]) : text;
+  };
+  const names = [...usedNames].sort();
+  for (const anttName of names) {
     const def = spec.defs.get(anttName);
     if (!def) continue;
     const argTs = def.types.slice(0, -1);
     const retT = def.types[def.types.length - 1]!;
     if (litEqs.has(anttName) && argTs.length === 0 && retT === "Text") {
       const rhs = litEqs.get(anttName)!;
-      const codes = [...rhs.matchAll(/\b(\d+)\b/g)].map((m) => Number(m[1]!));
-      const valStr = codes.map((c) => String.fromCharCode(c)).join("");
-      if (/\blit_/.test(rhs)) fallback(`a text in parts (${anttName})`);
+      const next = /\blit_\w+\b/.exec(rhs)?.[0];
+      if (next && !names.includes(next)) names.push(next);
       const { toks } = lexWs(rhs);
-      literals.set(anttName, { valStr, rhs, tree: parseRtTerm(toks) });
+      literals.set(anttName, { valStr: litText(anttName), rhs, tree: parseRtTerm(toks) });
       continue;
     }
     const acodes = argTs.map((t) => tyByAntt.get(t)!);
@@ -1510,8 +1550,12 @@ function buildLawsCoreSource(
     if (qualifiedTypes.has(`specs.${antt}`)) rtTyEntries.push([`specs.${antt}`, `${c}{}`]);
   }
   emitTrieDispatch(out, "rt_type_of", "Ty", "", "", "Bad{}", rtTyEntries);
-  emitTrieDispatch(out, "bend_type_of", "Ty", "", "", "Bad{}", codes.flatMap((c): [string, string][] =>
-    [types.get(c)!.bend, ...(types.get(c)!.sugar ?? [])].map((bend) => [bend, `${c}{}`])));
+  const bendTypes = new Map([...types.values()].map((t) => [t.bend, `${t.code}{}`]));
+  for (const [spelling, canonical] of spellings) {
+    const code = bendTypes.get(canonical);
+    if (code) bendTypes.set(spelling, code);
+  }
+  emitTrieDispatch(out, "bend_type_of", "Ty", "", "", "Bad{}", [...bendTypes]);
 
   // same_val, diff_val, same_val_at, diff_val_at (returning Empty on Bad{} or mismatched tag)
   for (const [mode, opSym] of [["same", "=="], ["diff", "!="]] as const) {
@@ -1910,6 +1954,10 @@ function buildLawsCoreSource(
       }
     }
     const bendConcl = cur.prop;
+    // Whether a proof may use the variable more than once. Bend allows that
+    // for a `+` binder, and for a linear value of a Data type passed on as `+`.
+    const shared = bendBinders.map((b) => b.q === "BQ2" || (b.kind === "val" && b.q === "BQ1" &&
+      isBendData(catalog, spellings.get(b.ty!) ?? (helperTypes.has(b.ty!) ? `L.${b.ty}` : b.ty!))));
 
     const qsFlags: boolean[] = [];
     let rcur = rt.body;
@@ -2025,24 +2073,31 @@ function buildLawsCoreSource(
     } else if (usesSucc) {
       if (bendConcl.tag !== "BPEq" || bendConcl.r.tag !== "BSucc") fallback(`unsupported succ law ${name}`);
       const vlist = bendBinders.map((_, i) => `v${i}`);
-      const vmap = new Map(bendBinders.map((b, i) => [b.name, `v${i}`]));
-      const btOps = (t: BT): string => {
+      const vmap = new Map(bendBinders.map((b, i) => [b.name, { variable: `v${i}`, shared: shared[i]! }]));
+      const btOps = (t: BT, operand: boolean): string => {
         switch (t.tag) {
-          case "BVar": return vmap.get(t.s)!;
+          case "BVar": {
+            const v = vmap.get(t.s) ?? fallback(`unbound successor variable ${t.s}`);
+            // The concrete proof needs the operand for both succ and the
+            // law itself. It cannot consume a linear variable twice.
+            if (operand && !v.shared) fallback(`linear successor operand in ${name}`);
+            return v.variable;
+          }
           case "BNat": return `${t.s}n`;
-          case "BSucc": fallback(`1n+ inside a call in ${name}`);
+          // This proof transports only the outer successor on the right.
+          case "BSucc": fallback(`nested successor in ${name}`);
           case "BCall": {
             const f = [...funcs.values()].find((x) => x.bendKey === t.name);
             if (!f) fallback(`unmapped call ${t.name} in succ law`);
-            return `${f.field}(${btOps(t.args)})`;
+            return `${f.field}(${btOps(t.args, operand)})`;
           }
-          case "BTOne": return btOps(t.x);
-          case "BTMore": return `${btOps(t.x)}, ${btOps(t.rest)}`;
+          case "BTOne": return btOps(t.x, operand);
+          case "BTMore": return `${btOps(t.x, operand)}, ${btOps(t.rest, operand)}`;
           default: fallback(`unsupported term ${t.tag} in succ law`);
         }
       };
-      const lhsS = btOps(bendConcl.l);
-      const innerS = btOps(bendConcl.r.x);
+      const lhsS = btOps(bendConcl.l, false);
+      const innerS = btOps(bendConcl.r.x, true);
       const matchAll = (body: string) => {
         if (!grouped) return `  match ops:\n    case ${flatPat(Object.fromEntries(opsFields.map((f) => [f.name, f.name])))}:\n      ${body}`;
         const oPat = `Ops{${groups.map((_, g) => `g${g}`).join(", ")}}`;
@@ -2099,13 +2154,17 @@ function buildLawsCoreSource(
     } else if (usesSucc) {
       const cLhs = cConcl.slice(1).split(" == ", 1)[0]!;
       const cRhsInner = cConcl.split(" == 1n+", 2)[1]!.split(" : ", 1)[0]!;
-      const twice = cBinders.find(([q, nm]) => !q && [cLhs, cRhsInner].every((side) => new RegExp(`\\b${nm}\\b`).test(side)));
-      if (twice) fallback(`the proof would use ${twice[1]} twice in ${name}`);
       const cArgsS = cVnames.join(", ");
-      const goFor = cBinders.map(([, nm, ty]) => `  for +${nm}: ${ty}\n`).join("");
+      // succ consumes its operand, and the law is applied to the same
+      // variables. So both directions take what can be shared as `+`.
+      const goFor = cBinders.map(([q, nm, ty], i) => `  for ${shared[i] ? "+" : q}${nm}: ${ty}\n`).join("");
+      out.push(
+        `law real_from_rattle_${name}_go:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr})\n${goFor}  ${cConcl}\n` +
+        `def real_from_rattle_${name}_go(proved, ${cArgsS}):\n  %C.succ(${cRhsInner}) : {${cLhs} == _ : Nat}\n  proved(${cArgsS})\n`,
+      );
       out.push(
         `law real_from_rattle_${name}:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr})\n${cForLines}  ${cConcl}\n` +
-        `def real_from_rattle_${name}(proved, ${cArgsS}):\n  %C.succ(${cRhsInner}) : {${cLhs} == _ : Nat}\n  proved(${cArgsS})\n`,
+        `def real_from_rattle_${name}(proved, ${cArgsS}):\n  real_from_rattle_${name}_go(proved, ${cArgsS})\n`,
       );
       out.push(
         `law real_to_rattle_${name}_go:\n  for given: ${cArrow}\n${goFor}  {${cLhs} == Nat.add(${cRhsInner}, 1n) : Nat}\n` +
@@ -2205,22 +2264,6 @@ function buildLawsCoreSource(
   }
 
   return { source: out.join("\n") + "\n", used: [...literals.keys()] };
-}
-
-/**
- * Why a proof file says nothing about its law, or nothing if it does. In such a case the
- * reader has to judge the law. That depends on the law in Bend alone: if only the statement
- * of Rattle has no meaning, or if the two do not agree, it stays an error.
- */
-function notJudged(reason: string, unequal: boolean): string | undefined {
-  if (reason === TOO_LARGE) return "a value in this law is too large for Bend to compare";
-  if (/Location:\s+real_ops\b/.test(reason)) return "a function has another type in the law core than in the crate";
-  if (/Location:\s+reads_bend_/.test(reason)) return "the law core cannot read the text of this law";
-  // from_rattle_ has the law of Bend as its goal. It holds if both have no meaning, and then
-  // real_from_rattle_ fails, whose goal is the law itself.
-  const noMeaning = /Location:\s+from_rattle_/.test(reason) ? /^- expected : Empty$/m : /Location:\s+real_from_rattle_/.test(reason) ? /^- observed : Empty$/m : undefined;
-  if (noMeaning?.test(reason) && !unequal) return "a name or a type in this law has no meaning in the law core";
-  return;
 }
 
 // ===========================================================================
@@ -2340,18 +2383,38 @@ export async function checkLawsCore(
     const manifestDefs = new Map(rows.rows.map((r) => [r.antt_name, r.bend_name]));
     copyFileSync(CORE_PATH, join(dirname(proofPath), "laws_core.bend"));
 
-    const verifyBatch = async (batch: readonly LawPair[]): Promise<{ ok: true; used: string[] } | { ok: false; fallback?: string; reason: string; failing?: string }> => {
-      let built: { source: string; used: string[] };
+    const build = (batch: readonly LawPair[]) => {
       try {
-        built = buildLawsCoreSource(source, catalog, spec, specText, manifestDefs, lawsText, batch);
+        return buildLawsCoreSource(source, catalog, spec, specText, manifestDefs, lawsText, batch);
       } catch (e) {
-        if (e instanceof Fallback) return { ok: false, fallback: e.message, reason: e.message };
+        if (e instanceof Fallback) return e.message;
         throw e;
       }
-      writeFileSync(proofPath, built.source);
+    };
+    // The core says which laws it cannot state before Bend sees any of them.
+    // Only those go to the reader. What Bend refuses below is an error.
+    const able = pairs.filter((p) => {
+      const built = build([p]);
+      if (typeof built === "string") fb.push({ name: p.name, reason: built });
+      return typeof built !== "string";
+    });
+
+    let files = 0;
+    const halves = async (batch: readonly LawPair[]) => {
+      const mid = Math.floor(batch.length / 2);
+      await verifyBatch(batch.slice(0, mid));
+      await verifyBatch(batch.slice(mid));
+    };
+    const verifyBatch = async (batch: readonly LawPair[]): Promise<void> => {
+      const built = build(batch);
+      // One table has one reading of e.g. ListNat. Laws that need different
+      // ones get a file each, and each proof stays exactly as Bend saw it.
+      if (typeof built === "string") return halves(batch);
+      const path = files ? join(dirname(proofPath), `LawsCore${files + 1}.bend`) : proofPath;
+      writeFileSync(path, built.source);
       const book = forkBook(engine.base);
       try {
-        await engine.bend.book_load(book, proofPath, "", new Map(engine.seen));
+        await engine.bend.book_load(book, path, "", new Map(engine.seen));
         engine.bend.book_valid(book, engine.base.order.length);
         if (book.hols !== 0) reject("unfinished proof file");
         for (const [k, d] of Object.entries(book.tlds)) {
@@ -2362,43 +2425,24 @@ export async function checkLawsCore(
             if (!(prefix + name in book.tlds)) reject(`missing theorem ${prefix}${name}`);
           }
         }
-        return { ok: true, used: built.used };
       } catch (e) {
+        // A refused proof is an error, and never a reason to try the reader.
+        // The other laws are checked again only to name the one at fault.
         const reason = source.explain(e);
         const loc = /Location:\s+(?:text_rt_|reads_rt_|text_bend_|reads_bend_|from_rattle_|to_rattle_|real_from_rattle_|real_to_rattle_)(\w+)/.exec(reason);
-        const failing = loc?.[1]?.replace(/_go$/, "");
-        const law = batch.find((p) => p.name === failing);
-        const unread = notJudged(reason, !law || law.bendFull.includes("!="));
-        return { ok: false, reason, ...(unread && { fallback: unread }), failing: law?.name };
-      }
-    };
-
-    // One law must not keep the others from the core. Take out the law that Bend names, or else halve the batch.
-    // Each group that Bend has checked keeps its proof file.
-    const files: string[] = [];
-    const settle = async (batch: readonly LawPair[]): Promise<void> => {
-      if (!batch.length) return;
-      const result = await verifyBatch(batch);
-      if (result.ok) {
-        files.push(readFileSync(proofPath, "utf8"));
-        for (const p of batch) checked.push(p.name);
-        for (const u of result.used) used.add(u);
+        const failing = batch.find((p) => p.name === loc?.[1]) ?? batch.find((p) => `${p.name}_go` === loc?.[1]) ??
+          (batch.length === 1 ? batch[0] : undefined);
+        if (!failing) return halves(batch);
+        errors.push({ name: failing.name, reason });
+        if (batch.length > 1 && batch.length <= 10) await verifyBatch(batch.filter((p) => p !== failing));
         return;
       }
-      const failing = batch.length === 1 ? batch[0]!.name : result.failing;
-      if (failing) {
-        (result.fallback ? fb : errors).push({ name: failing, reason: result.fallback ?? result.reason });
-        if (result.fallback || pairs.length <= 10) await settle(batch.filter((p) => p.name !== failing));
-        return;
-      }
-      const middle = batch.length >> 1;
-      await settle(batch.slice(0, middle));
-      await settle(batch.slice(middle));
+      files++;
+      for (const p of batch) checked.push(p.name);
+      for (const u of built.used) used.add(u);
     };
-    await settle(pairs);
-    if (!files.length) return { checked, fallback: fb, outside, errors, used: [] };
-    for (const [i, text] of files.entries()) writeFileSync(proofPath.replace(/\.bend$/, `${i || ""}.bend`), text);
-    return { checked, fallback: fb, outside, errors, used: [...used], proofFile: proofPath };
+    if (able.length) await verifyBatch(able);
+    return { checked, fallback: fb, outside, errors, used: [...used], proofFile: files ? proofPath : undefined };
   } catch (e) {
     errors.push({ name: "crate", reason: message(e) });
     return { checked, fallback: fb, outside, errors, used: [] };
