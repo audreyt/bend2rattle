@@ -569,11 +569,18 @@ export function emitWholeFileProofs(sf: SpecFileAst, specText: string, eqRefs?: 
     if (cur.length) chunks.push(cur);
     const chunkStrings = chunks.map((c) => c.map((e) => e + "\n").join(""));
     if (chunkStrings.join("") !== specText) reject("chunked spec reassembly mismatch");
+    // Chunk boundaries cannot split an equation. On a long line, compare every
+    // character in Bend instead of nesting a definitional equality per character.
+    const oversized = chunkStrings.some((s) => s.length > CHUNK_TARGET);
+    const equal = (a: string, b: string) => oversized
+      ? `str_list_eq(${a}, ${b}) == True{} : Bool`
+      : `${a} == ${b} : List<&2, String>`;
+    const expected = `[\n    ${chunkStrings.map(quote).join(",\n    ")}\n  ]`;
     out.push(
       CHUNK_SOUND_LEMMAS,
       `def file_chunks() -> List<&2, List<&2, String>>:\n  [\n    ${chunks.map((c) => `[${c.map(quote).join(", ")}]`).join(",\n    ")}\n  ]\n`,
-      `def file_text() -> {show_file(spec()) == List.concat(&2, String, file_chunks()) : List<&2, String>}:\n  {==}\n`,
-      `def file_text_chunks() -> {map_unlines(file_chunks()) == [\n    ${chunkStrings.map(quote).join(",\n    ")}\n  ] : List<&2, String>}:\n  {==}\n`,
+      `def file_text() -> {${equal("show_file(spec())", "List.concat(&2, String, file_chunks())")}}:\n  {==}\n`,
+      `def file_text_chunks() -> {${equal("map_unlines(file_chunks())", expected)}}:\n  {==}\n`,
     );
   }
 

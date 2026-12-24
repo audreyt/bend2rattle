@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { compiler, Source } from "../book.ts";
 import { checkSpecCore } from "./spec.ts";
+import { emitWholeFileProofs, parseSpecFile } from "./spec_common.ts";
 
 const REPO = resolve(import.meta.dir, "../..");
 const engine = await compiler();
@@ -75,6 +76,25 @@ async function withInlineCrate(
 // ---------------------------------------------------------------------------
 // 1. All 5 examples: whole-file + every function, helper, and `_fits` guard.
 // ---------------------------------------------------------------------------
+
+test("checks the last digit even when one equation exceeds the chunk size", async () => {
+  await withInlineCrate("long_line", "import Base\n\ndef keep(n: Nat) -> Nat:\n  n\n", async (dir, kernel, work) => {
+    const spec = readFileSync(join(dir, "specs/Lib.antt"), "utf8");
+    let term = "1".repeat(16);
+    for (let i = 0; i < 10; i++) term = `(${term} + ${term})`;
+    const text = `${spec}\nabbrev pub large : ℕ\nlarge = ${term} + 0\n`;
+    const tree = parseSpecFile(text);
+    const path = join(work, "Long.bend");
+    const syntax = readFileSync(join(import.meta.dir, "syntax.bend"), "utf8");
+    const source = new Source(engine, kernel);
+    const prove = async (expected: string) => {
+      writeFileSync(path, [syntax, ...emitWholeFileProofs(tree, expected)].join("\n"));
+      await source.checkFile(path);
+    };
+    await prove(text);
+    await expect(prove(text.slice(0, -2) + "1\n")).rejects.toThrow(/file_text/);
+  });
+}, 30_000);
 
 test("checks transfer example (whole file, mirrors, functions, _fits guards)", async () => {
   await withExample("transfer", "examples/transfer/kernel.bend", "examples/transfer/LAWS.bend", async (dir, k, l) => {
