@@ -44,7 +44,7 @@ you need it only for the last step, the proofs.
   large, or use what neither checker covers. Without the option you get the translation, but no such proof.
 * **You still trust something, and it is more than we want.** For `core`, that is 2,185 lines of Bend
   (1,205 for a program without laws and floats), a table for each program that Bend checks in part, and
-  up to 2,782 lines of TypeScript. Most of those check that a precondition asks only for room in a `u64`,
+  up to 2,898 lines of TypeScript. Most of those check that a precondition asks only for room in a `u64`,
   and share code with the reader. For `reader`, it is that reader. In both cases it is also Bend's checker and
   [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
   The [whole list](https://github.com/audreyt/bend2rattle/blob/v0.1.0/docs/roundtrip.md#what-is-trusted-now)
