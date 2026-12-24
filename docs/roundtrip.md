@@ -441,8 +441,7 @@ image, so only the missing equation can fail there.
 
 ## Results
 
-On 2026-12-24, at commit 697cd2d, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers).
-Commit 4d16588, which repairs the check of the guards, gives the same counts:
+On 2026-12-24, at commit 4d16588, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
 
 * **Examples (`transfer`, `laws`, `lists`, `checkin`, `press`)**: the Bend core
   checks every function (**103 of 103**, 262 equations) and every law
@@ -450,7 +449,7 @@ Commit 4d16588, which repairs the check of the guards, gives the same counts:
 * **Sample (`bun scripts/readback.ts --sample --mutate`)**: 18 of 18 confirmed,
   **17 of 18** in the Bend core (`27` core functions, `2` fallback functions for
   `a list of hidden values`), and 18 of 18 mutations rejected (`17` in core) in
-  8.7 seconds.
+  8.9 seconds.
 * **Red-team checks and forgeries**: the core refuses all red-team syntax,
   import, scoping, guard, contract, and law attacks, direct AST forgeries
   (`lost_parentheses`, `number_as_pattern`, `constructor_as_input`, and law
@@ -468,10 +467,10 @@ Commit 4d16588, which repairs the check of the guards, gives the same counts:
 | Equations proved | 9,794 of 9,808 | 22,559 of 24,514 |
 | Mutations rejected (`--mutate`) | 732 of 732 (667 of 667 in core) | — |
 | Time limit for each | 60 seconds | 20 seconds |
-| Whole survey | 161.5 seconds, with mutations | 389.9 seconds |
+| Whole survey | 159.2 seconds, with mutations | 386.6 seconds |
 
 Before the Bend core, the reader alone confirmed more of Bend's own programs. All
-five runs below had the same machine, limit and number of workers:
+six runs below had the same machine, limit and number of workers:
 
 | Commit | Confirmed | Not read in full |
 | --- | ---: | ---: |
@@ -480,6 +479,7 @@ five runs below had the same machine, limit and number of workers:
 | 1b77cd0, with F32 and programs without `import Base` | 986 | 349 |
 | 12f8401, with the shapes below | 1,032 | 303 |
 | 697cd2d, with the guards in Bend | 1,032 | 303 |
+| 4d16588, where no name excuses a guard | 1,032 | 303 |
 
 So 8 programs are still lost. The core needs more than 20 seconds for each of them. At
 1b77cd0 it also refused 46 correct programs, because the generator wrote proofs that Bend
