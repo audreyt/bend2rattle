@@ -261,6 +261,30 @@ def two(n: Nat) -> Nat:
   });
 });
 
+test("a name has the characters that Base calls letters and digits", async () => {
+  const work = mkdtempSync(join(tmpdir(), "b2r-core-names-"));
+  try {
+    const kernelPath = join(work, "kernel.bend");
+    writeFileSync(kernelPath, "import Base\n\ndef id(n: Nat) -> Nat:\n  n\n");
+    const codes = [...Array.from({ length: 300 }, (_, i) => i), 8469, 65000, 1114111, 4294967295].join(", ");
+    writeFileSync(join(work, "Names.bend"), `${readFileSync(join(REPO, "checker/core/syntax.bend"), "utf8")}
+def expected(+c: Char) -> NameChar:
+  Bool.pick(NameChar, Bool.or(Char.is_alpha(c), Bool.or(Char.is_digit(c), Char.is_eq(c, '_'))), Letter{},
+    Bool.pick(NameChar, Bool.or(Char.is_eq(c, '-'), Char.is_eq(c, '.')), Joint{}, Other{}))
+def each(cs: List<&2, U32>, expect: Bool) -> List<&2, NameChar>:
+  match cs expect:
+    case Nil{} _: Nil{}
+    case c <> r True{}: expected(Chr{c}) <> each(r, True{})
+    case c <> r False{}: name_char(Chr{c}) <> each(r, False{})
+def same() -> {each([${codes}], False{}) == each([${codes}], True{}) : List<&2, NameChar>}:
+  {==}
+`);
+    await new Source(engine, kernelPath).checkFile(join(work, "Names.bend"));
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 3. Red-team finds & mutations (each next to an honest version that passes).
 // ---------------------------------------------------------------------------
