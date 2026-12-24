@@ -344,7 +344,10 @@ export function validateLock(lock: CompilerLock): void {
   }
 }
 
-export function resolveCompilerCache(lockPath: string, overrideDir?: string): {
+export const defaultLock = join(import.meta.dir, "../bend-compiler.lock.json");
+
+/** Where the compiler of a lock belongs. It may not be there yet. */
+export function compilerCache(lockPath: string, overrideDir?: string): {
   lock: CompilerLock;
   lockSha256: string;
   compilerDir: string;
@@ -360,8 +363,16 @@ export function resolveCompilerCache(lockPath: string, overrideDir?: string): {
         "bend2rattle",
         lockSha256,
       );
-  verifyCompilerTree(compilerDir, lock);
   return { lock, lockSha256, compilerDir };
+}
+
+export function resolveCompilerCache(lockPath: string, overrideDir?: string): ReturnType<typeof compilerCache> {
+  const cache = compilerCache(lockPath, overrideDir);
+  if (!overrideDir && !existsSync(cache.compilerDir)) {
+    throw new Error(`The Bend ${cache.lock.version} compiler is not installed. Run \`bend2rattle setup\`, or \`bun run setup\` in a checkout`);
+  }
+  verifyCompilerTree(cache.compilerDir, cache.lock);
+  return cache;
 }
 
 export function verifyCompilerTree(compilerDir: string, lock: CompilerLock): void {

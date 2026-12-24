@@ -4,8 +4,27 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
-import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
+import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
+import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
+import manifest from "../package.json" with { type: "json" };
+
+const usage = `usage: bend2rattle setup
+       bend2rattle --structural --kernel FILE.bend --out DIR [options]
+
+setup downloads the Bend compiler that this version is made for, and checks it. Do this once.
+
+  --structural            translate the whole language; without it, only a small part
+  --read-back             have Bend prove that the result says the same, or write nothing
+  --laws FILE.bend        translate these laws too
+  --laws-module           put the laws in src/laws.rt, one function for each
+  --proof FILE.bend       check the proofs of the laws first
+  --allow-unproved-laws   accept laws without a proof; Rattle has to find one
+  --crate-name NAME       lower case, digits and _
+  --check                 write nothing; compare DIR with what would be written
+  --version, --help
+
+Other modes and options: https://github.com/audreyt/bend2rattle/blob/main/docs/modes.md`;
 
 interface CliArgs {
   compilerLock: string;
@@ -53,7 +72,7 @@ function parseArgs(argv: string[]): CliArgs {
     return v;
   };
   return {
-    compilerLock: required("--compiler-lock"),
+    compilerLock: map.get("--compiler-lock") ?? defaultLock,
     compilerCache: map.get("--compiler-cache"),
     kernel: required("--kernel"),
     laws: map.get("--laws"),
@@ -188,6 +207,11 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   if (argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);
   await (async () => {
+    if (argv.length === 1) {
+      if (argv[0] === "setup") return await setup();
+      if (argv[0] === "--version") return console.log(manifest.version);
+      if (argv[0] === "--help") return console.log(usage);
+    }
     const args = parseArgs(argv);
     const summary = await runBend2Rattle(args);
     const counts = summary.defCount === undefined ? "" :
