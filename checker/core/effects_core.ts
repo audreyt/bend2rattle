@@ -22,7 +22,9 @@ import {
   parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE,
   stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
   type DataAst, type DefAst, type SpecFileAst, type Tree,
+  unreadName,
 } from "./spec_common.ts";
+import { decodedArguments, type Callee } from "./decoded.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
   used?: string[];
@@ -1540,6 +1542,51 @@ function decEncFor(bendType: string, anttType: string, typeByAnTT: Map<string, E
   return typeByAnTT.get(anttType)?.decEncName ?? null;
 }
 
+/** The functions and requests of the crate, with the arguments that the table decodes and Bend cannot see through. */
+function calleesOf(model: CrateModel): Map<string, Callee[]> {
+  const out = new Map<string, Callee[]>();
+  const slot = (bend: string, antt: string) =>
+    encFor(bend, antt, model.typeByAnTT) && decFor(bend, antt, model.typeByAnTT) && decEncFor(bend, antt, model.typeByAnTT) ? { bend, antt } : null;
+  const add = (name: string, shape: Callee) => out.set(name, [...out.get(name) ?? [], shape]);
+  for (const f of model.fns) {
+    const antts = f.catFn.def.types;
+    let live = 0;
+    add(f.bend, [...f.prefix, ...f.params.map((p) => {
+      if (f.fixed.has(p.name)) return f.fixed.get(p.name)!;
+      if (p.erased || p.proof) return null;
+      return slot(f.liveParamTypes[live]!, antts[live++]!);
+    })]);
+  }
+  for (const a of [...model.steps.values()].flatMap((sm) => sm.actions)) {
+    if (a.kind === "io_effect") add(a.bendCallee!, [...a.fixedTypeArgs ?? [], ...a.liveArgBends!.map((b, i) => slot(b, a.fieldAnTTs[i]!))]);
+  }
+  return out;
+}
+
+/** Rewrites each argument that the table decodes, the outer ones first, and gives the text at the end. */
+function rewriteArguments(
+  text: string,
+  callees: Map<string, Callee[]>,
+  vars: string[],
+  motive: (mid: string) => string,
+  model: CrateModel,
+  steps: string[],
+): string {
+  const args = decodedArguments(text, callees).filter((a) => vars.some((v) => new RegExp(`(?<![\\w.])${v}(?![\\w.])`).test(text.slice(a.from, a.to))));
+  const done: { from: number; to: number; open: number; close: number }[] = [];
+  let now = text;
+  for (const a of args) {
+    const shift = (p: number, end: boolean) => done.reduce((n, d) => n + (d.from <= p ? d.open : 0) + ((end ? d.to < p : d.to <= p) ? d.close : 0), p);
+    const [from, to] = [shift(a.from, false), shift(a.to, true)];
+    const inner = now.slice(from, to);
+    const open = `${decFor(a.bend, a.antt, model.typeByAnTT)}(${encFor(a.bend, a.antt, model.typeByAnTT)}(`;
+    steps.push(`%${decEncFor(a.bend, a.antt, model.typeByAnTT)}(${inner}) : ${motive(`${now.slice(0, from)}_${now.slice(to)}`)}`);
+    now = `${now.slice(0, from)}${open}${inner}))${now.slice(to)}`;
+    done.push({ from: a.from, to: a.to, open: open.length, close: 2 });
+  }
+  return now;
+}
+
 function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Map<string, string>): string {
   if (t.k === "Pa") return renderLitValue(t.t, ctorByAnTT, litVals);
   if (t.k === "Nu") {
@@ -1937,7 +1984,8 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
     if (isStrHelperDef(d)) continue;
     if (catalog.specs.guards.has(d.name)) continue;
     for (const eq of d.eqs) {
-      const big = findLargeNumeral(eq.r, 40_000n);
+      // `parse_num` reads a longer numeral as a binary number, and the types here have only Nat.
+      const big = findLargeNumeral(eq.r, 9_999n);
       if (big !== null) {
         throw new FallbackReason(
           big === "4294967296" || big === "4294967295"
@@ -3593,6 +3641,12 @@ function emitEffectsAndProofs(
     fnByBend.set(f.bend, list);
   }
 
+  const callees = calleesOf(model);
+
+  // One step for each continuation of the program: a program that prints five times goes through five of them.
+  const continuations = [...model.afters.values()].reduce((n, af) => n + af.constructors.length, 0);
+  const fuel = `${Math.max(4, continuations + model.thenHelpers.length + 3)}n`;
+
   // Format handle parameters list for dec_* functions (placed AFTER v: Val!).
   const hParamDecl = (excludeAnTT?: string) => {
     const parts: string[] = [];
@@ -3900,6 +3954,7 @@ function emitEffectsAndProofs(
 
   // Emit `dec_After*` for those in `useDecAfter` (we extract the exact continuation expression from `knownLaws` or `Reader`!).
   const decAfterInfo = new Map<string, { params: string; callPrefix: string; retTy: string; ansIsData: boolean; ctorBodies: Map<string, string> }>();
+  let foldedAnswer = false;
   for (const af of model.afters.values()) {
     if (!useDecAfter.has(af.afterAnTT)) continue;
     const stepMeta = model.steps.get(af.stepAnTT)!;
@@ -3973,6 +4028,7 @@ function emitEffectsAndProofs(
           );
           if (allHandlesBound && !unbound) {
             bodyExpr = stepMeta.isIO ? liftIOExprToMaybe(lhsExpr, stepMeta.resBend) : `Some{${lhsExpr}}`;
+            foldedAnswer = true;
             break;
           }
         }
@@ -4006,6 +4062,13 @@ function emitEffectsAndProofs(
     }
     out.push(`def dec_${af.afterAnTT}(${params}) -> ${retTy}:\n  match next:\n${casesOut.join("\n")}\n`);
     decAfterInfo.set(af.afterAnTT, { params, callPrefix: `dec_${af.afterAnTT}`, retTy, ansIsData, ctorBodies });
+  }
+
+  // One continuation calls a function on its answer, and an earlier one has the body of that function in place.
+  const bodies = [...decAfterInfo.values()].flatMap((d) => [...d.ctorBodies.values()]);
+  const folded = foldedAnswer || [...knownLaws.values()].flat().some((bl) => /(answer\d+) => [\w.]+\([^()]*\b\1\b/.test(bl.right));
+  if (folded && bodies.some((b) => /answer\d+ => \(*\{?\(*\\\{/.test(b))) {
+    throw new FallbackReason("a match on an answer after another request");
   }
 
   // --- E. Synthesize `dec_Step*` for every `Step*` datatype ---
@@ -4159,6 +4222,7 @@ function emitEffectsAndProofs(
               (recArgs ? `, ${recArgs}` : "") + `)`;
           } else {
             const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT);
+            if (!enc && ansTi.mirrored) throw new FallbackReason(`cannot encode the answer ${af.ansAnTT}`);
             const encAns = enc ? `${enc}(ans)` : "ans";
             const recArgs = passH(remMap);
             contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${ansTi.code}{}, ${encAns}}, Ok{T_${af.afterAnTT}{}, next}])` +
@@ -4167,7 +4231,9 @@ function emitEffectsAndProofs(
         }
         let body = `${act.bendCallee}(${argExprs.join(", ")})(Maybe<&1, ${sm.resBend}>, ans => ${contExpr})`;
         for (const iu of ioUnpacks.reverse()) {
-          const hArgs = hParamNames(ioDecMap);
+          // The rest of the program keeps the handles that this action does not need.
+          const needs = new Set([iu.antt, ...model.closures.get(iu.antt)!.localCtors.flatMap((lc) => lc.fieldAnTTs)]);
+          const hArgs = hParamNames(new Map([...handleCtx.slots.filter((s) => !needs.has(s.antt)).map((s): [string, string] => [s.paramName, "None{}"]), ...ioDecMap]));
           const decCall = hArgs.length ? `dec_${iu.antt}(${iu.exprName}, ${hArgs.join(", ")})` : `dec_${iu.antt}(${iu.exprName})`;
           const clIo = model.closures.get(iu.antt)!;
           body = `maybe_bind(${clIo.bend}, ${retTy}, ${decCall}, _ => ${failExpr}, ${iu.varName} => ${body})`;
@@ -4518,7 +4584,7 @@ function emitEffectsAndProofs(
         // Check if RHS needs `succ` / `dec_enc` rewrites!
         const steps: string[] = [];
         // In `p701`: `apply_FnNatToNat FnNatToNat1 a0 = a0 + 1` vs `dec_Fn(M_Fn1{})(a0) = 1n+a0` -> `%succ(a0)`!
-        if (!hasSuc && cl.retBend === "Nat" && cl.argBends.length === 1 && cl.argBends[0] === "Nat") {
+        if (!hasSuc && (cl.retBend === "Nat" || retNeedsDec) && cl.argBends.length === 1 && cl.argBends[0] === "Nat") {
           const dispDef = catalog.specs.defs.get(cl.dispatchDefName)!;
           const scope: Scope = new Map();
           const postSubst = new Map<string, string>();
@@ -4531,12 +4597,12 @@ function emitEffectsAndProofs(
           }
           scope.set("a0", { text: "a0", type: "Nat" });
           const sel = select(catalog, dispDef, [expr(lc.tag, ...fPlain.map((_, i) => expr(`c${i}`))), expr("a0")]);
-          const hint = readHintExpr(catalog, sel, "Nat", scope, new Set(), preferSucc);
+          const hint = readHintExpr(catalog, sel, cl.retBend, scope, new Set(), preferSucc);
           let bodyStr = hint.text;
           for (const [k, v] of postSubst) bodyStr = substVar(bodyStr, k, v);
           rewriteEqualitySteps(
             bodyStr,
-            (mid) => `{${lhsCase} == Ok{Num{}, ${mid}} : Val}`,
+            (mid) => retNeedsDec ? `{${lhsThm.replace(lhsRun, lhsCase)} == Some{${mid}} : ${eqTy}}` : `{${lhsCase} == Ok{Num{}, ${mid}} : Val}`,
             model,
             false,
             fnByBend,
@@ -4556,7 +4622,6 @@ function emitEffectsAndProofs(
       // `start_IO*`: prove `mean_start_IO*` on EVERY local constructor AND `guard_start_IO*_fits` on `*Handle`!
       const sm = model.steps.get(cl.stepAnTT)!;
       const ansSlot = opaqueAnsTypes.get(sm.stepAnTT);
-      const fuel = `${Math.max(4, model.afters.size + model.thenHelpers.length + 3)}n`;
       for (const lc of cl.localCtors) {
         coveredArms.add(`${cl.dispatchDefName}:${lc.tag}`);
         const fBinders: string[] = [];
@@ -4622,7 +4687,6 @@ function emitEffectsAndProofs(
       // Prove `mean_apply_Fn*` on every local constructor (and handle constructor via `Call*` dispatch)!
       const sm = cl.stepAnTT ? model.steps.get(cl.stepAnTT)! : null;
       const ansSlot = sm ? opaqueAnsTypes.get(sm.stepAnTT) : undefined;
-      const fuel = `${Math.max(4, model.afters.size + model.thenHelpers.length + 3)}n`;
       for (const lc of cl.localCtors) {
         coveredArms.add(`${cl.dispatchDefName}:${lc.tag}`);
         const binders: string[] = [];
@@ -4723,7 +4787,6 @@ function emitEffectsAndProofs(
     const sm = model.steps.get(fm.stepAnTT)!;
     const ansSlot = opaqueAnsTypes.get(sm.stepAnTT);
     const ansTi = model.typeByAnTT.get(fm.ansAnTT)!;
-    const fuel = `${Math.max(4, model.afters.size + model.thenHelpers.length + 3)}n`;
     const retTy = sm.isIO ? `IO.OP<Maybe<&1, ${sm.resBend}>>` : `Maybe<&1, ${sm.resBend}>`;
     const hDecl = hParamDecl();
     const hNames = hParamNames();
@@ -4806,7 +4869,6 @@ function emitEffectsAndProofs(
     if (decAfterInfo.has(af.afterAnTT)) {
       const sm = model.steps.get(af.stepAnTT)!;
       const ansSlot = opaqueAnsTypes.get(sm.stepAnTT);
-      const fuel = `${Math.max(4, model.afters.size + model.thenHelpers.length + 3)}n`;
       const retTy = sm.isIO ? `IO.OP<Maybe<&1, ${sm.resBend}>>` : `Maybe<&1, ${sm.resBend}>`;
       const ansIsData = isBendData(catalog, af.ansBend);
 
@@ -4867,6 +4929,7 @@ function emitEffectsAndProofs(
           ansValExpr = `Ok{T_${af.ansAnTT}{}, M_${ansTi.handleCtorAnTT}{0n}}`;
         } else {
           const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT);
+          if (!enc && ansTi.mirrored) throw new FallbackReason(`cannot encode the answer ${af.ansAnTT}`);
           ansValExpr = `Ok{${ansTi.code}{}, ${enc ? `${enc}(b2r_ans)` : "b2r_ans"}}`;
         }
         const stepArgs = [...hPassArgs, ...(ansSlot ? [stepAnsSlotArg] : [])];
@@ -5085,6 +5148,13 @@ function emitEffectsAndProofs(
       if (f.fixed.has(p.name)) fullCallArgs.push(f.fixed.get(p.name)!);
       else fullCallArgs.push(meanParams[mpIdx++]!.name);
     }
+    /** An equation has names of its own for the parameters that it does not match. */
+    const lawNames = (bl: BackLaw) => new Map([...paramSubst, ...f.params.flatMap((_, i): [string, string][] => {
+      const p = bl.patterns[f.prefix.length + i];
+      const to = fullCallArgs[f.prefix.length + i]!;
+      const mp = meanParams.find((m) => m.name === to);
+      return p && /^[A-Za-z_]\w*$/.test(p) ? [[p, mp && closureParamIdxs.has(mp.liveIdx) ? `dec_${mp.antt}(${to})` : to]] : [];
+    })]);
     const callK = `${f.bend}(${fullCallArgs.join(", ")})`;
     const substResBend = subst(f.resultBend, paramSubst);
     if (def.sig.includes("ℕ")) typedOut.push(typed(f.antt, "rg_needs", meanParams.filter((p) => !p.isFrame), substResBend, callK));
@@ -5171,7 +5241,6 @@ function emitEffectsAndProofs(
     }
 
     // Build the theorem statement and proof for `f`!
-    const fuel = `${Math.max(4, model.afters.size + model.thenHelpers.length + 3)}n`;
     const allLaws = knownLaws.get(f.antt) ?? [];
     const topLaws = allLaws.filter((b) => /^\d+(?:_row\d+)?$/.test(b.suffix));
     const fnSpecNames = new Set<string>();
@@ -5321,6 +5390,18 @@ function emitEffectsAndProofs(
         };
 
         if (isStepRes || resNeedsDecVal) {
+          const only = topLaws.length === 1 && !f.frame && !(isStepRes && sm!.useElReturn) ? topLaws[0]! : null;
+          if (only) {
+            const right = subst(only.right, lawNames(only));
+            const names = curBinders.filter((b) => !b.erased && !b.proof).map((b) => b.name);
+            // A binder by itself is simpler to rewrite in the call on the right than in the whole text.
+            if (decodedArguments(right, callees).some((a) => !names.includes(right.slice(a.from, a.to)) && names.some((v) => new RegExp(`(?<![\\w.])${v}(?![\\w.])`).test(right.slice(a.from, a.to))))) {
+              const motive = (mid: string) => `{${curLhs} == ${isStepRes && sm!.isIO ? liftIOExprToMaybe(mid, sm!.resBend) : `Some{${mid}}`} : ${eqType}}`;
+              const steps: string[] = [];
+              rewriteArguments(right, callees, names, motive, model, steps);
+              return [...steps, "{==}"].join("\n      ");
+            }
+          }
           return rewriteTarget(curLhs, curRhs);
         }
         const emptyBinder = curBinders.find((b) => {
@@ -5342,23 +5423,22 @@ function emitEffectsAndProofs(
         if (boolSplit) {
           return `match ${boolSplit.name}:\n    case True{}: {==}\n    case False{}: {==}`;
         }
-        // Rewrite `dec_enc_*` / `u32_from_to` if a pure function calls another crate function!
         const hasCalledCrate = [...fnSpecNames].some((n) => model.fnByAnTT.has(n));
-        if (hasCalledCrate) {
-          return rewriteTarget(curLhs, curRhs);
-        }
-        // Rewrite `1n+x` / `Nat.double` / `Nat.cmp` if single-equation pure function uses them (e.g. `p55` `next`, `p714` `apply_FnNatToNat`)!
-        if (topLaws.length === 1 && topLaws[0]!.right) {
+        // Arithmetic under a lambda stays as it is on both sides.
+        if (topLaws.length === 1 && topLaws[0]!.right && !(hasCalledCrate && topLaws[0]!.right.includes("=>"))) {
           const rSteps: string[] = [];
-          const substRight = subst(topLaws[0]!.right, paramSubst);
+          const substRight = subst(topLaws[0]!.right, lawNames(topLaws[0]!));
           const curR = expandEncPattern(substResBend, f.resultCode, substRight, model);
-          rewriteEqualitySteps(curR, (mid) => `{${curLhs} == Ok{${f.resultCode}{}, ${mid}} : Val}`, model, fnHasSuc, fnByBend, fnSpecNames, rSteps);
+          const motive = (mid: string) => `{${curLhs} == Ok{${f.resultCode}{}, ${mid}} : Val}`;
+          const plain = rewriteEqualitySteps(curR, motive, model, fnHasSuc, fnByBend, fnSpecNames, rSteps);
+          rewriteArguments(plain, callees, curBinders.map((b) => b.name), motive, model, rSteps);
           if (rSteps.length) {
             rSteps.push("{==}");
             return rSteps.join("\n  ");
           }
+          return "{==}";
         }
-        return "{==}";
+        return hasCalledCrate ? rewriteTarget(curLhs, curRhs) : "{==}";
       };
 
       if (!needsMatch || topLaws.length <= 1) {
@@ -5532,7 +5612,9 @@ function emitEffectsAndProofs(
           caseLines.push(`    case ${scrutPats.join(" ")}:\n      ${body}`);
         } else {
           // For pure functions, rewrite `bl.right` if needed (e.g., `1n+x`, `Nat.cmp`, `U32.to_nat`)
-          let curR = expandEncPattern(substResBend, f.resultCode, bl.right, model);
+          const outer = new Map([...lawNames(bl)].filter(([, to]) => !scrutParams.some((sp) => sp.name === to)));
+          const right = subst(bl.right, outer);
+          const curR = expandEncPattern(substResBend, f.resultCode, right, model);
           const rSteps: string[] = [];
           const finalR = rewriteEqualitySteps(
             curR,
@@ -5546,30 +5628,9 @@ function emitEffectsAndProofs(
           if (rSteps.length > 0 && !resNeedsDecVal) {
             steps.push(...rSteps);
           }
-          void finalR;
-          // Also check `dec_enc_*` / `u32_from_to` on bound case variables AND unsplit outer params ONLY when this branch calls a crate function!
-          let curRhsMut = caseRhs;
-          const branchCallsCrateFn = model.fns.some((mf) => bl.right.includes(mf.bend + "("));
-          if (branchCallsCrateFn) {
-            const allAvailBinders = [
-              ...caseBinders,
-              ...thmBinders.filter((tb) => !caseBinders.some((cb) => cb.name === tb.name)),
-            ];
-            for (const cb of allAvailBinders) {
-              if (cb.erased || cb.proof) continue;
-              const bt = normBendType(cb.type);
-              if (bt === "U32" && new RegExp(`\\b${cb.name}\\b`).test(curRhsMut)) {
-                steps.push(`%u32_from_to(${cb.name}) : {${caseLhs} == ${substVar(curRhsMut, cb.name, "_")} : ${eqType}}`);
-                curRhsMut = substVar(curRhsMut, cb.name, `U32.from_nat(U32.to_nat(${cb.name}))`);
-              } else {
-                const ti = model.types.find((t) => t.bend === bt && t.decEncName !== null);
-                if (ti && new RegExp(`\\b${cb.name}\\b`).test(curRhsMut)) {
-                  steps.push(`%${ti.decEncName}(${cb.name}) : {${caseLhs} == ${substVar(curRhsMut, cb.name, "_")} : ${eqType}}`);
-                  curRhsMut = substVar(curRhsMut, cb.name, `${ti.decName}(${ti.encName}(${cb.name}))`);
-                }
-              }
-            }
-          }
+          const names = [...caseBinders, ...thmBinders].filter((b) => !b.erased && !b.proof).map((b) => b.name);
+          const wrap = (mid: string) => `{${caseLhs} == ${resNeedsDecVal ? `Some{${mid}}` : `Ok{${f.resultCode}{}, ${mid}}`} : ${eqType}}`;
+          rewriteArguments(resNeedsDecVal ? right : finalR, callees, names, wrap, model, steps);
           // Check if an earlier equation in `def.eqs` has a nested constructor pattern (depth >= 2)
           // so a variable sub-field of this constructor pattern needs one level of `match` for `fit`'s right-to-left check!
           const hasNestedCtorPat = def.eqs.some((eq) =>
@@ -5756,6 +5817,11 @@ export async function checkEffectsCore(
 
     // 1. Parse whole specs/Lib.antt into the SpecFile AST.
     const sf = parseSpecFile(specText);
+    const unread = unreadName(sf);
+    if (unread) {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
+      return { wholeFileChecked: false, checked, fallback, outside, errors };
+    }
 
     if (catalog.errors.length) {
       errors.push(...catalog.errors);
@@ -5825,9 +5891,14 @@ export async function checkEffectsCore(
       throw e;
     }
 
+    for (const cl of model.closures.values()) {
+      if (cl.argAnTTs.includes("Empty")) return await runWholeFileOnly(`a function value that takes Empty (${cl.antt})`);
+    }
+
     // 3. Discover Bend equations in-memory (untrusted hints + static arm coverage tracking).
     const usedByReader = new Set<string>();
     const knownLaws = new Map<string, BackLaw[]>();
+    const callees = calleesOf(model);
     for (const f of model.fns) {
       try {
         const laws = discoverFnLaws(catalog, f.antt, f.catFn, usedByReader);
@@ -5835,6 +5906,8 @@ export async function checkEffectsCore(
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
         }
+        const stuck = laws.find((bl) => /^\d+_case\d+$/.test(bl.suffix) && laws.some((top) => top.suffix === bl.suffix.replace(/_case\d+$/, "") && /\bu => /.test(top.right)));
+        if (stuck) return await runWholeFileOnly(`a branch that waits for a computed value in ${f.antt}`);
         for (const bl of laws) {
           if (bl.binders.some((v) => v.type.startsWith("Word("))) {
             return await runWholeFileOnly(`Word bit-splitting pattern in ${f.antt}`);
@@ -5849,9 +5922,19 @@ export async function checkEffectsCore(
             if (bl.right.includes("IO.join.go(")) {
               return await runWholeFileOnly(`IO.join continuation in ${f.antt}`);
             }
-            if (bl.right.includes("IO.get_env(") && (bl.right.includes("IO.write(") || /K\.\w+\(/.test(bl.right))) {
-              return await runWholeFileOnly(`mirrored value rewrite inside IO continuation in ${f.antt}`);
-            }
+          }
+          // `g(f(x))`, where the table decodes `f(x)`: a proof would have to use the function `f` twice.
+          const given = bl.binders.filter((v) => /^@\w+:(?!Nat\b|Bool\b)/.test(normBendType(v.type))).map((v) => v.name);
+          if (given.some((g) => given.some((h) => new RegExp(`\\b${g}\\(\\(*${h}\\(`).test(bl.right)))) {
+            return await runWholeFileOnly(`a function value applied to the answer of another in ${f.antt}`);
+          }
+          const args = decodedArguments(bl.right, callees);
+          if (args.some((a) => bl.right.slice(a.from, a.to).includes("Nat.divmod("))) {
+            return await runWholeFileOnly(`a quotient and remainder as an argument in ${f.antt}`);
+          }
+          // Bend has no function extensionality, so a proof cannot rewrite what depends on the answer of a request.
+          if (args.some((a) => a.bound.length)) {
+            return await runWholeFileOnly(`a value that depends on an answer in ${f.antt}`);
           }
         }
         knownLaws.set(f.antt, laws);
@@ -5885,6 +5968,9 @@ export async function checkEffectsCore(
         deferredCallFns.add(f.antt);
       }
     }
+
+    const part = model.thenHelpers.find((th) => deferredCallFns.has(th.antt) && model.typeByAnTT.get(model.defsByName.get(th.antt)!.sig.at(-1)!)?.kind !== "step");
+    if (part) return await runWholeFileOnly(`a value in several parts (${part.antt})`);
 
     // Determine opaque `Ans_*` carriers: for any Step* whose `After*` does NOT destructure `ans`
     // and whose `ansAnTT === resAnTT` (so `resume_After*` simply emits `b2r_answer`), carry `ans` opaquely!
@@ -6373,6 +6459,10 @@ type Val is Data:
       "def lazy_val(b: Bool, t: Unit -> Val, f: Unit -> Val) -> Val:\n  match b:\n    case True{}: t(Unit{})\n    case False{}: f(Unit{})\n",
       "def lazy_bool(b: Bool, t: Unit -> Bool, f: Unit -> Bool) -> Bool:\n  match b:\n    case True{}: t(Unit{})\n    case False{}: f(Unit{})\n",
     );
+    const inTable = new Set(names.map(([n]) => n));
+    // No input reaches a call that takes or gives a value of `Empty`, so the table can do without it.
+    const missing = [...calledNames].find((n) => model.defsByName.has(n) && !inTable.has(n) && !model.defsByName.get(n)!.sig.includes("Empty"));
+    if (missing) return await runWholeFileOnly(`the table cannot express a call of ${missing}`);
     emitTrieHelper(tableLines, "name_t", "Val", "lazy_val", "+xs: List<&2, Val>", "xs", "Bad{}", names.map(([n, fn]): [string, string] => [n, `${fn}(xs)`]));
     tableLines.push("def name(+s: String, +xs: List<&2, Val>) -> Val:\n  name_t(xs, s)\n");
 

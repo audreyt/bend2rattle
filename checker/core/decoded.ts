@@ -1,0 +1,89 @@
+/**
+ * The arguments that the table decodes in the right side of an equation. For `K.f(e)` the
+ * specification gives `K.f(dec(enc(e)))`, and a proof has to rewrite `e` there.
+ */
+export interface Slot {
+  bend: string;
+  antt: string;
+}
+
+/** What a call has to have at each place: this very text, an argument that the table decodes, or anything (null). */
+export type Callee = (string | Slot | null)[];
+
+interface DecodedArgument extends Slot {
+  from: number;
+  to: number;
+  /** Variables of the enclosing lambdas that the argument uses. */
+  bound: string[];
+}
+
+const squeeze = (s: string) => s.replace(/\s+/g, "");
+const isArrow = (s: string, i: number) => s[i] === ">" && (s[i - 1] === "-" || s[i - 1] === "=");
+
+/** The index after the string literal that starts at `i`. */
+function skipString(s: string, i: number): number {
+  for (let j = i + 1; j < s.length; j++) {
+    if (s[j] === "\\") j++;
+    else if (s[j] === '"') return j + 1;
+  }
+  return s.length;
+}
+
+/** The arguments of the call whose bracket opens at `open`, as ranges. */
+function argumentRanges(s: string, open: number): [number, number][] {
+  const out: [number, number][] = [];
+  let depth = 0;
+  let from = open + 1;
+  for (let i = open; i < s.length;) {
+    const c = s[i]!;
+    if (c === '"') { i = skipString(s, i); continue; }
+    if ("({[<".includes(c)) depth++;
+    else if (")}]>".includes(c) && !isArrow(s, i)) {
+      if (--depth === 0) {
+        if (s.slice(from, i).trim()) out.push([from, i]);
+        return out;
+      }
+    } else if (c === "," && depth === 1) {
+      out.push([from, i]);
+      from = i + 1;
+    }
+    i++;
+  }
+  return out;
+}
+
+/** Each decoded argument, from left to right, and an outer one before the ones inside it. */
+export function decodedArguments(text: string, callees: Map<string, Callee[]>, start = 0): DecodedArgument[] {
+  const out: DecodedArgument[] = [];
+  // One entry for each open bracket: the variables of the lambdas since its last comma.
+  const scopes: string[][] = [[]];
+  for (let i = 0; i < text.length;) {
+    const c = text[i]!;
+    if (c === '"') { i = skipString(text, i); continue; }
+    const word = /^[A-Za-z_][\w.]*/.exec(text.slice(i, i + 200))?.[0];
+    if (word) {
+      const after = i + word.length;
+      if (/^ =>/.test(text.slice(after, after + 3))) scopes.at(-1)!.push(word);
+      else if (text[after] === "(" && i >= start) {
+        const ranges = argumentRanges(text, after);
+        const texts = ranges.map(([a, b]) => squeeze(text.slice(a, b)));
+        const shape = callees.get(word)?.find((want) => want.length === texts.length && want.every((w, k) => typeof w !== "string" || squeeze(w) === texts[k]));
+        shape?.forEach((want, k) => {
+          if (want === null || typeof want === "string") return;
+          const [a, to] = ranges[k]!;
+          const from = a + /^\s*/.exec(text.slice(a, to))![0].length;
+          const used = text.slice(from, to).replace(/"(?:\\.|[^"\\])*"/g, '""');
+          const bound = scopes.flat().filter((v) => new RegExp(`(?<![\\w.])${v}(?![\\w.])`).test(used));
+          out.push({ ...want, from, to, bound });
+        });
+      }
+      i = after;
+      continue;
+    }
+    if ("({[<".includes(c)) scopes.push([]);
+    else if (")}]>".includes(c) && !isArrow(text, i)) scopes.pop();
+    else if (c === "," || c === ";") scopes[scopes.length - 1] = [];
+    i++;
+  }
+  return out;
+}

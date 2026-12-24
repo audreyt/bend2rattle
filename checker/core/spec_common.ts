@@ -364,6 +364,12 @@ export function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>, eq
   return `SpecFile{\n  ${bendList(imps)},\n  [\n    ${its.join(",\n    ")}\n  ]\n}`;
 }
 
+/** `syntax.bend` takes a name that starts with _ for a pattern, so it cannot read a definition with one. */
+export function unreadName(sf: SpecFileAst): string | undefined {
+  const def = collectDefs(sf).find((d) => d.name.startsWith("_"));
+  return def && `the core reads no name that starts with _ (${def.name})`;
+}
+
 export function collectDefs(sf: SpecFileAst): DefAst[] {
   const out: DefAst[] = [];
   for (const it of sf.items) {
