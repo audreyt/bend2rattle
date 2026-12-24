@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (PENDING: date)
+## 0.1.0 (2026-12-24)
 
 The first release. bend2rattle takes a program in [Bend 2](https://github.com/bendlang/bend)
 and laws about it, and writes them in [Rattle](https://github.com/anthropics/rattle).
@@ -25,9 +25,9 @@ you need it only for the last step, the proofs.
 * **Laws, often without a proof.** The translator sets up the induction, and Rattle's tactic
   does the rest. In [one example](https://github.com/audreyt/bend2rattle/tree/v0.1.0/examples/lists)
   it proves 13 laws about lists and trees this way, among them that a sort is right.
-* **Real proofs.** Rattle proved all 778 small test libraries that this version writes, and PENDING of the
-  PENDING made from Bend's programs, with no axioms. In an earlier run it rejected all 49 that had a
-  false equation or law.
+* **Real proofs.** Rattle proved all 778 small test libraries that this version writes, and 1,354 of the
+  1,372 made from Bend's programs, with no axioms. For 16 of the others its tactic finds no proof, and 2
+  very large ones ran out of memory. In an earlier run it rejected all 49 that had a false equation or law.
 * **A check of each translation.** With `--read-back`, Bend proves that the result says the
   same as your program, or nothing is written. This works for 732 of the 778 small libraries, and
   for 986 of the 1,372 programs with 20 seconds for each. For each function and law, the output names
