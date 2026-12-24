@@ -56,9 +56,10 @@ anything of ours. This needs npm 11.15 or later, an account with a second factor
 
 1. In the settings of the repository on GitHub, add an environment `npm` that only `main` can use,
    and turn on immutable releases. Then nobody can move a tag or change a file later.
-2. `bash scripts/package.sh dist`, then `npm stage publish ./dist/bend2rattle-0.1.0.tgz --access public`.
-   npm creates the package with a placeholder, version `0.0.0-stage`.
-3. Reject this stage with `npm stage reject STAGE_ID`. The version from the workflow takes its place.
+2. In an empty directory, write a `package.json` with the name, the repository and the version
+   `0.0.0-setup.0`, and run `npm stage publish --access public --tag setup`. npm creates the package
+   with a placeholder, version `0.0.0-stage`.
+3. Reject this stage with `npm stage reject STAGE_ID`. Nobody needs it.
 4. Let npm trust the workflow, but only to stage:
    `npm trust github bend2rattle --repo audreyt/bend2rattle --file release.yml --env npm --allow-stage-publish`.
    This expires if the workflow does not use it within two days.

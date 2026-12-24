@@ -25,8 +25,9 @@ you need it only for the last step, the proofs.
 * **Laws, often without a proof.** The translator sets up the induction, and Rattle's tactic
   does the rest. In [one example](https://github.com/audreyt/bend2rattle/tree/v0.1.0/examples/lists)
   it proves 13 laws about lists and trees this way, among them that a sort is right.
-* **Real proofs.** Rattle proved PENDING of the 778 small test libraries and PENDING of the PENDING made
-  from Bend's programs, with no axioms. It rejected all 49 that had a false equation or law.
+* **Real proofs.** Rattle proved all 778 small test libraries that this version writes, and PENDING of the
+  PENDING made from Bend's programs, with no axioms. In an earlier run it rejected all 49 that had a
+  false equation or law.
 * **A check of each translation.** With `--read-back`, Bend proves that the result says the
   same as your program, or nothing is written. This works for PENDING of the 778 small libraries
   and PENDING of the 1,372 programs. For each function and law, the output names what checked it:
