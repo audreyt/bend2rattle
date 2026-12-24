@@ -19,28 +19,35 @@ you need it only for the last step, the proofs.
 
 ### What works
 
-* **Almost the whole of Bend 2.** None of the 629 forms and library definitions that we tried is
+* **Most of Bend 2.** None of the 629 forms and library definitions that we tried is
   refused. Of the 1,388 programs in Bend's own repository that have something to run, 1,372
-  are translated. The other 16 cannot be shown to terminate, or need endlessly many types.
+  are translated. The other 16 cannot be shown to terminate, or need endlessly many types. Of 385
+  packages from [BendHub](https://github.com/audreyt/bend2rattle/blob/v0.1.0/docs/verification.md#packages-from-bendhub),
+  199 are translated and 66 are refused. Bend 2.0.41 itself refuses 65, and 45 have nothing that runs.
 * **Laws, often without a proof.** The translator sets up the induction, and Rattle's tactic
   does the rest. In [one example](https://github.com/audreyt/bend2rattle/tree/v0.1.0/examples/lists)
   it proves 13 laws about lists and trees this way, among them that a sort is right.
 * **Real proofs.** Rattle proved all 778 small test libraries that this version writes, and 1,354 of the
   1,372 made from Bend's programs, with no axioms. For 16 of the others its tactic finds no proof, and 2
-  very large ones ran out of memory. Then we changed the specification of each small library once. Rattle
-  rejected 777 of them, and the other one still means the same.
+  very large ones ran out of memory. It proved 144 of the 199 packages. Then we changed the specification
+  of each small library once. Rattle rejected 777 of them, and the other one still means the same.
 * **A check of each translation.** With `--read-back`, Bend proves that the result says the
-  same as your program, or nothing is written. This works for 732 of the 778 small libraries, and
-  for 1,032 of the 1,372 programs with 20 seconds for each. For each function and law, the output names
-  what checked it: `core`, a small checker in Bend, or `reader`, an older one in TypeScript. The core
-  checks 667 of the small libraries and 374 of the programs alone. We changed each of the 732 libraries
-  once, and all 732 changed ones were refused.
+  same as your program, or nothing is written. This works for 732 of the 778 small libraries, for
+  1,032 of the 1,372 programs with 20 seconds for each, and for 81 of the 199 packages. For each
+  function and law, the output names what checked it: `core`, a small checker in Bend, or `reader`, an
+  older one in TypeScript. The core checks 667 of the small libraries and 374 of the programs alone. We
+  changed each of the 732 libraries once, and all 732 changed ones were refused.
 
 ### Before you rely on it
 
 * **No proof says that the translator is right for every program.** That is what `--read-back`
   is for. Without it, you have our tests.
-* **`--read-back` refuses some correct programs.** It then says why, and writes nothing. Most are too
+* **Rattle can reject a true law about a `U32`.** A number in its laws has no upper limit. So it says that
+  `a + 0 == a` fails at `a` = 4294967296, which is no `U32`. Add the limit to your law,
+  `for fits: {U32.is_le(a, 4294967295) == True{} : Bool}`, and Rattle proves it. `Char`, a record with a
+  `U32` in it, and a type with a size, such as `Word(n)`, have the same gap. What Rattle does prove also
+  holds in Bend.
+* **`--read-back` refuses many correct programs.** It then says why, and writes nothing. Most are too
   large, or use what neither checker covers. Without the option you get the translation, but no such proof.
 * **A law has to name its types.** A law about every type, as with `for -A: Data`, is refused. State it for
   the types that you use.

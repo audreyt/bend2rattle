@@ -364,7 +364,8 @@ nothing for that. They have to call the same functions with the same arguments.
 Rattle's law can still say more than yours. It has one type, `ℕ`, for `Nat`, `U32` and
 `Char`, so a law about each `U32` is about larger numbers too. And a proof deeper inside a
 value, such as in the items of a list, is gone. The reader takes these types for the ones
-in `LAWS.bend`.
+in `LAWS.bend`. So Rattle can reject a law that is true in Bend. [Limits](../README.md#limits)
+shows what to add.
 
 It can also say less, in three ways. Rattle has only the functions and IO programs that
 your kernel makes, so there a law about every function is about those. It has one NaN.

@@ -1,12 +1,133 @@
 # bend2rattle
 
-Write a program in [Bend 2](https://github.com/bendlang/bend) and state a law about
-it. Get [Rattle](https://github.com/anthropics/rattle) code, and Rattle proves the
-law, [often without any help](#leave-out-the-proof).
+Write down a law that your program has to obey. Get code with a machine-checked proof
+that it does, down to the bytes of an x86-64 executable. If the program breaks the law, you
+often get the input that shows it.
 
-Programs and laws are short in Bend 2. Rattle is close to Rust, and its proofs reach
-down to the bytes of an x86-64 executable. bend2rattle translates
-[almost the whole of Bend 2](#how-much-of-bend-works) into Rattle, laws included.
+<!-- from examples/transfer/LAWS.bend -->
+```python
+# A transfer neither makes money nor loses any.
+law transfer_keeps_total:
+  for +amount: Nat
+  for +payer: Nat
+  for +payee: Nat
+  {K.sum(K.transfer(amount, payer, payee)) == Nat.add(payer, payee) : Nat}
+```
+
+Forget the balance check in [`transfer`](examples/transfer), and 8 seconds later you read:
+
+```text
+The hypotheses hold, and the goal fails, where it asks for
+`specs.sum (specs.transfer amount payer payee) ≡ payer + payee`, at
+`payer - amount` = `0`, `amount` = `1`, `payer` = `0`, `payee` = `0`
+```
+
+Somebody with nothing sends 1, and 1 appears. Put the check back, and the law is proved for
+every amount that fits in 64 bits, [without a proof from you](#leave-out-the-proof).
+
+You write in [Bend 2](https://github.com/bendlang/bend), a small functional language.
+bend2rattle translates [most of it](#how-much-of-bend-works) into
+[Rattle](https://github.com/anthropics/rattle), which is close to Rust and proves things about
+machine code.
+
+## You do not have to trust the translator
+
+AI agents wrote most of this project, directed by [Audrey Tang](https://github.com/audreyt).
+No proof says that their translator is right for every program. So two others check each
+translation:
+
+* **Bend proves that the translation says the same as your program.** With `--read-back`,
+  nothing is written if it cannot. It can for 1,032 of the 1,372 programs that we translate from
+  Bend's own repository, but only for 81 of 199 from [BendHub](https://hub.bend-lang.com).
+* **Rattle proves that the machine code does what the translation says**, and that the laws hold.
+
+We try to get wrong translations past them. In three rounds we made
+[28,884 changes](docs/verification.md#changed-specifications) to the translations of these 1,032
+programs. Bend's check let 532 through, and 13 ran out of time. We went through all 532: none
+changes what the program does.
+
+You still trust [some code of ours](docs/roundtrip.md#what-is-trusted-now), and Bend and Rattle.
+[More about each check](#who-checks-the-translator).
+
+## Laws for a language model
+
+A reminder asks two people, three times a day, to say that they are safe. A
+language model reads their messages, and [31 laws](examples/checkin/LAWS.bend)
+limit what its answer can do. A clear report counts, for one slot on one day.
+Doubt never cancels a reminder. Nobody answers for somebody else, with one named
+exception:
+
+<!-- from checkin/src/laws.rt -->
+```rust
+// The exception: the helper may vouch for the first person only.
+#[total]
+pub fn helper_cannot_answer_for_second()
+    ensures {
+        (reading : Reading) → (sent minute : ℕ) → (slot : Slot) → (today now : ℕ) →
+        counts reading ByHelper Second sent minute slot today now ≡ false
+    }
+{}
+```
+
+`bash scripts/checkin.sh` proves the laws, translates them, compares 51,508
+decisions and checks that each of eight plausible mistakes is rejected by the law
+that names it. With `--rattle`, Rattle proves the whole program and builds an
+executable, which makes the same decisions. The laws do not say that the model reads
+a message correctly.
+
+## Try it
+
+You need [Bun](https://bun.sh) 1.4.4 or later and Bash, on macOS or Linux. You do not need
+Rattle for this:
+
+```sh
+bun add --global bend2rattle
+bend2rattle setup
+bend2rattle --structural --read-back --kernel kernel.bend --crate-name example --out out/example
+```
+
+`kernel.bend` is your program. If you have laws, add `--laws LAWS.bend --laws-module`, and either
+`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and
+[a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification). Once you have it, the example
+at the top takes about 8 seconds. You can
+[check the package](docs/RELEASING.md#check-a-release) that you downloaded.
+
+For the example at the top, take the source:
+
+```sh
+git clone https://github.com/audreyt/bend2rattle
+cd bend2rattle
+bun install --frozen-lockfile
+bun run setup
+bash scripts/transfer.sh
+```
+
+It prints a directory. Look at `transfer/src/laws.rt` and
+`transfer/roundtrip/Back.bend` there. In the source, write `bun src/cli.ts` for `bend2rattle`.
+
+## Limits
+
+* **Rattle can reject a true law about a `U32`.** A number in its laws has no upper limit. So it
+  says that `a + 0 == a` fails at `a` = 4294967296, which is no `U32`. Add the limit to your law,
+  `for fits: {U32.is_le(a, 4294967295) == True{} : Bool}`, and Rattle proves it. `Char`, a record
+  with a `U32` in it, and a type with a size, such as `Word(n)`, have the same gap. What Rattle
+  does prove also holds in Bend.
+* **A law has to name its types.** A law about every type, as with `for -A: Data`, is
+  refused. State it for the types that you use. On
+  [BendHub](docs/verification.md#packages-from-bendhub), 12% of the laws are of this kind.
+* **One CPU thread.** A parallel call, or one for the GPU with `!`, becomes an
+  ordinary call. Programs that share an array run in a
+  [fixed order](docs/structural.md#shared-arrays).
+* **Everything has to terminate.** Rattle proves that each function does, so the
+  translator refuses one that it cannot show to terminate, even with `@unsafe`. It also refuses
+  some that Bend accepts, such as a function on a JSON tree that goes on from `Arr{Con{x, xs}}`
+  to `Arr{xs}`.
+* **IO is left to a host.** A program in `IO` becomes a list of requests. A host
+  carries them out, and no proof covers the host.
+* **[Some answers can differ](docs/structural.md#where-the-two-can-differ)**, such
+  as the last digit of `F32.sin`.
+* **Only for source code that you trust.** Setup downloads the Bend compiler that
+  the [lock](bend-compiler.lock.json) names, and runs it.
 
 ## What goes in, what comes out
 
@@ -25,18 +146,8 @@ def sum(accounts: Nat & Nat) -> Nat:
   Nat.add(a, b)
 ```
 
-The `+` allows more than one use of a value. This is a law about it, where `K` is the
-module above:
-
-<!-- from examples/transfer/LAWS.bend -->
-```python
-# A transfer neither makes money nor loses any.
-law transfer_keeps_total:
-  for +amount: Nat
-  for +payer: Nat
-  for +payee: Nat
-  {K.sum(K.transfer(amount, payer, payee)) == Nat.add(payer, payee) : Nat}
-```
+The `+` allows more than one use of a value. The law at the top is about this module, which it
+calls `K`.
 
 bend2rattle writes each function in Rattle:
 
@@ -73,8 +184,6 @@ pub fn transfer_keeps_total()
   Bend](examples/transfer/PROOF.bend), and then Bend checks the law first.
 * **The translator adds `fits`.** A `Nat` in Bend has no upper limit, and a `u64`
   has one. `fits` says when nothing overflows, and every caller has to show it.
-* **A false law stops here.** Take the balance check out of `transfer`, and Rattle
-  names a case in which money appears: `amount` = 1, `payer` = 0, `payee` = 0.
 
 ## Leave out the proof
 
@@ -117,10 +226,9 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | 49 libraries with one false equation or law | Rattle rejected all of them |
 | [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
 | `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 1,032, 374 of them with the Bend core alone. For 8 more, the core needs over 20 seconds |
-
-One gap is not in this table, because no test above has such a law: a law about every type, as with
-`for -A: Data`, is refused. State it for the types that you use. On 2026-12-24, 276 of the 2,774 laws in
-101 packages from [BendHub](https://hub.bend-lang.com) were of this kind.
+| [385 packages from BendHub](docs/verification.md#packages-from-bendhub), on 2026-12-24 | 199 are translated, and 45 more have nothing that runs. Bend 2.0.41 itself refuses 65, and we refuse 66. The other 10 miss a file, or are too large or slow for this test |
+| `--read-back` on these 199 | It confirms 81 |
+| Rattle on Linux, with these 199 | It proved 144, among them 27 of the 49 that have laws. For most of the others its tactic finds no proof |
 
 ## Who checks the translator?
 
@@ -131,7 +239,7 @@ program. You do not have to trust it, because each translation can be checked:
 | --- | --- |
 | Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
 | Does that definition say the same as your program? | Bend proves it. [A one-tree core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) prints the exact spec text and proves its meaning; a TypeScript fallback reader handles the remaining shapes |
-| Do the laws in `laws.rt` say the same as yours? | [The law core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) proves that each follows from the other, apart from [three differences](docs/roundtrip.md#read-the-laws-back) |
+| Do the laws in `laws.rt` say the same as yours? | [The law core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) proves that each follows from the other, apart from [some differences](docs/roundtrip.md#read-the-laws-back) |
 
 With `--read-back`, Bend's proofs come before you get anything, and each function
 and law is labeled `core` or `reader`. If a proof is missing, the translator
@@ -175,75 +283,6 @@ large literal tables or unary `Nat` literals (8), or
 TypeScript reader (`checker/`). Adding the Bend core and cached AnTT raises
 `bun run verify:local` from 3m12s before to 5m36s without AnTT (~6m50s with
 cached AnTT), within the 25-minute CI limit.
-
-## Try it
-
-You need [Bun](https://bun.sh) 1.4.4 or later and Bash, on macOS or Linux. You do not need
-Rattle for this:
-
-```sh
-bun add --global bend2rattle
-bend2rattle setup
-bend2rattle --structural --read-back --kernel kernel.bend --crate-name example --out out/example
-```
-
-`kernel.bend` is your program. If you have laws, add `--laws LAWS.bend --laws-module`, and either
-`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and
-[a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification). You can
-[check the package](docs/RELEASING.md#check-a-release) that you downloaded.
-
-For the example at the top, take the source:
-
-```sh
-git clone https://github.com/audreyt/bend2rattle
-cd bend2rattle
-bun install --frozen-lockfile
-bun run setup
-bash scripts/transfer.sh
-```
-
-It prints a directory. Look at `transfer/src/laws.rt` and
-`transfer/roundtrip/Back.bend` there. In the source, write `bun src/cli.ts` for `bend2rattle`.
-
-## Laws for a language model
-
-A reminder asks two people, three times a day, to say that they are safe. A
-language model reads their messages, and [31 laws](examples/checkin/LAWS.bend)
-limit what its answer can do. A clear report counts, for one slot on one day.
-Doubt never cancels a reminder. Nobody answers for somebody else, with one named
-exception:
-
-<!-- from checkin/src/laws.rt -->
-```rust
-// The exception: the helper may vouch for the first person only.
-#[total]
-pub fn helper_cannot_answer_for_second()
-    ensures {
-        (reading : Reading) → (sent minute : ℕ) → (slot : Slot) → (today now : ℕ) →
-        counts reading ByHelper Second sent minute slot today now ≡ false
-    }
-{}
-```
-
-`bash scripts/checkin.sh` proves the laws, translates them, compares 51,508
-decisions and checks that each of eight plausible mistakes is rejected by the law
-that names it. With `--rattle`, Rattle proves the whole program and builds an
-executable, which makes the same decisions. The laws do not say that the model reads
-a message correctly.
-
-## Limits
-
-* **One CPU thread.** A parallel call, or one for the GPU with `!`, becomes an
-  ordinary call. Programs that share an array run in a
-  [fixed order](docs/structural.md#shared-arrays).
-* **Everything has to terminate.** Rattle proves that each function does, so the
-  translator refuses one that it cannot show to terminate, even with `@unsafe`.
-* **IO is left to a host.** A program in `IO` becomes a list of requests. A host
-  carries them out, and no proof covers the host.
-* **[Some answers can differ](docs/structural.md#where-the-two-can-differ)**, such
-  as the last digit of `F32.sin`.
-* **Only for source code that you trust.** Setup downloads the Bend compiler that
-  the [lock](bend-compiler.lock.json) names, and runs it.
 
 ## Read on
 

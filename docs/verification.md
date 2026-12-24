@@ -97,6 +97,83 @@ are in functions that the script leaves out. One needs a number above 2^32.
 A match says nothing about compiled Rust, the contracts or the proofs. If the
 way back misreads the target just as the translator miswrote it, both agree.
 
+## Changed specifications
+
+Does the read-back notice when a translation is wrong? This changes one small thing at a time in
+`specs/Lib.antt`, and asks again:
+
+```sh
+bun scripts/readback.ts --official LIST.json --changes 20 --seed 1 --timeout 60
+```
+
+[`LIST.json`](roundtrip.md#run-a-survey) names the programs. A change adds one to a number, swaps
+`true` and `false`, or puts another operator, comparison or constructor in the place of one. Each
+program gets up to 20, no two of one kind in one function. The same list and seed pick the same places.
+
+On 2026-12-24 we did this with a sorted list of the 1,372 of [Bend's own programs](official.md) that
+are translated. The read-back confirms 1,032 of them, and 145 of these have nothing to change. Each
+change got 60 seconds. A busy computer runs out of time more often.
+
+| Seed | Commit | Changes | Refused | Too slow | Accepted |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 45ce0a9 | 9,628 | 9,443 | 2 | 183 |
+| 2 | dd530cd | 9,628 | 9,457 | 3 | 168 |
+| 3 | f558efa | 9,628 | 9,439 | 8 | 181 |
+| | together | 28,884 | 28,339 | 13 | 532 |
+
+To accept a change is right if it leaves the meaning alone, as `leb 2 5` for `ltb 2 5` does. 366 of
+the 532 are different from each other. We put each next to the original and asked AnTT whether they
+give the same answer for every input. We read the 39 that it does not decide.
+
+| Changed | Different | Why the program stays the same |
+| --- | ---: | --- |
+| a function | 247 | AnTT says so for 231. 15 are about an input that cannot occur, such as a value of `Empty`. The last one hands the same function to a foreign effect, in another shape |
+| a text in the program | 65 | AnTT says so, for each function that uses it, for 64. The last text is never read |
+| a precondition | 54 | AnTT says so for 32. 20 say `true` for `false`, so they rule out less. Of the last two, one is about a value of `Empty`, and one does not depend on the number |
+
+The checkers of seeds 2 and 3 had a hole, and no change of this kind finds it: a precondition could
+rule out a constructor called `FooHandle` in a function called `start_it`. We found it with programs
+written for the purpose. Main never had it, 4d16588 fixes it, and `checker/core/guards.test.ts` has
+the program.
+
+## Packages from BendHub
+
+How does it do with programs that we did not pick? On 2026-12-24 we took the newest version of each
+project on [BendHub](https://hub.bend-lang.com) without C or JavaScript, 389 of 618. We left out 4
+for their size, and tried `--structural` on the other 385. If a package has a `LAWS.bend` about its own
+code, we added its laws.
+
+| Packages | Count |
+| --- | ---: |
+| **translated** | **199** |
+| only lemmas, types or generic definitions, so nothing runs | 45 |
+| refused by Bend 2.0.41 itself | 65 |
+| refused by the translator, as below | 66 |
+| a file or a package is missing | 4 |
+| import a package of more than 150 files, or take more than a minute | 6 |
+
+| Why the translator refuses | Count |
+| --- | ---: |
+| it cannot show that a function terminates. 21 of these need `@unsafe` in Bend too | 28 |
+| a law or a function is about every type | 11 |
+| a law has a shape that it cannot state, such as "there is a value" | 11 |
+| generic definitions that nothing uses at a type | 9 |
+| something else | 7 |
+
+`--read-back` confirms 81 of the 199.
+
+| Rattle on the 199 | Count |
+| --- | ---: |
+| **it proves everything** | **144** |
+| its tactic finds no proof of a contract or a law | 47 |
+| it [rejects a law that is true in Bend](../README.md#limits) | 5 |
+| it does not accept a name or a pattern that we write | 3 |
+
+49 of the 199 have laws. Rattle proves everything in 27 of these, with 464 laws.
+
+The 385 packages have 5,946 different laws. 22% of them name a `U32` or a `Char`, and 12% are about
+every type.
+
 ## AnTT computes the specs
 
 `bun scripts/antt-eval.ts` asks AnTT itself to compute closed answers of

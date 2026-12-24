@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // The producer stops at the filesystem. The checker gets a kernel path and
 // a crate path, just as it does when invoked separately.
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { compiler } from "../checker/book.ts";
@@ -12,6 +12,7 @@ import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule } from "../src/ir.ts";
 import { loadVerifiedBendBundle } from "../src/loader.ts";
 import { allProbes, lock, programProbes, writeProbe } from "./coverage-probes.ts";
+import { change, pickChanges, possibleChanges } from "./spec-changes.ts";
 
 deepen(import.meta.path);
 const sample = ["recursive datatype", "List.take", "Map.get.skip", "IO.print", "left then right", "stored addition", "a type chosen by a value", "case and dots", "shared text values", "one word literal",
@@ -20,20 +21,27 @@ const flags = process.argv.slice(2);
 function option(flag: string) {
   const i = flags.indexOf(flag);
   if (i < 0) return;
-  const path = flags[i + 1];
-  if (!path || path.startsWith("--")) throw new TypeError(`missing path for ${flag}`);
+  const value = flags[i + 1];
+  if (!value || value.startsWith("--")) throw new TypeError(`missing value for ${flag}`);
   flags.splice(i, 2);
-  return resolve(path);
+  return value;
 }
-const official = option("--official");
-const verdict = option("--verdict");
+function pathOption(flag: string) {
+  const path = option(flag);
+  return path === undefined ? undefined : resolve(path);
+}
+const official = pathOption("--official");
+const verdict = pathOption("--verdict");
+const changes = Number(option("--changes") ?? 0);
+if (!Number.isInteger(changes) || changes < 0 || (changes && !official)) throw new TypeError("--changes needs a whole number, and --official");
+const seed = option("--seed") ?? "1";
 const timeoutArg = option("--timeout");
 const timeoutSec = timeoutArg ? Number(timeoutArg) : official ? 20 : 60;
 if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) throw new TypeError(`invalid --timeout ${timeoutArg}`);
 const small = flags.includes("--sample");
 const mutate = flags.includes("--mutate");
 if (official ? flags.length !== 0 : flags.some((f) => !["--sample", "--mutate"].includes(f))) {
-  throw new TypeError("usage: bun scripts/readback.ts [--sample] [--mutate] [--timeout SEC] | --official LIST.json [--verdict BEND_DIR] [--timeout SEC]");
+  throw new TypeError("usage: bun scripts/readback.ts [--sample] [--mutate] [--timeout SEC] | --official LIST.json [--changes N] [--seed TEXT] [--verdict BEND_DIR] [--timeout SEC]");
 }
 const dir = mkdtempSync(join(tmpdir(), "b2r-rt-"));
 console.log(`Artifacts: ${dir}`);
@@ -117,8 +125,30 @@ interface Result {
   report?: Report;
   failed?: string;
   mutation?: { kind: string; rejected: boolean; omissionRejected?: boolean };
+  changes?: { fn: string; kind: string; shown: string; verdict: "refused" | "accepted" | "too slow" }[];
 }
 const results: Result[] = [];
+const passed = (r: Result) => r.report && !r.failed && !r.report.unread.length && !r.report.outside.length &&
+  r.report.equations > 0 && r.report.equations === r.report.confirmed;
+// Rattle or a reader has to judge what gets through: a change can leave the meaning as it was.
+async function challengeWithChanges(kernel: string, out: string) {
+  const spec = readFileSync(join(out, "specs/Lib.antt"), "utf8");
+  const tried: NonNullable<Result["changes"]> = [];
+  for (const c of pickChanges(`q${out.slice(join(dir, "p").length)}s${seed}`, possibleChanges(spec), changes)) {
+    const copy = `${out}-changed`;
+    cpSync(out, copy, { recursive: true });
+    const changed = change(spec, c);
+    writeFileSync(join(copy, "specs/Lib.antt"), changed.spec);
+    let verdict: (typeof tried)[number]["verdict"];
+    try {
+      const report = await isolated(kernel, copy);
+      verdict = report.unread.length || report.outside.length ? "refused" : "accepted";
+    } catch (e) { verdict = message(e).includes("timed out") ? "too slow" : "refused"; }
+    tried.push({ fn: c.fn, kind: c.kind, shown: changed.shown, verdict });
+    rmSync(copy, { recursive: true, force: true });
+  }
+  return tried;
+}
 async function run({ name, kernel, out }: typeof jobs[number]) {
   const r: Result = { name, back: join(out, "roundtrip/Back.bend") };
   results.push(r);
@@ -143,6 +173,7 @@ async function run({ name, kernel, out }: typeof jobs[number]) {
       const { challenge } = await import("./readback-mutation.ts");
       r.mutation = await challenge(engine, kernel, out, useIsolated ? isolated : undefined);
     }
+    if (changes && passed(r)) r.changes = await challengeWithChanges(kernel, out);
   } catch (e) { r.failed = `check: ${message(e)}`; }
   finally { r.checkMs = Math.round(performance.now() - before); }
 }
@@ -150,8 +181,6 @@ const queue = [...jobs];
 await Promise.all(Array.from({ length: official || !small ? 8 : 1 }, async () => {
   for (let job = queue.shift(); job; job = queue.shift()) await run(job);
 }));
-const passed = (r: Result) => r.report && !r.failed && !r.report.unread.length && !r.report.outside.length &&
-  r.report.equations > 0 && r.report.equations === r.report.confirmed;
 const outside = (r: Result) => r.report && !r.failed && !r.report.unread.length && r.report.outside.length > 0;
 const excluded = results.filter(outside).length;
 const checked = performance.now();
@@ -201,6 +230,12 @@ if (mutate && accepted) {
   console.log(`OMISSION changed=${extra.length} rejected=${extra.filter((r) => r.mutation?.omissionRejected).length}`);
 }
 if (mutate) console.log(`MUTATION changed=${results.filter((r) => r.mutation).length} rejected=${rejected} core_rejected=${coreRejected} accepted=${accepted} inconclusive=${cases - accepted - rejected}`);
+if (changes) {
+  const tried = results.flatMap((r) => (r.changes ?? []).map((c) => ({ name: r.name, ...c })));
+  for (const c of tried) if (c.verdict === "accepted") console.log(`ACCEPTED CHANGE ${c.name}: ${c.fn}: ${c.kind}: ${c.shown}`);
+  const by = (verdict: string) => tried.filter((c) => c.verdict === verdict).length;
+  console.log(`CHANGES made=${tried.length} refused=${by("refused")} accepted=${by("accepted")} too_slow=${by("too slow")}`);
+}
 const total = (key: "equations" | "confirmed") => results.reduce((n, r) => n + (r.report?.[key] ?? 0), 0);
 console.log(`ROUNDTRIP inputs=${jobs.length} generated=${cases} confirmed=${count} core_confirmed=${coreCount} reader_confirmed=${count - coreCount} core_functions=${fnCounts("core")} reader_functions=${fnCounts("reader")} verdict=${verdict ? verified : "off"} outside=${excluded} unread=${cases - count - excluded} generation_failed=${failed} equations=${total("equations")} confirmed_equations=${total("confirmed")} checker_seconds=${((checked - start) / 1000).toFixed(1)} seconds=${((performance.now() - start) / 1000).toFixed(1)}`);
 if (count + excluded !== cases || !cases || results.some((r) => r.failed && (!r.failed.startsWith("generation:") || r.name !== "hole")) || (verdict && verified !== count) || (mutate && rejected !== count) || ((small || official) && failed) || (small && count !== sample.length)) process.exitCode = 1;
