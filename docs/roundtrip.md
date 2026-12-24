@@ -152,8 +152,12 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/book.ts` | 334 | Runs the pinned Bend compiler and loads the original module |
 
 These two TypeScript files import others. Together that is 5 files with 904 lines. Most of
-them parse the text of `src/kernel.rt` and `src/laws.rt`, or run the pinned Bend. No part of
-the fallback reader is among them.
+them parse the text of `src/kernel.rt` and `src/laws.rt`, or run the pinned Bend.
+
+For laws, add 837 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
+compares its types with the original module, and it uses `checker/catalog.ts` for that, which
+belongs to the reader. So for a function that is `core`, nothing of the reader is trusted, but
+for a law this part still is.
 
 `spec.ts`, `effects_core.ts` and `laws.ts` write the table into each proof file.
 Bend compares it with the signatures in the specification, and for each number it
