@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { cover, expr, parseSpecs, type Clause } from "./antt.ts";
 import { compiler, Source, type Engine } from "./book.ts";
 import { Catalog, message, type Function, type Problem } from "./catalog.ts";
-import { file } from "./check.ts";
+import { file } from "./pins.ts";
 import { arms, bind, cases, obligation, possible, select } from "./clauses.ts";
 import { crateName, lawStatements, links } from "./contracts.ts";
 import { checkEffectsCore, type EffectsCoreResult } from "./core/effects_core.ts";
@@ -363,7 +363,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);
-    report.unread.push(...checkGuards(c, rows.guarded.values()));
+    if (!coreConfirmedAll) report.unread.push(...checkGuards(c, rows.guarded.values()));
     // Unfolding one continuation is not evidence for its siblings.
     for (const [name, origin] of c.generated) {
       if (!/^(resume|apply|start)\./.test(origin) || !used.has(name)) continue;
