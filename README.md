@@ -6,7 +6,7 @@ law, [often without any help](#leave-out-the-proof).
 
 Programs and laws are short in Bend 2. Rattle is close to Rust, and its proofs reach
 down to the bytes of an x86-64 executable. bend2rattle translates
-[the whole of Bend 2](#how-much-of-bend-works) into Rattle, laws included.
+[almost the whole of Bend 2](#how-much-of-bend-works) into Rattle, laws included.
 
 ## What goes in, what comes out
 
@@ -117,6 +117,10 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | 49 libraries with one false equation or law | Rattle rejected all of them |
 | [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
 | `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 1,032, 374 of them with the Bend core alone. For 8 more, the core needs over 20 seconds |
+
+One gap is not in this table, because no test above has such a law: a law about every type, as with
+`for -A: Data`, is refused. State it for the types that you use. On 2026-12-24, 276 of the 2,774 laws in
+101 packages from [BendHub](https://hub.bend-lang.com) were of this kind.
 
 ## Who checks the translator?
 

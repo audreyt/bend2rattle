@@ -19,7 +19,7 @@ you need it only for the last step, the proofs.
 
 ### What works
 
-* **The whole of Bend 2.** None of the 629 forms and library definitions that we tried is
+* **Almost the whole of Bend 2.** None of the 629 forms and library definitions that we tried is
   refused. Of the 1,388 programs in Bend's own repository that have something to run, 1,372
   are translated. The other 16 cannot be shown to terminate, or need endlessly many types.
 * **Laws, often without a proof.** The translator sets up the induction, and Rattle's tactic
@@ -42,10 +42,12 @@ you need it only for the last step, the proofs.
   is for. Without it, you have our tests.
 * **`--read-back` refuses some correct programs.** It then says why, and writes nothing. Most are too
   large, or use what neither checker covers. Without the option you get the translation, but no such proof.
-* **You still trust something, and it is more than we want.** For `core`, that is 2,185 lines of Bend
-  (1,205 for a program without laws and floats), a table for each program that Bend checks in part, and
-  up to 2,898 lines of TypeScript. Most of those check that a precondition asks only for room in a `u64`,
-  and share code with the reader. For `reader`, it is that reader. In both cases it is also Bend's checker and
+* **A law has to name its types.** A law about every type, as with `for -A: Data`, is refused. State it for
+  the types that you use.
+* **You still trust something, and it is more than we want.** For `core`, that is 2,475 lines of Bend
+  (1,495 for a program without laws and floats), a table for each program that Bend checks in part, and
+  904 lines of TypeScript, or 1,741 with laws. The TypeScript reads the contracts and the laws, and runs
+  Bend. For `reader`, it is that reader. In both cases it is also Bend's checker and
   [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
   The [whole list](https://github.com/audreyt/bend2rattle/blob/v0.1.0/docs/roundtrip.md#what-is-trusted-now)
   is in the documentation.

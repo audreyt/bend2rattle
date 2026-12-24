@@ -286,6 +286,8 @@ nothing, and the reader gets the crate without that check. The output says
   `x + 1`. A successor anywhere else goes to the reader. So does one whose `x`
   holds a variable that the proof may use only once: an erased one, or a
   linear one whose type is not `Data`, such as `List<T>`.
+* **A space after `{`**: a law written as `{ a == b : T}` goes to the reader. The core compares
+  the text of a law byte for byte, and its syntax tree has no place for that space.
 * **Other laws**: `Nat.is_gt`, floats, and two types of list in one law.
 * **A program that uses a name of Base for something of its own**, without `import Base`.
 
@@ -380,7 +382,7 @@ bun scripts/readback.ts --mutate
 bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 ```
 
-CI runs the 137 checker tests and the 18-library sample. The full surveys measure
+CI runs the 139 checker tests and the 18-library sample. The full surveys measure
 coverage; expect a nonzero exit if a generated crate is unread, a mutation
 survives, or a requested kernel verdict is missing. `LIST.json` is an array of
 paths to local `.bend` files. The driver writes under the printed `Artifacts:`
@@ -439,7 +441,8 @@ image, so only the missing equation can fail there.
 
 ## Results
 
-On 2026-12-24, at commit 697cd2d, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
+On 2026-12-24, at commit 697cd2d, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers).
+Commit 4d16588, which repairs the check of the guards, gives the same counts:
 
 * **Examples (`transfer`, `laws`, `lists`, `checkin`, `press`)**: the Bend core
   checks every function (**103 of 103**, 262 equations) and every law

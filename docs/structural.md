@@ -197,8 +197,9 @@ in `def Small(n: Nat) -> Type`. It can also be a proof in a record, or come from
 `for n: Nat where Small(n)`. The translated law spells it out.
 [`examples/laws`](../examples/laws/LAWS.bend) has most of these.
 
-The translator refuses a law with `exs`, and one with a condition that has a "for all"
-inside or is defined by recursion. A proof deeper inside a value, such as in the items
+The translator refuses a law with `exs`, a law about every type, as with `for -A: Data`,
+and one with a condition that has a "for all" inside or is defined by recursion. State a
+law about every type for the types that you use. A proof deeper inside a value, such as in the items
 of a list, is gone. A law about such a value has to hold without it.
 
 With `--read-back`, Bend proves that each translated law and yours
