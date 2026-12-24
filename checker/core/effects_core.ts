@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expr, parseSpecs, type Clause, type Definition, type Expr, type Specs } from "../antt.ts";
-import { Source, subst, type Engine, type Term } from "../book.ts";
+import { Source, subst, TOO_LARGE, type Engine, type Term } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
 import { file } from "../check.ts";
 import { arms, bind, cases, obligation, possible, reduce, select, type Scope } from "../clauses.ts";
@@ -5765,6 +5765,10 @@ export async function checkEffectsCore(
     const syntaxSrc = readFileSync(join(CORE_DIR, "syntax.bend"), "utf8");
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
 
+    const tooLarge = (): CoreSpecResult => {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: "the specification is too large for the core" });
+      return { wholeFileChecked: false, checked: [], fallback, outside, errors };
+    };
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
       if (opts?.wholeFileAlreadyChecked) {
         if (reason) {
@@ -5781,6 +5785,7 @@ export async function checkEffectsCore(
       try {
         await source.checkFile(proofFile);
       } catch (e) {
+        if (message(e) === TOO_LARGE) return tooLarge();
         errors.push({ name: "whole-file", reason: message(e) });
         return { wholeFileChecked: false, checked, fallback, outside, errors, proofFile: ownedTmp ? undefined : proofFile };
       }
@@ -6563,7 +6568,12 @@ def guard_or_cong(a, b, c, d, pa, pb):
 
     // 8. Check the unified proof file with Bend!
     writeFileSync(proofFile, out.join("\n"), "utf8");
-    await source.checkFile(proofFile);
+    try {
+      await source.checkFile(proofFile);
+    } catch (e) {
+      if (message(e) === TOO_LARGE) return tooLarge();
+      throw e;
+    }
     const equations = [...knownLaws.values()].reduce((n, ls) => n + ls.length, 0);
     return {
       wholeFileChecked: true,

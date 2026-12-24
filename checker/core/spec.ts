@@ -2,7 +2,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpat
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expr, parseSpecs, type Clause, type Expr, type Specs } from "../antt.ts";
-import { Source, subst, type Engine } from "../book.ts";
+import { Source, subst, TOO_LARGE, type Engine } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
 import { file } from "../check.ts";
 import { arms, bind, cases, obligation, possible, select } from "../clauses.ts";
@@ -5092,6 +5092,10 @@ export async function checkSpecCore(
     let f32: F32Spec | undefined;
     const eqsOf = (name: string) => (f32?.has(name) ? `f32_eqs(d_${name}())` : `d_${name}()`);
 
+    const tooLarge = (): CoreSpecResult => {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: "the specification is too large for the core" });
+      return { wholeFileChecked: false, checked: [], fallback, outside, errors };
+    };
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
       const textOnly = [
         "import Base\n",
@@ -5102,6 +5106,7 @@ export async function checkSpecCore(
       try {
         await source.checkFile(proofFile);
       } catch (e) {
+        if (message(e) === TOO_LARGE) return tooLarge();
         errors.push({ name: "whole-file", reason: message(e) });
         return { wholeFileChecked: false, checked, fallback, outside, errors, proofFile: ownedTmp ? undefined : proofFile };
       }
@@ -5613,7 +5618,12 @@ def guard_or_cong(a, b, c, d, pa, pb):
     }
 
     writeFileSync(proofFile, out.join("\n"), "utf8");
-    await source.checkFile(proofFile);
+    try {
+      await source.checkFile(proofFile);
+    } catch (e) {
+      if (message(e) === TOO_LARGE) return tooLarge();
+      throw e;
+    }
     const equations = [...known.values()].reduce((n, ls) => n + ls.length, 0);
     return { wholeFileChecked: true, checked, fallback, outside, errors, equations, proofFile: ownedTmp ? undefined : proofFile };
   } catch (e) {

@@ -35,6 +35,9 @@ export interface Compiler {
   err_show(e: unknown): string;
 }
 
+/** Bend ran out of stack. It has not said that anything is wrong. */
+export const TOO_LARGE = "a value here is too large for Bend to compare";
+
 function fork(book: Book): Book {
   return { ...book, order: [...book.order], ctrs: { ...book.ctrs }, tlds: { ...book.tlds },
     tmps: Object.fromEntries(Object.entries(book.tmps).map(([k, v]) => [k, new Map(v)])) };
@@ -183,7 +186,7 @@ export class Source {
 
   explain(e: unknown) {
     // Bend compares with a call for each step, and it ran out of stack.
-    if (e instanceof RangeError) return "a value here is too large for Bend to compare";
+    if (e instanceof RangeError) return TOO_LARGE;
     return e instanceof Error ? e.message : this.bend.err_show(e);
   }
 

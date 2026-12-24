@@ -1,7 +1,7 @@
-import { copyFileSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseSpecs, type Specs } from "../antt.ts";
-import { Source, type Book, type Engine } from "../book.ts";
+import { Source, TOO_LARGE, type Book, type Engine } from "../book.ts";
 import { Catalog, message } from "../catalog.ts";
 import { file } from "../check.ts";
 import { crateName, lawStatements, links } from "../contracts.ts";
@@ -36,6 +36,8 @@ const ANTT_PRIMS: Readonly<Record<string, readonly [string, readonly string[], s
   ltb: ["Nat.is_lt", ["Num", "Num"], "Boo"],
   eqb: ["Nat.is_eq", ["Num", "Num"], "Boo"],
   not: ["Bool.not", ["Boo"], "Boo"],
+  min: ["Nat.min", ["Num", "Num"], "Num"],
+  max: ["Nat.max", ["Num", "Num"], "Num"],
 };
 
 const ANTT_OPS: Readonly<Record<string, readonly [string, string, string, string]>> = {
@@ -1027,6 +1029,8 @@ interface TypeEntry {
   readonly kind: "builtin" | "string" | "kernel" | "laws_adt" | "proof_record" | "list" | "maybe" | "pair";
   readonly elem?: string;
   readonly rec?: ProofRecordInfo;
+  /** Other ways to write `bend`. */
+  readonly sugar?: readonly string[];
 }
 
 interface FuncEntry {
@@ -1102,6 +1106,14 @@ function buildLawsCoreSource(
   const qualifiedRefs = new Set([...usedRtRefs].filter((s) => s.startsWith("specs.")));
   const qualifiedTypes = new Set([...usedRtTypes].filter((s) => s.startsWith("specs.")));
   const usedNames = new Set([...usedRtRefs, ...usedRtTypes].map(stripSpecs));
+  // The law in Bend has to keep its meaning if the statement of Rattle names something else.
+  for (const { bendFull } of lawPairs) {
+    const called = new Set([...bendFull.matchAll(/([A-Za-z][\w.]*)\(/g)].map((m) => m[1]!.replace(/^K\./, "")));
+    for (const [antt, bend] of manifestDefs) if (called.has(bend)) usedNames.add(antt);
+    for (const [, name] of bendFull.matchAll(/\bK\.(\w+)\{/g)) {
+      for (const ctors of spec.data.values()) for (const c of [name!, `Mk${name}`]) if (ctors.has(c)) usedNames.add(c);
+    }
+  }
 
   // Collect all AnTT types needed.
   const neededTypes = new Set<string>(["ℕ", "Bool"]);
@@ -1221,7 +1233,7 @@ function buildLawsCoreSource(
         tyByAntt.set(tname, code);
         types.set(code, {
           code, antt: tname, bend: `Pair(${b0}, ${b1})`, el: `Pair(${b0}, ${b1})`,
-          realEl: `Pair(${b0}, ${b1})`, kind: "pair",
+          realEl: `Pair(${b0}, ${b1})`, kind: "pair", sugar: [`${b0} & ${b1}`],
         });
         progress = true;
       }
@@ -1307,6 +1319,7 @@ function buildLawsCoreSource(
       const rhs = litEqs.get(anttName)!;
       const codes = [...rhs.matchAll(/\b(\d+)\b/g)].map((m) => Number(m[1]!));
       const valStr = codes.map((c) => String.fromCharCode(c)).join("");
+      if (/\blit_/.test(rhs)) fallback(`a text in parts (${anttName})`);
       const { toks } = lexWs(rhs);
       literals.set(anttName, { valStr, rhs, tree: parseRtTerm(toks) });
       continue;
@@ -1497,7 +1510,8 @@ function buildLawsCoreSource(
     if (qualifiedTypes.has(`specs.${antt}`)) rtTyEntries.push([`specs.${antt}`, `${c}{}`]);
   }
   emitTrieDispatch(out, "rt_type_of", "Ty", "", "", "Bad{}", rtTyEntries);
-  emitTrieDispatch(out, "bend_type_of", "Ty", "", "", "Bad{}", codes.map((c): [string, string] => [types.get(c)!.bend, `${c}{}`]));
+  emitTrieDispatch(out, "bend_type_of", "Ty", "", "", "Bad{}", codes.flatMap((c): [string, string][] =>
+    [types.get(c)!.bend, ...(types.get(c)!.sugar ?? [])].map((bend) => [bend, `${c}{}`])));
 
   // same_val, diff_val, same_val_at, diff_val_at (returning Empty on Bad{} or mismatched tag)
   for (const [mode, opSym] of [["same", "=="], ["diff", "!="]] as const) {
@@ -2016,7 +2030,7 @@ function buildLawsCoreSource(
         switch (t.tag) {
           case "BVar": return vmap.get(t.s)!;
           case "BNat": return `${t.s}n`;
-          case "BSucc": return btOps(t.x);
+          case "BSucc": fallback(`1n+ inside a call in ${name}`);
           case "BCall": {
             const f = [...funcs.values()].find((x) => x.bendKey === t.name);
             if (!f) fallback(`unmapped call ${t.name} in succ law`);
@@ -2085,6 +2099,8 @@ function buildLawsCoreSource(
     } else if (usesSucc) {
       const cLhs = cConcl.slice(1).split(" == ", 1)[0]!;
       const cRhsInner = cConcl.split(" == 1n+", 2)[1]!.split(" : ", 1)[0]!;
+      const twice = cBinders.find(([q, nm]) => !q && [cLhs, cRhsInner].every((side) => new RegExp(`\\b${nm}\\b`).test(side)));
+      if (twice) fallback(`the proof would use ${twice[1]} twice in ${name}`);
       const cArgsS = cVnames.join(", ");
       const goFor = cBinders.map(([, nm, ty]) => `  for +${nm}: ${ty}\n`).join("");
       out.push(
@@ -2191,6 +2207,22 @@ function buildLawsCoreSource(
   return { source: out.join("\n") + "\n", used: [...literals.keys()] };
 }
 
+/**
+ * Why a proof file says nothing about its law, or nothing if it does. In such a case the
+ * reader has to judge the law. That depends on the law in Bend alone: if only the statement
+ * of Rattle has no meaning, or if the two do not agree, it stays an error.
+ */
+function notJudged(reason: string, unequal: boolean): string | undefined {
+  if (reason === TOO_LARGE) return "a value in this law is too large for Bend to compare";
+  if (/Location:\s+real_ops\b/.test(reason)) return "a function has another type in the law core than in the crate";
+  if (/Location:\s+reads_bend_/.test(reason)) return "the law core cannot read the text of this law";
+  // from_rattle_ has the law of Bend as its goal. It holds if both have no meaning, and then
+  // real_from_rattle_ fails, whose goal is the law itself.
+  const noMeaning = /Location:\s+from_rattle_/.test(reason) ? /^- expected : Empty$/m : /Location:\s+real_from_rattle_/.test(reason) ? /^- observed : Empty$/m : undefined;
+  if (noMeaning?.test(reason) && !unequal) return "a name or a type in this law has no meaning in the law core";
+  return;
+}
+
 // ===========================================================================
 // 6. Main entry point: checkLawsCore
 // ===========================================================================
@@ -2291,8 +2323,10 @@ export async function checkLawsCore(
       const bendFull = bendBlocks.get(name)!;
       try {
         const rt = parseRtLaw(rtInfo.fn, rtInfo.s1, rtInfo.s2, rtInfo.body, rtInfo.s3, rtInfo.label);
+        if (/\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);
         if (showRtLaw(rt) !== rtInfo.full) fallback(`rt verbatim mismatch on ${name}`);
         const bend = parseBendLaw(bendFull, new Set(preds.keys()));
+        if (/\bNat\.is_gt\(/.test(bendFull)) fallback(`Nat.is_gt in ${name}`);
         if (showBendLaw(bend) !== bendFull) fallback(`bend verbatim mismatch on ${name}`);
         pairs.push({ name, rt, rtFull: rtInfo.full, bend, bendFull });
       } catch (e) {
@@ -2333,58 +2367,37 @@ export async function checkLawsCore(
         const reason = source.explain(e);
         const loc = /Location:\s+(?:text_rt_|reads_rt_|text_bend_|reads_bend_|from_rattle_|to_rattle_|real_from_rattle_|real_to_rattle_)(\w+)/.exec(reason);
         const failing = loc?.[1]?.replace(/_go$/, "");
-        return { ok: false, reason, failing: failing && batch.some((p) => p.name === failing) ? failing : undefined };
+        const law = batch.find((p) => p.name === failing);
+        const unread = notJudged(reason, !law || law.bendFull.includes("!="));
+        return { ok: false, reason, ...(unread && { fallback: unread }), failing: law?.name };
       }
     };
 
-    const batchRes = await verifyBatch(pairs);
-    if (batchRes.ok) {
-      for (const p of pairs) checked.push(p.name);
-      for (const u of batchRes.used) used.add(u);
-    } else if (batchRes.fallback && pairs.length === 1) {
-      fb.push({ name: pairs[0]!.name, reason: batchRes.fallback });
-      return { checked, fallback: fb, outside, errors, used: [] };
-    } else if (!batchRes.fallback && pairs.length === 1) {
-      errors.push({ name: batchRes.failing ?? pairs[0]!.name, reason: batchRes.reason });
-    } else if (!batchRes.fallback && batchRes.failing && pairs.length > 10) {
-      errors.push({ name: batchRes.failing, reason: batchRes.reason });
-    } else if (!batchRes.fallback && batchRes.failing) {
-      errors.push({ name: batchRes.failing, reason: batchRes.reason });
-      const rest = pairs.filter((p) => p.name !== batchRes.failing);
-      const restRes = await verifyBatch(rest);
-      if (restRes.ok) {
-        for (const p of rest) checked.push(p.name);
-        for (const u of restRes.used) used.add(u);
-      } else {
-        for (const p of rest) {
-          const one = await verifyBatch([p]);
-          if (one.ok) {
-            checked.push(p.name);
-            for (const u of one.used) used.add(u);
-          } else if (one.fallback) fb.push({ name: p.name, reason: one.fallback });
-          else errors.push({ name: p.name, reason: one.reason });
-        }
+    // One law must not keep the others from the core. Take out the law that Bend names, or else halve the batch.
+    // Each group that Bend has checked keeps its proof file.
+    const files: string[] = [];
+    const settle = async (batch: readonly LawPair[]): Promise<void> => {
+      if (!batch.length) return;
+      const result = await verifyBatch(batch);
+      if (result.ok) {
+        files.push(readFileSync(proofPath, "utf8"));
+        for (const p of batch) checked.push(p.name);
+        for (const u of result.used) used.add(u);
+        return;
       }
-    } else {
-      // Isolate per-law results when a multi-law batch hits a per-law fallback or unnamed error.
-      const passing: LawPair[] = [];
-      for (const p of pairs) {
-        const one = await verifyBatch([p]);
-        if (one.ok) {
-          checked.push(p.name);
-          passing.push(p);
-          for (const u of one.used) used.add(u);
-        } else if (one.fallback) {
-          fb.push({ name: p.name, reason: one.fallback });
-        } else {
-          errors.push({ name: p.name, reason: one.reason });
-        }
+      const failing = batch.length === 1 ? batch[0]!.name : result.failing;
+      if (failing) {
+        (result.fallback ? fb : errors).push({ name: failing, reason: result.fallback ?? result.reason });
+        if (result.fallback || pairs.length <= 10) await settle(batch.filter((p) => p.name !== failing));
+        return;
       }
-      if (passing.length) {
-        const built = buildLawsCoreSource(source, catalog, spec, specText, manifestDefs, lawsText, passing);
-        writeFileSync(proofPath, built.source);
-      }
-    }
+      const middle = batch.length >> 1;
+      await settle(batch.slice(0, middle));
+      await settle(batch.slice(middle));
+    };
+    await settle(pairs);
+    if (!files.length) return { checked, fallback: fb, outside, errors, used: [] };
+    for (const [i, text] of files.entries()) writeFileSync(proofPath.replace(/\.bend$/, `${i || ""}.bend`), text);
     return { checked, fallback: fb, outside, errors, used: [...used], proofFile: proofPath };
   } catch (e) {
     errors.push({ name: "crate", reason: message(e) });
