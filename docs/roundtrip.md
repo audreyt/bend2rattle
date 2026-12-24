@@ -219,9 +219,18 @@ nothing, and the reader gets the crate without that check. The output says
 * **Some closure shapes** (4 libraries): deeply nested closure expansions
   (above 22 levels), deferred containers of closures (`ListFnNatToNat`), and
   closures combined with `U32` wrap arithmetic (`FnU32ToU32`).
-* **Very large literal tables, unary `Nat` literals, or helpers** (8 libraries):
+* **Very large literal tables, numerals, or helpers** (8 libraries):
   Word bit-split tables above 300 cases (`1,089` and `2,628` cases), unary `Nat`
-  literals above 40,000, `lit_table`, `probe-calls`, and generated `turn_U32_add`.
+  literals above 40,000, numerals from 10,000 on in a program with IO or closures, `lit_table`, `probe-calls`, and generated `turn_U32_add`.
+* **A value that depends on the answer of a request** (one of the 30 above, and 11 of the
+  46 programs under [Results](#results)): the core would have to rewrite it inside the continuation, and Bend has no
+  function extensionality.
+* **Rarer shapes, mostly in Bend's own programs**: a call with an erased argument, a match
+  on an answer after another request, an answer that holds a handle and is never opened, a
+  value that the translator keeps in parts, arithmetic on what a match gives, a quotient
+  and remainder as one argument, a function value that takes `Empty` or is applied to the
+  answer of another, a branch that waits for a computed value, and a name that starts
+  with `_`. For such a name the core does not check the file either.
 * **Repeated erased-proof records in one law**: when a record with an erased
   proof field appears more than once in the same claim, Bend 2 cannot equate two
   distinct erased proof witnesses, so that law falls back to `checker/laws.ts`.
@@ -325,7 +334,7 @@ bun scripts/readback.ts --mutate
 bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 ```
 
-CI runs the 99 checker tests and the 18-library sample. The full surveys measure
+CI runs the 120 checker tests and the 18-library sample. The full surveys measure
 coverage; expect a nonzero exit if a generated crate is unread, a mutation
 survives, or a requested kernel verdict is missing. `LIST.json` is an array of
 paths to local `.bend` files. The driver writes under the printed `Artifacts:`
@@ -384,7 +393,7 @@ image, so only the missing equation can fail there.
 
 ## Results
 
-On 2026-12-24, at commit 1b77cd0, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
+On 2026-12-24, at commit 12f8401, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
 
 * **Examples (`transfer`, `laws`, `lists`, `checkin`, `press`)**: the Bend core
   checks every function (**103 of 103**, 262 equations) and every law
@@ -392,7 +401,7 @@ On 2026-12-24, at commit 1b77cd0, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
 * **Sample (`bun scripts/readback.ts --sample --mutate`)**: 18 of 18 confirmed,
   **17 of 18** in the Bend core (`27` core functions, `2` fallback functions for
   `a list of hidden values`), and 18 of 18 mutations rejected (`17` in core) in
-  8.2 seconds.
+  9.0 seconds.
 * **Red-team checks and forgeries**: the core refuses all red-team syntax,
   import, scoping, guard, contract, and law attacks, direct AST forgeries
   (`lost_parentheses`, `number_as_pattern`, `constructor_as_input`, and law
@@ -402,29 +411,32 @@ On 2026-12-24, at commit 1b77cd0, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
 | | [Probes](coverage.md) | [Programs in Bend's repository](official.md) |
 | --- | --- | --- |
 | Translated | 778 | 1,372 |
-| Read in full, and Bend proved every equation | 732 | 986 |
-| Checked in full by the Bend core | 667 (2,031 of 2,254 functions) | 355 |
-| Checked by the fallback TypeScript reader | 65 (223 functions, each named with reason) | 631 |
+| Read in full, and Bend proved every equation | 732 | 1,032 |
+| Checked in full by the Bend core | 667 (2,031 of 2,254 functions) | 374 |
+| Checked by the fallback TypeScript reader | 65 (223 functions, each named with reason) | 658 |
 | Outside the comparison | 29 | 37 |
-| Not read in full | 17 | 349 |
-| Equations proved | 9,792 of 9,805 | 21,845 of 23,779 |
+| Not read in full | 17 | 303 |
+| Equations proved | 9,792 of 9,805 | 22,201 of 24,135 |
 | Mutations rejected (`--mutate`) | 732 of 732 (667 of 667 in core) | — |
 | Time limit for each | 60 seconds | 20 seconds |
-| Whole survey | 143.7 seconds, with mutations | 382.4 seconds |
+| Whole survey | 143.3 seconds, with mutations | 383.0 seconds |
 
 Before the Bend core, the reader alone confirmed more of Bend's own programs. All
-three runs below had the same machine, limit and number of workers:
+four runs below had the same machine, limit and number of workers:
 
 | Commit | Confirmed | Not read in full |
 | --- | ---: | ---: |
 | cfb891b, the reader alone | 1,040 | 295 |
 | e2e5bf2, with the core | 820 | 515 |
-| 1b77cd0 | 986 | 349 |
+| 1b77cd0, with F32 and programs without `import Base` | 986 | 349 |
+| 12f8401, with the shapes below | 1,032 | 303 |
 
-So 54 programs are still lost. In 8 the core needs more than 20 seconds. The other 46
-are correct, but the generator writes a proof that Bend rejects, or the core refuses
-the file. Then `--read-back` refuses the program. It does not ask the reader, because
-Bend cannot tell a weak proof from a wrong specification.
+So 8 programs are still lost. The core needs more than 20 seconds for each of them. At
+1b77cd0 it also refused 46 correct programs, because the generator wrote proofs that Bend
+rejects. In such a case `--read-back` refuses the program and does not ask the reader,
+because Bend cannot tell a weak proof from a wrong specification. The core now proves 19
+of the 46. It recognises the shape of the other 27 before it writes a proof, and names it.
+`checker/core/shapes.test.ts` has an honest program and a changed one for each shape.
 
 The survey of 2026-12-22 confirmed 1,032 programs with the reader alone, on another
 machine and with a limit of 12 seconds. The kernel proved in Lean accepted 923

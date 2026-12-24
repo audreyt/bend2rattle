@@ -115,7 +115,7 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic finds no proof, and 2 ran out of memory |
 | 49 libraries with one false equation or law | Rattle rejected all of them |
 | [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
-| `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 986, 355 of them with the Bend core alone. It refuses 46 more that are correct |
+| `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 1,032, 374 of them with the Bend core alone. For 8 more, the core needs over 20 seconds |
 
 ## Who checks the translator?
 
@@ -145,8 +145,8 @@ The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
 `checkin`, and `press`: 103 functions and all 148 laws) and **667 of the 778**
 small libraries (`2,031` of `2,254` functions). With the fallback reader,
 `--read-back` confirms **732 of the 778** small libraries (and rejects a changed
-spec for all 732) and **986 of the 1,372** programs. A refusal does not have to mean an
-error: 46 of the other programs are correct, but the core cannot prove it yet. For
+spec for all 732) and **1,032 of the 1,372** programs. A refusal does not have to mean an
+error: for 8 of the other programs the core needs more than 20 seconds. For
 [the others](docs/roundtrip.md#results), leave it out and rely on
 [the tests](docs/verification.md), which compare the answers with Bend's own runtime.
 [AnTT itself](docs/verification.md#antt-computes-the-specs) also computes 21,627
