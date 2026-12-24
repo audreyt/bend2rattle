@@ -114,6 +114,8 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | Rattle on Linux, with 778 small test libraries | It proved all of them, with no axioms |
 | Rattle on Linux, with 1,362 libraries made from Bend's programs | It proved 1,349. For 13 its tactic finds no proof |
 | 49 libraries with one false equation or law | Rattle rejected all of them |
+| [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
+| `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 986, 355 of them with the Bend core alone. It refuses 46 more that are correct |
 
 ## Who checks the translator?
 
@@ -140,10 +142,11 @@ law back_sum_1:
 ```
 
 The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
-`checkin`, and `press`: 103 functions and all 148 laws) and **626 of the 778**
-small libraries (`1,985` of `2,255` functions). With the fallback reader,
+`checkin`, and `press`: 103 functions and all 148 laws) and **667 of the 778**
+small libraries (`2,031` of `2,254` functions). With the fallback reader,
 `--read-back` confirms **732 of the 778** small libraries (and rejects a changed
-spec for all 732) and 1,032 of the 1,372 programs. For
+spec for all 732) and **986 of the 1,372** programs. A refusal does not have to mean an
+error: 46 of the other programs are correct, but the core cannot prove it yet. For
 [the others](docs/roundtrip.md#results), leave it out and rely on
 [the tests](docs/verification.md), which compare the answers with Bend's own runtime.
 [AnTT itself](docs/verification.md#antt-computes-the-specs) also computes 21,627
@@ -151,17 +154,20 @@ closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
 libraries and compares them with Bend, sharing no code with our checker; that is a
 test over sampled inputs, not a proof.
 
-For crates checked by `core`, you trust the **1,574-line Bend core**
-(`checker/core/syntax.bend` 428 lines, `meaning.bend` 132 lines, `bin.bend` 259
-lines — 819 lines for specs — and `laws_core.bend` 755 lines for laws), the
-per-crate table of names, the contract/guard/loader checks
+For crates checked by `core`, you trust the **2,183-line Bend core**
+(`checker/core/syntax.bend` 504 lines, `meaning.bend` 132 lines, `bin.bend` 259
+lines, `ranges.bend` 310 lines, `f32.bend` 210 lines — 1,415 lines for specs — and
+`laws_core.bend` 768 lines for laws), the per-crate table of names, the
+contract/guard/loader checks
 (`checker/contracts.ts` 178 lines, `checker/guards.ts` 135 lines,
-`checker/book.ts` 321 lines), Bend's checker, and
+`checker/book.ts` 334 lines), Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
-The core does not cover `F32` floats (50 of the 106 fallback libraries), some
-multi-step IO/handle/UI continuations (30), a few dependent/mutual/`Hidden` (15)
-or closure (4) shapes, very large literal tables or unary `Nat` literals (7), or
-laws where an erased-proof record appears more than once; those fall back to the
+Bend cannot compute `F32`, so `f32.bend` is
+[a table that you trust](docs/roundtrip.md#f32). The core does not cover an `F32` taken
+apart into its bits (8 of the 65 fallback libraries), some multi-step IO/handle/UI
+continuations (30), a few dependent/mutual/`Hidden` (15) or closure (4) shapes, very
+large literal tables or unary `Nat` literals (8), or
+[some laws](docs/roundtrip.md#what-the-core-does-not-do); those fall back to the
 TypeScript reader (`checker/`). Adding the Bend core and cached AnTT raises
 `bun run verify:local` from 3m12s before to 5m36s without AnTT (~6m50s with
 cached AnTT), within the 25-minute CI limit.

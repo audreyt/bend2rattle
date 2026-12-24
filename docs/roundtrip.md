@@ -85,8 +85,10 @@ successful round trip.
 When `specs/Lib.antt` has a standard prelude header, `checker/roundtrip.ts`
 runs the Bend core first (`checker/core/spec.ts`, then `checker/core/effects_core.ts`
 for IO, closures and indexed types) and checks laws with `checker/core/laws.ts`.
-None of these TypeScript generators has to be trusted: Bend checks every proof
-file they write against the trusted Bend core and the original module.
+Bend checks every proof file that these TypeScript generators write, against the
+trusted Bend core and the original module. So a bad proof does no harm. But each
+file also has a table, which says what the names of the specification stand for in
+Bend. You have to trust a part of that table; see [below](#what-is-trusted-now).
 
 For specifications, one `SpecFile` tree in Bend proves:
 
@@ -103,6 +105,10 @@ For specifications, one `SpecFile` tree in Bend proves:
   `apply_*`, and `start_*` arm: running the core semantics on `spec()` matches
   the original Bend functions, using canonical binary naturals (`bin.bend`) for
   `U32`, `Char`, `Word(n)`, and `2^64` bounds.
+* `file_ranges_ok`: every number that the table turns into a `U32` or a `Char` is
+  below `2^32`, and every `Word` has the right width. See [numbers](#numbers-that-fit).
+* `file_f32_names_ok`, if the file has floats: all eight IEEE modules are there under
+  their own names, and nothing in the file hides a name that the [F32 table](#f32) uses.
 
 For laws, `checker/core/laws_core.bend` keeps one syntax tree on each side,
 proves exact printing and readability of both `src/laws.rt` (or labeled
@@ -113,25 +119,68 @@ them at the real module.
 ### What is trusted now
 
 For every crate and law reported as `core`, you do not trust the TypeScript
-reader or proof emitters. You trust:
+reader, nor the proofs that the generators write. You trust:
 
 | Component | Lines | Role |
 | --- | ---: | --- |
-| `checker/core/syntax.bend` | 428 | Whole-file `SpecFile` AST, exact printer, pinned imports, constructor/head checks, AnTT readability |
+| `checker/core/syntax.bend` | 504 | Whole-file `SpecFile` AST, exact printer, pinned imports, constructor/head checks, AnTT readability |
 | `checker/core/meaning.bend` | 132 | Strict operational semantics, fail-closed `decided` patterns, lazy dispatch |
 | `checker/core/bin.bend` | 259 | Canonical binary naturals, `2^32`/`2^64` arithmetic, `Word(n)`/`U32`/`Char` conversions, `fits_u64` |
-| **Spec core subtotal** | **819** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
-| `checker/core/laws_core.bend` | 755 | One-tree law ASTs, exact printers, readability, parametric equivalence |
-| **Total trusted Bend core** | **1,574** | **All four trusted `.bend` modules** |
-| Per-crate name table | generated | Maps spec names to Bend definitions; Bend typechecks every entry against the original module |
+| `checker/core/ranges.bend` | 310 | Numbers below `2^32` and words of the right width wherever the table decodes one |
+| `checker/core/f32.bend` | 210 | The table of the F32 operations, used only if a file has floats |
+| **Spec core subtotal** | **1,415** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
+| `checker/core/laws_core.bend` | 768 | One-tree law ASTs, exact printers, readability, parametric equivalence |
+| **Total trusted Bend core** | **2,183** | **All six trusted `.bend` modules** |
+| Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/contracts.ts` | 178 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json` |
 | `checker/guards.ts` | 135 | Checks that `_fits` guards ask only for `u64` room and callee preconditions |
-| `checker/book.ts` | 321 | Runs the pinned Bend compiler and loads the original module |
+| `checker/book.ts` | 334 | Runs the pinned Bend compiler and loads the original module |
 
-Everything else in `checker/core/` is untrusted: `bin_lemmas.bend` (3,433 lines),
-`word_lemmas.bend` (1,838 lines), `u32_lemmas.bend` (923 lines), `spec_common.ts`
-(649 lines), `spec.ts` (5,498 lines), `effects_core.ts` (6,513 lines), and
-`laws.ts` (2,393 lines). Bend rejects any bad proof they generate.
+`spec.ts`, `effects_core.ts` and `laws.ts` write the table into each proof file.
+Bend compares it with the signatures in the specification, and for each number it
+checks whether the original function or constructor has a `Nat`, a `U32` or a `Char`
+there. It does not check two things: what kind of number a continuation or a closure
+keeps, because these have no counterpart in the source, and the width of a `Word`. For
+those, trust `tableRanges` in `effects_core.ts` and in `spec.ts`, or read `rg_of` in
+the proof file.
+
+Everything else in `checker/core/` only writes proofs, or proves lemmas:
+`bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
+(923 lines), `spec.ts` (5,635 lines), `effects_core.ts` (6,594 lines),
+`laws.ts` (2,406 lines), `spec_common.ts` (652 lines), `f32.ts` (163 lines) and
+`ranges.ts` (52 lines). Bend rejects any bad proof from them.
+
+### Numbers that fit
+
+AnTT has one type for all numbers. A Bend `U32` keeps 32 bits. So the core may read
+`half n` as a call of the Bend function `half` only if `n` is below `2^32`. `ranges.bend`
+walks through every equation and wants to see that from the form of the argument: a
+small numeral, an input or a result of type `U32` or `Char`, a remainder modulo `2^32`,
+a quotient of something small, and so on. It refuses what it does not know. In the
+same way, a `Word` has to have the width that its place asks for.
+
+Until commit fa63918 this check was missing. The table kept the low 32 bits, and Bend
+accepted a proof file that somebody had forged for `half 4294979641` where the program
+says `half(12345)`. No crate got through `--read-back` that way, as far as we know,
+because the generator refused such a number. But this document said that nobody has to
+trust the generator, and that was wrong.
+
+### F32
+
+Base only declares the operations of `F32`, so Bend cannot compute them.
+`checker/core/f32.bend` is a closed table with one row for each operation: the exact tree
+that [`src/f32.ts`](../src/f32.ts) writes, and the Bend operation. A row is an
+assumption. For example, one says that `(b2r_arith.add b2r_float.binary32 (a) (b))` is
+`F32.add(a, b)`. In a proof file, `#add` stands for such a tree. Bend puts the tree back
+and compares it with the file, so a tree that is not in the table does not pass.
+
+AnTT writes `a > b` as `b < a`, and Bend cannot prove that `F32.is_gt(a, b)` equals
+`F32.is_lt(b, a)`. So that tree has two rows, and so have `<=` and the conversion of a
+whole number, which comes from `U32.to_f32` or `F32.from_nat`. The generator may take
+either row. That both are right is assumed, too.
+
+The target has one NaN, with the bits `0x7fc00000`. A literal with the bits of another
+NaN has no value in the table, so Bend refuses it.
 
 The fallback TypeScript reader (`checker/*.ts`, 3,831 lines across all checker
 support, certificate replay, and fallback modules) is trusted only when output
@@ -141,10 +190,15 @@ reports `reader`.
 
 When a crate uses a shape outside the core, the core still verifies the whole
 file (`syntax.bend`) and then hands the crate to the fallback reader with an
-explicit reason:
+explicit reason. If Bend runs out of stack on a large file, the core has judged
+nothing, and the reader gets the crate without that check. The output says
+`reader` in each case. These are the reasons for the 65 small libraries:
 
-* **IEEE 754 `F32` floats** (50 of the 106 fallback small libraries): float
-  operations, bit casts, and `NaN` bit patterns stay in the fallback reader.
+* **An `F32` that is taken apart into its bits** (8 libraries): `F32.min`, `F32.max`,
+  `F32.clamp`, `F32.lerp`, `F32.square`, `F32.hypot`, `F32.round`, `F32.to_nat` and patterns
+  on bits. To confirm them, the table would have to say that `F32.bits(F32{w})` is
+  `U32{w}`. Bend cannot prove that, and it is wrong for a NaN with other bits.
+  `F32.show` and `F32.read` stay outside.
 * **Some multi-step IO, handle, and UI shapes** (30 libraries): branching `Bool`
   eliminations inside `.then` or `resume_After*`, multi-step `App`/`Window` UI
   callbacks, IO combined with `U32` wrap arithmetic (`Array.write`, `Nat.show`),
@@ -158,12 +212,20 @@ explicit reason:
 * **Some closure shapes** (4 libraries): deeply nested closure expansions
   (above 22 levels), deferred containers of closures (`ListFnNatToNat`), and
   closures combined with `U32` wrap arithmetic (`FnU32ToU32`).
-* **Very large literal tables, unary `Nat` literals, or helpers** (7 libraries):
+* **Very large literal tables, unary `Nat` literals, or helpers** (8 libraries):
   Word bit-split tables above 300 cases (`1,089` and `2,628` cases), unary `Nat`
   literals above 40,000, `lit_table`, `probe-calls`, and generated `turn_U32_add`.
 * **Repeated erased-proof records in one law**: when a record with an erased
   proof field appears more than once in the same claim, Bend 2 cannot equate two
   distinct erased proof witnesses, so that law falls back to `checker/laws.ts`.
+* **Other laws**: `1n+` inside a call, `Nat.is_gt`, floats, a `Maybe` or a `List` that
+  a function uses only once, two types of list in one law, and texts that the
+  translator keeps in parts.
+* **A program that uses a name of Base for something of its own**, without `import Base`.
+
+The core hands a law to the reader only if it cannot judge the law in Bend. If that
+law has a meaning in the core, and the statement in `laws.rt` has none or another one,
+the core refuses the crate.
 
 ## What the fallback reader checks
 
@@ -256,7 +318,7 @@ bun scripts/readback.ts --mutate
 bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 ```
 
-CI runs the 88 checker tests and the 18-library sample. The full surveys measure
+CI runs the 99 checker tests and the 18-library sample. The full surveys measure
 coverage; expect a nonzero exit if a generated crate is unread, a mutation
 survives, or a requested kernel verdict is missing. `LIST.json` is an array of
 paths to local `.bend` files. The driver writes under the printed `Artifacts:`
@@ -315,7 +377,7 @@ image, so only the missing equation can fail there.
 
 ## Results
 
-On 2026-12-23, with Bend 2.0.41:
+On 2026-12-24, at commit 1b77cd0, with Bend 2.0.41 on Linux ARM (20 cores, 8 workers):
 
 * **Examples (`transfer`, `laws`, `lists`, `checkin`, `press`)**: the Bend core
   checks every function (**103 of 103**, 262 equations) and every law
@@ -323,27 +385,43 @@ On 2026-12-23, with Bend 2.0.41:
 * **Sample (`bun scripts/readback.ts --sample --mutate`)**: 18 of 18 confirmed,
   **17 of 18** in the Bend core (`27` core functions, `2` fallback functions for
   `a list of hidden values`), and 18 of 18 mutations rejected (`17` in core) in
-  12.8 seconds.
+  8.2 seconds.
 * **Red-team checks and forgeries**: the core refuses all red-team syntax,
   import, scoping, guard, contract, and law attacks, direct AST forgeries
   (`lost_parentheses`, `number_as_pattern`, `constructor_as_input`, and law
   application without spaces), and every mutation of `scripts/readback-mutation.ts`
   next to an honest passing version.
 
-| | [Probes](coverage.md) (2026-12-23) | [Programs in Bend's repository](official.md) (2026-12-22, fallback reader) |
+| | [Probes](coverage.md) | [Programs in Bend's repository](official.md) |
 | --- | --- | --- |
 | Translated | 778 | 1,372 |
-| Read in full, and Bend proved every equation | 732 | 1,032 |
-| Checked in full by the Bend core | 626 (1,985 of 2,255 functions) | — |
-| Checked by the fallback TypeScript reader | 106 (270 functions, each named with reason) | 1,032 |
-| Of those, also accepted by the kernel proved in Lean | 719 (previous run) | 923 |
+| Read in full, and Bend proved every equation | 732 | 986 |
+| Checked in full by the Bend core | 667 (2,031 of 2,254 functions) | 355 |
+| Checked by the fallback TypeScript reader | 65 (223 functions, each named with reason) | 631 |
 | Outside the comparison | 29 | 37 |
-| Not read in full | 17 | 303 |
-| Equations proved | 9,794 of 9,808 | 26,034 of 27,059 |
-| Mutations rejected (`--mutate`) | 732 of 732 (626 of 626 in core) | — |
+| Not read in full | 17 | 349 |
+| Equations proved | 9,792 of 9,805 | 21,845 of 23,779 |
+| Mutations rejected (`--mutate`) | 732 of 732 (667 of 667 in core) | — |
+| Time limit for each | 60 seconds | 20 seconds |
+| Whole survey | 143.7 seconds, with mutations | 382.4 seconds |
 
-The full 778-probe survey with mutations runs in 224.8 seconds (8 workers,
-isolated processes).
+Before the Bend core, the reader alone confirmed more of Bend's own programs. All
+three runs below had the same machine, limit and number of workers:
+
+| Commit | Confirmed | Not read in full |
+| --- | ---: | ---: |
+| cfb891b, the reader alone | 1,040 | 295 |
+| e2e5bf2, with the core | 820 | 515 |
+| 1b77cd0 | 986 | 349 |
+
+So 54 programs are still lost. In 8 the core needs more than 20 seconds. The other 46
+are correct, but the generator writes a proof that Bend rejects, or the core refuses
+the file. Then `--read-back` refuses the program. It does not ask the reader, because
+Bend cannot tell a weak proof from a wrong specification.
+
+The survey of 2026-12-22 confirmed 1,032 programs with the reader alone, on another
+machine and with a limit of 12 seconds. The kernel proved in Lean accepted 923
+of those, and 719 of the 732 probes. We have not repeated that part with the core.
 
 ### CI timing before and after
 
@@ -356,9 +434,10 @@ Measured locally on Linux ARM (12 cores) with `bun run verify:local`:
 | Pinned AnTT comparison (`scripts/antt-eval.ts`) | +1m14s (74 s) | 12.1 s inside AnTT; cached `antt` binary rebuilt only when `antt.lock.json` changes |
 | Total with cached AnTT | ~6m50s (410 s) | Well inside `.github/workflows/check.yml`'s `timeout-minutes: 25` limit |
 
-A program that is not read in full is no sign of an error. Most often, its first
-problem is the 12 second limit (57 programs), an equation that Bend cannot settle by
-computing (52) or a value that is too large for it to compare (24).
+In the survey of 2026-12-22, 303 programs were not read in full. That is no sign of an
+error. Most often, the first problem was the 12 second limit (57 programs), an equation
+that Bend cannot settle by computing (52) or a value that is too large for it to
+compare (24).
 
 The kernel takes no `@unsafe` or foreign code, which leaves out 103 of the 1,032
 programs. It accepts 6 more programs, but not what the reader wrote about them: 3 are
@@ -415,11 +494,11 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 1,574-line Bend core
-(`syntax.bend`, `meaning.bend`, `bin.bend`, `laws_core.bend`), the per-crate
-table of names, and `checker/contracts.ts`, `checker/guards.ts`, and
-`checker/book.ts` (634 lines in total). For crates that fall back to `reader`,
-trust the fallback TypeScript reader (`checker/`), including its treatment of
+For crates checked by the Bend core (`core`), trust the 2,183-line Bend core
+(`syntax.bend`, `meaning.bend`, `bin.bend`, `ranges.bend`, `f32.bend`,
+`laws_core.bend`), the per-crate table of names, and `checker/contracts.ts`,
+`checker/guards.ts`, and `checker/book.ts` (647 lines in total). For crates that fall
+back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text
 the kernel reads. That step has no proof. To inspect it, run `bun BEND_DIR/bend2/main.ts
