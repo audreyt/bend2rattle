@@ -46,6 +46,7 @@ bash scripts/transfer.sh "$mode"
 bash scripts/laws.sh "$mode"
 bash scripts/prefix.sh "$mode"
 bash scripts/checkin.sh "$mode"
+bun scripts/trusted-lines.ts --check
 bun scripts/coverage.ts --check
 bun test ./checker
 bun scripts/readback.ts --sample --mutate

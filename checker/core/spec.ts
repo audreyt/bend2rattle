@@ -41,8 +41,10 @@ import {
   type DefAst,
   type SpecFileAst,
   type Tree,
+  unreadName,
 } from "./spec_common.ts";
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
+import { decodedArguments, type Callee } from "./decoded.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
@@ -4555,6 +4557,20 @@ function buildCaseProof(
     return wrapVal(`${runFn}(d_${f.antt}(), ${quote(f.antt)}, [${revArgs}])`);
   };
 
+  /** `fit` compares the last argument first. This is the variable that an earlier equation makes it wait for. */
+  const waitingFor = (pats: string[]): string | null => {
+    for (const { l } of eqTrees) {
+      if (fitClauseEnv(l, f.antt, pats, f.argCodes, liveTypesFor(pats), ctorByAnTT, typeByCode, typeByAnTT)) return null;
+      const want = unwindLhs(l).map((p) => { let u = peelPa(p); while (u.k === "Ap") u = peelPa(u.f); return u.k === "Nm" ? ctorByAnTT.get(u.s)?.bend : undefined; });
+      for (let j = want.length - 1; j >= 0; j--) {
+        if (!want[j]) continue;
+        if (/^\w+$/.test(pats[j]!)) return pats[j]!;
+        if (!pats[j]!.startsWith(`${want[j]}{`)) break;
+      }
+    }
+    return null;
+  };
+
   const buildInner = (curPats: string[], curLeft: string, curRight: string, curVars: string[], indent = "      "): string => {
     const curLiveTypes = liveTypesFor(curPats);
     const curResultBend = resultBendFor(curPats);
@@ -4574,11 +4590,12 @@ function buildCaseProof(
     if (topSubs.length === 0 && matchedEnv && matchedR) {
       const elimNames = new Set<string>();
       collectElimScrutineeNames(matchedR, elimNames);
+      const waits = waitingFor(curPats);
       const unsplit = matchedEnv.find(
         (e) =>
-          elimNames.has(e.name) &&
+          (elimNames.has(e.name) || e.bendPat === waits) &&
           /^\w+$/.test(e.bendPat) &&
-          typeByCode.get(e.code)!.variants.length > 0 &&
+          (typeByCode.get(e.code)!.variants.length > 0 || (e.code === "Boo" && e.bendPat === waits)) &&
           !typeByCode.get(e.code)!.widthParam &&
           !toReify.some((r) => r.binder.name === e.bendPat),
       );
@@ -4586,7 +4603,8 @@ function buildCaseProof(
         const ti = typeByCode.get(unsplit.code)!;
         const vName = unsplit.bendPat;
         const branches: string[] = [];
-        for (const v of ti.variants) {
+        const variants = unsplit.code === "Boo" ? ["True", "False"].map((bend) => ({ bend, allFields: [] as (typeof ti.variants)[number]["allFields"] })) : ti.variants;
+        for (const v of variants) {
           const fNames = v.allFields.map((_, i) => `es_${vName}_${i}`);
           const patF = v.allFields.map((fld, i) => (fld.erased || fld.proof ? fNames[i]! : isBendData(catalog, fld.type) ? `+${fNames[i]}` : fNames[i]!));
           const bendCtor = `${v.bend}{${fNames.join(", ")}}`;
@@ -4602,6 +4620,9 @@ function buildCaseProof(
       }
     }
 
+    if (decodedArguments(b.right, WRAPPING).some((a) => a.bound.some((v) => new RegExp(`\\w: \\(*${v} =>`).test(b.right)))) {
+      throw new FallbackReason(`arithmetic on what a match gives in ${f.antt}`);
+    }
     const steps: string[] = [];
     let lhsRun = makeExpandedRun(curPats);
     const rhsOrig = `Ok{${outResCode}{}, ${wrapRes(curLeft)}}`;
@@ -4959,6 +4980,31 @@ function buildCaseProof(
   return wrapDup(0, livePats, initLeft, initRight, initVars);
 }
 
+/** Under a lambda a proof cannot turn these into arithmetic modulo 2^32. */
+const WRAPPING = new Map<string, Callee[]>(["add", "sub", "mul", "div", "mod", "inc"].map((op) => {
+  const u32 = { bend: "U32", antt: "ℕ" };
+  return [`U32.${op}`, [[u32], [u32, u32]]];
+}));
+
+/**
+ * Bend matches its parameters in order. So if a proof splits a parameter and the row has a pattern
+ * for a later one, the split has to be part of the row.
+ */
+function hoistSplit(row: { pats: string[]; body: string }): { pats: string[]; body: string }[] {
+  const name = /^match (\w+):\n/.exec(row.body)?.[1];
+  const col = row.pats.findIndex((p) => p === `+${name}` || p === name);
+  if (col < 0 || row.pats.slice(col + 1).every((p) => /^\+?\w+$/.test(p))) return [row];
+  const lines = row.body.split("\n").slice(1);
+  const pad = /^ */.exec(lines[0]!)![0];
+  const out: { pats: string[]; body: string }[] = [];
+  for (const line of lines) {
+    const pat = line.startsWith(`${pad}case `) ? line.slice(pad.length + 5, -1) : null;
+    if (pat) out.push({ pats: row.pats.with(col, pat), body: "" });
+    else out.at(-1)!.body += out.at(-1)!.body ? `\n${line}` : line.trim();
+  }
+  return out.flatMap(hoistSplit);
+}
+
 function renderNestedMatch(
   scrutinees: { name: string; type: string }[],
   rows: { pats: string[]; body: string }[],
@@ -5083,6 +5129,11 @@ export async function checkSpecCore(
 
     // 1. Parse whole specs/Lib.antt into the SpecFile AST.
     const sf = parseSpecFile(specText);
+    const unread = unreadName(sf);
+    if (unread) {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
+      return { wholeFileChecked: false, checked, fallback, outside, errors };
+    }
 
     if (catalog.errors.length) {
       errors.push(...catalog.errors);
@@ -5131,6 +5182,10 @@ export async function checkSpecCore(
 
     const taken = source.nameOfBase();
     if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
+
+    // `EmptyNever` is a value only in AnTT, so the table has nothing for it.
+    const absurd = collectDefs(sf).find((d) => d.sig.length === 1 && d.sig[0] === "Empty");
+    if (absurd) return await runWholeFileOnly(`${absurd.name} is a proof of Empty`);
 
     // 3. Collect names referenced in equations and check semantic eligibility.
     try {
@@ -5532,7 +5587,7 @@ export async function checkSpecCore(
               continue;
             }
             const proof = buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, splitHelpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
-            matchRows.push({ pats: casePats, body: proof });
+            matchRows.push(...hoistSplit({ pats: casePats, body: proof }));
           }
           const matchBlock = renderNestedMatch(scrutinees, matchRows, "  ");
           if (splitHelpers.length) out.push(splitHelpers.join("\n"));
