@@ -16,9 +16,9 @@ import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
 import type { CoreSpecPreloaded, CoreSpecResult } from "./spec.ts";
 import {
-  bendList, collectDatas, collectDefs, collectTreeNames, emitTrieHelper,
+  bendList, collectDatas, collectDefs, collectTreeNames, containerTypes, emitTrieHelper,
   emitWholeFileProofs, FallbackReason, findLargeNumeral, hasEl, isStrHelperDef,
-  parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE,
+  parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE, signatureTypes,
   stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
   type DataAst, type DefAst, type SpecFileAst, type Tree,
 } from "./spec_common.ts";
@@ -5750,6 +5750,7 @@ export async function checkEffectsCore(
 
     let model: CrateModel;
     try {
+      containerTypes(catalog, signatureTypes(catalog));
       model = buildExtendedModel(catalog, sf, calledNames);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);

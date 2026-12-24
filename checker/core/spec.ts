@@ -19,6 +19,7 @@ import {
   collectDefs,
   collectElimScrutineeNames,
   collectTreeNames,
+  containerTypes,
   emitTrieHelper,
   emitWholeFileProofs,
   FallbackReason,
@@ -31,6 +32,7 @@ import {
   renderArmsAst,
   renderTree,
   RULE,
+  signatureTypes,
   stripLeadingImportBase,
   treeHasSucApp,
   U64_LIMIT,
@@ -385,7 +387,7 @@ function peelSuccWidth(w: string): string | null {
   return null;
 }
 
-function isBendData(catalog: Catalog, rawType: string): boolean {
+export function isBendData(catalog: Catalog, rawType: string): boolean {
   const t = normBendType(rawType).trim();
   if (["Nat", "Bool", "Unit", "Empty", "Cmp", "U32", "Char", "F32", "String", "Set", "Image"].includes(t)) return true;
   if (t.startsWith("Pair(") || t.startsWith("Sigma<") || t.startsWith("Or(") || t.startsWith("Array<") ||
@@ -5035,6 +5037,7 @@ export async function checkSpecCore(
 
     let tableData: ReturnType<typeof buildTable>;
     try {
+      containerTypes(catalog, signatureTypes(catalog));
       tableData = buildTable(catalog, sf, calledNames);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
