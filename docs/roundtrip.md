@@ -167,7 +167,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas:
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (923 lines), `spec.ts` (5,693 lines), `effects_core.ts` (6,685 lines),
-`laws.ts` (2,450 lines), `spec_common.ts` (695 lines), `f32.ts` (163 lines) and
+`laws.ts` (2,450 lines), `spec_common.ts` (696 lines), `f32.ts` (163 lines) and
 `ranges.ts` (52 lines). Bend rejects any bad proof from them.
 
 ### Numbers that fit

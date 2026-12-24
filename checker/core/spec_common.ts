@@ -608,9 +608,10 @@ export function emitWholeFileProofs(
     if (cur.length) chunks.push(cur);
     const chunkStrings = chunks.map((c) => c.map((e) => e + "\n").join(""));
     if (chunkStrings.join("") !== specText) reject("chunked spec reassembly mismatch");
-    // Chunk boundaries cannot split an equation. On a long line, compare every
-    // character in Bend instead of nesting a definitional equality per character.
-    const oversized = chunkStrings.some((s) => s.length > CHUNK_TARGET);
+    // Chunk boundaries cannot split an equation. On a very long line, compare every
+    // character in Bend instead of nesting a definitional equality per character. That
+    // takes Bend longer, and it can still compare 13,000 characters directly.
+    const oversized = chunkStrings.some((s) => s.length > 2 * CHUNK_TARGET);
     const equal = (a: string, b: string) => oversized
       ? `str_list_eq(${a}, ${b}) == True{} : Bool`
       : `${a} == ${b} : List<&2, String>`;
