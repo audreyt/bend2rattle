@@ -5025,6 +5025,9 @@ export async function checkSpecCore(
       return { wholeFileChecked: false, checked, fallback, outside, errors };
     }
 
+    const taken = source.nameOfBase();
+    if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
+
     // 3. Collect names referenced in equations and check semantic eligibility.
     const allDefs = collectDefs(sf);
     const calledNames = new Set<string>();

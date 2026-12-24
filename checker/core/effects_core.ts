@@ -5740,6 +5740,9 @@ export async function checkEffectsCore(
       return { wholeFileChecked: false, checked, fallback, outside, errors };
     }
 
+    const taken = source.nameOfBase();
+    if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
+
     // 2. Collect referenced names & build extended crate model.
     const allDefs = collectDefs(sf);
     const calledNames = new Set<string>();

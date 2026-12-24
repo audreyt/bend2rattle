@@ -308,9 +308,19 @@ export class Source {
     }
   }
 
+  /**
+   * A program without Base can use a name of Base for something else. Its copy
+   * beside a proof that imports Base would then not load.
+   */
+  nameOfBase(): string | undefined {
+    if (this.base === this.engine.base) return;
+    const { tlds, ctrs } = this.engine.base;
+    return [...Object.keys(this.book.tlds), ...Object.keys(this.book.ctrs)].map((k) => k.replace(/^.*:/, "")).find((k) => k in tlds || k in ctrs);
+  }
+
   async checkFile(path: string) {
     const { seen } = this.engine;
-    const base = this.base;
+    const base = /^import Base$/m.test(file(path).toString()) ? this.engine.base : this.base;
     const b = fork(base);
     try {
       await this.bend.book_load(b, path, "", new Map(seen));

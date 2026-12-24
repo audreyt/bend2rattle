@@ -564,3 +564,32 @@ def edge_u32(x: U32) -> U32:
   },
   30_000,
 );
+
+test("checks a program without Base, and leaves one with a name of Base to the reader", async () => {
+  const kernel = (type: string) => `type ${type} is Data:
+  Red{}
+  Green{}
+
+def next(l: ${type}) -> ${type}:
+  match l:
+    case Red{}: Green{}
+    case Green{}: Red{}
+`;
+  await withInlineCrate("light", kernel("Light"), async (crateDir, kernelPath) => {
+    const honest = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.checked).toContain("next");
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    const changed = spec.replace("Red ↦ Green", "Red ↦ Red");
+    expect(changed).not.toBe(spec);
+    writeFileSync(specPath, changed, "utf8");
+    expect((await checkSpecCore(engine, kernelPath, crateDir)).errors.length).toBeGreaterThan(0);
+  });
+  await withInlineCrate("own_bool", kernel("Bool"), async (crateDir, kernelPath) => {
+    const own = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(own.checked).toEqual([]);
+    expect(own.fallback[0]?.reason).toBe("Bool has another meaning in Base");
+  });
+});
