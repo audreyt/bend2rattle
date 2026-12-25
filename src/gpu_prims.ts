@@ -74,11 +74,11 @@ var<private> f_exact: u32;
 // keeps the 2^-46 low bits of the products, while double-rounded a * b + c cancels both to 0.
 // Bitwise | avoids short-circuit CFG blocks that blow up SwiftShader when inlining f_div / f_sqrt.
 fn f_fma_exact() -> u32 {
-  let a = bitcast<f32>(0x3f800001u ^ P.p5);
-  let b = bitcast<f32>(0x3f800001u ^ P.p6);
-  let c = bitcast<f32>(0xbf800002u ^ P.p7);
-  let u = bitcast<f32>(0x3f800003u ^ P.p5);
-  let w = bitcast<f32>(0x3f800004u ^ P.p7);
+  let a = bitcast<f32>(0x3f800001u ^ P.zero0);
+  let b = bitcast<f32>(0x3f800001u ^ P.zero1);
+  let c = bitcast<f32>(0xbf800002u ^ P.zero2);
+  let u = bitcast<f32>(0x3f800003u ^ P.zero0);
+  let w = bitcast<f32>(0x3f800004u ^ P.zero2);
   return u32(bitcast<u32>(fma(a, b, c)) != 0x28800000u) | u32(bitcast<u32>(fma(-u, b, w)) != 0xa9400000u);
 }
 fn f_nan(a: u32) -> bool { return (a & 0x7fffffffu) > 0x7f800000u; }

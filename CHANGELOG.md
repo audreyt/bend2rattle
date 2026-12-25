@@ -24,13 +24,19 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   through `index.js`, 192 printed from inside). See
   [WebAssembly](https://github.com/audreyt/bend2rattle/blob/v0.2.0/docs/wasm.md).
 * **WebGPU (`gpu` and `onGpu`).** Runs what Bend marks with `!` as a WGSL compute kernel, and falls
-  back to WebAssembly with a reason when a call does not fit: no WebGPU or lost device, recursive
-  types or functions, a `Nat` above 2^32-1, a race on a shared array, a buffer or stack limit, or
+  back to WebAssembly with a reason when a call does not fit: no WebGPU, a lost device or one that
+  does not answer in time, recursive types or functions, a `Nat` above 2^32-1, a race on a shared array, a buffer or stack limit, or
   `F32` without `approximate: true`. Buffers grow up to `maxBuffer` (default 512 MiB, clamped to
   the adapter), kernels remember sizes they needed, flat parameters past 255 words are packed into
   an array, join nodes are reused across sequential solo rounds, and a freshly started browser that
   says once that there is no adapter is asked again. Multiple generated modules imported into the
   same page share one WebGPU device and release buffers that later runs do not need.
+* **Long runs give the GPU back.** A kernel that needs longer puts each lane aside after a bounded
+  number of steps and goes on in the next dispatch, with the same answer. The number follows the
+  speed of the card and aims below a quarter of a second for one dispatch. If the GPU stops
+  answering, the call ends in WebAssembly with the reason, and the next call opens a fresh device.
+  `onGpu({ signal })` cancels a call. See
+  [Long runs and timeouts](https://github.com/audreyt/bend2rattle/blob/v0.2.0/docs/wasm.md#long-runs-and-timeouts).
 * **Normal `F32` rounding with `approximate: true`.** Normal numbers (`|x| >= 2^-126`) round to
   nearest even as Bend does across `+`, `-`, `*`, `/`, `sqrt`, `neg`, `abs`, `floor`, `ceil`,
   `trunc`, comparisons and integer conversions, and `0.0 / subnormal` returns signed `0.0` rather
@@ -57,9 +63,9 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   required. Elementary `F32` functions such as `F32.sin` stay in WebAssembly.
 * **AMD, Intel and phones were not tried.** Only Apple M5 Max, NVIDIA GB10, NVIDIA RTX 5090 and
   SwiftShader have been tested.
-* **Very long single dispatches.** A sequential leaf workload that holds a GPU in one dispatch past
-  the driver's watchdog limit (such as Bend's largest `queens` benchmark on GB10) can trigger a
-  device reset; when the device is lost, the call falls back to WebAssembly.
+* **A loop inside a loop does not pause.** Only the outermost loop of a function and its recursion
+  can stop halfway. A call that stays in one inner loop for seconds holds the GPU for as long; when
+  it takes longer than the watchdog allows, the call ends in WebAssembly.
 * **`--wasm` needs `rustc` with `wasm32-unknown-unknown`.** Everything else stays as in 0.1.0:
   Bun 1.4.4 or later, Bash, and Bend 2.0.41.
 

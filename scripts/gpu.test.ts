@@ -242,6 +242,96 @@ def rounds_run(+r: Nat, +d: Nat, +work: Nat, +acc: U32) -> U32:
 def rounds_probe(+r: Nat, +d: Nat, +work: Nat) -> U32:
   rounds_run!(r, d, work, 0)
 
+def skew_spin(+n: Nat, +acc: U32) -> U32:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      skew_spin(p, U32.add(U32.mul(acc, 3), 1))
+
+def skew_pick(z: Bool, +base: Nat, +big: Nat) -> U32:
+  match z:
+    case True{}:
+      skew_spin(big, 1)
+    case False{}:
+      skew_spin(base, 1)
+
+def skew_par(+d: Nat, +i: U32, +base: Nat, +big: Nat) -> U32:
+  match d:
+    case 0n:
+      skew_pick(U32.is_zero(i), base, big)
+    case 1n+p:
+      a b = skew_par(p, U32.mul(i, 2), base, big) skew_par(p, U32.add(U32.mul(i, 2), 1), base, big)
+      U32.add(a, b)
+
+def skew_probe(+d: Nat, +base: Nat, +big: Nat) -> U32:
+  skew_par!(d, 0, base, big)
+
+def staged_rec(n: Nat, +x: U32) -> U32:
+  match n:
+    case 0n:
+      x
+    case 1n+p:
+      U32.add(U32.mul(staged_rec(p, x), 3), 1)
+
+def staged_fill(+k: Nat, +base: U32, +salt: U32, a: Array<U32>) -> Array<U32>:
+  match k:
+    case 0n:
+      a
+    case 1n+p:
+      +idx = U32.add(base, U32.from_nat(p))
+      staged_fill(p, base, salt, Array.set(U32, a, idx, U32.add(staged_rec(4n, idx), salt)))
+
+@unsafe
+def staged_par(+d: Nat, +i: U32, +salt: U32, +a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      staged_fill(4n, U32.mul(i, 4), salt, a)
+    case 1n+p:
+      l r = staged_par(p, U32.mul(i, 2), salt, a) staged_par(p, U32.add(U32.mul(i, 2), 1), salt, a)
+      Array.join(U32, l, r)
+
+def staged_read(+k: Nat, +base: U32, +acc: U32, r: Array<U32> & U32) -> Array<U32> & U32:
+  match k:
+    case 0n:
+      (a, v) = r
+      (a, U32.add(acc, v))
+    case 1n+p:
+      (a, v) = r
+      staged_read(p, base, U32.add(acc, v), Array.get(U32, a, U32.add(base, U32.from_nat(p))))
+
+def staged_add(+base: U32, p: Array<U32> & U32, tot: Array<U32>) -> Array<U32> & Array<U32>:
+  (a, v) = p
+  (a, Array.set.fin(U32, Array.atomic.add(tot, 0, U32.add(v, base))))
+
+def staged_join2(l: Array<U32> & Array<U32>, r: Array<U32> & Array<U32>) -> Array<U32> & Array<U32>:
+  (la, lt) = l
+  (ra, rt) = r
+  (Array.join(U32, la, ra), Array.join(U32, lt, rt))
+
+@unsafe
+def staged_sum(+d: Nat, +i: U32, +a: Array<U32>, +tot: Array<U32>) -> Array<U32> & Array<U32>:
+  match d:
+    case 0n:
+      +base = U32.mul(i, 4)
+      staged_add(base, staged_read(3n, base, 0, Array.get(U32, a, U32.add(base, 3))), tot)
+    case 1n+p:
+      l r = staged_sum(p, U32.mul(i, 2), a, tot) staged_sum(p, U32.add(U32.mul(i, 2), 1), a, tot)
+      staged_join2(l, r)
+
+def staged_round(+r: Nat, +d: Nat, p: Array<U32> & Array<U32>) -> U32:
+  match r:
+    case 0n:
+      (a, tot) = p
+      scratch_snd(Array.get(U32, tot, 0))
+    case 1n+q:
+      (a, tot) = p
+      a1 = staged_par(d, 0, U32.from_nat(r), a)
+      staged_round(q, d, staged_sum(d, 0, a1, tot))
+
+def staged_probe(+r: Nat, +d: Nat, a: Array<U32>, tot: Array<U32>) -> U32:
+  staged_round!(r, d, (a, tot))
+
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
 type W32 is Data:
@@ -487,14 +577,16 @@ test("rounds middle-range F32 division and square root on the whole-number path 
     const { default: K, onGpu } = await import("/out/wasm/index.js");
     const { default: ks } = await import("/out/wasm/kernels.js");
     const f32 = (bits) => new Float32Array(new Uint32Array([bits]).buffer)[0];
-    // Setting P.p5 = 1 makes f_fma_exact() return 1, forcing f_div_exact and f_sqrt_exact
+    // Setting P.zero0 = 1 makes f_fma_exact() return 1, forcing f_div_exact and f_sqrt_exact
     // for every input even on GPUs whose hardware fma rounds once.
     const write = GPUQueue.prototype.writeBuffer;
     let forced = 0;
+    let zeros = true;
     GPUQueue.prototype.writeBuffer = function (buffer, offset, data, ...rest) {
-      if ((buffer.usage & GPUBufferUsage.UNIFORM) && data instanceof Uint32Array && data.length === 8) {
+      if ((buffer.usage & GPUBufferUsage.UNIFORM) && data instanceof Uint32Array && data.length === 12) {
+        zeros &&= data.slice(8).every((word) => word === 0);
         const copy = new Uint32Array(data);
-        copy[5] = 1;
+        copy[8] = 1;
         forced++;
         return write.call(this, buffer, offset, copy, ...rest);
       }
@@ -518,10 +610,12 @@ test("rounds middle-range F32 division and square root on the whole-number path 
       GPUQueue.prototype.writeBuffer = write;
     }
     const probes = ks.filter((k) => k.fn === "f32_sqrt_bits" || k.fn === "f32_div_bits").every((k) => k.wgsl.includes("f_fma_exact()"));
-    return { forced, probes, allGpu: ran.every((r) => r.where === "gpu"), count: ran.length, diffs };
-  })()`) as { forced: number; probes: boolean; allGpu: boolean; count: number; diffs: unknown[] };
+    return { forced, zeros, probes, allGpu: ran.every((r) => r.where === "gpu"), count: ran.length, diffs };
+  })()`) as { forced: number; zeros: boolean; probes: boolean; allGpu: boolean; count: number; diffs: unknown[] };
   expect(res.probes).toBe(true);
   expect(res.forced).toBeGreaterThan(0);
+  // Another use of these words would send every F32 division down the slow path, with right answers.
+  expect(res.zeros).toBe(true);
   expect(res.allGpu).toBe(true);
   expect(res.count).toBe(20);
   expect(res.diffs).toEqual([]);
@@ -562,6 +656,283 @@ test("turns tail self-calls into loops in WebAssembly in Chrome too", async () =
   const { wasm, gpu, ran } = await call("rounds_probe", [1, 0, 20000]);
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("pauses and resumes across many dispatches with forks, joins, loops, and shared arrays", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const stagedK = ks.find((x) => x.fn === "staged_round");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const clashK = ks.find((x) => x.fn === "clash");
+    const g1 = await openGpu({ target: 8, slice: 12 });
+    const g2 = await openGpu({ target: 8, nodeCap: 256, slice: 8 });
+    const g3 = await openGpu({ target: 16, slice: 2 });
+    try {
+      const a = new Uint32Array(64);
+      const tot = new Uint32Array(1);
+      const heap = new Uint32Array(65);
+      // staged_round(3, 4, Array(0, log2=6), Array(64, log2=0))
+      const r1 = await g1.run(stagedK, new Uint32Array([3, 4, 0, 6, 64, 0]), heap);
+      const exp1 = K.staged_probe(3, 4, Array(64).fill(0), [0]);
+      // Single long tail loop pausing across >= 20 dispatches.
+      const r2 = await g1.run(roundsK, new Uint32Array([1, 0, 500, 0]));
+      const exp2 = K.rounds_probe(1, 0, 500);
+      // Many yields with a tight fixed nodeCap (reuses yield nodes).
+      const r3 = await g2.run(roundsK, new Uint32Array([6, 3, 24, 0]));
+      const exp3 = K.rounds_probe(6, 3, 24);
+      // Shared-array race is still caught across yields.
+      let raceReason = "";
+      try {
+        await g3.run(clashK, new Uint32Array([3, 0, 0, 2]), new Uint32Array(4));
+      } catch (e) {
+        if (!(e instanceof GpuUnavailable)) throw e;
+        raceReason = e.message;
+      }
+      return {
+        staged: { got: r1.answer[0], exp: exp1, dispatches: r1.dispatches },
+        loop: { got: r2.answer[0], exp: exp2, dispatches: r2.dispatches },
+        reuse: { got: r3.answer[0], exp: exp3, dispatches: r3.dispatches },
+        raceReason,
+      };
+    } finally {
+      g1.close(); g2.close(); g3.close();
+    }
+  })()`) as {
+    staged: { got: number; exp: number; dispatches: number };
+    loop: { got: number; exp: number; dispatches: number };
+    reuse: { got: number; exp: number; dispatches: number };
+    raceReason: string;
+  };
+  expect(res.staged.got).toBe(res.staged.exp);
+  expect(res.staged.dispatches).toBeGreaterThanOrEqual(40);
+  expect(res.loop.got).toBe(res.loop.exp);
+  expect(res.loop.dispatches).toBeGreaterThanOrEqual(20);
+  expect(res.reuse.got).toBe(res.reuse.exp);
+  expect(res.reuse.dispatches).toBeGreaterThanOrEqual(30);
+  expect(res.raceReason).toContain("same array item");
+});
+
+test("adapts the step budget to dispatch time without adding dispatches to short runs", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const treeK = ks.find((x) => x.fn === "tree");
+
+    // Record P.slice updates written by the adaptive host.
+    const slices = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array) {
+        if (off === 0 && data.length === 12) slices.push(data[5]);
+        else if (off === 20 && data.length === 3) slices.push(data[0]);
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let delayMs = 0;
+    let delayed = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      if (delayMs > 0) {
+        delayed++;
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      return origMap.apply(this, a);
+    };
+
+    try {
+      // 1. Short run: no extra dispatches (2 * 12 + 1 = 25).
+      const gShort = await openGpu();
+      const shortRun = await gShort.run(treeK, new Uint32Array([12, 0]));
+      gShort.close();
+
+      // 2. Slow dispatch: adaptive budget shrinks when dispatches take longer than target, and still answers right.
+      const freshSlow = { ...roundsK, wgsl: roundsK.wgsl + "\\n// slow" };
+      slices.length = 0;
+      delayMs = 90;
+      const gSlow = await openGpu({ dispatchMs: 40 });
+      const slowRun = await gSlow.run(freshSlow, new Uint32Array([1, 0, 400000, 0]));
+      const slowSlices = slices.slice();
+      gSlow.close();
+
+      // 3. Fast dispatch: adaptive budget grows when dispatches finish well under target.
+      const freshFast = { ...roundsK, wgsl: roundsK.wgsl + "\\n// fast" };
+      slices.length = 0;
+      delayMs = 0;
+      const gFast = await openGpu({ dispatchMs: 500 });
+      const fastRun = await gFast.run(freshFast, new Uint32Array([1, 0, 400000, 0]));
+      const fastSlices = slices.slice();
+      gFast.close();
+
+      return {
+        shortDispatches: shortRun.dispatches,
+        slowOk: slowRun.answer[0] === K.rounds_probe(1, 0, 400000),
+        slowDispatches: slowRun.dispatches,
+        slowSlices,
+        delayed,
+        fastOk: fastRun.answer[0] === K.rounds_probe(1, 0, 400000),
+        fastDispatches: fastRun.dispatches,
+        fastSlices,
+      };
+    } finally {
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as {
+    shortDispatches: number;
+    slowOk: boolean;
+    slowDispatches: number;
+    slowSlices: number[];
+    delayed: number;
+    fastOk: boolean;
+    fastDispatches: number;
+    fastSlices: number[];
+  };
+  expect(res.shortDispatches).toBe(25);
+  expect(res.slowOk).toBe(true);
+  expect(res.slowDispatches).toBeGreaterThanOrEqual(3);
+  expect(res.delayed).toBeGreaterThanOrEqual(2);
+  expect(res.slowSlices.length).toBeGreaterThanOrEqual(2);
+  expect(res.slowSlices[1]!).toBeLessThan(res.slowSlices[0]!);
+  expect(res.fastOk).toBe(true);
+  expect(res.fastDispatches).toBeGreaterThanOrEqual(2);
+  expect(res.fastSlices.length).toBeGreaterThanOrEqual(2);
+  expect(res.fastSlices[1]!).toBeGreaterThan(res.fastSlices[0]!);
+});
+
+test("calibrates the remembered budget at peak lane count rather than tail stragglers", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const skewK = ks.find((x) => x.fn === "skew_par");
+    const initWrites = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array && off === 0 && data.length === 12) {
+        initWrites.push({ slice: data[5], work: data[7] });
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let mapCalls = 0;
+    let activeDelay = true;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      mapCalls++;
+      // Submit 1 runs fork dispatches 1..4; submits 2..3 hit the 256-lane leaf yields; submits 4+ run the 1-lane tail fast.
+      if (activeDelay && (mapCalls === 2 || mapCalls === 3)) await new Promise((r) => setTimeout(r, 140));
+      return origMap.apply(this, a);
+    };
+    const g = await openGpu({ dispatchMs: 100 });
+    try {
+      const args = new Uint32Array([8, 0, 20000, 200000]);
+      const r1 = await g.run(skewK, args);
+      activeDelay = false;
+      const r2 = await g.run(skewK, args);
+      const exp = K.skew_probe(8, 20000, 200000);
+      return {
+        ok1: r1.answer[0] === exp,
+        ok2: r2.answer[0] === exp,
+        d1: r1.dispatches,
+        run2: initWrites[1],
+      };
+    } finally {
+      g.close();
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as { ok1: boolean; ok2: boolean; d1: number; run2: { slice: number; work: number } };
+  expect(res.ok1).toBe(true);
+  expect(res.ok2).toBe(true);
+  expect(res.d1).toBeGreaterThan(17);
+  // 256 lanes -> scale = 16; if the 1-lane tail overwrote seen, work would collapse to slice * 1.
+  expect(res.run2.work).toBe(res.run2.slice * 16);
+});
+
+test("falls back to WebAssembly when the GPU never answers, then uses the GPU again", async () => {
+  const res = await evalPage(`(async () => {
+    const { default: K, onGpu } = await import("/out/wasm/index.js");
+    // Warm up once so shader compilation finishes before hanging mapAsync.
+    await onGpu().hash(4);
+    const origMap = GPUBuffer.prototype.mapAsync;
+    const origPop = GPUDevice.prototype.popErrorScope;
+    const ran1 = [];
+    const ran2 = [];
+    let ans1, ans2;
+    GPUBuffer.prototype.mapAsync = () => new Promise(() => {});
+    GPUDevice.prototype.popErrorScope = () => new Promise(() => {});
+    try {
+      ans1 = await onGpu({ report: (r) => ran1.push(r) }).hash(6);
+    } finally {
+      GPUBuffer.prototype.mapAsync = origMap;
+      GPUDevice.prototype.popErrorScope = origPop;
+    }
+    ans2 = await onGpu({ report: (r) => ran2.push(r) }).hash(6);
+    const expected = K.hash(6);
+    return { expected, ans1, ran1, ans2, ran2 };
+  })()`) as { expected: number; ans1: number; ran1: Ran[]; ans2: number; ran2: Ran[] };
+  expect(res.ans1).toBe(res.expected);
+  expect(res.ran1.map((r) => r.where)).toEqual(["wasm"]);
+  expect(res.ran1[0]!.reason).toMatch(/did not answer in time/);
+  expect(res.ans2).toBe(res.expected);
+  expect(res.ran2.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("cancels an onGpu call via AbortSignal without falling back to WebAssembly", async () => {
+  const res = await evalPage(`(async () => {
+    const { default: K, onGpu } = await import("/out/wasm/index.js");
+    await onGpu().hash(4);
+    await onGpu().rounds_probe(1, 0, 10);
+    const ranPre = [];
+    const acPre = new AbortController();
+    acPre.abort();
+    let preName = "";
+    try {
+      await onGpu({ signal: acPre.signal, report: (r) => ranPre.push(r) }).hash(6);
+    } catch (e) { preName = e.name; }
+
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let submits = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      submits++;
+      await new Promise((r) => setTimeout(r, 60));
+      return origMap.apply(this, a);
+    };
+    const ranMid = [];
+    const acMid = new AbortController();
+    let midName = "";
+    try {
+      const p = onGpu({ signal: acMid.signal, report: (r) => ranMid.push(r) }).rounds_probe(1, 0, 800000);
+      setTimeout(() => acMid.abort(), 20);
+      await p;
+    } catch (e) {
+      midName = e.name;
+    } finally {
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+    const ranAfter = [];
+    const ansAfter = await onGpu({ report: (r) => ranAfter.push(r) }).hash(6);
+    return { preName, ranPre, midName, ranMid, submits, ansAfter, expected: K.hash(6), ranAfter };
+  })()`) as {
+    preName: string;
+    ranPre: Ran[];
+    midName: string;
+    ranMid: Ran[];
+    submits: number;
+    ansAfter: number;
+    expected: number;
+    ranAfter: Ran[];
+  };
+  expect(res.preName).toBe("AbortError");
+  expect(res.ranPre).toEqual([]);
+  expect(res.midName).toBe("AbortError");
+  expect(res.ranMid).toEqual([]);
+  expect(res.submits).toBeLessThanOrEqual(2);
+  expect(res.ansAfter).toBe(res.expected);
+  expect(res.ranAfter.map((r) => r.where)).toEqual(["gpu"]);
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

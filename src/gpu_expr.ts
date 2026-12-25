@@ -103,7 +103,7 @@ export class Body {
     if (op === "max" || op === "min") return [this.temp(`${op}(${args.join(", ")})`)];
     if (op) return this.array(op, args as [string, string, ...string[]]);
     const callee = this.plan.defs.get(e.fn)!;
-    if (!callee.flat) throw new Error(`${e.fn} needs a stack, and was not given a name`);
+    if (callee.pauses) throw new Error(`${e.fn} needs a stack, and was not given a name`);
     const passed = args.length > MAX_PARAMS ? `array<u32, ${args.length}>(${args.join(", ")})` : args.join(", ");
     return this.result(`def${callee.index}(${passed})`, this.plan.layout.width(def.returnType));
   }

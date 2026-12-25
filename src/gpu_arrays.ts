@@ -96,13 +96,17 @@ fn arr_room(log: u32) -> u32 {
 fn arr_new(log: u32, v: u32) -> u32 {
   let start = arr_room(log);
   if (dead) { return 0u; }
-  for (var k = 0u; k < (1u << log); k++) { atomicStore(&heap[start + k], v); }
+  let n = 1u << log;
+  for (var k = 0u; k < n; k++) { atomicStore(&heap[start + k], v); }
+  steps += n >> 4u;
   return start;
 }
 fn arr_clone(old: u32, log: u32) -> u32 {
   let start = arr_room(log);
   if (dead) { return 0u; }
-  for (var k = 0u; k < (1u << log); k++) { atomicStore(&heap[start + k], arr_get(old, log, k)); }
+  let n = 1u << log;
+  for (var k = 0u; k < n; k++) { atomicStore(&heap[start + k], arr_get(old, log, k)); }
+  steps += n >> 4u;
   return start;
 }
 `;

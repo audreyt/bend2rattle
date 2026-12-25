@@ -159,6 +159,8 @@ export interface GpuOptions {
   readonly approximate?: boolean;
   /** Maximum bytes per GPU buffer when growing automatically, clamped to what the adapter allows. */
   readonly maxBuffer?: number;
+  /** Stop waiting for a GPU call. Rejects with the signal's reason instead of falling back to WebAssembly. */
+  readonly signal?: AbortSignal;
   /** Called for each \`!\` of a call, with where it ran. */
   readonly report?: (ran: { readonly call: string; readonly where: "gpu" | "wasm"; readonly reason?: string; readonly dispatches?: number }) => void;
 }

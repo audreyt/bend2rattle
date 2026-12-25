@@ -17,6 +17,10 @@ export interface Planned {
   loops: boolean;
   /** It or a flat function it calls allocates an array. */
   allocs: boolean;
+  /** It can suspend (needs a stack, loops, or calls something that can). */
+  pauses: boolean;
+  /** A self-tail-recursive function whose other callees never pause: one register-loop segment. */
+  loopSeg: boolean;
 }
 
 export interface Plan {
@@ -111,7 +115,7 @@ function reach(ir: IrModule, layout: Layout, root: IrDef, op: Plan["op"]) {
       refuse(`it uses ${def.shortName}, whose answer depends on the order of the lanes`);
     }
     if (array) return;
-    const planned: Planned = { def, index: defs.size, body: prune(def.body), flat: true, loops: false, allocs: false };
+    const planned: Planned = { def, index: defs.size, body: prune(def.body), flat: true, loops: false, allocs: false, pauses: false, loopSeg: false };
     defs.set(def.shortName, planned);
     walk(planned.body, check);
   };
@@ -130,7 +134,7 @@ const INLINE = 400;
  * A definition is flat if it recurses only by a last call of itself, and all that it calls is flat.
  * One whose copies would make its callers too large is not flat either: a segment is there once.
  */
-function sort(defs: ReadonlyMap<string, Planned>, op: Plan["op"], ir: IrModule): void {
+function sort(defs: ReadonlyMap<string, Planned>, op: Plan["op"], ir: IrModule, layout: Layout): void {
   const sites = (name: string) => {
     const found = new Map<string, number>();
     walk(defs.get(name)!.body, (e) => {
@@ -170,16 +174,38 @@ function sort(defs: ReadonlyMap<string, Planned>, op: Plan["op"], ir: IrModule):
     return false;
   };
   while (pass());
+  // A flat loop nested inside another flat loop (e.g. mit inside hchunk, row inside dp) stays flat
+  // so its outer loop compiles as a single register-loop segment instead of stack-spilling on every step.
+  const nestedLoop = new Set<string>();
+  for (const group of groups.toReversed()) {
+    for (const member of group) {
+      const own = defs.get(member)!;
+      if (!own.flat) continue;
+      if (own.loops || nestedLoop.has(member)) {
+        for (const callee of sites(member).keys()) {
+          if (callee !== member && defs.get(callee)!.flat) nestedLoop.add(callee);
+        }
+      }
+    }
+  }
   for (const group of groups) {
-    const own = defs.get(group[0]!)!;
-    if (!own.flat) continue;
+    for (const member of group) {
+      const own = defs.get(member)!;
+      const inner = sites(member);
+      const outerLoop = own.flat && own.loops && !nestedLoop.has(member);
+      own.pauses = !own.flat || outerLoop || [...inner.keys()].some((callee) => callee !== member && defs.get(callee)!.pauses);
+      own.loopSeg = outerLoop && tailOnly(own.body, (callee) => callee !== member && defs.get(callee)?.pauses === true);
+    }
     let allocs = false;
-    walk(own.body, (e) => {
-      if (e.kind !== "Call") return;
-      const kind = op(ir.defByName.get(e.fn)!);
-      if (kind === "new" || kind === "clone" || (kind === undefined && defs.get(e.fn)?.allocs)) allocs = true;
-    });
-    own.allocs = allocs;
+    for (const member of group) {
+      walk(defs.get(member)!.body, (e) => {
+        if (e.kind !== "Call") return;
+        const kind = op(ir.defByName.get(e.fn)!);
+        const callee = defs.get(e.fn);
+        if (kind === "new" || kind === "clone" || (kind === undefined && callee?.allocs && layout.hasArray(callee.def.returnType))) allocs = true;
+      });
+    }
+    for (const member of group) defs.get(member)!.allocs = allocs;
   }
 }
 
@@ -221,12 +247,12 @@ export function planKernel(ir: IrModule, fn: string): Plan {
   const root = ir.defByName.get(fn) ?? refuse("this module does not define it");
   if (op(root)) refuse("it is one operation of Base, which is no kernel by itself");
   const { defs, approximate } = reach(ir, layout, root, op);
-  sort(defs, op, ir);
+  sort(defs, op, ir, layout);
   const memo = new WeakMap<IrExpr, boolean>();
   const suspends = (e: IrExpr): boolean => {
     let known = memo.get(e);
     if (known === undefined) {
-      known = (e.kind === "Call" && defs.get(e.fn)?.flat === false) || parts(e).some(suspends);
+      known = (e.kind === "Call" && defs.get(e.fn)?.pauses === true) || parts(e).some(suspends);
       memo.set(e, known);
     }
     return known;
@@ -234,9 +260,20 @@ export function planKernel(ir: IrModule, fn: string): Plan {
   const plan: Plan = { ir, layout, root: defs.get(root.shortName)!, defs, approximate: approximate(), op, suspends };
   checkAtomics(plan);
   let count = 0;
-  for (const p of defs.values()) if (!p.flat) p.body = named(p.body, suspends, () => `b2r_gpu${count++}`);
+  for (const p of defs.values()) if (p.pauses && !p.loopSeg) p.body = named(p.body, suspends, () => `b2r_gpu${count++}`);
   return plan;
 }
 
+/** Whether every call to any function in `names` within `e` is in tail position. */
+function tailOnly(e: IrExpr, isTarget: (fn: string) => boolean): boolean {
+  const calls = (x: IrExpr) => some(x, (y) => y.kind === "Call" && isTarget(y.fn));
+  switch (e.kind) {
+    case "Let": return !e.bindings.some((b) => calls(b.value)) && tailOnly(e.body, isTarget);
+    case "If": return !calls(e.cond) && tailOnly(e.thenBranch, isTarget) && tailOnly(e.elseBranch, isTarget);
+    case "Match": return !calls(e.scrutinee) && e.arms.every((a) => tailOnly(a.body, isTarget));
+    case "Call": return !e.args.some(calls);
+    default: return !calls(e);
+  }
+}
 /** Whether a value of a parallel let is worth a task of its own: it calls something. */
 export const works = (e: IrExpr): boolean => some(e, (x) => x.kind === "Call");

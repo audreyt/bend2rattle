@@ -30,7 +30,7 @@ function kernel(ir: IrModule, fn: string): GpuKernel {
   const plan = planKernel(ir, fn);
   const names = new Names();
   const flat = new Flat(plan, names);
-  const functions = [...plan.defs.values()].filter((p) => p.flat).flatMap((p) => flat.write(p));
+  const functions = [...plan.defs.values()].filter((p) => !p.pauses).flatMap((p) => flat.write(p));
   const segments = new Segments(plan, names);
   const { def } = plan.root;
   // The first task is the call itself, with the arguments as the host lays them out.
@@ -39,16 +39,15 @@ function kernel(ir: IrModule, fn: string): GpuKernel {
   segments.entry(call, env);
   segments.finish();
   const { entries, frames, forks } = segments;
-  for (const entry of entries) {
-    const need = frames.get(entry.frame)!;
-    if (need > STACK) refuse(`a task needs ${need} words of stack, more than the ${STACK} of a lane`);
+  for (const [name, need] of frames) {
+    if (need > STACK) refuse(`a task needs ${need} words of stack (${name}), more than the ${STACK} of a lane`);
   }
   const root = entries[0]!;
   const task = TASK_HEAD + Math.max(1, ...entries.map((e) => e.args));
   const widest = Math.max(0, ...frames.values());
   // Room for the stack of a fork that is one call below the first frame; a deeper one takes more nodes.
   const node = Math.max(root.answer, HDR + widest + Math.max(0, ...forks.map((f) => f.answers + frames.get(f.frame)!)));
-  const ret = Math.max(1, ...entries.map((e) => e.answer), ...[...plan.defs.values()].filter((p) => !p.flat).map((p) => plan.layout.width(p.def.returnType)));
+  const ret = Math.max(1, ...entries.map((e) => e.answer), ...[...plan.defs.values()].filter((p) => p.pauses).map((p) => plan.layout.width(p.def.returnType)));
   const { heap } = plan.layout;
   const heapOut = heap && (def.params.some((p) => plan.layout.hasArray(p.type)) || plan.layout.hasArray(def.returnType));
   return {

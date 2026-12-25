@@ -130,6 +130,14 @@ describe("the kernels of a module", () => {
     const { defs } = planKernel(ir, "all");
     const shape = (name: string) => [defs.get(name)!.flat, defs.get(name)!.loops];
     expect([shape("count"), shape("deep"), shape("gmark"), shape("all")]).toEqual([[true, true], [false, false], [false, false], [false, false]]);
+    const { kernels } = gpuKernels(ir);
+    const wgsl = kernels[0]!.wgsl;
+    expect(wgsl).toContain("fn pause()");
+    expect(wgsl).toContain("const YIELD = 0xfffffffeu;");
+    expect(wgsl).toContain("if (pc == HALT || dead || (!returning && steps >= limit) || tick()) { break; }");
+    const loopTick = wgsl.slice(wgsl.indexOf("fn loop_tick()"), wgsl.indexOf("fn push("));
+    expect(loopTick).toContain("steps >= stop_at");
+    expect(loopTick).not.toContain("atomicLoad");
   });
 
   test("packs flat parameters past 255 words into one array, and refuses what exceeds WGSL or stack limits", async () => {
@@ -185,7 +193,7 @@ describe("the parts of a kernel", () => {
     const { kernels } = gpuKernels(await translate("def root(x: F32) -> F32:\n  F32.sqrt(x)\n" + marked({ root: "(x: F32) -> F32:\n  root(x)" })));
     const { wgsl } = kernels[0]!;
     expect(wgsl).toContain("f_exact = f_fma_exact();");
-    expect(wgsl).toContain("P.p5");
+    expect(wgsl).toContain("^ P.zero0)");
     expect(wgsl).toContain("(f_exact |");
   });
 });
