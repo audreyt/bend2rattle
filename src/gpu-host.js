@@ -497,18 +497,22 @@ function once(home, caps, seen, kernel, args, heap) {
           const ideal = usedLimit * (aimMs / computeDt);
           prevSlow = computeDt > aimMs ? { limit: usedLimit, dt } : null;
           curSlice = computeDt <= aimMs
-            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 8))))
+            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 4))))
             : Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(ideal)));
           curWork = Math.min(MAX_SLICE, Math.max(MIN_SLICE, curSlice * scale));
           estMs = floorMs + (curSlice / usedLimit) * computeDt;
           paramsData[5] = curSlice;
           paramsData[7] = curWork;
-          // Only remember the budget calibrated at peak lane count so sparse tail stragglers do not inflate the next run.
+          // Only remember the budget calibrated at peak lane count so sparse tail stragglers do not inflate the next run,
+          // and remember at most half the target time from a short dispatch so a harder next run stays under dispatchMs.
           if (lastTasks >= peakTasks) {
             peakTasks = lastTasks;
+            const seenSlice = computeDt < aimMs * 0.5
+              ? Math.min(curSlice, Math.max(usedLimit, Math.round(usedLimit * (aimMs * 0.5 / computeDt))))
+              : curSlice;
             seen.dispatchMs = dispatchMs;
-            seen.slice = curSlice;
-            seen.work = curWork;
+            seen.slice = seenSlice;
+            seen.work = Math.min(MAX_SLICE, Math.max(MIN_SLICE, seenSlice * scale));
           }
         }
         queue.writeBuffer(params.buffer, 20, paramsData.subarray(5, 8));

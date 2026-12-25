@@ -1066,6 +1066,46 @@ test("keeps peak-width yielded tasks in place and tracks live task count across 
   expect(res.run2.work).toBe(res.run2.slice * 16);
 });
 
+test("does not carry an untested upward slice extrapolation from a short run to the next run", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const skewK = ks.find((x) => x.fn === "skew_par");
+    const fresh = { ...skewK, wgsl: skewK.wgsl + "\\n// short-extrap" };
+    const initWrites = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array && off === 0 && data.length === 12) {
+        initWrites.push({ slice: data[5], work: data[7] });
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let mapCalls = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      mapCalls++;
+      if (mapCalls === 2) await new Promise((r) => setTimeout(r, 80));
+      return origMap.apply(this, a);
+    };
+    const g = await openGpu({ target: 256, dispatchMs: 400 });
+    try {
+      // 256 lanes -> initial usedLimit = 262144 / 16 = 16384. Run 1 yields once at ~85 ms (< aimMs * 0.5 = 150 ms)
+      // and finishes on the next dispatch; seen should target at most half aimMs (~29000), not full aimMs (~58000).
+      const r1 = await g.run(fresh, new Uint32Array([8, 0, 200, 20000]));
+      const r2 = await g.run(fresh, new Uint32Array([8, 0, 200, 20000]));
+      const exp = K.skew_probe(8, 200, 20000);
+      return { ok: r1.answer[0] === exp && r2.answer[0] === exp, run2: initWrites[1] };
+    } finally {
+      g.close();
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as { ok: boolean; run2: { slice: number; work: number } };
+  expect(res.ok).toBe(true);
+  expect(res.run2.slice).toBeLessThanOrEqual(36000);
+});
+
 test("falls back to WebAssembly when the GPU never answers, then uses the GPU again", async () => {
   const res = await evalPage(`(async () => {
     const { default: K, onGpu } = await import("/out/wasm/index.js");
