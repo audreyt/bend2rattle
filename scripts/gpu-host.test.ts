@@ -304,17 +304,81 @@ test("refuses without an adapter", async () => {
 });
 
 test("asks again when the first answer is that there is no adapter", async () => {
-  // A copy of the module, because the first one keeps the device that it has.
+  // Close the page's shared device so the next openGpu must ask for an adapter again.
   const asked = await inPage<number>(`
     const ask = GPU.prototype.requestAdapter;
     let asked = 0;
+    gpu.close();
     GPU.prototype.requestAdapter = function (...options) { return asked++ ? ask.apply(this, options) : Promise.resolve(null); };
     try {
-      (await (await import("/gpu-host.js?again")).openGpu()).close();
+      (await host.openGpu()).close();
       return asked;
-    } finally { GPU.prototype.requestAdapter = ask; }
+    } finally {
+      GPU.prototype.requestAdapter = ask;
+      globalThis.gpu = await host.openGpu({ target: 64 });
+    }
   `);
   expect(asked).toBe(2);
+});
+
+test("shares one device across copies of the module and drops unneeded buffers", async () => {
+  const res = await inPage<{
+    sameDevice: boolean;
+    afterBigHeapMiB: number;
+    afterSmallHeapMiB: number;
+    afterNoHeapMiB: number;
+    foreignUnavailable: boolean;
+    answer: number[];
+  }>(`
+    const [take, stop] = $;
+    const otherMod = await import("/gpu-host.js?other");
+    const other = await otherMod.openGpu({ target: 64 });
+    const sameDevice = other.device === gpu.device;
+    // Track live GPU buffers on this device across a large heap run, a small heap run, and a heapless run.
+    const live = new Map();
+    let nextId = 1;
+    const origCreate = gpu.device.createBuffer.bind(gpu.device);
+    gpu.device.createBuffer = (desc) => {
+      const buf = origCreate(desc);
+      const id = nextId++;
+      live.set(id, { size: desc.size, mapRead: (desc.usage & GPUBufferUsage.MAP_READ) !== 0 });
+      const origDestroy = buf.destroy.bind(buf);
+      buf.destroy = () => { live.delete(id); return origDestroy(); };
+      return buf;
+    };
+    const totalMiB = () => [...live.values()].reduce((a, b) => a + b.size, 0) / (1024 * 1024);
+    let afterBigHeapMiB = 0, afterSmallHeapMiB = 0, afterNoHeapMiB = 0, foreignUnavailable = false, answer = [];
+    try {
+      await other.run(take, new Uint32Array([1 << 20]), new Uint32Array(0));
+      // Large readback buffer (> 64 KiB) is destroyed right after read(); heap + shadow remain for reuse.
+      if ([...live.values()].some((b) => b.mapRead && b.size > 65536)) throw new Error("large result buffer was kept");
+      afterBigHeapMiB = totalMiB();
+      // A smaller heap run shrinks oversized heap + shadow buffers.
+      await gpu.run(take, new Uint32Array([16]), new Uint32Array(0), 64);
+      afterSmallHeapMiB = totalMiB();
+      // A heapless run drops heap + shadow completely.
+      await other.run(take, new Uint32Array([1 << 20]), new Uint32Array(0));
+      const r = await gpu.run(stop, new Uint32Array([0]));
+      answer = [...r.answer];
+      afterNoHeapMiB = totalMiB();
+      // A kernel error from another module copy still arrives as its own GpuUnavailable class.
+      try {
+        await other.run(stop, new Uint32Array([1]));
+      } catch (e) {
+        foreignUnavailable = e instanceof otherMod.GpuUnavailable;
+      }
+    } finally {
+      gpu.device.createBuffer = origCreate;
+      other.close();
+    }
+    return { sameDevice, afterBigHeapMiB, afterSmallHeapMiB, afterNoHeapMiB, foreignUnavailable, answer };
+  `, TAKE, STOP);
+  expect(res.sameDevice).toBe(true);
+  expect(res.afterBigHeapMiB).toBeGreaterThanOrEqual(8);
+  expect(res.afterSmallHeapMiB).toBeLessThan(1);
+  expect(res.afterNoHeapMiB).toBeLessThan(1);
+  expect(res.foreignUnavailable).toBe(true);
+  expect(res.answer).toEqual([7]);
 });
 
 test("queues runs that start at once", async () => {

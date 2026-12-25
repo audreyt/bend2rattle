@@ -24,6 +24,12 @@ const ERRORS = [
 const ROOM = { 3: "nodeCap", 4: "taskCap", 5: "heapCap" };
 /** Default ceiling per buffer in bytes when a cap grows by itself; clamped to what the adapter allows. */
 const DEFAULT_MAX_BUFFER = 512 * 1024 * 1024;
+/** Buffers above this size shrink when a later run needs less than half of them. */
+const KEEP_BUFFER = 4 * 1024 * 1024;
+/** Readback staging buffers above this size are destroyed as soon as the words are copied. */
+const KEEP_RESULT = 64 * 1024;
+/** One shared device across every generated module in this page. */
+const SHARED = Symbol.for("bend2rattle.gpu.v1");
 const SCOPES = ["validation", "out-of-memory", "internal"];
 
 /** What went wrong, for the caller to fall back on. `reason` is a short sentence. */
@@ -36,8 +42,9 @@ export class GpuUnavailable extends Error {
   }
 }
 
-/** The device of this page while it lives, as a promise. */
-let shared;
+const asUnavailable = (cause, prefix) => cause instanceof GpuUnavailable ? cause
+  : cause?.name === "GpuUnavailable" ? new GpuUnavailable(cause.message, cause.code)
+  : new GpuUnavailable(`${prefix}: ${cause?.message ?? cause}`);
 
 function connect(adapterOptions) {
   const opening = (async () => {
@@ -51,12 +58,12 @@ function connect(adapterOptions) {
       const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
       device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
     } catch (cause) {
-      throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`WebGPU gave no device: ${cause.message}`);
+      throw asUnavailable(cause, "WebGPU gave no device");
     }
     const home = { device, users: 0, lost: null, tail: Promise.resolve(), pipelines: new Map(), buffers: new Map(), seen: new Map() };
     home.forget = (why) => {
       home.lost ??= why;
-      if (shared === opening) shared = undefined;
+      if (globalThis[SHARED] === opening) globalThis[SHARED] = undefined;
     };
     home.gone = device.lost.then((info) => {
       home.forget(`the GPU device was lost: ${info.message || info.reason}`);
@@ -65,7 +72,7 @@ function connect(adapterOptions) {
     home.gone.catch(() => {});
     return home;
   })();
-  opening.catch(() => { if (shared === opening) shared = undefined; });
+  opening.catch(() => { if (globalThis[SHARED] === opening) globalThis[SHARED] = undefined; });
   return opening;
 }
 
@@ -76,7 +83,12 @@ function connect(adapterOptions) {
  */
 export async function openGpu(options = {}) {
   const { target = 16384, taskCap, nodeCap, stepCap = 1 << 22, maxBuffer = DEFAULT_MAX_BUFFER, adapterOptions } = options;
-  const home = await (shared ??= connect(adapterOptions));
+  let home;
+  try {
+    home = await (globalThis[SHARED] ??= connect(adapterOptions));
+  } catch (cause) {
+    throw asUnavailable(cause, "WebGPU gave no device");
+  }
   home.users++;
   let open = true;
   return {
@@ -105,7 +117,7 @@ export async function openGpu(options = {}) {
             home.buffers.clear();
             home.seen.clear();
           }
-          throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`the GPU failed: ${cause?.message ?? cause}`);
+          throw asUnavailable(cause, "the GPU failed");
         }
       });
       home.tail = turn.catch(() => {});
@@ -117,6 +129,8 @@ export async function openGpu(options = {}) {
       open = false;
       if (--home.users > 0) return;
       home.forget("this GPU was closed");
+      for (const buffer of home.buffers.values()) buffer.destroy();
+      home.buffers.clear();
       home.device.destroy();
     },
   };
@@ -223,8 +237,31 @@ function once(home, caps, kernel, args, heap) {
     if (layout.heap && heap.length > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`);
 
     const U = GPUBufferUsage;
+    const drop = (name) => {
+      const old = home.buffers.get(name);
+      if (old) {
+        old.destroy();
+        home.buffers.delete(name);
+      }
+    };
+    const needSize = (words) => 4 * Math.max(words, 1);
+    const taskWords = Math.max(taskCap, 1) * layout.task;
+    const nodeWords = Math.max(nodeCap * layout.node, layout.answer);
+    // Free unneeded or oversized buffers before allocating new ones so peak VRAM stays bounded.
+    if (!layout.heap) {
+      drop("heap");
+      drop("shadow");
+    }
+    for (const [name, words] of [
+      ["tasks0", taskWords], ["tasks1", taskWords], ["nodes", nodeWords],
+      ...(layout.heap ? [["heap", heapCap], ["shadow", heapCap]] : []),
+    ]) {
+      const old = home.buffers.get(name);
+      const size = needSize(words);
+      if (old && (old.size < size || old.size > Math.max(size * 2, KEEP_BUFFER))) drop(name);
+    }
     const room = (name, words, usage) => {
-      const size = 4 * Math.max(words, 1);
+      const size = needSize(words);
       let buffer = home.buffers.get(name);
       if (!buffer || buffer.size < size) {
         buffer?.destroy();
@@ -235,17 +272,19 @@ function once(home, caps, kernel, args, heap) {
     };
     const params = room("P", 8, U.UNIFORM | U.COPY_DST);
     const ctl = room("ctl", CTL, U.STORAGE | U.COPY_SRC | U.COPY_DST);
-    const tasks = [0, 1].map((i) => room(`tasks${i}`, Math.max(taskCap, 1) * layout.task, U.STORAGE | U.COPY_DST));
+    const tasks = [0, 1].map((i) => room(`tasks${i}`, taskWords, U.STORAGE | U.COPY_DST));
     const counts = [0, 1].map((i) => room(`counts${i}`, 4, U.STORAGE | U.INDIRECT | U.COPY_SRC | U.COPY_DST));
-    const nodes = room("nodes", Math.max(nodeCap * layout.node, layout.answer), U.STORAGE | U.COPY_SRC | U.COPY_DST);
-    const items = room("heap", heapCap, U.STORAGE | U.COPY_SRC | U.COPY_DST);
-    const shadow = room("shadow", heapCap, U.STORAGE | U.COPY_DST);
+    const nodes = room("nodes", nodeWords, U.STORAGE | U.COPY_SRC | U.COPY_DST);
+    const items = layout.heap ? room("heap", heapCap, U.STORAGE | U.COPY_SRC | U.COPY_DST) : null;
+    const shadow = layout.heap ? room("shadow", heapCap, U.STORAGE | U.COPY_DST) : null;
     const status = room("status", CTL + MAX_CHUNK, U.MAP_READ | U.COPY_DST);
     const bound = ({ buffer, size }, binding) => ({ binding, resource: { buffer, size } });
     // The second group reads what the first wrote, and the other way round.
     const groups = [0, 1].map((i) => device.createBindGroup({
       layout: shape,
-      entries: [params, ctl, tasks[i], tasks[1 - i], counts[i], counts[1 - i], nodes, items, shadow].slice(0, layout.heap ? 9 : 7).map(bound),
+      entries: (layout.heap
+        ? [params, ctl, tasks[i], tasks[1 - i], counts[i], counts[1 - i], nodes, items, shadow]
+        : [params, ctl, tasks[i], tasks[1 - i], counts[i], counts[1 - i], nodes]).map(bound),
     }));
 
     // No error, not done, node 0 is the root's, the heap holds the items given, and the root task has id 0.
@@ -296,12 +335,18 @@ function once(home, caps, kernel, args, heap) {
     }
 
     if (used > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`, 5);
-    const heapOut = (layout.heapOut ?? layout.heap) ? used : 0;
-    const result = room("result", layout.answer + heapOut, U.MAP_READ | U.COPY_DST);
+    const heapOut = layout.heap && (layout.heapOut ?? true) ? used : 0;
+    const resultWords = layout.answer + heapOut;
+    const result = room("result", resultWords, U.MAP_READ | U.COPY_DST);
     if (layout.answer > 0) encoder.copyBufferToBuffer(nodes.buffer, 0, result.buffer, 0, 4 * layout.answer);
     if (heapOut > 0) encoder.copyBufferToBuffer(items.buffer, 0, result.buffer, 4 * layout.answer, 4 * heapOut);
     queue.submit([encoder.finish()]);
-    const out = await read(result, layout.answer + heapOut);
+    let out;
+    try {
+      out = await read(result, resultWords);
+    } finally {
+      if (result.size > KEEP_RESULT) drop("result");
+    }
     // A kernel without a heap has left the items as they were.
     return { answer: out.slice(0, layout.answer), heap: layout.heap ? out.slice(layout.answer) : heap, dispatches };
   });
