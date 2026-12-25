@@ -32,3 +32,4 @@ jobs:
       - run: bun run verify:local
       - run: rustup target add wasm32-unknown-unknown
       - run: bun run verify:wasm
+      - run: bun run verify:gpu

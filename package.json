@@ -42,6 +42,7 @@
     "bootstrap": "bash scripts/bootstrap.sh",
     "verify:local": "bash scripts/verify.sh --rust",
     "verify:wasm": "bun test ./scripts/wasm.test.ts && bun scripts/differential.ts --wasm",
+    "verify:gpu": "bun test ./scripts/gpu-host.test.ts ./scripts/gpu.test.ts --timeout 60000 && bun scripts/differential.ts --gpu",
     "verify": "bash scripts/verify.sh"
   },
   "devDependencies": {

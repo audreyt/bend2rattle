@@ -4,6 +4,7 @@
 //
 //   bun scripts/differential.ts [NAME...]          test all probes, or only these
 //   bun scripts/differential.ts --wasm [NAME...]   the same, as WebAssembly
+//   bun scripts/differential.ts --gpu [NAME...]    in Chrome too, with a GPU for what Bend marks with `!`
 //
 // With --wasm, a probe that JavaScript can call goes through the interface that
 // the option of that name writes. The others print their answers in the module.
@@ -17,6 +18,7 @@ import { childField } from "../src/recursive.ts";
 import { unapply } from "../src/structural.ts";
 import { buildWasm, hostCall, isProof, runtimeTag as tag, wasmModule, type WasmModule } from "../src/wasm.ts";
 import { flatArrays, type FlatArrays } from "../src/wasm_arrays.ts";
+import { withBrowser } from "./gpu-browser.ts";
 import { allProbes, compilerDir, lock, programProbes, writeProbe, type Probe } from "./coverage-probes.ts";
 import { plainRust } from "../src/plain-rust.ts";
 
@@ -450,6 +452,10 @@ export interface Outcome {
   readonly checker?: true;
   /** It went through the JavaScript interface of the WebAssembly module. */
   readonly host?: true;
+  /** With `--gpu`, where each `!` ran. Every answer is that of WebAssembly alone. */
+  readonly ran?: readonly Ran[];
+  /** The same if F32 may be rounded otherwise, and whether the answers are still equal. */
+  readonly approximate?: { readonly ran: readonly Ran[]; readonly same: boolean };
   readonly problem?: string;
 }
 
@@ -496,10 +502,39 @@ macro_rules! println { ("{}", $x:expr) => { { let line = $x; OUT.with_borrow_mut
 #[no_mangle] pub extern "C" fn b2r_run() -> usize { answers(); OUT.with_borrow(|out| out.len()) }
 #[no_mangle] pub extern "C" fn b2r_text() -> *const u8 { OUT.with_borrow(|out| out.as_ptr()) }
 `;
-const WASM_RUN = `const { instance: { exports: wasm } } = await WebAssembly.instantiate(await Bun.file("index.wasm").arrayBuffer());
+// Nobody answers for a GPU here.
+const WASM_RUN = `const { instance: { exports: wasm } } = await WebAssembly.instantiate(await Bun.file("index.wasm").arrayBuffer(), { b2r: { wants: () => 0, unfit: () => {}, bang: () => -1 } });
 const length = wasm.b2r_run();
 process.stdout.write(new Uint8Array(wasm.memory.buffer, wasm.b2r_text(), length));
 `;
+
+/** In a page: the answers of WebAssembly alone, then with a GPU, and then with one that may round F32 its own way. */
+const GPU_RUN = `import kernels from "./wasm/kernels.js";
+import { withGpu } from "./wasm/gpu.js";
+const module = await WebAssembly.compile(await (await fetch(new URL("./index.wasm", import.meta.url))).arrayBuffer());
+const attempt = (host) => {
+  const words = (at, length) => new Uint32Array(wasm.memory.buffer, at >>> 0, length);
+  const write = (values) => { const at = wasm.b2r_room(values.length); words(at, values.length).set(values); return values.length; };
+  const { exports: wasm } = new WebAssembly.Instance(module, { b2r: { wants: host.wants, unfit: host.unfit,
+    bang: (kernel, args, n, heap, m) => host.bang(kernel, words(args, n).slice(), words(heap, m).slice(), write) } });
+  const length = wasm.b2r_run();
+  return new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, wasm.b2r_text(), length).slice());
+};
+const run = async (options) => { const ran = []; const out = await withGpu(attempt, kernels, { ...options, report: (r) => ran.push(r) }); return { out, ran }; };
+export default { alone: attempt({ wants: () => 0, unfit: () => {}, bang: () => -1 }), exact: await run({}), approximate: await run({ approximate: true }) };
+`;
+
+/** Where the calls after `!` of one run went. */
+export interface Ran { readonly call: string; readonly where: "gpu" | "wasm"; readonly reason?: string; readonly dispatches?: number }
+interface GpuRun { readonly out: string; readonly ran: readonly Ran[] }
+type Page = Parameters<Parameters<typeof withBrowser>[0]>[0];
+
+async function runGpu(page: Page, id: string): Promise<{ readonly alone: string; readonly exact: GpuRun; readonly approximate: GpuRun }> {
+  const said = await page.evaluate(`import("/${id}/gpu.mjs").then((m) => JSON.stringify(m.default), (e) => JSON.stringify({ failure: String(e.cause ?? e) }))`);
+  const answer = JSON.parse(String(said));
+  if (answer.failure) throw new Error(answer.failure);
+  return answer;
+}
 
 /** Build and run one probe as WebAssembly, by its JavaScript interface if it has one. */
 async function runWasm(at: string, host: boolean): Promise<{ readonly built: boolean; readonly ok: boolean; readonly out: string }> {
@@ -513,7 +548,8 @@ async function runWasm(at: string, host: boolean): Promise<{ readonly built: boo
 }
 
 /** The probes with these names, or all of them, or the programs that are given. */
-export async function differential(only: readonly string[] = [], given?: readonly Probe[], wasm = false): Promise<Outcome[]> {
+export async function differential(only: readonly string[] = [], given?: readonly Probe[], mode: "native" | "wasm" | "gpu" = "native"): Promise<Outcome[]> {
+  const wasm = mode !== "native";
   const probes = given ?? [...await allProbes(), ...programProbes].filter((p) => p.source !== null && (only.length === 0 || only.includes(p.name)));
   const dir = mkdtempSync(join(tmpdir(), "b2r-differential-"));
   try {
@@ -634,7 +670,7 @@ function run(call) {
 ${calls.join("\n")}
 `;
       writeFileSync(join(dir, id, "oracle.mjs"), script(oracle));
-      const host = module?.exported.includes(entry) === true;
+      const host = mode === "wasm" && module?.exported.includes(entry) === true;
       if (module && host) {
         mkdirSync(join(dir, id, "wasm"));
         for (const { relPath, content } of module.files) writeFileSync(join(dir, id, relPath), content);
@@ -644,9 +680,18 @@ ${calls.join("\n")}
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
       if (wasm) writeFileSync(join(dir, id, "run.mjs"), WASM_RUN);
-      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir, flat)}\n${rustDrivers(ir)}` +
-        (wasm ? WASM_PRINT : "fn main() { std::thread::Builder::new().stack_size(1 << 30).spawn(answers).unwrap().join().unwrap() }\n") + "fn answers() {\n" +
-        rows.map((row) => `    println!("{}", ${show(`kernel::${probe.rustName}(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + "\n}\n");
+      if (mode === "gpu" && module) {
+        // Without a `!` there is nothing to compare.
+        if (!module.kernels.length) return;
+        mkdirSync(join(dir, id, "wasm"));
+        for (const { relPath, content } of module.files) writeFileSync(join(dir, id, relPath), content);
+        writeFileSync(join(dir, id, "gpu.mjs"), GPU_RUN);
+      }
+      // As WebAssembly it goes below the crate root of the module, where the calls after `!` are.
+      const root = module?.files.find((f) => f.relPath === "wasm/lib.rs")?.content;
+      writeFileSync(join(dir, id, "main.rs"), (root ? `${root}\nmod printed {\nuse super::kernel;\n` : "#![allow(warnings)]\npub mod kernel;\n") +
+        `${uses}${rustPrinters(ir, flat)}\n${rustDrivers(ir)}` + (wasm ? WASM_PRINT : "fn main() { std::thread::Builder::new().stack_size(1 << 30).spawn(answers).unwrap().join().unwrap() }\n") + "fn answers() {\n" +
+        rows.map((row) => `    println!("{}", ${show(`kernel::${probe.rustName}(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + `\n}\n${root ? "}\n" : ""}`);
       // The module's own kernel, which differs from the Rattle one where an Array is flat.
       writeFileSync(join(dir, id, "kernel.rs"), module?.files.find((f) => f.relPath === "wasm/kernel.rs")?.content ?? plainRust(kernel));
       jobs.push({ item, id, rows, host, read: (answer) => asTerm(answer, probe.returnType, ir) });
@@ -658,7 +703,7 @@ ${calls.join("\n")}
     // A program that does not end in time gets a second chance with better, slower code.
     const levels = [["-Copt-level=0"], ...(given ? [["-Copt-level=1", "-Coverflow-checks=on"]] : [])];
     const queue = [...jobs];
-    await Promise.all(Array.from({ length: Math.max(2, cpus().length - 2) }, async () => {
+    const work = (page?: Page) => Promise.all(Array.from({ length: Math.max(2, cpus().length - 2) }, async () => {
       for (let job = queue.shift(); job; job = queue.shift()) {
         const { item, id, rows, host, read } = job;
         const { name } = item;
@@ -698,14 +743,22 @@ ${calls.join("\n")}
         const stops = wanted.filter((line) => line.startsWith("STOPPED"));
         const stopped = stops.length;
         const bad = wanted.findIndex((line, i) => !line.startsWith("STOPPED") && line !== actual[i]);
-        const agreed: Outcome = { name, cases: cases - stopped, stopped, ...(throughHost && { host: true as const }), ...(stopped > 0 && { why: stops[0]!.slice("STOPPED ".length) }) };
+        let gpu: Pick<Outcome, "ran" | "approximate" | "problem"> = {};
+        if (page && ran.ok) {
+          const { alone, exact, approximate } = await runGpu(page, id);
+          gpu = { ran: exact.ran, approximate: { ran: approximate.ran, same: approximate.out === alone },
+            ...(alone !== ran.out ? { problem: "WebAssembly gives another answer in Chrome" } : exact.out !== alone && { problem: `with a GPU: ${exact.out.slice(0, 200)}, without: ${alone.slice(0, 200)}` }) };
+        }
+        const agreed: Outcome = { ...gpu, name, cases: cases - stopped, stopped, ...(throughHost && { host: true as const }), ...(stopped > 0 && { why: stops[0]!.slice("STOPPED ".length) }) };
         outcomes.push(agreed.cases === 0 ? { ...agreed, problem: `Bend stopped on every input: ${wanted[0]!.slice(0, 160)}` }
           : !ran.ok ? { ...agreed, problem: `run: ${ran.out.slice(0, 200)}` }
           : wanted.length !== cases || actual.length !== cases ? { ...agreed, problem: `${wanted.length} and ${actual.length} answers for ${cases} inputs` }
+          : gpu.problem ? agreed
           : bad >= 0 ? { ...agreed, problem: `case ${bad}: Bend ${wanted[bad]!.slice(0, 120)}, translated ${String(actual[bad]).slice(0, 120)}` }
           : agreed);
       }
     }));
+    await (mode === "gpu" ? withBrowser(work, dir) : work());
     return outcomes.sort((a, b) => a.name.localeCompare(b.name));
   } finally {
     if (process.env.KEEP) console.log(`Artifacts: ${dir}`);
@@ -715,11 +768,11 @@ ${calls.join("\n")}
 
 if (import.meta.main) {
   const names = process.argv.slice(2);
-  const wasm = names[0] === "--wasm";
-  const outcomes = await differential(wasm ? names.slice(1) : names, undefined, wasm);
+  const mode = names[0] === "--wasm" ? "wasm" : names[0] === "--gpu" ? "gpu" : "native";
+  const outcomes = await differential(mode === "native" ? names : names.slice(1), undefined, mode);
   const bad = outcomes.filter((o) => o.problem);
   for (const { name, stopped, why } of outcomes) if (why) console.log(`STOPPED ${name}: ${stopped} inputs, ${why}`);
   for (const { name, problem } of bad) console.log(`DIFFERENT ${name}: ${problem}`);
-  console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}${wasm ? ` through_javascript=${outcomes.filter((o) => o.host).length}` : ""}`);
+  console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}${mode === "wasm" ? ` through_javascript=${outcomes.filter((o) => o.host).length}` : mode === "gpu" ? ` on_the_gpu=${outcomes.filter((o) => o.ran?.some((r) => r.where === "gpu")).length}` : ""}`);
   if (bad.length > 0) process.exitCode = 1;
 }
