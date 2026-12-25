@@ -332,6 +332,34 @@ def staged_round(+r: Nat, +d: Nat, p: Array<U32> & Array<U32>) -> U32:
 def staged_probe(+r: Nat, +d: Nat, a: Array<U32>, tot: Array<U32>) -> U32:
   staged_round!(r, d, (a, tot))
 
+def deep_alloc_pick(ok: Bool, a: Array<U32>) -> Array<U32>:
+  match ok:
+    case True{}:
+      a
+    case False{}:
+      Array.new(U32, 2n, 0)
+
+def deep_rec_arr(d: Nat, +x: U32, a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      deep_alloc_pick(U32.is_lt(x, 1000000), Array.set(U32, a, U32.and(x, 3), x))
+    case 1n+p:
+      Array.set(U32, deep_rec_arr(p, U32.add(x, 1), a), 0, x)
+
+def many_var_loop(+r: Nat, +d: Nat, +v0: U32, +v1: U32, +v2: U32, +v3: U32,
+                  +v4: U32, +v5: U32, +v6: U32, +v7: U32, a: Array<U32>) -> U32:
+  match r:
+    case 0n:
+      U32.add(U32.add(U32.add(v0, v1), U32.add(v2, v3)),
+        U32.add(U32.add(v4, v5), U32.add(v6, U32.add(v7, scratch_snd(Array.get(U32, a, 0))))))
+    case 1n+q:
+      a1 = deep_rec_arr(d, v0, a)
+      many_var_loop(q, d, U32.add(v0, 1), U32.xor(v1, v0), U32.add(v2, v1), U32.xor(v3, v2),
+        U32.add(v4, v3), U32.xor(v5, v4), U32.add(v6, v5), U32.xor(v7, v6), a1)
+
+def many_var_probe(+r: Nat, +d: Nat, a: Array<U32>) -> U32:
+  many_var_loop!(r, d, 1, 2, 3, 4, 5, 6, 7, 8, a)
+
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
 type W32 is Data:
@@ -933,6 +961,12 @@ test("cancels an onGpu call via AbortSignal without falling back to WebAssembly"
   expect(res.submits).toBeLessThanOrEqual(2);
   expect(res.ansAfter).toBe(res.expected);
   expect(res.ranAfter.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("keeps tail calls in a loop with many variables around a deep recursion", async () => {
+  const { wasm, gpu, ran } = await call("many_var_probe", [60, 60, [0, 0, 0, 0]]);
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {
