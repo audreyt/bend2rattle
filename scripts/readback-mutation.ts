@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { cpSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Engine } from "../checker/book.ts";
 import { links } from "../checker/contracts.ts";
 import { roundtrip } from "../checker/roundtrip.ts";
@@ -35,6 +35,7 @@ export async function challenge(
   engine: Engine,
   kernel: string,
   out: string,
+  unread: number,
   runCheck: (kernel: string, out: string) => Promise<Awaited<ReturnType<typeof roundtrip>>> = (k, o) => roundtrip(engine, k, o),
 ) {
   const read = (name: string) => readFileSync(join(out, name), "utf8");
@@ -79,16 +80,18 @@ export async function challenge(
     kind = "deleted clause";
     lines.splice(i, 1);
   }
-  async function check(folder: string) {
+  // The whole crate, so that a copy can only be refused for its specification.
+  const crate = readdirSync(out).filter((f) => !["unchanged", "mutant", "omission", "roundtrip"].includes(f));
+  async function check(folder: string, spec: string) {
     const changed = join(out, folder);
-    for (const f of ["src/kernel.rt", "specs/Lib.antt", "bend2rattle.manifest.json"]) {
-      const path = join(changed, f);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, f === "specs/Lib.antt" ? lines.join("\n") : read(f));
-    }
+    for (const f of crate) cpSync(join(out, f), join(changed, f), { recursive: true });
+    writeFileSync(join(changed, "specs/Lib.antt"), spec);
     return runCheck(kernel, changed);
   }
-  const report = await check("mutant");
+  // A copy without a change has to be read like the original. If not, a refusal below says nothing.
+  const same = await check("unchanged", read("specs/Lib.antt"));
+  if (same.unread.length !== unread) throw new Error(`the unchanged copy is refused: ${same.unread[0]?.name}: ${same.unread[0]?.reason}`);
+  const report = await check("mutant", lines.join("\n"));
   const rejected = report.unread.length !== 0;
   // Changing a field nobody reads can preserve the result. Keep that
   // outcome and separately check a missing equation on the same input.
@@ -96,7 +99,7 @@ export async function challenge(
     const original = read("specs/Lib.antt").split("\n");
     original.splice(i, stop - i);
     lines.splice(0, lines.length, ...original);
-    const missing = await check("omission");
+    const missing = await check("omission", lines.join("\n"));
     return { kind, rejected, omissionRejected: missing.unread.length !== 0 };
   }
   return { kind, rejected, reason: report.unread[0]?.reason.slice(0, 260) };

@@ -171,7 +171,7 @@ async function run({ name, kernel, out }: typeof jobs[number]) {
     r.report = useIsolated ? await isolated(kernel, out) : await roundtrip(engine, kernel, out);
     if (mutate) {
       const { challenge } = await import("./readback-mutation.ts");
-      r.mutation = await challenge(engine, kernel, out, useIsolated ? isolated : undefined);
+      r.mutation = await challenge(engine, kernel, out, r.report.unread.length, useIsolated ? isolated : undefined);
     }
     if (changes && passed(r)) r.changes = await challengeWithChanges(kernel, out);
   } catch (e) { r.failed = `check: ${message(e)}`; }
