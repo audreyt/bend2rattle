@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
+import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
 import { compileWasm, wasmModule } from "./wasm.ts";
@@ -145,24 +146,6 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
   } };
 }
 
-interface OutputFile { readonly relPath: string; readonly content: string | Uint8Array }
-
-const GENERATED_DIRS = ["src", "specs", "proofs", "roundtrip", "wasm", "validation"] as const;
-const GENERATED_FILES = ["BUILD.bazel", "bend2rattle.manifest.json"] as const;
-
-function cleanGenerated(outDir: string, inputs: readonly string[]): void {
-  const dirs = GENERATED_DIRS.map((d) => join(outDir, d));
-  const files = GENERATED_FILES.map((f) => join(outDir, f));
-  for (const input of inputs) {
-    const abs = resolve(input);
-    if (files.includes(abs) || dirs.some((d) => abs === d || abs.startsWith(`${d}/`))) {
-      throw new Error(`--out directory ${outDir} overlaps with input file ${input}; choose a separate --out directory.`);
-    }
-  }
-  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-  for (const file of files) rmSync(file, { force: true });
-}
-
 function write(files: readonly OutputFile[], dir: string): void {
   for (const file of files) {
     const target = join(dir, file.relPath);
@@ -254,12 +237,14 @@ export async function runBend2Rattle(args: CliArgs) {
       "Add a top-level function with WebAssembly-supported types (or remove --wasm). See docs/wasm.md.",
     ].join("\n"));
   }
-  const files: OutputFile[] = [
+  const rawFiles: OutputFile[] = [
     ...emitted.files,
     ...(args.readBack ? await readBack(emitted.files, args.kernel, args.laws, bundle.lawsProved) : []),
     ...(wasm?.files ?? []),
   ];
+  const files = withGeneratedFiles(rawFiles, Boolean(wasm));
   const outDir = resolve(args.out);
+  let kept: KeptFile[] = [];
   if (args.check) {
     for (const file of files) {
       const target = join(outDir, file.relPath);
@@ -275,11 +260,10 @@ export async function runBend2Rattle(args: CliArgs) {
     // Another rustc gives other bytes, so --check leaves these out.
     if (wasm) files.push({ relPath: "wasm/index.wasm", content: await compileWasm(wasm) });
     const inputs = [args.kernel, args.laws, args.proof, args.wire].filter((p): p is string => Boolean(p));
-    cleanGenerated(outDir, inputs);
-    write(files, outDir);
+    ({ kept } = commitOutputFiles(outDir, files, inputs));
   }
 
-  return { fileCount: files.length, wasm, ...emitted.counts };
+  return { fileCount: files.length, wasm, kept, ...emitted.counts };
 }
 
 if (import.meta.main) {
@@ -296,6 +280,7 @@ if (import.meta.main) {
     const counts = summary.defCount === undefined ? "" :
       ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;
     console.log(`Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount}${counts}`);
+    for (const { relPath, reason } of summary.kept) console.log(`KEPT ${relPath}: ${reason}`);
     if (summary.wasm) {
       console.log(`WASM wasm/index.js functions=${summary.wasm.exported.length}`);
       for (const { name, reason } of summary.wasm.leftOut) console.log(`NOT IN WASM ${name}: ${reason}`);

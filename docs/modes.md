@@ -12,13 +12,17 @@ bun src/cli.ts --compiler-lock bend-compiler.lock.json \
   --kernel examples/probe.bend --crate-name probe --out out/probe
 ```
 
-Writing to `--out` replaces previously generated subdirectories and files
-(`src/`, `specs/`, `proofs/`, `roundtrip/`, `wasm/`, `validation/`,
-`BUILD.bazel`, `bend2rattle.manifest.json`) while leaving unrelated files in
-place. If `--crate-name` is omitted, it is derived from the `--kernel`
-filename. Repeat with `--check` to compare each expected file with the bytes on
-disk; `--check` writes nothing and does not detect unrelated files. Read
-`out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt` and
+Writing to `--out` records every generated file and its SHA-256 digest under
+`generated_files` in `bend2rattle.manifest.json`, stages new files before
+swapping them in (rolling back on error), and removes only unmodified stale
+files that an earlier run wrote (or the exact known files of a 0.1.0 run when
+its manifest is present). It never removes directories, symlinks, or your own
+files in `--out` (even inside `src/` or `proofs/`), keeps modified stale files
+with a `KEPT` message, and refuses to overwrite a file that you changed or did
+not generate with bend2rattle. If `--crate-name` is omitted, it is derived from
+the `--kernel` filename. Repeat with `--check` to compare each expected file
+with the bytes on disk; `--check` writes nothing and does not detect unrelated
+files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt` and
 `out/probe/bend2rattle.manifest.json` together.
 
 For `String.starts_with(s, p)`, either `String` operand can be a parameter

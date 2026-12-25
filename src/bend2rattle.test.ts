@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { Bend2RattleUnsupportedError, extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
 import { runBend2Rattle } from "./cli.ts";
+import { commitOutputFiles } from "./out.ts";
 import { plainRust } from "./plain-rust.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -591,15 +592,140 @@ describe("Bend2Rattle compiler", () => {
       expect(existsSync(join(outDir, "src", "laws.rt"))).toBe(false);
       expect(readFileSync(join(outDir, "notes.txt"), "utf8")).toBe("keep me\n");
 
-      // UX-6 safety: refuse overlapping --out when kernel lives inside --out/src
+      // UX-6 safety: a user's source file inside --out/src is preserved untouched
       const overlapDir = join(dir, "overlap");
       mkdirSync(join(overlapDir, "src"), { recursive: true });
       const innerKernel = join(overlapDir, "src", "k.bend");
       writeFileSync(innerKernel, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
       const rOverlap = runCli(["--structural", "--kernel", innerKernel, "--out", overlapDir]);
-      expect(rOverlap.exitCode).toBe(1);
-      expect(rOverlap.stderr.toString()).toContain("overlaps with input file");
-      expect(existsSync(innerKernel)).toBe(true);
+      expect(rOverlap.exitCode, rOverlap.stderr.toString()).toBe(0);
+      expect(readFileSync(innerKernel, "utf8")).toBe("import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+    });
+  }, 30_000);
+
+  test("--out preserves user files, symlinks, and edited generated files; removes stale files and rolls back atomically", async () => {
+    const cli = join(REPO_ROOT, "src", "cli.ts");
+    const runCli = (args: string[]) =>
+      Bun.spawnSync(["bun", cli, ...args], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
+
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "kernel.bend");
+      writeFileSync(kPath, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+      const lPath = join(dir, "LAWS.bend");
+      writeFileSync(lPath, "import Base\nimport ./kernel.bend as K\nlaw id_id:\n  for x: Nat\n  {K.id(x) == x : Nat}\n");
+
+      // 1. User project files in --out/src and --out/proofs must survive intact.
+      const mine = join(dir, "mine");
+      mkdirSync(join(mine, "src"), { recursive: true });
+      mkdirSync(join(mine, "proofs"), { recursive: true });
+      const userMain = "fn main() { /* a week of my work */ }\n";
+      const userProof = "my own proof\n";
+      writeFileSync(join(mine, "src", "main.rs"), userMain);
+      writeFileSync(join(mine, "proofs", "mine.txt"), userProof);
+
+      // 2. A symlink in --out/src pointing elsewhere must never be removed or followed.
+      const outside = join(dir, "outside");
+      mkdirSync(outside, { recursive: true });
+      const secretPath = join(outside, "secret.txt");
+      writeFileSync(secretPath, "do not touch\n");
+      const extraLink = join(mine, "src", "link.rs");
+      symlinkSync(secretPath, extraLink);
+
+      const r1 = runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", mine]);
+      expect(r1.exitCode, r1.stderr.toString()).toBe(0);
+      expect(readFileSync(join(mine, "src", "main.rs"), "utf8")).toBe(userMain);
+      expect(readFileSync(join(mine, "proofs", "mine.txt"), "utf8")).toBe(userProof);
+      expect(lstatSync(extraLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+      expect(existsSync(join(mine, "src", "laws.rt"))).toBe(true);
+
+      // 3. Re-running without --laws removes unmodified stale src/laws.rt while keeping user files and symlinks.
+      const r2 = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", mine]);
+      expect(r2.exitCode, r2.stderr.toString()).toBe(0);
+      expect(existsSync(join(mine, "src", "laws.rt"))).toBe(false);
+      expect(readFileSync(join(mine, "src", "main.rs"), "utf8")).toBe(userMain);
+      expect(readFileSync(join(mine, "proofs", "mine.txt"), "utf8")).toBe(userProof);
+      expect(lstatSync(extraLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+
+      // 4. A modified stale file (src/laws.rt edited by user) stays and is named in output.
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", mine]).exitCode).toBe(0);
+      const editedLaws = readFileSync(join(mine, "src", "laws.rt"), "utf8") + "\n// user hand-written note\n";
+      writeFileSync(join(mine, "src", "laws.rt"), editedLaws);
+      const r3 = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", mine]);
+      expect(r3.exitCode, r3.stderr.toString()).toBe(0);
+      expect(readFileSync(join(mine, "src", "laws.rt"), "utf8")).toBe(editedLaws);
+      expect(r3.stdout.toString()).toContain("KEPT src/laws.rt");
+
+      // 5. A modified target file (proofs/Lib.antt edited by user) refuses overwrite and leaves everything intact.
+      const editedProof = readFileSync(join(mine, "proofs", "Lib.antt"), "utf8") + "\n-- user hand proof\n";
+      writeFileSync(join(mine, "proofs", "Lib.antt"), editedProof);
+      const r4 = runCli(["--structural", "--kernel", kPath, "--crate-name", "t2", "--out", mine]);
+      expect(r4.exitCode).toBe(1);
+      expect(r4.stderr.toString()).toContain("proofs/Lib.antt");
+      expect(readFileSync(join(mine, "proofs", "Lib.antt"), "utf8")).toBe(editedProof);
+      // BUILD.bazel must still be the old crate "t", not half-updated to "t2".
+      expect(readFileSync(join(mine, "BUILD.bazel"), "utf8")).toContain('name = "t"');
+
+      // 6. Symlink at target path or parent subdir is refused without touching target outside --out.
+      const symOut = join(dir, "sym_out");
+      mkdirSync(symOut, { recursive: true });
+      symlinkSync(outside, join(symOut, "src"));
+      const rSymDir = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", symOut]);
+      expect(rSymDir.exitCode).toBe(1);
+      expect(rSymDir.stderr.toString()).toContain("symlink");
+      expect(existsSync(join(outside, "kernel.rt"))).toBe(false);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+
+      // Symlink replacing a stale tracked file is never removed and outside target stays untouched.
+      const symStale = join(dir, "sym_stale");
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", symStale]).exitCode).toBe(0);
+      rmSync(join(symStale, "src", "laws.rt"));
+      symlinkSync(secretPath, join(symStale, "src", "laws.rt"));
+      const rSymStale = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", symStale]);
+      expect(rSymStale.exitCode, rSymStale.stderr.toString()).toBe(0);
+      expect(lstatSync(join(symStale, "src", "laws.rt")).isSymbolicLink()).toBe(true);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+      expect(rSymStale.stdout.toString()).toContain("KEPT src/laws.rt");
+
+      // 7. A 0.1.0 directory (manifest without generated_files) removes stale 0.1.0 src/laws.rt and keeps user files.
+      const legacy = join(dir, "legacy010");
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", legacy]).exitCode).toBe(0);
+      const legacyManifest = JSON.parse(readFileSync(join(legacy, "bend2rattle.manifest.json"), "utf8")) as Record<string, unknown>;
+      delete legacyManifest.generated_files;
+      writeFileSync(join(legacy, "bend2rattle.manifest.json"), JSON.stringify(legacyManifest, null, 2) + "\n");
+      writeFileSync(join(legacy, "src", "main.rs"), userMain);
+      const rLegacy = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", legacy]);
+      expect(rLegacy.exitCode, rLegacy.stderr.toString()).toBe(0);
+      expect(existsSync(join(legacy, "src", "laws.rt"))).toBe(false);
+      expect(readFileSync(join(legacy, "src", "main.rs"), "utf8")).toBe(userMain);
+
+      // 8. Mid-commit failure rolls back completely: old files restored, no half-written state or temp dirs left.
+      const rbDir = join(dir, "rollback");
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "old_c", "--out", rbDir]).exitCode).toBe(0);
+      const oldBuild = readFileSync(join(rbDir, "BUILD.bazel"), "utf8");
+      const oldKernel = readFileSync(join(rbDir, "src", "kernel.rt"), "utf8");
+      const oldLaws = readFileSync(join(rbDir, "src", "laws.rt"), "utf8");
+      const oldManifest = readFileSync(join(rbDir, "bend2rattle.manifest.json"), "utf8");
+      const newFiles = [
+        { relPath: "BUILD.bazel", content: oldBuild.replace("old_c", "new_c") },
+        { relPath: "src/kernel.rt", content: oldKernel + "\n// v2\n" },
+        { relPath: "src/extra_new.rt", content: "// brand new\n" },
+        { relPath: "bend2rattle.manifest.json", content: oldManifest.replace("old_c", "new_c") },
+      ];
+      expect(() =>
+        commitOutputFiles(rbDir, newFiles, [], {
+          beforeSwap(rel) {
+            if (rel === "src/extra_new.rt") throw new Error("simulated disk failure");
+          },
+        }),
+      ).toThrow("simulated disk failure");
+      expect(readFileSync(join(rbDir, "BUILD.bazel"), "utf8")).toBe(oldBuild);
+      expect(readFileSync(join(rbDir, "src", "kernel.rt"), "utf8")).toBe(oldKernel);
+      expect(readFileSync(join(rbDir, "src", "laws.rt"), "utf8")).toBe(oldLaws);
+      expect(readFileSync(join(rbDir, "bend2rattle.manifest.json"), "utf8")).toBe(oldManifest);
+      expect(existsSync(join(rbDir, "src", "extra_new.rt"))).toBe(false);
+      expect(readdirSync(rbDir).filter((n) => n.startsWith(".bend2rattle-tmp-"))).toEqual([]);
     });
   }, 30_000);
 

@@ -88,10 +88,13 @@ proved for 0.1.0 still counts. Outside those crates, this release fixes edge cas
   or silently ignored `--laws` with `--proof`; re-emitting into an existing `--out` directory left
   stale generated files such as `src/laws.rt` behind; and `plainRust` left column-0
   `ghost { ... };` blocks and multiline contract clauses unstripped. All seven are fixed, and
-  CLI/loader errors now state what to do next. This concerned you if you re-emitted into an
-  existing output directory (check for leftover files such as `src/laws.rt` or `roundtrip/`),
-  omitted `--crate-name` (check `bend2rattle.manifest.json` for `press_gen`), or passed `--laws`
-  with `--closures` or `--dependent`.
+  CLI/loader errors now state what to do next. Each run now lists the files it wrote (and their
+  digests) in `bend2rattle.manifest.json`, commits atomically with rollback on error, removes only
+  unmodified stale generated files (never user files, directories, or symlinks), keeps modified
+  stale files with a `KEPT` notice, and refuses to overwrite user-edited or non-generated files.
+  This concerned you if you re-emitted into an existing output directory (check for leftover files
+  such as `src/laws.rt` or `roundtrip/`), omitted `--crate-name` (check `bend2rattle.manifest.json`
+  for `press_gen`), or passed `--laws` with `--closures` or `--dependent`.
 
 ### Before you rely on it
 
@@ -147,44 +150,6 @@ you need it only for the last step, the proofs.
   function and law, the output names what checked it: `core`, a small checker in Bend, or `reader`, an
   older one in TypeScript. The core checks 667 of the small libraries and 374 of the programs alone. We
   changed each of the 732 libraries once, and all 732 changed ones were refused.
-
-### Fixed since 0.1.0
-
-* **False `--read-back` refusals and missing dispatchers for shared arrays.** In `--structural`
-  mode, three valid shapes could fail: (1) programs with closures or mutual recursion that used
-  `U32` or `F32` helpers wrote names ending in ` runtime` into `bend2rattle.manifest.json`, causing
-  `--read-back` to stop with `misnamed specification ... runtime`; (2) passing a guarded expression
-  such as `U32.max(a, b)` into `U32.div`, `U32.mod`, `U32.shln`, `U32.shrn`, or `F32.atan2` caused
-  `--read-back` to refuse the guard as too strong (`asks for more than the function needs`); and
-  (3) combining `Array.fork` with `IO.spawn` or stored closures omitted the public `start_*` or
-  `apply_*` dispatcher from `src/kernel.rt`, so a Rust host failed to compile against it. This
-  concerned you only if `--read-back` printed one of those refusals or your Rust host failed to
-  find `start_*`/`apply_*`; it never let a wrong translation pass.
-* **Broken Rust, missing specs, colliding names, and panicking `Nat.sub` in default mode.** Without
-  `--structural`, some accepted programs printed `EMITTED` yet wrote Rust or AnTT that failed to
-  compile or computed the wrong answer: functions returning borrowed `String`, `Maybe<String>` or
-  `List<String>` lacked lifetime parameters on arguments (`rustc` error `E0621`); `List<String>` or
-  `Maybe<String>` signatures referenced `specs.deref_strs` or `specs.opt_str_now` without defining
-  them in `specs/Lib.antt`; two constructor fields or `let` bindings that normalized to the same
-  snake_case name (such as `aB` and `a_b`) either failed to compile (`E0124`/`E0416`) or silently
-  shadowed each other; combining `List.last` or `List.contains` with owned string or list
-  operations failed to compile (`E0308`); and `Nat.sub(0, x)` emitted `-` instead of
-  `saturating_sub`, panicking on underflow at run time. Default mode now fixes the first four,
-  saturates `Nat.sub`, and refuses the unsupported `List.last`/`List.contains` combination with a
-  pointer to `--structural`. This concerned you only if you translated without `--structural`;
-  check `src/kernel.rt` for bare `-` on `u64` or duplicate snake_case bindings, and re-translate.
-* **README example, CLI guidance, stale output files, and `plainRust`.** Copying the front-page
-  `transfer` snippet from `README.md` failed because it omitted `import Base`; running
-  `bend2rattle` with no arguments or `-h` errored instead of showing usage; omitting `--crate-name`
-  silently used `press_gen` instead of deriving a name from `--kernel`; `--closures` and
-  `--dependent` either blamed `--validate-scalars` when given `--laws` with `--allow-unproved-laws`
-  or silently ignored `--laws` with `--proof`; re-emitting into an existing `--out` directory left
-  stale generated files such as `src/laws.rt` behind; and `plainRust` left column-0
-  `ghost { ... };` blocks and multiline contract clauses unstripped. All seven are fixed, and
-  CLI/loader errors now state what to do next. This concerned you if you re-emitted into an
-  existing output directory (check for leftover files such as `src/laws.rt` or `roundtrip/`),
-  omitted `--crate-name` (check `bend2rattle.manifest.json` for `press_gen`), or passed `--laws`
-  with `--closures` or `--dependent`.
 
 ### Before you rely on it
 
