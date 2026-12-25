@@ -236,6 +236,8 @@ results use the local Rust projection, not a Linux Rattle verdict.
 | Press fixture | 98 named contracts, 60,438 matching answers; five reply faults and six malformed frames rejected |
 | `bun scripts/differential.ts` | 778 modules in `--structural` mode, 24,571 matching answers from Bend's runtime and the Rust projection. An IO program is compared request by request, against a scripted host. Bend cannot run eight inner helpers of its array operations by themselves, so its checker confirms the 280 answers of those |
 | `bun scripts/differential.ts --wasm` | The same modules and answers as [WebAssembly](wasm.md). 586 modules go through the JavaScript interface that `--wasm` writes. It needs the `wasm32-unknown-unknown` target of Rust, so it is in `bun run verify:wasm` |
+| `bun run verify:gpu` | The WGSL kernels for what Bend marks with `!`, in Chrome, with a GPU that Chrome computes on the CPU. Each answer has to be that of WebAssembly, and each case that a GPU cannot do has to say why |
+| `bun scripts/gpu-programs.ts BEND_REPOSITORY` | The same for each program of Bend's repository with a `!`, at the small size that its comments give |
 | `bun scripts/roundtrip.ts --depth 20` | 172 functions in 13 programs, 180,355,072 comparisons and no difference. CI does not run it: it needs clang |
 | `bun scripts/official.ts` | Every program in Bend's own repository, translated and, if it has a `main`, run in both. It downloads the repository, so CI does not run it; see [the result](official.md) |
 | `bun scripts/survey.ts OUT`, then Rattle | 778 of 778 of the same modules proved as generated. Forty-nine copies with a false equation or law were rejected; see [structural mode](structural.md) |

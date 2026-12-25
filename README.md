@@ -115,8 +115,8 @@ It prints a directory. Look at `transfer/src/laws.rt` and
 * **A law has to name its types.** A law about every type, as with `for -A: Data`, is
   refused. State it for the types that you use. On
   [BendHub](docs/verification.md#packages-from-bendhub), 12% of the laws are of this kind.
-* **One CPU thread.** A parallel call, or one for the GPU with `!`, becomes an
-  ordinary call. Programs that share an array run in a
+* **One CPU thread.** In Rattle a parallel call, or one for the GPU with `!`, becomes an
+  ordinary call. [In a web page](docs/wasm.md#on-a-gpu) it can run on a GPU. Programs that share an array run in a
   [fixed order](docs/structural.md#shared-arrays).
 * **Everything has to terminate.** Rattle proves that each function does, so the
   translator refuses one that it cannot show to terminate, even with `@unsafe`. It also refuses
@@ -288,7 +288,8 @@ cached AnTT), within the 25-minute CI limit.
 
 * [Structural mode](docs/structural.md): how types, functions, closures, IO and
   arrays look in Rattle.
-* [WebAssembly](docs/wasm.md): call your functions from a web page. No proof covers that code.
+* [WebAssembly and WebGPU](docs/wasm.md): call your functions from a web page, and run what Bend
+  marks with `!` on a GPU. No proof covers that code.
 * [Verification](docs/verification.md): every test, what it covers and what not.
 * [The round trip](docs/roundtrip.md): from a definition back to a law in Bend.
 * [Other modes](docs/modes.md): smaller translators for special cases, from before

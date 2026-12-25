@@ -6,6 +6,9 @@
   TypeScript. Values look as in the module that Bend itself writes. It needs `rustc`. No proof covers this
   code. We compare 24,571 answers with Bend. See
   [WebAssembly](https://github.com/audreyt/bend2rattle/blob/main/docs/wasm.md).
+* **WebGPU.** In that module, `gpu` has the same functions with promises, and runs what Bend marks with
+  `!` on a GPU. The answer is that of WebAssembly, or the call falls back to it and says why. `F32` needs
+  `approximate: true`. See [On a GPU](https://github.com/audreyt/bend2rattle/blob/main/docs/wasm.md#on-a-gpu).
 
 ## 0.1.0 (2026-12-25)
 
