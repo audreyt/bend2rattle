@@ -131,9 +131,13 @@ describe("the kernels of a module", () => {
     const shape = (name: string) => [defs.get(name)!.flat, defs.get(name)!.loops];
     expect([shape("count"), shape("deep"), shape("gmark"), shape("all")]).toEqual([[true, true], [false, false], [false, false], [false, false]]);
     const { kernels } = gpuKernels(ir);
-    expect(kernels[0]!.wgsl).toContain("fn pause()");
-    expect(kernels[0]!.wgsl).toContain("const YIELD = 0xfffffffeu;");
-    expect(kernels[0]!.wgsl).toContain("steps >= limit");
+    const wgsl = kernels[0]!.wgsl;
+    expect(wgsl).toContain("fn pause()");
+    expect(wgsl).toContain("const YIELD = 0xfffffffeu;");
+    expect(wgsl).toContain("if (pc == HALT || dead || (!returning && steps >= limit) || tick()) { break; }");
+    const loopTick = wgsl.slice(wgsl.indexOf("fn loop_tick()"), wgsl.indexOf("fn push("));
+    expect(loopTick).toContain("steps >= stop_at");
+    expect(loopTick).not.toContain("atomicLoad");
   });
 
   test("packs flat parameters past 255 words into one array, and refuses what exceeds WGSL or stack limits", async () => {

@@ -242,6 +242,31 @@ def rounds_run(+r: Nat, +d: Nat, +work: Nat, +acc: U32) -> U32:
 def rounds_probe(+r: Nat, +d: Nat, +work: Nat) -> U32:
   rounds_run!(r, d, work, 0)
 
+def skew_spin(+n: Nat, +acc: U32) -> U32:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      skew_spin(p, U32.add(U32.mul(acc, 3), 1))
+
+def skew_pick(z: Bool, +base: Nat, +big: Nat) -> U32:
+  match z:
+    case True{}:
+      skew_spin(big, 1)
+    case False{}:
+      skew_spin(base, 1)
+
+def skew_par(+d: Nat, +i: U32, +base: Nat, +big: Nat) -> U32:
+  match d:
+    case 0n:
+      skew_pick(U32.is_zero(i), base, big)
+    case 1n+p:
+      a b = skew_par(p, U32.mul(i, 2), base, big) skew_par(p, U32.add(U32.mul(i, 2), 1), base, big)
+      U32.add(a, b)
+
+def skew_probe(+d: Nat, +base: Nat, +big: Nat) -> U32:
+  skew_par!(d, 0, base, big)
+
 def staged_rec(n: Nat, +x: U32) -> U32:
   match n:
     case 0n:
@@ -726,6 +751,55 @@ test("adapts the step budget to dispatch time without adding dispatches to short
   expect(res.fastDispatches).toBeGreaterThanOrEqual(2);
   expect(res.fastSlices.length).toBeGreaterThanOrEqual(2);
   expect(res.fastSlices[1]!).toBeGreaterThan(res.fastSlices[0]!);
+});
+
+test("calibrates the remembered budget at peak lane count rather than tail stragglers", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const skewK = ks.find((x) => x.fn === "skew_par");
+    const initWrites = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array && off === 0 && data.length === 8) {
+        initWrites.push({ slice: data[5], work: data[7] });
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let mapCalls = 0;
+    let activeDelay = true;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      mapCalls++;
+      // Submit 1 runs fork dispatches 1..4; submits 2..3 hit the 256-lane leaf yields; submits 4+ run the 1-lane tail fast.
+      if (activeDelay && (mapCalls === 2 || mapCalls === 3)) await new Promise((r) => setTimeout(r, 140));
+      return origMap.apply(this, a);
+    };
+    const g = await openGpu({ dispatchMs: 100 });
+    try {
+      const args = new Uint32Array([8, 0, 20000, 200000]);
+      const r1 = await g.run(skewK, args);
+      activeDelay = false;
+      const r2 = await g.run(skewK, args);
+      const exp = K.skew_probe(8, 20000, 200000);
+      return {
+        ok1: r1.answer[0] === exp,
+        ok2: r2.answer[0] === exp,
+        d1: r1.dispatches,
+        run2: initWrites[1],
+      };
+    } finally {
+      g.close();
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as { ok1: boolean; ok2: boolean; d1: number; run2: { slice: number; work: number } };
+  expect(res.ok1).toBe(true);
+  expect(res.ok2).toBe(true);
+  expect(res.d1).toBeGreaterThan(17);
+  // 256 lanes -> scale = 16; if the 1-lane tail overwrote seen, work would collapse to slice * 1.
+  expect(res.run2.work).toBe(res.run2.slice * 16);
 });
 
 test("falls back to WebAssembly when the GPU never answers, then uses the GPU again", async () => {

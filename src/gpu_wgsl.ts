@@ -81,8 +81,7 @@ fn loop_tick() -> bool {
     if (steps > P.stepCap) { fail(8u); }
     return true;
   }
-  if ((steps & 1023u) == 0u && atomicLoad(&ctl[0]) != 0u) { dead = true; }
-  return dead;
+  return false;
 }
 
 fn push(fid: u32, parent: u32, slot: u32, id: u32, gen: u32, solo: u32) -> u32 {
@@ -233,11 +232,7 @@ ${entries.map((e, fid) => `      case ${fid}u: { pc = ${e.seg}u; sp = ${e.frame}
   }
   forking = ain[3] < P.want && t_solo != 2u;
   loop {
-    if (pc == HALT || dead) { break; }
-    if (!returning && steps >= limit) { break; }
-    steps += 1u;
-    if (steps > P.stepCap) { fail(8u); break; }
-    if ((steps & 1023u) == 0u && atomicLoad(&ctl[0]) != 0u) { dead = true; break; }
+    if (pc == HALT || dead || (!returning && steps >= limit) || tick()) { break; }
     returning = false;
     run();
   }

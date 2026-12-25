@@ -376,7 +376,7 @@ function once(home, caps, seen, kernel, args, heap) {
     const start = new Uint32Array(CTL);
     start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
     const fixedSlice = caps.slice !== undefined;
-    const aimMs = dispatchMs * 0.7;
+    const aimMs = dispatchMs * 0.75;
     const prior = !fixedSlice && seen.dispatchMs === dispatchMs ? seen : undefined;
     let curSlice = fixedSlice ? caps.slice : (prior?.slice ?? INITIAL_WORK);
     let curWork = fixedSlice ? 0 : (prior?.work ?? INITIAL_WORK);
@@ -400,6 +400,7 @@ function once(home, caps, seen, kernel, args, heap) {
     let prevSlow = null;
     let lastMs = 0;
     let estMs = 0;
+    let peakTasks = 0;
     for (let chunk = 4, pair = 0; ; ) {
       if (caps.signal?.aborted) throw abortReason(caps.signal);
       const pair0 = pair;
@@ -454,22 +455,26 @@ function once(home, caps, seen, kernel, args, heap) {
           const ideal = usedLimit * (aimMs / computeDt);
           prevSlow = computeDt > aimMs ? { limit: usedLimit, dt } : null;
           curSlice = computeDt <= aimMs
-            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 4))))
+            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 8))))
             : Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(ideal)));
           curWork = Math.min(MAX_SLICE, Math.max(MIN_SLICE, curSlice * scale));
           estMs = floorMs + (curSlice / usedLimit) * computeDt;
           paramsData[5] = curSlice;
           paramsData[7] = curWork;
-          seen.dispatchMs = dispatchMs;
-          seen.slice = curSlice;
-          seen.work = curWork;
+          // Only remember the budget calibrated at peak lane count so sparse tail stragglers do not inflate the next run.
+          if (lastTasks >= peakTasks) {
+            peakTasks = lastTasks;
+            seen.dispatchMs = dispatchMs;
+            seen.slice = curSlice;
+            seen.work = curWork;
+          }
         }
         queue.writeBuffer(params.buffer, 20, paramsData.subarray(5, 8));
         if (skipped > 0) queue.writeBuffer(ctl.buffer, 24, ZERO1);
         chunk = 1;
       } else if (!jumped) {
         if (dt > aimMs) chunk = Math.max(1, Math.floor(chunk * (aimMs / dt)));
-        else if (dt < aimMs / 4) chunk = Math.min(2 * chunk, MAX_CHUNK);
+        else if (dt < aimMs / 2) chunk = Math.min(chunk === 1 && dt < aimMs / 8 ? 4 : 2 * chunk, MAX_CHUNK);
         estMs = (dt / Math.max(1, ran)) * chunk;
       }
     }

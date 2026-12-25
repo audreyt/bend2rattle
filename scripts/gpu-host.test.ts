@@ -469,6 +469,30 @@ test("cancels a queued or running call via AbortSignal without losing the device
   expect(res.next).toEqual(sum(7, 13));
 });
 
+test("doubles chunk size while submits finish under half the dispatch target", async () => {
+  const res = await inPage<{ ran: Ran; maps: number }>(`
+    const [sumK] = $;
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let maps = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      maps++;
+      await new Promise((r) => setTimeout(r, 25));
+      return origMap.apply(this, a);
+    };
+    const g = await host.openGpu({ target: 16384, dispatchMs: 100 });
+    try {
+      // 25 ms is between aimMs/4 (18.75 ms) and aimMs/2 (37.5 ms): chunks should still double 4 -> 8 -> 16.
+      const ran = await go(g, sumK, [12, 0]);
+      return { ran, maps };
+    } finally {
+      g.close();
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  `, SUM);
+  expect(res.ran).toEqual(sum(12, 25));
+  expect(res.maps).toBeLessThanOrEqual(4);
+});
+
 test("leaves no Chrome, port or profile directory behind", async () => {
   leave();
   await closed;
