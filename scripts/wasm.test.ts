@@ -389,3 +389,96 @@ def t_divmod(a: Array<U32>, n: Nat, d: Nat) -> Nat: f_divmod(Array.fork(U32, a),
   expect(mod.t_divmod([7, 7], 5, 0)).toBe(14);
   expect(mod.t_divmod([7, 7], 7, 2)).toBe(13);
 }, 60_000);
+
+test("does not duplicate zero-argument array producers, array literals, or curried array arguments", async () => {
+  const source = `import Base
+
+def fresh() -> Array<U32>:
+  Array.new(U32, 1n, 0)
+
+def fresh_wrap() -> Array<U32> & U32:
+  (Array.new(U32, 1n, 0), 1)
+
+def fresh_indirect() -> Array<U32>:
+  fresh()
+
+def snd_u32(p: Array<U32> & U32, v: U32) -> U32:
+  (_, _) = p
+  v
+
+def after_get(a1: Array<U32>, p: Array<U32> & U32) -> U32:
+  (a2, v) = p
+  snd_u32(Array.get(U32, Array.join(U32, a1, a2), 0), v)
+
+def use_pair(p: Array<U32> & Array<U32>) -> U32:
+  (a1, a2) = p
+  after_get(Array.set(U32, a1, 0, 42), Array.get(U32, a2, 0))
+
+def fst_arr(p: Array<U32> & U32) -> Array<U32>:
+  (a, _) = p
+  a
+
+@unsafe
+def mk_user() -> Array<U32> -> U32:
+  +a => use_pair((a, a))
+
+def use_ho(f: Array<U32> -> U32, a: Array<U32>) -> U32:
+  f(a)
+
+@unsafe
+def unpack_fn_pair(p: Array<U32> & (U32 -> U32)) -> U32:
+  (+a, f) = p
+  U32.add(use_pair((a, a)), f(0))
+
+def id_u(n: U32) -> U32:
+  n
+
+@unsafe
+def t_fresh() -> U32:
+  +a = fresh()
+  use_pair((a, a))
+
+@unsafe
+def t_indirect() -> U32:
+  +a = fresh_indirect()
+  use_pair((a, a))
+
+@unsafe
+def t_wrap() -> U32:
+  +p = fresh_wrap()
+  use_pair((fst_arr(p), fst_arr(p)))
+
+@unsafe
+def t_ctr_fresh() -> U32:
+  +p = {(fresh(), 0) : Array<U32> & U32}
+  use_pair((fst_arr(p), fst_arr(p)))
+
+@unsafe
+def t_leaf() -> U32:
+  +a = {ALeaf{0} : Array<U32>}
+  use_pair((a, a))
+
+@unsafe
+def t_node() -> U32:
+  +a = {ANode{ALeaf{0}, ALeaf{0}} : Array<U32>}
+  use_pair((a, a))
+
+@unsafe
+def t_curried() -> U32:
+  mk_user()(Array.new(U32, 1n, 0))
+
+@unsafe
+def t_ho_fresh() -> U32:
+  use_ho(+a => use_pair((a, a)), fresh())
+
+@unsafe
+def t_fn_pair() -> U32:
+  unpack_fn_pair((Array.new(U32, 1n, 0), id_u))
+`;
+  writeFileSync(join(dir, "once.bend"), source);
+  expect(await translate("once", {}, [], "once.bend")).toEqual({ code: 0, errors: "" });
+  const mod = (await import(join(dir, "once/wasm/index.js"))).default;
+  for (const fn of ["t_fresh", "t_indirect", "t_wrap", "t_ctr_fresh", "t_leaf", "t_node", "t_curried", "t_ho_fresh", "t_fn_pair"]) {
+    expect(mod[fn]()).toBe(42);
+  }
+}, 60_000);
