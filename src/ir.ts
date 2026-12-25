@@ -432,6 +432,12 @@ function parseIrType(
       "higher-order function types are unsupported in Bend2Rattle subset",
     );
   }
+  if (term.$ === "App") {
+    throw new Bend2RattleUnsupportedError(
+      ctx,
+      "parameterized or compound type (such as Pair, Vector, or a type application) is outside default mode",
+    );
+  }
   throw new Bend2RattleUnsupportedError(ctx, `unsupported type AST node '${term.$}'`);
 }
 
@@ -507,8 +513,18 @@ export function extractIrModule(
   try {
     return lowerModule(bundle, options, relays, boxed, false);
   } catch (error) {
-    if (!options.structural || !(error instanceof NeedsClosures)) throw error;
-    return lowerModule(bundle, options, relays, boxed, true);
+    if (options.structural && error instanceof NeedsClosures) {
+      return lowerModule(bundle, options, relays, boxed, true);
+    }
+    if (!options.structural && error instanceof Bend2RattleUnsupportedError && !error.message.includes("--structural")) {
+      const prefix = `[Bend2Rattle unsupported] ${error.context}: `;
+      const detail = error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message;
+      throw new Bend2RattleUnsupportedError(
+        error.context,
+        `${detail} (default mode only covers the small boot subset; pass --structural to translate the full Bend language)`,
+      );
+    }
+    throw error;
   }
 }
 
@@ -2158,7 +2174,7 @@ function lowerModule(
     for (const def of defs) {
       if (prepared.entries.has(def.fullName)) for (const p of def.params) input(p.type);
       if (def.calls.has(def.shortName) && decreasingParameter(def) === undefined) {
-        throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call");
+        throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call; rewrite the recursion on a strictly shrinking argument");
       }
     }
     for (const rs of requests.values()) for (const r of rs) input(r.answer);
@@ -2457,7 +2473,21 @@ function lowerModule(
         ) {
           hypotheses.push(lowerProp(cur.A, env, `law ${shortName} hyp ${cur.k}`, callsOut));
         } else {
-          const bType = parseType(cur.A, `law ${shortName} binder ${cur.k}`);
+          let bType: IrType;
+          try {
+            bType = parseType(cur.A, `law ${shortName} binder ${cur.k}`);
+          } catch (error) {
+            if (error instanceof Bend2RattleUnsupportedError) {
+              const tv = /\bno target type for '([A-Za-z_]\w*)\^-\d+'/.exec(error.message);
+              if (tv) {
+                throw new Bend2RattleUnsupportedError(
+                  `law ${shortName} binder ${cur.k}`,
+                  `polymorphic type '${tv[1]}' cannot be used in a law; state the law for concrete types instead (such as Nat or Bool)`,
+                );
+              }
+            }
+            throw error;
+          }
           if (structural?.isProposition(cur.A)) {
             throw new Bend2RattleUnsupportedError(`law ${shortName}`, `cannot state the condition ${cur.k}; use equations, and join them with Or or &`);
           }
@@ -2471,7 +2501,7 @@ function lowerModule(
       }
       const conclusion = lowerProp(cur, env, `law ${shortName} conclusion`, callsOut);
       if (structural && [...callsOut].some((fn) => !defByName.has(fn) && !literals?.defines(fn))) {
-        throw new Bend2RattleUnsupportedError(`law ${shortName}`, "it calls a function of a type that no function of the kernel takes");
+        throw new Bend2RattleUnsupportedError(`law ${shortName}`, "it calls a function of a type that no function of the kernel takes; add a concrete helper in the kernel or use concrete types");
       }
       laws.push({
         fullName: name,
@@ -2516,7 +2546,7 @@ function lowerModule(
         def.decreasing = order;
         continue;
       }
-      if (settled) throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call");
+      if (settled) throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call; rewrite the recursion on a strictly shrinking argument");
       // This function has others folded into it, but it only hands on what one
       // of them takes apart. That one has to stand for the recursion, so that
       // the definitions open one argument at a time. Start again.
@@ -2525,7 +2555,7 @@ function lowerModule(
   }
   uncalled.push(...prepared.uncalled().map((name) => stripPrefix(name, kernelNamespace)));
   if (structural && defs.length === 0 && uncalled.length > 0) {
-    throw new Bend2RattleUnsupportedError(uncalled.join(", "), "generic, and nothing uses it at a type");
+    throw new Bend2RattleUnsupportedError(uncalled.join(", "), "generic, and nothing uses it at a type; call it from a concrete function or specialize its types");
   }
   const lost = [...prepared.lostMarks(), ...lostMarks].map((name) => {
     const source = prepared.source(name);

@@ -418,12 +418,12 @@ function assertLocalImportsOnly(
     if (/^import Base\s*(?:#.*)?$/.test(line)) continue;
     const local = /^import (\.{1,2}\/\S+\.bend) as [A-Za-z_]\w*\s*(?:#.*)?$/.exec(line);
     if (!local) {
-      throw new Error(`Disallowed nonlocal/hub/foreign Bend import in ${fileLabel}: ${line.trim()}`);
+      throw new Error(`Disallowed nonlocal/hub/foreign Bend import in ${fileLabel}: ${line.trim()}. Pass --structural to translate multi-file or package imports.`);
     }
     const target = resolve(dirname(fileInScratch), local[1]!);
     if (!allowedInScratch.has(target)) {
       throw new Error(
-        `Bend import escapes declared input set in ${fileLabel}: ${line.trim()}`,
+        `Bend import escapes declared input set in ${fileLabel}: ${line.trim()}. Pass --structural to follow local imports automatically.`,
       );
     }
   }
@@ -477,12 +477,12 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
   const absLaws = opts.lawsPath ? resolve(opts.lawsPath) : null;
   const absProof = opts.proofPath ? resolve(opts.proofPath) : null;
   if (absProof && !absLaws) {
-    throw new Error("--proof requires --laws");
+    throw new Error("--proof requires --laws FILE.bend. Pass --laws LAWS.bend alongside --proof.");
   }
 
   const inputPaths = [absKernel, ...(absLaws ? [absLaws] : []), ...(absProof ? [absProof] : [])];
   if (new Set(inputPaths).size !== inputPaths.length) {
-    throw new TypeError("Kernel, laws, and proof must be distinct files");
+    throw new TypeError("Kernel, laws, and proof must be distinct files. Pass separate .bend files for each.");
   }
   // The inputs, and in structural mode every module that they lead to.
   const modules = new Map<string, Buffer>();
@@ -490,6 +490,9 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
   const queue = [...inputPaths];
   for (const file of queue) {
     if (modules.has(file)) continue;
+    if (!existsSync(file)) {
+      throw new Error(`Input file not found (ENOENT): ${file}. Check the path passed to --kernel/--laws/--proof or your import statement.`);
+    }
     const bytes = readFileSync(file);
     modules.set(file, bytes);
     if (!opts.structural) continue;
@@ -554,7 +557,12 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       bend.book_valid(book);
     } catch (error) {
       const why = error instanceof Error ? error.message : bend.err_show(error);
-      throw new Error(`Bend checker rejected input:\n${why}`, { cause: error });
+      const kernelText = modules.get(absKernel)?.toString("utf8") ?? "";
+      const needsBase =
+        !/^\s*import\s+Base\b/m.test(kernelText) &&
+        /observed\s*:\s*(?:Nat|Bool|String|List|Maybe|U32|F32|Char|Unit|Pair|Array|IO|Either|Empty|Word)\b/.test(why);
+      const hint = needsBase ? '\nHint: add "import Base" at the top of your .bend file to use standard types and functions.' : "";
+      throw new Error(`Bend checker rejected input:\n${why}${hint}`, { cause: error });
     }
 
     const allowedReal = new Set<string>([
@@ -568,7 +576,10 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     }
     for (const declared of allowedInScratch) {
       if (!seen.has(realpathSync(declared))) {
-        throw new TypeError(`Missing declared Bend input in import graph: ${relative(scratch, declared)}`);
+        const rel = relative(scratch, declared);
+        throw new TypeError(
+          `Missing declared Bend input in import graph: ${rel}. Make sure your --laws (and --proof) file imports ${rel} (for example: import ./${basename(rel)} as K).`,
+        );
       }
     }
 
@@ -589,20 +600,21 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
 
     const open = Object.values(book.tlds).filter((t) => t.$ === "Def" && !t.b && t.v === null && t.i === undefined).length;
     if (book.hols > open) {
-      throw new Error(`Bend input contains unresolved holes: holes=${book.hols - open}`);
+      throw new Error(`Bend input contains unresolved holes: holes=${book.hols - open}. Fill in every ?hole before translating.`);
     }
     const proofVerified = Boolean(absProof);
     if (proofVerified && open !== 0) {
-      throw new Error(`Bend proof incomplete: open=${open}`);
+      throw new Error(`Bend proof incomplete: open=${open}. Finish the remaining proof definitions in --proof or pass --allow-unproved-laws.`);
     }
     if (!proofVerified && !opts.allowUnprovedLaws && open !== 0) {
-      throw new Error(
-        `Bend input contains ${open} open laws without --proof (pass --allow-unproved-laws to translate unproved law headers only)`,
-      );
+      const nextStep = absLaws
+        ? "Pass --proof PROOF.bend to check proofs in Bend, or pass --allow-unproved-laws to let Rattle try to prove them."
+        : "Put laws in a separate file passed to --laws LAWS.bend with --proof PROOF.bend or --allow-unproved-laws.";
+      throw new Error(`Bend input contains ${open} open laws without --proof. ${nextStep}`);
     }
     for (const [name, tld] of Object.entries(book.tlds)) {
       if (tld.$ === "Def" && !baseNames.has(name) && !opts.structural && (tld.u || tld.i !== undefined)) {
-        throw new Error(`Disallowed @unsafe or foreign Bend definition: ${name}`);
+        throw new Error(`Disallowed @unsafe or foreign Bend definition: ${name}. Remove @unsafe/foreign or pass --structural.`);
       }
     }
 
@@ -628,7 +640,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     }
     const unsafe = [...relied].filter((name) => { const tld = book.tlds[name]; return tld?.$ === "Def" && tld.u; });
     if (open === 0 && unsafe.length > 0 && !opts.allowUnprovedLaws) {
-      throw new Error(`Bend proof relies on @unsafe: ${unsafe.join(", ")} (pass --allow-unproved-laws to translate unproved law headers only)`);
+      throw new Error(`Bend proof relies on @unsafe: ${unsafe.join(", ")}. Remove @unsafe from the proof, or pass --allow-unproved-laws to translate unproved law headers only.`);
     }
     const libraryNames = new Set(Object.entries(book.tlds).filter(([name, tld]) => {
       const module = moduleOf(name);

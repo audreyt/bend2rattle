@@ -456,7 +456,7 @@ describe("Bend2Rattle compiler", () => {
         // Compile emitted Rust with rustc.
         const rs = join(dir, `${name}.rs`);
         const rlib = join(dir, `${name}.rlib`);
-        writeFileSync(rs, plainRust(kernel).replace(/^ghost \{[^}]*\};\n/gm, ""));
+        writeFileSync(rs, plainRust(kernel));
         const built = Bun.spawnSync(["rustc", "--edition=2021", "--crate-type", "lib", rs, "-o", rlib], { stderr: "pipe" });
         expect(built.exitCode, `${name} rustc failed:\n${built.stderr.toString()}`).toBe(0);
       }
@@ -493,6 +493,146 @@ describe("Bend2Rattle compiler", () => {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
         expect(() => extractIrModule(bundle)).toThrow(/--structural/);
       }
+    });
+  });
+
+  test("README front-page transfer example runs verbatim with --structural --read-back", async () => {
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+    const match = readme.match(/<!-- from examples\/transfer\/kernel\.bend -->\n```python\n([\s\S]*?)```/);
+    expect(match).not.toBeNull();
+    const snippet = match![1]!;
+    expect(snippet).toContain("import Base");
+
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "transfer_copy.bend");
+      const outDir = join(dir, "out");
+      writeFileSync(kPath, snippet);
+      const cli = join(REPO_ROOT, "src", "cli.ts");
+      const res = Bun.spawnSync(
+        ["bun", cli, "--structural", "--read-back", "--kernel", kPath, "--out", outDir],
+        { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const out = res.stdout.toString();
+      expect(out).toContain("ROUNDTRIP functions=2 equations=2 confirmed=2 core=2 reader=0 outside=0 unread=0");
+      expect(out).toContain("Bend2Rattle EMITTED crate=transfer_copy");
+    });
+  }, 30_000);
+
+  test("CLI help, crate-name defaults, actionable errors, mode checks, and clean --out", async () => {
+    const cli = join(REPO_ROOT, "src", "cli.ts");
+    const runCli = (args: string[]) =>
+      Bun.spawnSync(["bun", cli, ...args], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
+
+    // UX-1: bare CLI, -h, --help exit 0 with usage; positional arg gives guidance
+    for (const args of [[], ["-h"], ["--help"]]) {
+      const r = runCli(args);
+      expect(r.exitCode, `args=${args.join(" ")}`).toBe(0);
+      expect(r.stdout.toString()).toContain("usage: bend2rattle");
+    }
+    expect(runCli(["-V"]).exitCode).toBe(0);
+    const pos = runCli(["foo.bend"]);
+    expect(pos.exitCode).toBe(1);
+    expect(pos.stderr.toString()).toContain("--kernel FILE.bend --out DIR");
+
+    await withTempDir(async (dir) => {
+      const kTransfer = join(dir, "transfer.bend");
+      writeFileSync(
+        kTransfer,
+        "import Base\ndef transfer(+a: Nat, +b: Nat) -> Nat & Nat:\n  (a, b)\n",
+      );
+      const kNoBase = join(dir, "no_base.bend");
+      writeFileSync(kNoBase, "def id(x: Nat) -> Nat:\n  x\n");
+      const kHello = join(dir, "my-hello.bend");
+      writeFileSync(kHello, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+      const kLaws = join(dir, "laws.bend");
+      writeFileSync(kLaws, "import Base\nimport ./my-hello.bend as K\nlaw id_id:\n  for x: Nat\n  {K.id(x) == x : Nat}\n");
+      const kProof = join(dir, "proof.bend");
+      writeFileSync(kProof, "import Base\nimport ./my-hello.bend as K\nimport ./laws.bend as L\ndef L.id_id(x):\n  {==}\n");
+
+      // UX-2 & UX-3: missing import Base hints import Base; default mode hints --structural
+      const rNoBase = runCli(["--structural", "--kernel", kNoBase, "--out", join(dir, "o_nb")]);
+      expect(rNoBase.exitCode).toBe(1);
+      expect(rNoBase.stderr.toString()).toContain('add "import Base"');
+
+      const rDefault = runCli(["--kernel", kTransfer, "--out", join(dir, "o_def")]);
+      expect(rDefault.exitCode).toBe(1);
+      expect(rDefault.stderr.toString()).toContain("--structural");
+      expect(rDefault.stderr.toString()).not.toContain("AST node 'App'");
+
+      // UX-4: crate name defaults from --kernel (never press_gen); invalid name suggests a valid one
+      const outDir = join(dir, "o_clean");
+      const rDefCrate = runCli(["--structural", "--kernel", kHello, "--laws", kLaws, "--laws-module", "--allow-unproved-laws", "--out", outDir]);
+      expect(rDefCrate.exitCode, rDefCrate.stderr.toString()).toBe(0);
+      expect(rDefCrate.stdout.toString()).toContain("crate=my_hello");
+      expect(rDefCrate.stdout.toString()).not.toContain("press_gen");
+      expect(existsSync(join(outDir, "src", "laws.rt"))).toBe(true);
+
+      const rBadCrate = runCli(["--structural", "--kernel", kHello, "--crate-name", "my-app", "--out", join(dir, "o_bad")]);
+      expect(rBadCrate.exitCode).toBe(1);
+      expect(rBadCrate.stderr.toString()).toContain("my_app");
+
+      // UX-5: --closures/--dependent refuse --laws accurately (never blame --validate-scalars or silently ignore)
+      for (const mode of ["--closures", "--dependent"]) {
+        const rUnproved = runCli([mode, "--kernel", kHello, "--laws", kLaws, "--allow-unproved-laws", "--out", join(dir, "o_c1")]);
+        expect(rUnproved.exitCode).toBe(1);
+        expect(rUnproved.stderr.toString()).toContain("--structural --laws");
+        expect(rUnproved.stderr.toString()).not.toContain("--validate-scalars");
+
+        const rProved = runCli([mode, "--kernel", kHello, "--laws", kLaws, "--proof", kProof, "--out", join(dir, "o_c2")]);
+        expect(rProved.exitCode).toBe(1);
+        expect(rProved.stderr.toString()).toContain("--structural --laws");
+      }
+
+      // UX-6: re-emitting into outDir removes stale src/laws.rt while keeping unrelated user files
+      writeFileSync(join(outDir, "notes.txt"), "keep me\n");
+      const rReemit = runCli(["--structural", "--kernel", kHello, "--out", outDir]);
+      expect(rReemit.exitCode, rReemit.stderr.toString()).toBe(0);
+      expect(existsSync(join(outDir, "src", "laws.rt"))).toBe(false);
+      expect(readFileSync(join(outDir, "notes.txt"), "utf8")).toBe("keep me\n");
+
+      // UX-6 safety: refuse overlapping --out when kernel lives inside --out/src
+      const overlapDir = join(dir, "overlap");
+      mkdirSync(join(overlapDir, "src"), { recursive: true });
+      const innerKernel = join(overlapDir, "src", "k.bend");
+      writeFileSync(innerKernel, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+      const rOverlap = runCli(["--structural", "--kernel", innerKernel, "--out", overlapDir]);
+      expect(rOverlap.exitCode).toBe(1);
+      expect(rOverlap.stderr.toString()).toContain("overlaps with input file");
+      expect(existsSync(innerKernel)).toBe(true);
+    });
+  }, 30_000);
+
+  test("plainRust strips column-0 ghost blocks and multiline contract clauses", async () => {
+    const sample = [
+      "#![dialect(Rust)]",
+      "ghost { use specs::*; };",
+      "#[total]",
+      "pub fn law_ok()",
+      "    requires {",
+      "        (x : ℕ) → x ≡ x",
+      "    }",
+      "    ensures nested {",
+      "        { (x : ℕ) → x ≡ x }",
+      "    }",
+      "{",
+      "    ghost {",
+      "        let _ = 1;",
+      "    };",
+      "}",
+      "",
+    ].join("\n");
+    const stripped = plainRust(sample);
+    expect(stripped).not.toContain("ghost");
+    expect(stripped).not.toContain("requires");
+    expect(stripped).not.toContain("ensures");
+
+    await withTempDir(async (dir) => {
+      const rs = join(dir, "stripped.rs");
+      const rlib = join(dir, "stripped.rlib");
+      writeFileSync(rs, stripped);
+      const built = Bun.spawnSync(["rustc", "--edition=2021", "--crate-type", "lib", rs, "-o", rlib], { stderr: "pipe" });
+      expect(built.exitCode, built.stderr.toString()).toBe(0);
     });
   });
 });
