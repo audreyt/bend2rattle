@@ -15,6 +15,8 @@ export interface Planned {
   flat: boolean;
   /** Its last step is a call of itself, which is a loop. */
   loops: boolean;
+  /** It or a flat function it calls allocates an array. */
+  allocs: boolean;
 }
 
 export interface Plan {
@@ -109,7 +111,7 @@ function reach(ir: IrModule, layout: Layout, root: IrDef, op: Plan["op"]) {
       refuse(`it uses ${def.shortName}, whose answer depends on the order of the lanes`);
     }
     if (array) return;
-    const planned: Planned = { def, index: defs.size, body: prune(def.body), flat: true, loops: false };
+    const planned: Planned = { def, index: defs.size, body: prune(def.body), flat: true, loops: false, allocs: false };
     defs.set(def.shortName, planned);
     walk(planned.body, check);
   };
@@ -168,6 +170,17 @@ function sort(defs: ReadonlyMap<string, Planned>, op: Plan["op"], ir: IrModule):
     return false;
   };
   while (pass());
+  for (const group of groups) {
+    const own = defs.get(group[0]!)!;
+    if (!own.flat) continue;
+    let allocs = false;
+    walk(own.body, (e) => {
+      if (e.kind !== "Call") return;
+      const kind = op(ir.defByName.get(e.fn)!);
+      if (kind === "new" || kind === "clone" || (kind === undefined && defs.get(e.fn)?.allocs)) allocs = true;
+    });
+    own.allocs = allocs;
+  }
 }
 
 /**

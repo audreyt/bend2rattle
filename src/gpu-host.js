@@ -22,8 +22,8 @@ const ERRORS = [
 ];
 /** The caps that were too small, by the error that says so. */
 const ROOM = { 3: "nodeCap", 4: "taskCap", 5: "heapCap" };
-/** A cap that nobody set grows by itself, up to buffers of this many words. */
-const MOST = 1 << 26;
+/** Default ceiling per buffer in bytes when a cap grows by itself; clamped to what the adapter allows. */
+const DEFAULT_MAX_BUFFER = 512 * 1024 * 1024;
 const SCOPES = ["validation", "out-of-memory", "internal"];
 
 /** What went wrong, for the caller to fall back on. `reason` is a short sentence. */
@@ -52,7 +52,7 @@ function connect(adapterOptions) {
     } catch (cause) {
       throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`WebGPU gave no device: ${cause.message}`);
     }
-    const home = { device, users: 0, lost: null, tail: Promise.resolve(), pipelines: new Map(), buffers: new Map() };
+    const home = { device, users: 0, lost: null, tail: Promise.resolve(), pipelines: new Map(), buffers: new Map(), seen: new Map() };
     home.forget = (why) => {
       home.lost ??= why;
       if (shared === opening) shared = undefined;
@@ -74,7 +74,7 @@ function connect(adapterOptions) {
  * WebGPU or an adapter.
  */
 export async function openGpu(options = {}) {
-  const { target = 16384, taskCap, nodeCap, stepCap = 1 << 22, adapterOptions } = options;
+  const { target = 16384, taskCap, nodeCap, stepCap = 1 << 22, maxBuffer = DEFAULT_MAX_BUFFER, adapterOptions } = options;
   const home = await (shared ??= connect(adapterOptions));
   home.users++;
   let open = true;
@@ -85,14 +85,14 @@ export async function openGpu(options = {}) {
     /**
      * `args`: a Uint32Array in the flat layout. `heap`: the items that the arrays of
      * `args` point into. `heapCap`: the words that the heap may grow to. Without it, and
-     * without `taskCap` and `nodeCap`, a run that needs more starts again with more. Runs
-     * wait for each other: they share the buffers.
+     * without `taskCap` and `nodeCap`, a run that needs more starts again with more, up to
+     * `limit` bytes per buffer (clamped to the adapter). Runs wait for each other: they share the buffers.
      */
-    run(kernel, args, heap = new Uint32Array(0), heapCap = undefined) {
+    run(kernel, args, heap = new Uint32Array(0), heapCap = undefined, limit = maxBuffer) {
       const turn = home.tail.then(async () => {
         if (!open) throw new GpuUnavailable("this GPU was closed");
         if (home.lost) throw new GpuUnavailable(home.lost);
-        const work = grow(home, { target, stepCap }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
+        const work = grow(home, { target, stepCap, maxBuffer: limit }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
         // A lost device may leave a promise of WebGPU unsettled for good.
         work.catch(() => {});
         try {
@@ -102,6 +102,7 @@ export async function openGpu(options = {}) {
           if (!cause?.code) {
             for (const buffer of home.buffers.values()) buffer.destroy();
             home.buffers.clear();
+            home.seen.clear();
           }
           throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`the GPU failed: ${cause?.message ?? cause}`);
         }
@@ -169,18 +170,38 @@ async function read({ buffer }, words) {
 }
 
 /** Run the kernel. Each time that it runs out of a room that the caller did not limit, start again with more. */
-async function grow(home, { target, stepCap }, given, kernel, args, heap) {
+async function grow(home, { target, stepCap, maxBuffer }, given, kernel, args, heap) {
+  const { limits } = home.device;
+  const adapterWords = Math.floor(Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4);
+  const ceilingWords = Math.min(adapterWords, Math.max(0, Math.floor((maxBuffer ?? DEFAULT_MAX_BUFFER) / 4)));
   const { task, node } = kernel.layout;
   const words = { taskCap: Math.max(task, 1), nodeCap: Math.max(node, 1), heapCap: 1 };
-  const caps = { taskCap: 8 * target, nodeCap: 8 * target, heapCap: Math.max(4 * heap.length, 1 << 16) };
-  for (const cap of Object.keys(caps)) caps[cap] = given[cap] ?? caps[cap];
+  const max = {
+    taskCap: Math.min(Math.floor(ceilingWords / words.taskCap), 64 * limits.maxComputeWorkgroupsPerDimension),
+    nodeCap: Math.floor(ceilingWords / words.nodeCap),
+    heapCap: ceilingWords,
+  };
+  const key = `${kernel.layout.heap}\n${kernel.wgsl}`;
+  let seen = home.seen.get(key);
+  if (!seen) home.seen.set(key, seen = {});
+  const base = {
+    taskCap: Math.max(8 * target, seen.taskCap ?? 0),
+    nodeCap: Math.max(8 * target, seen.nodeCap ?? 0),
+    heapCap: Math.max(4 * heap.length, 1 << 16, seen.heapCap ?? 0),
+  };
+  const caps = {};
+  for (const cap of Object.keys(base)) caps[cap] = given[cap] ?? Math.min(base[cap], max[cap]);
   for (;;) {
     try {
-      return await once(home, { target, stepCap, ...caps }, kernel, args, heap);
+      const answer = await once(home, { target, stepCap, ...caps }, kernel, args, heap);
+      for (const cap of Object.keys(caps)) {
+        if (given[cap] === undefined) seen[cap] = Math.max(seen[cap] ?? 0, caps[cap]);
+      }
+      return answer;
     } catch (cause) {
       const cap = ROOM[cause?.code];
-      if (!cap || given[cap] !== undefined || 8 * caps[cap] * words[cap] > MOST) throw cause;
-      caps[cap] *= 8;
+      if (!cap || given[cap] !== undefined || caps[cap] >= max[cap]) throw cause;
+      caps[cap] = Math.min(max[cap], Math.max(caps[cap] * 8, 1));
     }
   }
 }
@@ -193,7 +214,7 @@ function once(home, caps, kernel, args, heap) {
     if (args.length !== layout.args) throw new GpuUnavailable(`${fn} takes ${layout.args} words of arguments, not ${args.length}`);
     const { shape, step, reset } = await pipelines(home, kernel);
     const { limits, queue } = device;
-    const most = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4;
+    const most = Math.floor(Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4);
     // One dispatch has at most 64 lanes for each of its workgroups.
     const taskCap = Math.min(caps.taskCap, Math.floor(most / layout.task), 64 * limits.maxComputeWorkgroupsPerDimension);
     const nodeCap = Math.min(caps.nodeCap, Math.floor(most / Math.max(layout.node, 1)));
@@ -273,12 +294,13 @@ function once(home, caps, kernel, args, heap) {
       if (ran < chunk) throw new GpuUnavailable(`${fn}: the kernel ran out of tasks without an answer`);
     }
 
-    if (used > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`);
-    const result = room("result", layout.answer + used, U.MAP_READ | U.COPY_DST);
+    if (used > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`, 5);
+    const heapOut = (layout.heapOut ?? layout.heap) ? used : 0;
+    const result = room("result", layout.answer + heapOut, U.MAP_READ | U.COPY_DST);
     if (layout.answer > 0) encoder.copyBufferToBuffer(nodes.buffer, 0, result.buffer, 0, 4 * layout.answer);
-    if (used > 0) encoder.copyBufferToBuffer(items.buffer, 0, result.buffer, 4 * layout.answer, 4 * used);
+    if (heapOut > 0) encoder.copyBufferToBuffer(items.buffer, 0, result.buffer, 4 * layout.answer, 4 * heapOut);
     queue.submit([encoder.finish()]);
-    const out = await read(result, layout.answer + used);
+    const out = await read(result, layout.answer + heapOut);
     // A kernel without a heap has left the items as they were.
     return { answer: out.slice(0, layout.answer), heap: layout.heap ? out.slice(layout.answer) : heap, dispatches };
   });

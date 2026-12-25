@@ -157,6 +157,8 @@ type Async = { readonly [K in keyof typeof module]: Later<(typeof module)[K]> };
 export interface GpuOptions {
   /** Let kernels with F32 run. Their last digits can differ from those of WebAssembly. */
   readonly approximate?: boolean;
+  /** Maximum bytes per GPU buffer when growing automatically, clamped to what the adapter allows. */
+  readonly maxBuffer?: number;
   /** Called for each \`!\` of a call, with where it ran. */
   readonly report?: (ran: { readonly call: string; readonly where: "gpu" | "wasm"; readonly reason?: string; readonly dispatches?: number }) => void;
 }

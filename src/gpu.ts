@@ -14,7 +14,14 @@ export interface GpuKernel {
   /** shortName of the function after `!` */
   readonly fn: string;
   readonly wgsl: string;
-  readonly layout: { readonly args: number; readonly answer: number; readonly task: number; readonly node: number; readonly heap: boolean };
+  readonly layout: {
+    readonly args: number;
+    readonly answer: number;
+    readonly task: number;
+    readonly node: number;
+    readonly heap: boolean;
+    readonly heapOut: boolean;
+  };
   /** It computes with F32, whose last digit may differ on a GPU. */
   readonly approximate: boolean;
 }
@@ -43,10 +50,11 @@ function kernel(ir: IrModule, fn: string): GpuKernel {
   const node = Math.max(root.answer, HDR + widest + Math.max(0, ...forks.map((f) => f.answers + frames.get(f.frame)!)));
   const ret = Math.max(1, ...entries.map((e) => e.answer), ...[...plan.defs.values()].filter((p) => !p.flat).map((p) => plan.layout.width(p.def.returnType)));
   const { heap } = plan.layout;
+  const heapOut = heap && (def.params.some((p) => plan.layout.hasArray(p.type)) || plan.layout.hasArray(def.returnType));
   return {
     fn,
     wgsl: shader({ fn, heap, task, node, ret, frames, entries, segments: segments.segs, functions }),
-    layout: { args: root.args, answer: root.answer, task, node, heap },
+    layout: { args: root.args, answer: root.answer, task, node, heap, heapOut },
     approximate: plan.approximate,
   };
 }

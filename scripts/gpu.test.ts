@@ -192,6 +192,24 @@ def seen(+d: Nat, p: Array<U32> & Array<U32>) -> Array<U32> & (Array<U32> & U32)
 def alias(+d: Nat, a: Array<U32>) -> Array<U32> & (Array<U32> & U32):
   seen(d, Array.fork(U32, a))
 
+def scratch_snd(p: Array<U32> & U32) -> U32:
+  (a2, v) = p
+  v
+
+def scratch_one(+k: U32) -> U32:
+  a = Array.new(U32, 10n, k)
+  scratch_snd(Array.get(U32, a, 0))
+
+def scratch_many(+n: Nat, +k: U32, +acc: U32) -> U32:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      scratch_many(p, U32.add(k, 1), U32.add(acc, scratch_one(k)))
+
+def scratch(+n: Nat) -> U32:
+  scratch_many!(n, 1, 0)
+
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
 type W32 is Data:
@@ -274,7 +292,7 @@ const CHAIN = Array.from({ length: MANY }, (_, i) =>
   `\ndef chained(+x: U32) -> U32:\n  link${MANY - 1}!(x)\n`;
 
 interface Answer { readonly wasm: unknown; readonly gpu: unknown; readonly ran: readonly Ran[] }
-type Call = (name: string, args: readonly unknown[], options?: { readonly approximate?: boolean }) => Promise<Answer>;
+type Call = (name: string, args: readonly unknown[], options?: { readonly approximate?: boolean; readonly maxBuffer?: number }) => Promise<Answer>;
 
 const dir = mkdtempSync(join(tmpdir(), "b2r-gpu-"));
 let call: Call;
@@ -425,6 +443,16 @@ test("rounds F32 division and square root as Bend does, and never turns 0 / subn
     expect(ran.map((r) => r.where)).toEqual(["gpu"]);
     expect(gpu).toBe(wasm);
   }
+});
+
+test("reuses scratch arrays in flat functions and respects maxBuffer", async () => {
+  const ok = await call("scratch", [256], { maxBuffer: 64 * 1024 });
+  expect(ok.gpu).toBe(ok.wasm);
+  expect(ok.ran.map((r) => r.where)).toEqual(["gpu"]);
+  const tight = await call("scratch", [256], { maxBuffer: 2048 });
+  expect(tight.gpu).toBe(tight.wasm);
+  expect(tight.ran.map((r) => r.where)).toEqual(["wasm"]);
+  expect(tight.ran[0]!.reason).toContain("heap");
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

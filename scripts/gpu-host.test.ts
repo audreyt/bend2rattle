@@ -236,6 +236,59 @@ test("starts again with more room, unless the caller set a limit", async () => {
   expect((await run(STOP, [0])).answer).toEqual([7]);
 });
 
+test("grows to the ceiling without stopping short, respects maxBuffer, and remembers needed room", async () => {
+  const res = await inPage<{
+    atCap: { answer?: number[]; len?: number; last?: number; refused?: string };
+    overCap: { refused?: string };
+    reach26: { answer?: number[]; refused?: string };
+    submits1: number;
+    submits2: number;
+  }>(`
+    const [take] = $;
+    const capped = await host.openGpu({ target: 64, maxBuffer: 4 * (1 << 20) });
+    const tryRun = async (g, k, args) => {
+      try {
+        const r = await g.run(k, new Uint32Array(args), new Uint32Array(0));
+        return { answer: [...r.answer], len: r.heap.length, last: r.heap.length ? r.heap[r.heap.length - 1] : undefined };
+      } catch (e) {
+        if (!(e instanceof host.GpuUnavailable)) throw e;
+        return { refused: e.message };
+      }
+    };
+    let atCap, overCap;
+    try {
+      atCap = await tryRun(capped, take, [1 << 20]);
+      overCap = await tryRun(capped, take, [(1 << 20) + 1]);
+    } finally {
+      capped.close();
+    }
+    const alloc = { ...take, fn: "alloc", layout: { ...take.layout, heapOut: false } };
+    const reach26 = await tryRun(gpu, alloc, [1 << 26]);
+    const fresh = { ...take, wgsl: take.wgsl + "\\n// remember" };
+    const queue = gpu.device.queue;
+    const orig = queue.submit.bind(queue);
+    let submits = 0;
+    queue.submit = (...a) => { submits++; return orig(...a); };
+    let submits1 = 0, submits2 = 0;
+    try {
+      await gpu.run(fresh, new Uint32Array([1 << 20]), new Uint32Array(0));
+      submits1 = submits;
+      submits = 0;
+      await gpu.run(fresh, new Uint32Array([1 << 20]), new Uint32Array(0));
+      submits2 = submits;
+    } finally {
+      queue.submit = orig;
+    }
+    return { atCap, overCap, reach26, submits1, submits2 };
+  `, TAKE);
+  expect(res.atCap).toEqual({ answer: [0], len: 1 << 20, last: 5 });
+  expect(res.overCap.refused).toContain("heap");
+  expect(res.reach26.refused).toBeUndefined();
+  expect(res.reach26.answer).toEqual([0]);
+  expect(res.submits1).toBeGreaterThan(2);
+  expect(res.submits2).toBe(2);
+});
+
 test("quotes the error of a kernel that does not compile", async () => {
   expect((await run({ ...STOP, wgsl: STOP.wgsl.replace("fail(code)", "fail(nope)") }, [0])).refused).toContain("nope");
   expect((await run({ ...STOP, wgsl: STOP.wgsl.replace("fn reset", "fn rest") }, [0])).refused).toContain("reset");

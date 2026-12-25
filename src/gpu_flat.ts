@@ -12,6 +12,8 @@ interface Shape {
   /** When the parameters are packed into one array, the variable that a loop writes again. */
   readonly pack: string | undefined;
   readonly width: number;
+  /** Saved loc_live when scratch arrays allocated in this function die on return. */
+  readonly mark: string | undefined;
 }
 
 export class Flat extends Body {
@@ -49,22 +51,25 @@ export class Flat extends Body {
         env = bound(env, p.rustName, held);
       });
     }
-    const { lines: body } = this.capture(() => this.last(self.body, env, { self, vars, pack, width }));
+    const mark = layout.heap && self.allocs && !layout.hasArray(self.def.returnType) ? this.names.next("m") : undefined;
+    if (mark !== undefined) lines.push(`let ${mark} = loc_live;`, "loc_in += 1u;");
+    const { lines: body } = this.capture(() => this.last(self.body, env, { self, vars, pack, width, mark }));
     const type = width === 0 ? "" : ` -> ${width === 1 ? "u32" : `array<u32, ${width}>`}`;
     return [
       `// ${self.def.shortName}`,
       `fn def${self.index}(${params.join(", ")})${type} {`,
       ...lines,
       // A lane that has failed, or has run too long, leaves the loop with any answer.
-      ...(self.loops ? ["loop {", "if (tick()) { break; }", ...body, "}", this.give([], width)] : body),
+      ...(self.loops ? ["loop {", "if (tick()) { break; }", ...body, "}", ...this.give([], width, mark)] : body),
       "}",
     ];
   }
 
-  private give(words: Words, width: number): string {
-    if (width === 0) return "return;";
-    if (width === 1) return `return ${words[0] ?? "0u"};`;
-    return `return array<u32, ${width}>(${words.join(", ")});`;
+  private give(words: Words, width: number, mark: string | undefined): string[] {
+    const release = mark === undefined ? [] : ["loc_in -= 1u;", `loc_live = ${mark};`];
+    if (width === 0) return [...release, "return;"];
+    if (width === 1) return [...release, `return ${words[0] ?? "0u"};`];
+    return [...release, `return array<u32, ${width}>(${words.join(", ")});`];
   }
 
   /** `e` as the last thing that the function does. */
@@ -80,7 +85,7 @@ export class Flat extends Body {
           (c) => this.last(c.body, env, shape));
       case "Match":
         return this.chain(this.cases(e.arms, this.expr(e.scrutinee, env)), (c) => this.last(c.body, this.enter(c, env), shape),
-          () => this.out.push(this.give([], shape.width)));
+          () => this.out.push(...this.give([], shape.width, shape.mark)));
       case "Call":
         if (e.fn === shape.self.def.shortName) {
           // All the new values first: one of them may be an old parameter.
@@ -95,6 +100,6 @@ export class Flat extends Body {
           return;
         }
     }
-    this.out.push(this.give(this.expr(e, env), shape.width));
+    this.out.push(...this.give(this.expr(e, env), shape.width, shape.mark));
   }
 }

@@ -27,7 +27,7 @@ async function shared() {
  * @param options `approximate` lets kernels with F32 run, whose last digits can differ from those here.
  *   `report` is told where each `!` ran: `{call, where: "gpu" | "wasm", reason, dispatches}`.
  */
-export async function withGpu(attempt, kernels, { approximate = false, report = () => {} } = {}) {
+export async function withGpu(attempt, kernels, { approximate = false, maxBuffer = undefined, report = () => {} } = {}) {
   // An answer of null means that the call runs in WebAssembly.
   const answers = [];
   for (;;) {
@@ -56,7 +56,7 @@ export async function withGpu(attempt, kernels, { approximate = false, report = 
       if (!(error instanceof Asked)) throw error;
       const { fn } = kernels[error.kernel];
       try {
-        const { answer, heap, dispatches } = await (await shared()).run(kernels[error.kernel], error.args, error.heap);
+        const { answer, heap, dispatches } = await (await shared()).run(kernels[error.kernel], error.args, error.heap, undefined, maxBuffer);
         const words = new Uint32Array(answer.length + heap.length);
         words.set(answer);
         words.set(heap, answer.length);

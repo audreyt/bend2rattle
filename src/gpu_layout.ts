@@ -27,6 +27,7 @@ export class Layout {
   /** A value with an array came by, so the kernel needs the heap. */
   heap = false;
   private readonly widths = new Map<string, number>();
+  private readonly arrays = new Map<string, boolean>();
   private readonly open = new Set<string>();
 
   constructor(readonly ir: IrModule) {}
@@ -37,6 +38,22 @@ export class Layout {
 
   isArray(name: string): boolean {
     return this.adt(name).fullName === "Array";
+  }
+
+  /** Whether a value of `type` holds any array, directly or inside a constructor. */
+  hasArray(type: IrType): boolean {
+    if (type.kind !== "Adt") return false;
+    const known = this.arrays.get(type.name);
+    if (known !== undefined) return known;
+    const adt = this.adt(type.name);
+    if (adt.fullName === "Array") {
+      this.arrays.set(type.name, true);
+      return true;
+    }
+    this.arrays.set(type.name, false);
+    const found = adt.ctors.some((c) => c.fields.some((f) => this.hasArray(f.type)));
+    this.arrays.set(type.name, found);
+    return found;
   }
 
   width(type: IrType): number {

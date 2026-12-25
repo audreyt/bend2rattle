@@ -51,11 +51,46 @@ fn arr_and(start: u32, log: u32, i: u32, v: u32) { _ = atomicAnd(&heap[arr_at(st
 fn arr_or(start: u32, log: u32, i: u32, v: u32) { _ = atomicOr(&heap[arr_at(start, log, i, 7u)], v); }
 fn arr_xor(start: u32, log: u32, i: u32, v: u32) { _ = atomicXor(&heap[arr_at(start, log, i, 8u)], v); }
 
+// Scratch arrays of a flat function whose return type holds no array die when it
+// returns. Keeping up to 8 freed blocks in private memory lets a lane reuse them across
+// calls in the same dispatch without bumping ctl[3]. No other task can ever see them
+// (arrays hold one-word items, flat functions never fork, and var<private> ends with
+// the dispatch), and shadow marks belong to this same t_id.
+var<private> loc_at: array<u32, 8>;
+var<private> loc_sz: array<u32, 8>;
+var<private> loc_live: u32;
+var<private> loc_have: u32;
+var<private> loc_in: u32;
+
 // New items are behind all the others, and no other task knows them yet.
 fn arr_room(log: u32) -> u32 {
+  if (dead) { return 0u; }
   if (log >= 32u) { fail(5u); return 0u; }
+  if (loc_in > 0u) {
+    for (var i = loc_live; i < loc_have; i++) {
+      if (loc_sz[i] == log) {
+        let start = loc_at[i];
+        loc_at[i] = loc_at[loc_live];
+        loc_sz[i] = loc_sz[loc_live];
+        loc_at[loc_live] = start;
+        loc_sz[loc_live] = log;
+        loc_live += 1u;
+        return start;
+      }
+    }
+  }
   let start = atomicAdd(&ctl[3], 1u << log);
   if (start > P.heapCap || (1u << log) > P.heapCap - start) { fail(5u); return 0u; }
+  if (loc_in > 0u && loc_live < 8u) {
+    if (loc_have < 8u) {
+      loc_at[loc_have] = loc_at[loc_live];
+      loc_sz[loc_have] = loc_sz[loc_live];
+      loc_have += 1u;
+    }
+    loc_at[loc_live] = start;
+    loc_sz[loc_live] = log;
+    loc_live += 1u;
+  }
   return start;
 }
 fn arr_new(log: u32, v: u32) -> u32 {

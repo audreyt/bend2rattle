@@ -81,7 +81,9 @@ looks for what it cannot do, throws its answer away, and `report` says why. That
 * a type has no fixed size, such as a list or a tree, or a value is a function. The translator knows this
   beforehand, and prints `NOT ON THE GPU` with the reason;
 * a `Nat` goes above 2^32-1. WGSL has no larger numbers;
-* the recursion, the tasks or the arrays need more room than a kernel has;
+* the recursion, the tasks or the arrays need more room than a kernel has. Buffers grow automatically up
+  to `maxBuffer` bytes (default 512 MiB, clamped to what the adapter allows), and a kernel remembers a size
+  it needed for the next call;
 * it computes with `F32`. Without `approximate: true` those calls stay in WebAssembly and give Bend's
   exact answer. With `approximate: true` they run on the GPU; see [Floating point](#floating-point-approximate-true)
   for what matches Bend there and what may still differ;
