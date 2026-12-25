@@ -2454,7 +2454,7 @@ function lowerModule(
             throw new Bend2RattleUnsupportedError(`law ${shortName}`, `cannot state the condition ${cur.k}; use equations, and join them with Or or &`);
           }
           sayable(bType, false, `law ${shortName} binder ${cur.k}`);
-          const safeName = structural?.names.locals(env.values()).claim(toAnttIdent(cur.k)) ?? toAnttIdent(cur.k);
+          const safeName = (structural?.names.locals(env.values()) ?? new Names(env.values())).claim(toAnttIdent(cur.k));
           binders.push({ name: safeName, type: bType });
           env.set(cur.i, safeName);
           variableTypes.set(cur.i, bType);

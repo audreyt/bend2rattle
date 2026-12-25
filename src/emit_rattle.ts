@@ -378,18 +378,21 @@ function emitAnttExpr(
     }
     case "Let": {
       const nextEnv = new Map(env);
+      let activeReplace = replaceTarget;
       let out = "";
       for (const b of expr.bindings) {
-        const val = emitAnttExpr(b.value, ir, nextEnv, inClause, replaceTarget);
+        const val = emitAnttExpr(b.value, ir, nextEnv, inClause, activeReplace);
         if (ir.structural && b.value.kind === "Var") {
           nextEnv.set(b.name, val);
           continue;
         }
+        const emittedName = avoidAnttCapture(b.name, nextEnv, new Set([b.name]), ir, inClause);
         const annotation = b.type ? ` : ${anttType(b.type, inClause)}` : ir.structural && needsNat(b.value) ? " : \u2115" : "";
-        out += `let ${b.name}${annotation} = ${val} in `;
-        nextEnv.set(b.name, b.name);
+        out += `let ${emittedName}${annotation} = ${val} in `;
+        nextEnv.set(b.name, emittedName);
+        if (activeReplace && callMentionsVar(activeReplace.call, b.name)) activeReplace = undefined;
       }
-      const body = emitAnttExpr(expr.body, ir, nextEnv, inClause, replaceTarget);
+      const body = emitAnttExpr(expr.body, ir, nextEnv, inClause, activeReplace);
       return out ? `(${out}${body})` : body;
     }
     case "Match": {
@@ -405,9 +408,56 @@ function emitAnttExpr(
   }
 }
 
+function envFreeIdents(env: ReadonlyMap<string, string>, exclude: ReadonlySet<string> = new Set()): Set<string> {
+  const out = new Set<string>();
+  for (const [k, v] of env) {
+    if (exclude.has(k)) continue;
+    for (const id of v.match(/[A-Za-z_]\w*/g) ?? []) out.add(id);
+  }
+  return out;
+}
+
+function callMentionsVar(e: IrExpr, name: string): boolean {
+  switch (e.kind) {
+    case "Var": return e.name === name;
+    case "SomeLit": return callMentionsVar(e.value, name);
+    case "ListCons": return callMentionsVar(e.head, name) || callMentionsVar(e.tail, name);
+    case "ListLit": return e.items.some((x) => callMentionsVar(x, name));
+    case "Ctor":
+    case "Prim":
+    case "Call": return e.args.some((x) => callMentionsVar(x, name));
+    case "If": return callMentionsVar(e.cond, name) || callMentionsVar(e.thenBranch, name) || callMentionsVar(e.elseBranch, name);
+    case "Let": return e.bindings.some((b) => callMentionsVar(b.value, name)) || callMentionsVar(e.body, name);
+    case "Match": return callMentionsVar(e.scrutinee, name) || e.arms.some((a) => callMentionsVar(a.body, name));
+    default: return false;
+  }
+}
+
+function avoidAnttCapture(
+  name: string,
+  env: ReadonlyMap<string, string>,
+  exclude: ReadonlySet<string>,
+  ir: IrModule,
+  inClause: boolean,
+  extra: ReadonlySet<string> = new Set(),
+): string {
+  if (!inClause) return name;
+  const free = envFreeIdents(env, exclude);
+  if (!free.has(name) && !extra.has(name) && name !== "result" && name !== "specs") return name;
+  return new Names([
+    ...free,
+    ...env.keys(),
+    ...extra,
+    "result",
+    "specs",
+  ], ir.anttNames ? [ir.anttNames] : []).claim(name);
+}
+
 // A wildcard expands into patterns whose fields must not capture the body.
-function patternNames(ir: IrModule, env: ReadonlyMap<string, string>): Names {
-  return ir.anttNames ? new Names(env.keys(), [ir.anttNames]) : new Names();
+function patternNames(ir: IrModule, env: ReadonlyMap<string, string>, inClause = false): Names {
+  if (!inClause) return ir.anttNames ? new Names(env.keys(), [ir.anttNames]) : new Names();
+  const reserved = [...env.keys(), ...envFreeIdents(env), "result", "specs"];
+  return ir.anttNames ? new Names(reserved, [ir.anttNames]) : new Names(reserved);
 }
 
 // AnTT does not let a case mention the variable that is matched. There it is
@@ -416,10 +466,17 @@ const inCase = (text: string, matched: string, pattern: string) =>
   text.replace(new RegExp(`(?<![\\w.])${matched}(?!\\w)`, "g"), () => pattern);
 
 function caseEnv(
-  env: ReadonlyMap<string, string>, matched: string | undefined, value: string, binds: readonly string[], whole?: string,
+  env: ReadonlyMap<string, string>,
+  matched: string | undefined,
+  value: string,
+  binds: readonly (string | readonly [string, string])[],
+  whole?: string,
 ): Map<string, string> {
   const inner = new Map([...env].map(([k, v]) => [k, matched ? inCase(v, matched, value) : v]));
-  for (const b of binds) inner.set(b, b);
+  for (const b of binds) {
+    if (typeof b === "string") inner.set(b, b);
+    else inner.set(b[0], b[1]);
+  }
   if (whole) inner.set(whole, value);
   return inner;
 }
@@ -448,9 +505,21 @@ function expandMatchArmsForAntt(
   if (!firstPat) {
     throw new Error("Match with only wildcard arm is not supported in AnTT elim");
   }
-  const add = (pattern: string, binds: readonly string[], body: IrExpr, whole?: string): void => {
+  const renameBinds = (origs: readonly string[]): (readonly [string, string])[] => {
+    const exclude = new Set(origs);
+    const taken = new Set<string>();
+    return origs.map((orig) => {
+      const fresh = avoidAnttCapture(orig, env, exclude, ir, inClause, taken);
+      taken.add(fresh);
+      return [orig, fresh] as const;
+    });
+  };
+  const add = (pattern: string, binds: readonly (string | readonly [string, string])[], body: IrExpr, whole?: string): void => {
     const value = binds.length ? `(${pattern})` : pattern;
-    out.push(`${pattern} ↦ ${emitAnttExpr(body, ir, caseEnv(env, matched, value, binds, whole), inClause, replaceTarget)}`);
+    const origBinds = binds.map((b) => (typeof b === "string" ? b : b[0]));
+    const armReplace = replaceTarget && (origBinds.some((b) => callMentionsVar(replaceTarget.call, b)) ||
+      (whole !== undefined && callMentionsVar(replaceTarget.call, whole))) ? undefined : replaceTarget;
+    out.push(`${pattern} ↦ ${emitAnttExpr(body, ir, caseEnv(env, matched, value, binds, whole), inClause, armReplace)}`);
   };
   const rest = (pattern: string, binds: readonly string[]): void => {
     if (wildcard) add(pattern, binds, wildcard.body, wildcard.bind);
@@ -470,31 +539,48 @@ function expandMatchArmsForAntt(
   if (firstPat.kind === "None" || firstPat.kind === "Some") {
     for (const { pattern, body } of explicit) {
       if (pattern.kind === "None") add("None", [], body);
-      else if (pattern.kind === "Some") add(`Some ${pattern.bind}`, [pattern.bind], body);
+      else if (pattern.kind === "Some") {
+        const pairs = renameBinds([pattern.bind]);
+        add(`Some ${pairs[0]![1]}`, pairs, body);
+      }
     }
     if (!explicit.some((a) => a.pattern.kind === "None")) rest("None", []);
-    if (!explicit.some((a) => a.pattern.kind === "Some")) rest("Some opt_v", ["opt_v"]);
+    if (!explicit.some((a) => a.pattern.kind === "Some")) {
+      const v = patternNames(ir, env, inClause).claim("opt_v");
+      rest(`Some ${v}`, [v]);
+    }
     return out;
   }
 
   if (firstPat.kind === "ListNil" || firstPat.kind === "ListCons") {
     for (const { pattern, body } of explicit) {
       if (pattern.kind === "ListNil") add("[]", [], body);
-      else if (pattern.kind === "ListCons") add(`${pattern.head} ∷ ${pattern.tail}`, [pattern.head, pattern.tail], body);
+      else if (pattern.kind === "ListCons") {
+        const pairs = renameBinds([pattern.head, pattern.tail]);
+        add(`${pairs[0]![1]} ∷ ${pairs[1]![1]}`, pairs, body);
+      }
     }
     if (!explicit.some((a) => a.pattern.kind === "ListNil")) rest("[]", []);
-    if (!explicit.some((a) => a.pattern.kind === "ListCons")) rest("list_h ∷ list_t", ["list_h", "list_t"]);
+    if (!explicit.some((a) => a.pattern.kind === "ListCons")) {
+      const names = patternNames(ir, env, inClause);
+      const h = names.claim("list_h");
+      const t = names.claim("list_t");
+      rest(`${h} ∷ ${t}`, [h, t]);
+    }
     return out;
   }
 
   if (firstPat.kind === "NatZero" || firstPat.kind === "NatSucc") {
     for (const { pattern, body } of explicit) {
       if (pattern.kind === "NatZero") add("zero", [], body);
-      else if (pattern.kind === "NatSucc") add(`suc ${pattern.bind}`, [pattern.bind], body);
+      else if (pattern.kind === "NatSucc") {
+        const pairs = renameBinds([pattern.bind]);
+        add(`suc ${pairs[0]![1]}`, pairs, body);
+      }
     }
     if (!explicit.some((a) => a.pattern.kind === "NatZero")) rest("zero", []);
     if (!explicit.some((a) => a.pattern.kind === "NatSucc")) {
-      const p = patternNames(ir, env).claim("nat_p");
+      const p = patternNames(ir, env, inClause).claim("nat_p");
       rest(`suc ${p}`, [p]);
     }
     return out;
@@ -507,11 +593,12 @@ function expandMatchArmsForAntt(
     for (const arm of explicit) {
       const p = arm.pattern as Extract<IrPattern, { kind: "Ctor" }>;
       covered.add(p.ctor);
-      add([sp + p.ctor, ...p.binds].join(" "), p.binds, arm.body);
+      const pairs = renameBinds(p.binds);
+      add([sp + p.ctor, ...pairs.map((x) => x[1])].join(" "), pairs, arm.body);
     }
     for (const ctor of adt.ctors) {
       if (covered.has(ctor.shortName)) continue;
-      const names = patternNames(ir, env);
+      const names = patternNames(ir, env, inClause);
       const binds = ctor.fields.map((f, idx) => names.claim(`${f.rustName}_${idx}`));
       rest([sp + ctor.shortName, ...binds].join(" "), binds);
     }
@@ -1730,11 +1817,17 @@ function emitRustPattern(pat: IrPattern, ir: IrModule): string {
 }
 
 function emitDirectEnsuresClause(plan: DirectLawAttachment, ir: IrModule): string {
+  const used = new Names([
+    ...plan.targetDef.params.map((p) => p.rustName),
+    "result",
+    "specs",
+    ...(ir.anttNames ?? []),
+  ]);
   const env = new Map<string, string>();
   for (const [lawVar, paramExpr] of plan.paramBindings.entries()) {
     env.set(lawVar, paramExpr);
   }
-  for (const q of plan.extraQuantifiers) env.set(q.name, q.name);
+  for (const q of plan.extraQuantifiers) env.set(q.name, used.claim(q.name));
 
   const quantPrefix = plan.extraQuantifiers
     .map((q) => `(${env.get(q.name)} : ${anttType(q.type, true)}) → `)
@@ -1852,18 +1945,59 @@ function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {
         thenBranch: renameExprVars(e.thenBranch, map),
         elseBranch: renameExprVars(e.elseBranch, map),
       };
-    case "Let":
-      return {
-        kind: "Let",
-        bindings: e.bindings.map((b) => ({ name: b.name, value: renameExprVars(b.value, map) })),
-        body: renameExprVars(e.body, map),
+    case "Let": {
+      const nextMap = new Map(map);
+      const bindings: { name: string; value: IrExpr; type?: IrType }[] = [];
+      for (const b of e.bindings) {
+        const value = renameExprVars(b.value, nextMap);
+        const free = new Set([...nextMap.entries()].filter(([k]) => k !== b.name).map(([, v]) => v));
+        const name = free.has(b.name) ? new Names([...free, ...nextMap.keys()]).claim(b.name) : b.name;
+        nextMap.set(b.name, name);
+        bindings.push({ ...b, name, value });
+      }
+      return { kind: "Let", bindings, body: renameExprVars(e.body, nextMap) };
+    }
+    case "Match": {
+      const renamePat = (pat: IrPattern): { pattern: IrPattern; armMap: Map<string, string> } => {
+        const armMap = new Map(map);
+        const claim = (orig: string, exclude: ReadonlySet<string>, taken: Set<string>) => {
+          const free = new Set([...map.entries()].filter(([k]) => !exclude.has(k)).map(([, v]) => v));
+          const fresh = free.has(orig) || taken.has(orig)
+            ? new Names([...free, ...map.keys(), ...taken]).claim(orig)
+            : orig;
+          taken.add(fresh);
+          armMap.set(orig, fresh);
+          return fresh;
+        };
+        const taken = new Set<string>();
+        switch (pat.kind) {
+          case "Wildcard":
+            return { pattern: pat.bind ? { kind: "Wildcard", bind: claim(pat.bind, new Set([pat.bind]), taken) } : pat, armMap };
+          case "Some":
+            return { pattern: { kind: "Some", bind: claim(pat.bind, new Set([pat.bind]), taken) }, armMap };
+          case "NatSucc":
+            return { pattern: { kind: "NatSucc", bind: claim(pat.bind, new Set([pat.bind]), taken) }, armMap };
+          case "ListCons": {
+            const ex = new Set([pat.head, pat.tail]);
+            return { pattern: { kind: "ListCons", head: claim(pat.head, ex, taken), tail: claim(pat.tail, ex, taken) }, armMap };
+          }
+          case "Ctor": {
+            const ex = new Set(pat.binds);
+            return { pattern: { ...pat, binds: pat.binds.map((b) => claim(b, ex, taken)) }, armMap };
+          }
+          default:
+            return { pattern: pat, armMap };
+        }
       };
-    case "Match":
       return {
         kind: "Match",
         scrutinee: renameExprVars(e.scrutinee, map),
-        arms: e.arms.map((a) => ({ pattern: a.pattern, body: renameExprVars(a.body, map) })),
+        arms: e.arms.map((a) => {
+          const { pattern, armMap } = renamePat(a.pattern);
+          return { pattern, body: renameExprVars(a.body, armMap) };
+        }),
       };
+    }
     default:
       return e;
   }

@@ -90,6 +90,14 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   confirmed in `core` by `--read-back` even though Bend refutes it on `0x7fc00001`. `#bits` has
   been removed from `checker/core/f32.bend`, and `--read-back` now reports `outside` whenever a
   function or law uses `F32.bits`. Check whether your 0.1.0 kernel or `LAWS.bend` calls `F32.bits`.
+* **Default-mode law contracts could capture function parameters or local binders.**
+  Without `--structural`, an extra law quantifier, duplicate law binder, `let`/`match` binder, or
+  executable witness parameter that shared a name with a function parameter could shadow it and
+  collapse distinct variables (turning a false premise such as `a != b` into `a != a`), and a call
+  under a shadowing `let`/`match` could be replaced by `result`. Default-mode law lowering now
+  alpha-renames binders away from function parameters, `result`, and live environment identifiers,
+  and never lifts a call whose arguments reference locally shadowed variables. Check any 0.1.0
+  default-mode `ensures` clause where a law binder shared a name with a function parameter.
 
 ## 0.1.0 (2026-12-25)
 

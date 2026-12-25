@@ -391,4 +391,90 @@ describe("Bend2Rattle compiler", () => {
       ).rejects.toThrow(/Disallowed nonlocal\/hub\/foreign/i);
     });
   });
+
+  test("default mode avoids all binder capture between laws, function params, and local binders", async () => {
+    await withTempDir(async (dir) => {
+      const emitDefault = async (tag: string, kernel: string, laws: string) => {
+        const sub = join(dir, tag);
+        mkdirSync(sub, { recursive: true });
+        const kPath = join(sub, "kernel.bend");
+        const lPath = join(sub, "LAWS.bend");
+        writeFileSync(kPath, `import Base\n\n${kernel}\n`);
+        writeFileSync(lPath, `import Base\nimport ./kernel.bend as K\n\n${laws}\n`);
+        const bundle = await loadVerifiedBendBundle({
+          compilerLockPath: COMPILER_LOCK,
+          kernelPath: kPath,
+          lawsPath: lPath,
+          allowUnprovedLaws: true,
+        });
+        const ir = extractIrModule(bundle);
+        const emitted = emitRattleCrate(bundle, ir, { crateName: `cap_${tag}` });
+        return emitted.files.find((f) => f.relPath === "src/kernel.rt")!.content;
+      };
+
+      // Finding 04: extraQuantifier `a` must not capture function param `a` (bound to law var `b`).
+      const rt04 = await emitDefault(
+        "extra",
+        "def f(a: Nat) -> Nat:\n  0n",
+        "law lie:\n  for a: Nat\n  for b: Nat\n  for h: {Nat.is_eq(a, b) == False{} : Bool}\n  {K.f(b) == 999n : Nat}",
+      );
+      expect(rt04).not.toContain("((eqb (a) (a)) ≡ false)");
+      expect(rt04).toContain("(a_2 : ℕ) → ((eqb (a_2) (a)) ≡ false) → (result ≡ 999)");
+
+      // Relative 1: extraQuantifier `a` must not capture argEqualityPremises param `a`.
+      const rtArgEq = await emitDefault(
+        "argeq",
+        "def f(a: Nat) -> Nat:\n  0n",
+        "law const_arg:\n  for a: Nat\n  {K.f(0n) == a : Nat}",
+      );
+      expect(rtArgEq).not.toContain("(a : ℕ) → (a ≡ 0) → (result ≡ a)");
+      expect(rtArgEq).toContain("(a_2 : ℕ) → (a ≡ 0) → (result ≡ a_2)");
+
+      // Relative 2: duplicate law binder names in default mode must stay distinct.
+      const rtDup = await emitDefault(
+        "dup",
+        "def f(x: Nat) -> Nat:\n  0n",
+        "law dup_binder:\n  for x: Nat\n  for h: {x == 0n : Nat}\n  for x: Nat\n  {K.f(x) == 999n : Nat}",
+      );
+      expect(rtDup).not.toMatch(/ensures dup_binder \{ \(x ≡ 0\) → \(result ≡ 999\) \}/);
+      expect(rtDup).toMatch(/ensures dup_binder \{ \(x_2 : ℕ\) → \(x_2 ≡ 0\) → \(result ≡ 999\)|ensures dup_binder \{ \(x_2 : ℕ\) → \(x_2 ≡ 0\) →/);
+
+      // Relative 3: Let binder in law must not capture substituted function param `a`.
+      const rtLet = await emitDefault(
+        "letcap",
+        "def h(x: Nat) -> Nat:\n  x\n\ndef f(a: Nat) -> Nat:\n  0n",
+        "law let_cap:\n  for +b: Nat\n  {K.f(b) == (a : Nat = K.h(b); Nat.add(a, b)) : Nat}",
+      );
+      expect(rtLet).not.toContain("let a = ");
+      expect(rtLet).toContain("(let a_2 = (specs.h (a)) in ((a_2) + (a)))");
+
+      // Relative 4: Match wildcard binder (`opt_v`) in law must not capture substituted function param `opt_v`.
+      const rtMatch = await emitDefault(
+        "matchcap",
+        "def h(x: Maybe<&2, Nat>) -> Maybe<&2, Nat>:\n  x\n\ndef f(opt_v: Nat) -> Nat:\n  0n",
+        "law match_cap:\n  for +b: Nat\n  for x: Maybe<&2, Nat>\n  {K.f(b) == ({\\{None: 0n; _ => b} : Maybe<&2, Nat> -> Nat})(K.h(x)) : Nat}",
+      );
+      expect(rtMatch).not.toContain("Some opt_v ↦ opt_v");
+      expect(rtMatch).toContain("Some opt_v_2 ↦ opt_v");
+
+      // Relative 5: Call under a shadowing Let must not be replaced by `result`.
+      const rtShadowCall = await emitDefault(
+        "shadowcall",
+        "def h(x: Nat) -> Nat:\n  x\n\ndef f(b: Nat) -> Nat:\n  b",
+        "law shadow_call:\n  for +b: Nat\n  {K.f(b) == (b : Nat = K.h(1n); K.f(b)) : Nat}",
+      );
+      expect(rtShadowCall).not.toMatch(/result ≡ \(let b(?:_\d+)? = \(specs\.h \(1\)\) in result\)/);
+      expect(rtShadowCall).toContain("specs.f (");
+
+      // Relative 6: Executable witness params colliding after toSnakeIdent must stay distinct.
+      const rtWitness = await emitDefault(
+        "witness",
+        "def g(x: Nat) -> Nat:\n  x",
+        "law camel_clash:\n  for fooBar: Nat\n  for foo_bar: Nat\n  {K.g(K.g(fooBar)) == foo_bar : Nat}",
+      );
+      expect(rtWitness).not.toContain("(foo_bar: u64, foo_bar: u64)");
+      expect(rtWitness).toContain("foo_bar: u64, foo_bar_2: u64");
+      expect(rtWitness).toContain("(result ≡ foo_bar_2)");
+    });
+  });
 });

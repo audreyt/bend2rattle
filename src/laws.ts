@@ -196,48 +196,77 @@ function collectFreeVars(e: IrExpr, out: Set<string>): void {
 interface CallOccurrence {
   call: Extract<IrExpr, { kind: "Call" }>;
   enclosingCalls: string[];
+  shadowed: boolean;
+}
+
+function patternBinders(p: IrExpr extends never ? never : Extract<IrExpr, { kind: "Match" }>["arms"][number]["pattern"]): string[] {
+  switch (p.kind) {
+    case "Wildcard":
+      return p.bind ? [p.bind] : [];
+    case "Some":
+    case "NatSucc":
+      return [p.bind];
+    case "ListCons":
+      return [p.head, p.tail];
+    case "Ctor":
+      return [...p.binds];
+    default:
+      return [];
+  }
 }
 
 function collectCallsInExpr(
   e: IrExpr,
   enclosing: string[],
   out: CallOccurrence[],
+  shadowed: ReadonlySet<string> = new Set(),
 ): void {
   switch (e.kind) {
     case "Call": {
-      out.push({ call: e, enclosingCalls: [...enclosing] });
+      const fvs = new Set<string>();
+      for (const a of e.args) collectFreeVars(a, fvs);
+      out.push({ call: e, enclosingCalls: [...enclosing], shadowed: [...fvs].some((v) => shadowed.has(v)) });
       const next = [...enclosing, e.fn];
-      for (const a of e.args) collectCallsInExpr(a, next, out);
+      for (const a of e.args) collectCallsInExpr(a, next, out, shadowed);
       return;
     }
     case "SomeLit":
-      collectCallsInExpr(e.value, enclosing, out);
+      collectCallsInExpr(e.value, enclosing, out, shadowed);
       return;
     case "ListNil":
       return;
     case "ListCons":
-      collectCallsInExpr(e.head, enclosing, out);
-      collectCallsInExpr(e.tail, enclosing, out);
+      collectCallsInExpr(e.head, enclosing, out, shadowed);
+      collectCallsInExpr(e.tail, enclosing, out, shadowed);
       return;
     case "ListLit":
-      for (const x of e.items) collectCallsInExpr(x, enclosing, out);
+      for (const x of e.items) collectCallsInExpr(x, enclosing, out, shadowed);
       return;
     case "Ctor":
     case "Prim":
-      for (const a of e.args) collectCallsInExpr(a, enclosing, out);
+      for (const a of e.args) collectCallsInExpr(a, enclosing, out, shadowed);
       return;
     case "If":
-      collectCallsInExpr(e.cond, enclosing, out);
-      collectCallsInExpr(e.thenBranch, enclosing, out);
-      collectCallsInExpr(e.elseBranch, enclosing, out);
+      collectCallsInExpr(e.cond, enclosing, out, shadowed);
+      collectCallsInExpr(e.thenBranch, enclosing, out, shadowed);
+      collectCallsInExpr(e.elseBranch, enclosing, out, shadowed);
       return;
-    case "Let":
-      for (const b of e.bindings) collectCallsInExpr(b.value, enclosing, out);
-      collectCallsInExpr(e.body, enclosing, out);
+    case "Let": {
+      const inner = new Set(shadowed);
+      for (const b of e.bindings) {
+        collectCallsInExpr(b.value, enclosing, out, inner);
+        inner.add(b.name);
+      }
+      collectCallsInExpr(e.body, enclosing, out, inner);
       return;
+    }
     case "Match":
-      collectCallsInExpr(e.scrutinee, enclosing, out);
-      for (const a of e.arms) collectCallsInExpr(a.body, enclosing, out);
+      collectCallsInExpr(e.scrutinee, enclosing, out, shadowed);
+      for (const a of e.arms) {
+        const inner = new Set(shadowed);
+        for (const b of patternBinders(a.pattern)) inner.add(b);
+        collectCallsInExpr(a.body, enclosing, out, inner);
+      }
       return;
   }
 }
@@ -305,6 +334,7 @@ export function planLaws(ir: IrModule): LawPlanningResult {
         continue;
       }
       const first = list[0]!.call;
+      if (list.some((o) => o.shadowed)) continue;
       const allSameArgs = list.every((o) => exprEquals(o.call, first));
       if (!allSameArgs) continue;
       if (first.args.some(exprContainsCall)) continue;
@@ -381,9 +411,10 @@ export function planLaws(ir: IrModule): LawPlanningResult {
         executable = true;
         bodyExpr = law.conclusion.lhs;
         returnType = law.conclusion.eqType;
+        const witnessParams = new Names(["result", "specs"]);
         params = law.binders.map((b) => ({
           name: b.name,
-          rustName: toSnakeIdent(b.name),
+          rustName: witnessParams.claim(toSnakeIdent(b.name)),
           type: b.type,
         }));
       }
