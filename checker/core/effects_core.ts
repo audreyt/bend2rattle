@@ -5876,7 +5876,7 @@ export async function checkEffectsCore(
       for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
     }
 
-    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()]);
+    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()], catalog.deadOps);
     let model: CrateModel;
     try {
       containerTypes(catalog, signatureTypes(catalog));

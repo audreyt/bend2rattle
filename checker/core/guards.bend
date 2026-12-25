@@ -10,8 +10,10 @@ type Look is Data:
   Each{x: T}
 type Did is Data:
   Does{t: T}
-  Picks{c: T, a: T, b: T, env: List<&2, Sb>}
-  Opens{x: T, arms: T, env: List<&2, Sb>}
+  Picks{c: T, a: T, b: T, env: List<&2, Sb>, dead: Bool}
+  Opens{x: T, arms: T, env: List<&2, Sb>, dead: Bool}
+type DeadAllow is Data:
+  DeadAllow{fn: String, ops: List<&2, String>}
 type Known is Data:
   Known{c: String, xs: List<&2, T>}
 
@@ -82,18 +84,43 @@ def plain(t: T, +env: List<&2, Sb>, look: Look) -> T:
 
 # --- What a body computes in any case, so not what is in a branch ---
 
+def head(t: T) -> String:
+  match t:
+    case Nm{s}: s
+    case Ap{f, _}: head(f)
+    case _: ""
+def dead_ops(ds: List<&2, DeadAllow>, +f: String) -> List<&2, String>:
+  match ds:
+    case Nil{}: []
+    case DeadAllow{name, ops} <> r: Bool.pick(List<&2, String>, String.eq(name, f), ops, dead_ops(r, f))
+def dead_nonempty(xs: List<&2, String>) -> Bool:
+  match xs:
+    case Nil{}: False{}
+    case _ <> _: True{}
+def dead_ok(in_dead: Bool, dead: List<&2, String>, t: T) -> Bool:
+  match in_dead:
+    case False{}: True{}
+    case True{}:
+      match t:
+        case Op{o, _, _}: str_in(o, dead)
+        case u: str_in(head(u), dead)
+def add_did(in_dead: Bool, dead: List<&2, String>, +t: T, +acc: List<&2, Did>) -> List<&2, Did>:
+  Bool.pick(List<&2, Did>, dead_ok(in_dead, dead, t), Does{t} <> acc, acc)
 def choice(f: T) -> Bool:
   match f:
     case Ap{Nm{s}, c}: String.eq(s, "cond")
     case Ap{Ap{Nm{s}, c}, a}: String.eq(s, "cond")
     case _: False{}
-def does(+f: T, +x: T, +env: List<&2, Sb>, +acc: List<&2, Did>) -> List<&2, Did>:
+def does(+f: T, +x: T, +env: List<&2, Sb>, +in_dead: Bool, +dead: List<&2, String>, +acc: List<&2, Did>) -> List<&2, Did>:
   match f:
     case Nm{+s}:
-      Does{plain(Ap{Nm{s}, x}, env, Here{})} <> Bool.pick(List<&2, Did>, String.eq(s, "suc"), Does{Op{"+", plain(x, env, Here{}), Nu{"1"}}} <> acc, acc)
+      +rest = Bool.pick(List<&2, Did>, String.eq(s, "suc"), add_did(in_dead, dead, Op{"+", plain(x, env, Here{}), Nu{"1"}}, acc), acc)
+      add_did(in_dead, dead, plain(Ap{Nm{s}, x}, env, Here{}), rest)
     case Ap{Ap{Nm{+s}, +c}, +a}:
-      Bool.pick(Did, String.eq(s, "cond"), Picks{plain(c, env, Here{}), a, x, env}, Does{plain(Ap{Ap{Ap{Nm{s}, c}, a}, x}, env, Here{})}) <> acc
-    case +g: Does{plain(Ap{g, x}, env, Here{})} <> acc
+      Bool.pick(List<&2, Did>, String.eq(s, "cond"),
+        Picks{plain(c, env, Here{}), a, x, env, in_dead} <> acc,
+        add_did(in_dead, dead, plain(Ap{Ap{Ap{Nm{s}, c}, a}, x}, env, Here{}), acc))
+    case +g: add_did(in_dead, dead, plain(Ap{g, x}, env, Here{}), acc)
 def pick_did(b: Bool, t: Unit -> List<&2, Did>, f: Unit -> List<&2, Did>) -> List<&2, Did>:
   match b:
     case True{}: t(Unit{})
@@ -112,20 +139,22 @@ def uses_var(t: T, +v: String) -> Bool:
     case El{x, arms}: Bool.or(uses_var(x, v), uses_var(arms, v))
     case Ar{_, vs, u, n}: Bool.or(Bool.and(Bool.not(str_in(v, vs)), uses_var(u, v)), uses_var(n, v))
     case _: False{}
-def found(t: T, +env: List<&2, Sb>, look: Look, +acc: List<&2, Did>) -> List<&2, Did>:
+def found(t: T, +env: List<&2, Sb>, look: Look, +in_dead: Bool, +dead: List<&2, String>, +acc: List<&2, Did>) -> List<&2, Did>:
   match t look:
-    case Nm{s} Here{}: Does{sb_look(env, s)} <> acc
-    case Ap{+f, +x} Here{}: does(f, x, env, found(f, env, Here{}, pick_did(choice(f), _ => acc, _ => found(x, env, Here{}, acc))))
-    case Op{+o, +x, +y} Here{}: Does{plain(Op{o, x, y}, env, Here{})} <> found(x, env, Here{}, found(y, env, Here{}, acc))
+    case Nm{s} Here{}: add_did(in_dead, dead, sb_look(env, s), acc)
+    case Ap{+f, +x} Here{}: does(f, x, env, in_dead, dead, found(f, env, Here{}, in_dead, dead, pick_did(choice(f), _ => acc, _ => found(x, env, Here{}, in_dead, dead, acc))))
+    case Op{+o, +x, +y} Here{}: add_did(in_dead, dead, plain(Op{o, x, y}, env, Here{}), found(x, env, Here{}, in_dead, dead, found(y, env, Here{}, in_dead, dead, acc)))
     case Le{+v, _, +x, +u} Here{}:
       pick_did(uses_var(u, v),
-        _ => found(x, env, Here{}, found(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, acc)),
-        _ => found(u, env, Here{}, acc))
+        _ => found(x, env, Here{}, in_dead, dead, found(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, in_dead, dead, acc)),
+        _ => pick_did(dead_nonempty(dead),
+          _ => found(x, env, Here{}, True{}, dead, found(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, in_dead, dead, acc)),
+          _ => found(u, env, Here{}, in_dead, dead, acc)))
     case El{+x, +arms} Here{}:
       +px = plain(x, env, Here{})
-      found(x, env, Here{}, opened(List<&2, Did>, known(px, []), c => xs => found(arms, env, Arm{c, xs, No{}}, acc), _ => Opens{px, arms, env} <> acc))
+      found(x, env, Here{}, in_dead, dead, opened(List<&2, Did>, known(px, []), c => xs => found(arms, env, Arm{c, xs, No{}}, in_dead, dead, acc), _ => Opens{px, arms, env, in_dead} <> acc))
     case Ar{c, +vs, +u, +n} Arm{+d, +xs, +hole}:
-      pick_did(String.eq(c, d), _ => found(u, sb_bind(vs, xs, hole, env), Here{}, acc), _ => found(n, env, Arm{d, xs, hole}, acc))
+      pick_did(String.eq(c, d), _ => found(u, sb_bind(vs, xs, hole, env), Here{}, in_dead, dead, acc), _ => found(n, env, Arm{d, xs, hole}, in_dead, dead, acc))
     case _ _: acc
 
 # --- Does the guard ask only for that? ---
@@ -135,25 +164,25 @@ def in_did(did: List<&2, Did>, +t: T) -> Bool:
     case Nil{}: False{}
     case Does{u} <> r: Bool.or(t_eq(t, u), in_did(r, t))
     case _ <> r: in_did(r, t)
-def picked(did: List<&2, Did>, +c: T, +yes: Bool) -> List<&2, Did>:
+def picked(did: List<&2, Did>, +c: T, +yes: Bool, +dead: List<&2, String>) -> List<&2, Did>:
   match did:
     case Nil{}: []
-    case Picks{d, a, b, env} <> r:
-      +rest = picked(r, c, yes)
-      Bool.pick(List<&2, Did>, t_eq(c, d), found(Bool.pick(T, yes, a, b), env, Here{}, rest), rest)
-    case _ <> r: picked(r, c, yes)
+    case Picks{d, a, b, env, ddead} <> r:
+      +rest = picked(r, c, yes, dead)
+      Bool.pick(List<&2, Did>, t_eq(c, d), found(Bool.pick(T, yes, a, b), env, Here{}, ddead, dead, rest), rest)
+    case _ <> r: picked(r, c, yes, dead)
 def opens(did: List<&2, Did>, +x: T) -> List<&2, Did>:
   match did:
     case Nil{}: []
-    case Opens{+y, arms, env} <> r:
+    case Opens{+y, arms, env, ddead} <> r:
       +rest = opens(r, x)
-      Bool.pick(List<&2, Did>, t_eq(x, y), Opens{y, arms, env} <> rest, rest)
+      Bool.pick(List<&2, Did>, t_eq(x, y), Opens{y, arms, env, ddead} <> rest, rest)
     case _ <> r: opens(r, x)
-def in_arm(did: List<&2, Did>, +c: String) -> List<&2, Did>:
+def in_arm(did: List<&2, Did>, +c: String, +dead: List<&2, String>) -> List<&2, Did>:
   match did:
     case Nil{}: []
-    case Opens{x, arms, env} <> r: found(arms, env, Arm{c, [], field(c, x)}, in_arm(r, c))
-    case _ <> r: in_arm(r, c)
+    case Opens{x, arms, env, ddead} <> r: found(arms, env, Arm{c, [], field(c, x)}, ddead, dead, in_arm(r, c, dead))
+    case _ <> r: in_arm(r, c, dead)
 def fits_heres(s: String) -> Bool:
   match s:
     case SNil{}: True{}
@@ -257,11 +286,6 @@ def of_owner(t: T) -> T:
     case Nm{s}: Nm{owner(s)}
     case Ap{f, x}: Ap{of_owner(f), x}
     case x: x
-def head(t: T) -> String:
-  match t:
-    case Nm{s}: s
-    case Ap{f, _}: head(f)
-    case _: ""
 def grows(t: T) -> Bool:
   match t:
     case Op{o, _, _}: str_in(o, ["+", "*"])
@@ -273,24 +297,24 @@ def met(t: T, +did: List<&2, Did>, +guards: List<&2, String>) -> Bool:
     case Ap{Ap{Nm{+f}, +s}, Nu{+n}}:
       Bool.pick(Bool, String.eq(f, "ltb"), Bool.and(String.eq(n, "18446744073709551616"), Bool.and(grows(s), Bool.and(u64_plausible(s), in_did(did, s)))), call_met(Ap{Ap{Nm{f}, s}, Nu{n}}, did, guards))
     case +g: call_met(g, did, guards)
-def asks(t: T, +env: List<&2, Sb>, look: Look, +did: List<&2, Did>, +guards: List<&2, String>) -> Bool:
+def asks(t: T, +env: List<&2, Sb>, look: Look, +did: List<&2, Did>, +guards: List<&2, String>, +dead: List<&2, String>) -> Bool:
   match t look:
     case Nm{+s} Here{}: Bool.or(str_in(s, ["true", "false"]), met(sb_look(env, s), did, guards))
-    case Le{v, _, x, u} Here{}: asks(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, did, guards)
-    case Op{o, x, y} Here{}: Bool.and(String.eq(o, "&&"), Bool.and(asks(x, env, Here{}, did, guards), asks(y, env, Here{}, did, guards)))
+    case Le{v, _, x, u} Here{}: asks(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, did, guards, dead)
+    case Op{o, x, y} Here{}: Bool.and(String.eq(o, "&&"), Bool.and(asks(x, env, Here{}, did, guards, dead), asks(y, env, Here{}, did, guards, dead)))
     case Ap{Ap{Ap{Nm{+f}, +c}, +a}, +b} Here{}:
       +pc = plain(c, env, Here{})
       Bool.pick(Bool, String.eq(f, "cond"),
-        Bool.and(asks(a, env, Here{}, picked(did, pc, True{}), guards), asks(b, env, Here{}, picked(did, pc, False{}), guards)),
+        Bool.and(asks(a, env, Here{}, picked(did, pc, True{}, dead), guards, dead), asks(b, env, Here{}, picked(did, pc, False{}, dead), guards, dead)),
         met(plain(Ap{Ap{Ap{Nm{f}, c}, a}, b}, env, Here{}), did, guards))
     case Ap{f, x} Here{}: met(plain(Ap{f, x}, env, Here{}), did, guards)
     case El{x, +arms} Here{}:
       +px = plain(x, env, Here{})
-      opened(Bool, known(px, []), c => xs => asks(arms, env, Arm{c, xs, No{}}, did, guards), _ => asks(arms, env, Each{px}, opens(did, px), guards))
+      opened(Bool, known(px, []), c => xs => asks(arms, env, Arm{c, xs, No{}}, did, guards, dead), _ => asks(arms, env, Each{px}, opens(did, px), guards, dead))
     case Ar{c, +vs, +u, +n} Arm{+d, +xs, +hole}:
-      Bool.pick(Bool, String.eq(c, d), asks(u, sb_bind(vs, xs, hole, env), Here{}, did, guards), asks(n, env, Arm{d, xs, hole}, did, guards))
+      Bool.pick(Bool, String.eq(c, d), asks(u, sb_bind(vs, xs, hole, env), Here{}, did, guards, dead), asks(n, env, Arm{d, xs, hole}, did, guards, dead))
     case Ar{+c, vs, u, n} Each{+x}:
-      Bool.and(asks(u, sb_bind(vs, [], field(c, x), env), Here{}, in_arm(did, c), guards), asks(n, env, Each{x}, did, guards))
+      Bool.and(asks(u, sb_bind(vs, [], field(c, x), env), Here{}, in_arm(did, c, dead), guards, dead), asks(n, env, Each{x}, did, guards, dead))
     case No{} Each{_}: True{}
     case _ _: False{}
 
@@ -323,21 +347,21 @@ def named(p: T, t: T, +env: List<&2, Sb>) -> List<&2, Sb>:
     case Nm{+s} +t: Bool.pick(List<&2, Sb>, is_constructor(s), env, Sb{s, t} <> env)
     case Ap{f, x} Ap{g, y}: named(f, g, named(x, y, env))
     case _ _: env
-def pair_ok(+l: T, g: T, +m: T, b: T, +guards: List<&2, String>) -> Bool:
+def pair_ok(+l: T, g: T, +m: T, b: T, +guards: List<&2, String>, +dead: List<&2, String>) -> Bool:
   +both = meet(l, m)
   +t = inputs(both, Nu{"#"})
-  Bool.or(Bool.not(meets(both)), asks(g, named(l, t, []), Here{}, found(b, named(m, t, []), Here{}, []), guards))
-def eq_ok(g: Eq, +m: T, b: T, +guards: List<&2, String>) -> Bool:
+  Bool.or(Bool.not(meets(both)), asks(g, named(l, t, []), Here{}, found(b, named(m, t, []), Here{}, False{}, dead, []), guards, dead))
+def eq_ok(g: Eq, +m: T, b: T, +guards: List<&2, String>, +dead: List<&2, String>) -> Bool:
   match g:
-    case Eq{l, t}: pair_ok(bare(flat(l)), flat(t), m, b, guards)
-def rows_ok(+g: Eq, es: List<&2, Eq>, +guards: List<&2, String>) -> Bool:
+    case Eq{l, t}: pair_ok(bare(flat(l)), flat(t), m, b, guards, dead)
+def rows_ok(+g: Eq, es: List<&2, Eq>, +guards: List<&2, String>, +dead: List<&2, String>) -> Bool:
   match es:
     case Nil{}: True{}
-    case Eq{m, b} <> r: Bool.and(eq_ok(g, bare(flat(m)), flat(b), guards), rows_ok(g, r, guards))
-def eqs_ok(gs: List<&2, Eq>, +es: List<&2, Eq>, +guards: List<&2, String>) -> Bool:
+    case Eq{m, b} <> r: Bool.and(eq_ok(g, bare(flat(m)), flat(b), guards, dead), rows_ok(g, r, guards, dead))
+def eqs_ok(gs: List<&2, Eq>, +es: List<&2, Eq>, +guards: List<&2, String>, +dead: List<&2, String>) -> Bool:
   match gs:
     case Nil{}: True{}
-    case +g <> r: Bool.and(rows_ok(g, es, guards), eqs_ok(r, es, guards))
+    case +g <> r: Bool.and(rows_ok(g, es, guards, dead), eqs_ok(r, es, guards, dead))
 def same_inputs(gs: List<&2, String>, fs: List<&2, String>) -> Bool:
   match gs fs:
     case Con{g, Nil{}} Con{f, Nil{}}: String.eq(g, "Bool")
@@ -347,26 +371,28 @@ def inputs_ok(gs: Maybe<&2, List<&2, String>>, fs: Maybe<&2, List<&2, String>>) 
   match gs fs:
     case Some{a} Some{b}: same_inputs(a, b)
     case _ _: False{}
-def guard_ok(+sf: SpecFile, +name: String, +guards: List<&2, String>) -> Bool:
+def guard_ok(+sf: SpecFile, +name: String, +guards: List<&2, String>, +allowed: List<&2, DeadAllow>) -> Bool:
   +f = owner(name)
-  Bool.and(inputs_ok(def_sig(sf, name), def_sig(sf, f)), eqs_ok(def_eqs(sf, name), def_eqs(sf, f), guards))
+  Bool.and(inputs_ok(def_sig(sf, name), def_sig(sf, f)), eqs_ok(def_eqs(sf, name), def_eqs(sf, f), guards, dead_ops(allowed, f)))
 def guards_of(ds: List<&2, DefDecl>, +defs: List<&2, String>, +functions: List<&2, String>) -> List<&2, String>:
   match ds:
     case Nil{}: []
     case DefDecl{_, +name, _, _} <> r:
       +rest = guards_of(r, defs, functions)
       Bool.pick(List<&2, String>, Bool.and(str_in(owner(name), defs), Bool.not(str_in(name, functions))), name <> rest, rest)
-def all_guards_ok(names: List<&2, String>, +sf: SpecFile, +guards: List<&2, String>) -> Bool:
+def all_guards_ok(names: List<&2, String>, +sf: SpecFile, +guards: List<&2, String>, +allowed: List<&2, DeadAllow>) -> Bool:
   match names:
     case Nil{}: True{}
-    case name <> r: Bool.and(guard_ok(sf, name, guards), all_guards_ok(r, sf, guards))
+    case name <> r: Bool.and(guard_ok(sf, name, guards, allowed), all_guards_ok(r, sf, guards, allowed))
 def guard_owners(names: List<&2, String>) -> List<&2, String>:
   match names:
     case Nil{}: []
     case name <> r: owner(name) <> guard_owners(r)
-def guards_ok(+sf: SpecFile, functions: List<&2, String>, required: List<&2, String>) -> Bool:
+def guards_ok_dead(+sf: SpecFile, functions: List<&2, String>, required: List<&2, String>, +allowed: List<&2, DeadAllow>) -> Bool:
   +guards = guards_of(file_defs(sf), all_def_names(file_defs(sf)), functions)
-  Bool.and(no_dups(guard_owners(guards)), Bool.and(all_str_in(required, guards), all_guards_ok(guards, sf, guards)))
+  Bool.and(no_dups(guard_owners(guards)), Bool.and(all_str_in(required, guards), all_guards_ok(guards, sf, guards, allowed)))
+def guards_ok(+sf: SpecFile, functions: List<&2, String>, required: List<&2, String>) -> Bool:
+  guards_ok_dead(sf, functions, required, [])
 
 # --- A guard may be false only where the types leave no input ---
 # no_false gives such an answer no value. For each guard that rules_out names, the proof file

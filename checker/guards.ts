@@ -48,27 +48,35 @@ function plain(c: Catalog, e: Expr): Expr {
   return expr(head, ...args.map((x) => plain(c, x)));
 }
 
+type AlwaysItem = { expr: Expr; inDead: boolean };
+
 // What a body computes in any case, so not what is in a branch. The value of a let comes
 // before the rest, and `suc n` is a sum in Rattle.
-function always(c: Catalog, e: Expr): Expr[] {
+function always(c: Catalog, e: Expr, dead: ReadonlySet<string>, inDead: boolean): AlwaysItem[] {
   const { head, args } = e;
-  const all = (xs: Expr[]) => xs.flatMap((x) => always(c, x));
+  const all = (xs: Expr[], d = inDead) => xs.flatMap((x) => always(c, x, dead, d));
+  const keep = (x: Expr): AlwaysItem[] => (!inDead || dead.has(x.head)) ? [{ expr: x, inDead }] : [];
   if (head === "let") {
-    if (!usesVar(args[0]!.head, args[2]!)) return always(c, args[2]!);
-    return all([args[1]!, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor)]);
+    if (usesVar(args[0]!.head, args[2]!)) {
+      return [...always(c, args[1]!, dead, inDead), ...always(c, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor), dead, inDead)];
+    }
+    if (dead.size > 0) {
+      return [...always(c, args[1]!, dead, true), ...always(c, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor), dead, inDead)];
+    }
+    return always(c, args[2]!, dead, inDead);
   }
-  if (head === "cond") return [e, ...all(args.slice(0, 1))];
+  if (head === "cond") return [{ expr: e, inDead }, ...all(args.slice(0, 1))];
   if (head === "elim") {
     const x = plain(c, args[0]!);
     const clauses = arms(c.specs, e).rows.map((r) => ({ patterns: [r.pattern], body: r.body }));
-    return [...(c.byCtor.has(x.head) ? all([instance(c, { name: head, clauses }, [x])]) : [e]), ...all(args.slice(0, 1))];
+    return [...(c.byCtor.has(x.head) ? all([instance(c, { name: head, clauses }, [x])]) : [{ expr: e, inDead }]), ...all(args.slice(0, 1))];
   }
-  return [e, ...(head === "suc" ? [expr("+", args[0]!, expr("1"))] : []), ...all(args)];
+  return [...keep(e), ...(head === "suc" ? keep(expr("+", args[0]!, expr("1"))) : []), ...all(args)];
 }
 
-function asks(c: Catalog, guard: Expr, bodies: Expr[]): void {
-  const found = bodies.flatMap((body) => always(c, body));
-  const texts = new Set(found.map((e) => JSON.stringify(plain(c, e))));
+function asks(c: Catalog, guard: Expr, bodies: AlwaysItem[], dead: ReadonlySet<string>): void {
+  const found = bodies.flatMap((b) => always(c, b.expr, dead, b.inDead));
+  const texts = new Set(found.map((item) => JSON.stringify(plain(c, item.expr))));
   const computes = (e: Expr) => texts.has(JSON.stringify(e));
   for (const { head, args } of conjuncts(guard)) {
     if (head === "true" || head === "false") continue;
@@ -78,10 +86,14 @@ function asks(c: Catalog, guard: Expr, bodies: Expr[]): void {
     if (head === "ltb" && second!.head === LIMIT && ["+", "*"].includes(first!.head) &&
         numsBelowU64(first!) && minNat(first!) < LIMIT_BIG && computes(first!)) continue;
     const patterns = (xs: Expr[]) => head === "elim" ? xs.slice(1).map((arm) => arm.args[0]) : xs.length;
-    const splits = ["cond", "elim"].includes(head) ? found.filter((e) => e.head === head && same(plain(c, e.args[0]!), first) && same(patterns(e.args), patterns(args))) : [];
+    const splits = ["cond", "elim"].includes(head)
+      ? found.filter((item) => item.expr.head === head && same(plain(c, item.expr.args[0]!), first) && same(patterns(item.expr.args), patterns(args)))
+      : [];
     if (!splits.length) reject(`it asks for more than the function needs: ${head}`);
     const arm = (xs: Expr[], i: number) => head === "elim" ? xs[i]!.args[1]! : xs[i]!;
-    for (let i = 1; i < args.length; i++) asks(c, arm(args, i), splits.map((e) => arm(e.args, i)));
+    for (let i = 1; i < args.length; i++) {
+      asks(c, arm(args, i), splits.map((item) => ({ expr: arm(item.expr.args, i), inDead: item.inDead })), dead);
+    }
   }
 }
 
@@ -167,8 +179,9 @@ export function checkGuards(c: Catalog, required: Iterable<string>, outside?: Pr
       const types = def.types.slice(0, -1);
       if (!same(guard.types, [...types, "Bool"])) reject("it has other inputs than the function");
       cover(c.specs.data, types, guard.clauses.map((r) => r.patterns), name);
+      const dead = c.deadOps.get(owner) ?? new Set<string>();
       for (const row of pairs(c, guard, def)) {
-        asks(c, row.guard, [row.body]);
+        asks(c, row.guard, [{ expr: row.body, inDead: false }], dead);
         checkFalse(c, def, row);
       }
       return [];

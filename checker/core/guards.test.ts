@@ -311,3 +311,177 @@ def shrn_max(a: U32, b: U32, c: Nat) -> U32:
     expect(Object.values(report.checkedBy ?? {})).toEqual(["core"]);
   });
 }, 120_000);
+
+test("accepts dead-let guards that Bend and Rust actually run, while refusing forged dead lets", async () => {
+  // 1. Core: dead let with guarded call (tail_pin shape), arithmetic, branch, nested dead lets, and helper in LAWS.bend.
+  const root = mkdtempSync(join(tmpdir(), "b2r-deadlet-core-"));
+  try {
+    const kernel = join(root, "kernel.bend");
+    const laws = join(root, "LAWS.bend");
+    const crate = join(root, "crate");
+    mkdirSync(crate);
+    writeFileSync(kernel, `import Base
+
+def big(n: Nat) -> Nat:
+  match n:
+    case 0n: 0n
+    case 1n+p: 1n+big(p)
+
+def side(a: Nat, b: Nat) -> Nat:
+  x = big(a)
+  big(b)
+
+def dead_add(a: Nat, b: Nat) -> Nat:
+  x = Nat.add(a, 1n)
+  b
+
+def dead_branch(c: Bool, a: Nat, b: Nat) -> Nat:
+  match c:
+    case True{}:
+      x = big(a)
+      big(b)
+    case False{}:
+      b
+
+def dead_chain(a: Nat, c: Nat) -> Nat:
+  x = big(a)
+  y = big(x)
+  big(c)
+
+def dead_in_dead(a: Nat, b: Nat, c: Nat) -> Nat:
+  f : Unit -> Nat = u =>
+    x = big(a)
+    big(b)
+  y = f(Unit{})
+  big(c)
+`);
+    writeFileSync(laws, `import Base
+import ./kernel.bend as K
+
+def dead_helper(a: Nat, b: Nat) -> Nat:
+  x = K.big(a)
+  K.big(b)
+
+law side_eq:
+  for a: Nat
+  for b: Nat
+  {K.side(a, b) == K.big(b) : Nat}
+
+law helper_eq:
+  for a: Nat
+  for b: Nat
+  {dead_helper(a, b) == K.big(b) : Nat}
+`);
+    const made = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "deadlet_core", "--kernel", kernel, "--laws", laws, "--laws-module", "--allow-unproved-laws", "--out", crate], { cwd: REPO, stderr: "pipe" });
+    if (made.exitCode) throw new Error(made.stderr.toString());
+
+    const honest = await roundtrip(engine, kernel, crate, { laws });
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBe(honest.equations);
+    expect(honest.laws).toBe(2);
+    expect(Object.values(honest.checkedBy ?? {})).toEqual(Array(honest.functions).fill("core"));
+    expect(Object.values(honest.lawsCheckedBy ?? {})).toEqual(["core", "core"]);
+
+    // Moving big_fits(a) into the False branch of dead_branch must still be refused for file_guards_ok / asks.
+    const specPath = join(crate, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    const badBranch = honestSpec.replace("| false ↦ true ]", "| false ↦ (big_fits (a)) ]");
+    expect(badBranch).not.toBe(honestSpec);
+    writeFileSync(specPath, badBranch);
+    const badBranchRes = await roundtrip(engine, kernel, crate, { laws });
+    expect(badBranchRes.unread.map((p) => p.reason).join("\n")).toContain("file_guards_ok");
+    expect(badBranchRes.unread.map((p) => p.reason).join("\n")).toContain("it asks for more than the function needs: big_fits");
+    writeFileSync(specPath, honestSpec);
+
+    // Stripping big(a) from src/kernel.rt side() body while keeping side_fits must be refused.
+    const rtPath = join(crate, "src/kernel.rt");
+    const honestRt = readFileSync(rtPath, "utf8");
+    const badRt = honestRt.replace(/let b2r_local\d+ = big\(a\);/, "");
+    expect(badRt).not.toBe(honestRt);
+    writeFileSync(rtPath, badRt);
+    const badRtRes = await roundtrip(engine, kernel, crate, { laws });
+    expect(badRtRes.unread.map((p) => p.reason).join("\n")).toContain("file_guards_ok");
+    expect(badRtRes.unread.map((p) => p.reason).join("\n")).toContain("it asks for more than the function needs: big_fits");
+    writeFileSync(rtPath, honestRt);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // 2. Reader: dead let with erased-only use and IO (tail_pin shape).
+  await withCrate(`def big(n: Nat) -> Nat:
+  match n:
+    case 0n: 0n
+    case 1n+p: 1n+big(p)
+
+def take_erased(-x: Nat, b: Nat) -> Nat:
+  b
+
+def dead_erased(a: Nat, b: Nat) -> Nat:
+  x = big(a)
+  take_erased!(x, big(b))
+
+def main() -> IO(Unit):
+  IO.print(Nat.show(dead_erased(5n, 3n)))
+`, async (crate, kernel) => {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBe(honest.equations);
+  });
+
+  // 3. Forgery control: Bend function without a dead let cannot forge a dead-let call to another guarded function,
+  //    even if BOTH specs/Lib.antt and src/kernel.rt are edited to include the dead let.
+  await withCrate(`def bomb(n: Nat) -> Nat:
+  Nat.add(n, 1000n)
+
+def id(n: Nat) -> Nat:
+  n
+
+def add_one(a: Nat, b: Nat) -> Nat:
+  Nat.add(a, 1n)
+`, async (crate, kernel, spec) => {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(Object.values(honest.checkedBy ?? {})).toEqual(["core", "core", "core"]);
+
+    const rtPath = join(crate, "src/kernel.rt");
+    const specPath = join(crate, "specs/Lib.antt");
+    const honestRt = readFileSync(rtPath, "utf8");
+
+    // Forged dead-let call bomb(n) inside id(n).
+    const forgedCallSpec = spec.replace(
+      "unfoldable pub id : ℕ → ℕ\nid n = n",
+      "unfoldable pub id : ℕ → ℕ\nid n = (let dead = (bomb (n)) in n)\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = (bomb_fits (n))",
+    );
+    const forgedCallRt = honestRt.replace(
+      /pub fn id\(n: u64\) -> u64\n    ensures def_eq \{ result ≡ specs\.id \(n\) \}\n\{\n    n\n\}/,
+      "pub fn id(n: u64) -> u64\n    requires fits { specs.id_fits (n) ≡ true }\n    ensures def_eq { result ≡ specs.id (n) }\n{\n    let dead = bomb(n);\n    n\n}",
+    );
+    expect(forgedCallSpec).not.toBe(spec);
+    expect(forgedCallRt).not.toBe(honestRt);
+    writeFileSync(specPath, forgedCallSpec);
+    writeFileSync(rtPath, forgedCallRt);
+    const rCall = await roundtrip(engine, kernel, crate);
+    expect(rCall.unread.map((p) => p.reason).join("\n")).toContain("file_guards_ok");
+    expect(rCall.unread.map((p) => p.reason).join("\n")).toContain("it asks for more than the function needs: bomb_fits");
+
+    // Forged dead-let arithmetic piggybacking on add_one's live addition.
+    writeFileSync(rtPath, honestRt);
+    const forgedPiggySpec = spec
+      .replace("add_one a b = ((a) + (1))", "add_one a b = (let dead : ℕ = ((b) + (18446744073709551615)) in ((a) + (1)))")
+      .replace("add_one_fits a b = (ltb (((a) + (1))) (18446744073709551616))", "add_one_fits a b = (((ltb (((b) + (18446744073709551615))) (18446744073709551616))) && ((ltb (((a) + (1))) (18446744073709551616))))");
+    const forgedPiggyRt = honestRt.replace(
+      "a + 1u64",
+      "{ let dead = b + 18446744073709551615u64; a + 1u64 }",
+    );
+    expect(forgedPiggySpec).not.toBe(spec);
+    expect(forgedPiggyRt).not.toBe(honestRt);
+    writeFileSync(specPath, forgedPiggySpec);
+    writeFileSync(rtPath, forgedPiggyRt);
+    const rPiggy = await roundtrip(engine, kernel, crate);
+    expect(rPiggy.unread.map((p) => p.reason).join("\n")).toContain("file_guards_ok");
+    expect(rPiggy.unread.map((p) => p.reason).join("\n")).toContain("it asks for more than the function needs: ltb");
+  });
+}, 120_000);

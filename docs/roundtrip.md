@@ -142,19 +142,19 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/meaning.bend` | 132 | Strict operational semantics, fail-closed `decided` patterns, lazy dispatch |
 | `checker/core/bin.bend` | 259 | Canonical binary naturals, `2^32`/`2^64` arithmetic, `Word(n)`/`U32`/`Char` conversions, `fits_u64` |
 | `checker/core/ranges.bend` | 322 | Numbers below `2^32` and words of the right width wherever the table decodes one |
-| `checker/core/guards.bend` | 401 | What a `_fits` guard may ask for, and where it may be false |
+| `checker/core/guards.bend` | 427 | What a `_fits` guard may ask for, and where it may be false |
 | `checker/core/f32.bend` | 207 | The table of the F32 operations (excluding `F32.bits`), used only if a file has floats |
-| **Spec core subtotal** | **1,825** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
+| **Spec core subtotal** | **1,851** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
 | `checker/core/laws_core.bend` | 770 | One-tree law ASTs, exact printers, readability, parametric equivalence |
-| **Total trusted Bend core** | **2,595** | **All seven trusted `.bend` modules** |
+| **Total trusted Bend core** | **2,621** | **All seven trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
-| `checker/contracts.ts` | 302 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json`, and checks Rust types |
+| `checker/contracts.ts` | 338 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json`, and checks Rust types |
 | `checker/book.ts` | 339 | Runs the pinned Bend compiler and loads the original module |
 
-These two TypeScript files import others. Together that is 5 files with 1,033 lines. Most of
+These two TypeScript files import others. Together that is 5 files with 1,069 lines. Most of
 them parse the text of `src/kernel.rt` and `src/laws.rt`, or run the pinned Bend.
 
-For laws, add 961 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
+For laws, add 1,109 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
 compares its types with the original module, and it uses `checker/catalog.ts` for that, which
 belongs to the reader. So for a function that is `core`, nothing of the reader is trusted, but
 for a law this part still is.
@@ -171,7 +171,7 @@ Everything else in `checker/core/` only writes proofs, or proves lemmas:
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (923 lines), `spec.ts` (5,657 lines), `effects_core.ts` (6,687 lines),
 `laws.ts` (2,536 lines), `spec_common.ts` (730 lines), `f32.ts` (162 lines),
-`ranges.ts` (52 lines) and `guard_proofs.ts` (130 lines). Bend rejects any bad proof from them.
+`ranges.ts` (52 lines) and `guard_proofs.ts` (141 lines). Bend rejects any bad proof from them.
 
 ### Numbers that fit
 
@@ -566,10 +566,10 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 2,595-line Bend core
+For crates checked by the Bend core (`core`), trust the 2,621-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `laws_core.bend`), the per-crate table of names, `checker/contracts.ts`,
-and `checker/book.ts` (1,033 lines with their imports), plus 961 for laws. For crates that fall
+and `checker/book.ts` (1,069 lines with their imports), plus 1,109 for laws. For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text

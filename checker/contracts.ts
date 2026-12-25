@@ -139,11 +139,36 @@ function model(
   adtFields.set(value!, fieldMap);
 }
 
+function extractRustLetOps(body: string): { ops: Set<string>; calls: Set<string> } {
+  const ops = new Set<string>();
+  const calls = new Set<string>();
+  for (let i = 0; i < body.length; i++) {
+    if (!/\blet\s+[A-Za-z_]\w*(?:\s*:\s*[^=;]+)?\s*=/.test(body.slice(i, i + 40))) continue;
+    const m = /^let\s+[A-Za-z_]\w*(?:\s*:\s*[^=;]+)?\s*=\s*/.exec(body.slice(i));
+    if (!m || (i > 0 && /\w/.test(body[i - 1]!))) continue;
+    const start = i + m[0].length;
+    let depth = 0;
+    let end = start;
+    for (; end < body.length; end++) {
+      const ch = body[end]!;
+      if ("({[".includes(ch)) depth++;
+      else if (")}]".includes(ch)) depth--;
+      else if (ch === ";" && depth === 0) break;
+    }
+    const rhs = body.slice(start, end);
+    if (/[\w)\]]\s*\+\s*[\w(]/.test(rhs)) ops.add("+");
+    if (/[\w)\]]\s*\*\s*[\w(]/.test(rhs)) ops.add("*");
+    for (const cm of rhs.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)) calls.add(cm[1]!);
+  }
+  return { ops, calls };
+}
+
 /** The functions that src/kernel.rt has for others, each with what Rattle proves about it. */
 export function contracts(kernel: string) {
   const found = new Map<string, string>();
   const guarded = new Map<string, string>();
   const signatures = new Map<string, RustSignature>();
+  const rawLetOps = new Map<string, { ops: Set<string>; calls: Set<string> }>();
   const types = new Map<string, string>();
   const modelItems: string[] = [];
   const models = new Map<string, string>();
@@ -157,9 +182,11 @@ export function contracts(kernel: string) {
       models.set(m[1]!, m[2]!);
       modelItems.push(item);
     } else if (/^#\[total\] pub fn \w+\([^)]*\)(?: -> [^{}]+)? (?:requires \w+|ensures def_eq) \{/.test(item)) {
-      const [, rust, params, ret, guard, given, target, args] =
-        /^#\[total\] pub fn (\w+)\(([^)]*)\)(?: -> ([^{}]+?))? (?:requires fits \{ specs\.(\w+)((?: \(\w+\))*) ≡ true \} )?ensures def_eq \{ result ≡ specs\.(\w+)((?: \(\w+\))*) \} \{/.exec(item) ??
+      const hm = /^#\[total\] pub fn (\w+)\(([^)]*)\)(?: -> ([^{}]+?))? (?:requires fits \{ specs\.(\w+)((?: \(\w+\))*) ≡ true \} )?ensures def_eq \{ result ≡ specs\.(\w+)((?: \(\w+\))*) \} \{/.exec(item) ??
         reject(`cannot read the contract ${item.slice(0, 90)}`);
+      const [, rust, params, ret, guard, given, target, args] = hm;
+      const fnBody = item.slice(hm[0].length, item.endsWith("}") ? -1 : undefined);
+      rawLetOps.set(target!, extractRustLetOps(fnBody));
       const paramTypes: string[] = [];
       const paramNames: string[] = [];
       if (params!.trim()) {
@@ -201,7 +228,16 @@ export function contracts(kernel: string) {
       }
     }
   };
-  return { found, guarded, signatures, models, adtFields, check };
+  const letOps = new Map<string, Set<string>>();
+  for (const [target, { ops, calls }] of rawLetOps) {
+    const resolved = new Set(ops);
+    for (const c of calls) {
+      const antt = found.get(c);
+      if (antt) resolved.add(antt);
+    }
+    if (resolved.size) letOps.set(target, resolved);
+  }
+  return { found, guarded, signatures, models, adtFields, letOps, check };
 }
 
 // Every row must agree with the actual function contract. Missing rows are
@@ -209,7 +245,7 @@ export function contracts(kernel: string) {
 export function links(text: string, kernel: string) {
   const manifest: unknown = JSON.parse(text);
   if (!manifest || typeof manifest !== "object" || !("runtime_defs" in manifest) || !Array.isArray(manifest.runtime_defs)) reject("missing runtime_defs");
-  const { found, guarded, signatures, models, adtFields, check } = contracts(kernel);
+  const { found, guarded, signatures, models, adtFields, letOps, check } = contracts(kernel);
   const seen = new Set<string>();
   const sources = new Set<string>();
   const rows: Link[] = [];
@@ -232,7 +268,7 @@ export function links(text: string, kernel: string) {
       effects.set(tag, action);
     }
   }
-  return { rows, effects, guarded, signatures, models, adtFields, check };
+  return { rows, effects, guarded, signatures, models, adtFields, letOps, check };
 }
 
 /**

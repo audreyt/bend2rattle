@@ -5299,7 +5299,7 @@ export async function checkSpecCore(
     ];
 
     out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(tableData), eqRefs));
-    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()]);
+    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()], catalog.deadOps);
     out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
 
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
