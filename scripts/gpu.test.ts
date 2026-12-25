@@ -639,6 +639,95 @@ test("pauses and resumes across many dispatches with forks, joins, loops, and sh
   expect(res.raceReason).toContain("same array item");
 });
 
+test("adapts the step budget to dispatch time without adding dispatches to short runs", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const treeK = ks.find((x) => x.fn === "tree");
+
+    // Record P.slice updates written by the adaptive host.
+    const slices = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array) {
+        if (off === 0 && data.length === 8) slices.push(data[5]);
+        else if (off === 20 && data.length === 3) slices.push(data[0]);
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let delayMs = 0;
+    let delayed = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      if (delayMs > 0) {
+        delayed++;
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      return origMap.apply(this, a);
+    };
+
+    try {
+      // 1. Short run: no extra dispatches (2 * 12 + 1 = 25).
+      const gShort = await openGpu();
+      const shortRun = await gShort.run(treeK, new Uint32Array([12, 0]));
+      gShort.close();
+
+      // 2. Slow dispatch: adaptive budget shrinks when dispatches take longer than target, and still answers right.
+      const freshSlow = { ...roundsK, wgsl: roundsK.wgsl + "\\n// slow" };
+      slices.length = 0;
+      delayMs = 90;
+      const gSlow = await openGpu({ dispatchMs: 40 });
+      const slowRun = await gSlow.run(freshSlow, new Uint32Array([1, 0, 400000, 0]));
+      const slowSlices = slices.slice();
+      gSlow.close();
+
+      // 3. Fast dispatch: adaptive budget grows when dispatches finish well under target.
+      const freshFast = { ...roundsK, wgsl: roundsK.wgsl + "\\n// fast" };
+      slices.length = 0;
+      delayMs = 0;
+      const gFast = await openGpu({ dispatchMs: 500 });
+      const fastRun = await gFast.run(freshFast, new Uint32Array([1, 0, 400000, 0]));
+      const fastSlices = slices.slice();
+      gFast.close();
+
+      return {
+        shortDispatches: shortRun.dispatches,
+        slowOk: slowRun.answer[0] === K.rounds_probe(1, 0, 400000),
+        slowDispatches: slowRun.dispatches,
+        slowSlices,
+        delayed,
+        fastOk: fastRun.answer[0] === K.rounds_probe(1, 0, 400000),
+        fastDispatches: fastRun.dispatches,
+        fastSlices,
+      };
+    } finally {
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as {
+    shortDispatches: number;
+    slowOk: boolean;
+    slowDispatches: number;
+    slowSlices: number[];
+    delayed: number;
+    fastOk: boolean;
+    fastDispatches: number;
+    fastSlices: number[];
+  };
+  expect(res.shortDispatches).toBe(25);
+  expect(res.slowOk).toBe(true);
+  expect(res.slowDispatches).toBeGreaterThanOrEqual(3);
+  expect(res.delayed).toBeGreaterThanOrEqual(2);
+  expect(res.slowSlices.length).toBeGreaterThanOrEqual(2);
+  expect(res.slowSlices[1]!).toBeLessThan(res.slowSlices[0]!);
+  expect(res.fastOk).toBe(true);
+  expect(res.fastDispatches).toBeGreaterThanOrEqual(2);
+  expect(res.fastSlices.length).toBeGreaterThanOrEqual(2);
+  expect(res.fastSlices[1]!).toBeGreaterThan(res.fastSlices[0]!);
+});
+
 test("computes everything in WebAssembly where there is no GPU", async () => {
   const page = await open(NO_GPU);
   try {

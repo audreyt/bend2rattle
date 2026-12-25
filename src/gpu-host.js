@@ -9,6 +9,12 @@
 const CTL = 16;
 const MAX_CHUNK = 256;
 const ZERO1 = new Uint32Array(1);
+/** Target ceiling for one dispatch in milliseconds; the adaptive step budget aims below it. */
+const DEFAULT_DISPATCH_MS = 250;
+/** Starting budget in 16-lane-step units: 262,144 for <=16 lanes, 65,536 at 64, 4,096 at 1,024, 256 at 16,384. */
+const INITIAL_WORK = 262144;
+const MIN_SLICE = 1;
+const MAX_SLICE = 0x7fffffff;
 /** What ctl[0] says, by its code. */
 const ERRORS = [
   "",
@@ -76,7 +82,7 @@ function connect(adapterOptions) {
  * WebGPU or an adapter.
  */
 export async function openGpu(options = {}) {
-  const { target = 16384, taskCap, nodeCap, stepCap = 0xffffffff, slice = 0, maxBuffer = DEFAULT_MAX_BUFFER, adapterOptions } = options;
+  const { target = 16384, taskCap, nodeCap, stepCap = 0xffffffff, slice, dispatchMs = DEFAULT_DISPATCH_MS, maxBuffer = DEFAULT_MAX_BUFFER, adapterOptions } = options;
   const home = await (shared ??= connect(adapterOptions));
   home.users++;
   let open = true;
@@ -94,7 +100,7 @@ export async function openGpu(options = {}) {
       const turn = home.tail.then(async () => {
         if (!open) throw new GpuUnavailable("this GPU was closed");
         if (home.lost) throw new GpuUnavailable(home.lost);
-        const work = grow(home, { target, stepCap, slice, maxBuffer: limit }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
+        const work = grow(home, { target, stepCap, slice, dispatchMs, maxBuffer: limit }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
         // A lost device may leave a promise of WebGPU unsettled for good.
         work.catch(() => {});
         try {
@@ -172,7 +178,7 @@ async function read({ buffer }, words) {
 }
 
 /** Run the kernel. Each time that it runs out of a room that the caller did not limit, start again with more. */
-async function grow(home, { target, stepCap, slice, maxBuffer }, given, kernel, args, heap) {
+async function grow(home, { target, stepCap, slice, dispatchMs, maxBuffer }, given, kernel, args, heap) {
   const { limits } = home.device;
   const adapterWords = Math.floor(Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4);
   const ceilingWords = Math.min(adapterWords, Math.max(0, Math.floor((maxBuffer ?? DEFAULT_MAX_BUFFER) / 4)));
@@ -195,7 +201,7 @@ async function grow(home, { target, stepCap, slice, maxBuffer }, given, kernel, 
   for (const cap of Object.keys(base)) caps[cap] = given[cap] ?? Math.min(base[cap], max[cap]);
   for (;;) {
     try {
-      const answer = await once(home, { target, stepCap, slice, ...caps }, kernel, args, heap);
+      const answer = await once(home, { target, stepCap, slice, dispatchMs, ...caps }, seen, kernel, args, heap);
       for (const cap of Object.keys(caps)) {
         if (given[cap] === undefined) seen[cap] = Math.max(seen[cap] ?? 0, caps[cap]);
       }
@@ -209,7 +215,7 @@ async function grow(home, { target, stepCap, slice, maxBuffer }, given, kernel, 
 }
 
 /** One run, alone on the device. */
-function once(home, caps, kernel, args, heap) {
+function once(home, caps, seen, kernel, args, heap) {
   const { device } = home;
   const { layout, fn } = kernel;
   return checked(device, async () => {
@@ -252,7 +258,13 @@ function once(home, caps, kernel, args, heap) {
     // No error, not done, node 0 is the root's, the heap holds the items given, and the root task has id 0.
     const start = new Uint32Array(CTL);
     start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
-    const paramsData = new Uint32Array([caps.target, taskCap, nodeCap, heapCap, caps.stepCap, caps.slice ?? 0, 0, 0]);
+    const fixedSlice = caps.slice !== undefined;
+    const dispatchMs = Math.max(1, caps.dispatchMs ?? DEFAULT_DISPATCH_MS);
+    const aimMs = dispatchMs * 0.7;
+    const prior = !fixedSlice && seen.dispatchMs === dispatchMs ? seen : undefined;
+    let curSlice = fixedSlice ? caps.slice : (prior?.slice ?? INITIAL_WORK);
+    let curWork = fixedSlice ? 0 : (prior?.work ?? INITIAL_WORK);
+    const paramsData = new Uint32Array([caps.target, taskCap, nodeCap, heapCap, caps.stepCap, curSlice, 0, curWork]);
     queue.writeBuffer(params.buffer, 0, paramsData);
     queue.writeBuffer(ctl.buffer, 0, start);
     queue.writeBuffer(tasks[0].buffer, 0, new Uint32Array([0, 0, 0, 0, 0, 1, ...args]));
@@ -268,8 +280,11 @@ function once(home, caps, kernel, args, heap) {
     let dispatches = 0;
     let used = 0;
     let stopYield = 0;
+    let floorMs = 0;
+    let prevSlow = null;
     for (let chunk = 4, pair = 0; ; ) {
       const pair0 = pair;
+      const t0 = performance.now();
       const words = await checked(device, () => {
         for (let i = 0; i < chunk; i++, pair ^= 1) {
           const pass = encoder.beginComputePass();
@@ -287,6 +302,7 @@ function once(home, caps, kernel, args, heap) {
         encoder = device.createCommandEncoder();
         return read(status, CTL + chunk);
       });
+      const dt = Math.max(0, performance.now() - t0);
       const skipped = words[6];
       const executed = chunk - skipped;
       const ran = words.subarray(CTL, CTL + executed).filter((count) => count > 0).length;
@@ -303,10 +319,35 @@ function once(home, caps, kernel, args, heap) {
       if (words[5] !== stopYield) {
         stopYield = words[5];
         paramsData[6] = stopYield;
-        queue.writeBuffer(params.buffer, 24, paramsData.subarray(6, 7));
+        if (!fixedSlice) {
+          const lastTasks = words[CTL + executed - 1] || 1;
+          const scale = Math.max(1, (lastTasks + 15) >>> 4);
+          const usedLimit = Math.min(curSlice, curWork > 0 ? Math.max(1, Math.floor(curWork / scale)) : curSlice);
+          if (dt < floorMs) floorMs = dt * 0.5;
+          // If shrinking the slice barely changed dt, separate fixed round-trip latency from GPU compute time.
+          if (prevSlow && usedLimit < prevSlow.limit * 0.7 && dt > prevSlow.dt * 0.75) {
+            const est = (prevSlow.limit * dt - usedLimit * prevSlow.dt) / (prevSlow.limit - usedLimit);
+            floorMs = Math.max(floorMs, Math.min(dt * 0.95, Math.max(0, est)));
+          }
+          const computeDt = Math.max(1, dt - floorMs);
+          const ideal = usedLimit * (aimMs / computeDt);
+          prevSlow = computeDt > aimMs ? { limit: usedLimit, dt } : null;
+          curSlice = computeDt <= aimMs
+            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 4))))
+            : Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(ideal)));
+          curWork = Math.min(MAX_SLICE, Math.max(MIN_SLICE, curSlice * scale));
+          paramsData[5] = curSlice;
+          paramsData[7] = curWork;
+          seen.dispatchMs = dispatchMs;
+          seen.slice = curSlice;
+          seen.work = curWork;
+        }
+        queue.writeBuffer(params.buffer, 20, paramsData.subarray(5, 8));
         if (skipped > 0) queue.writeBuffer(ctl.buffer, 24, ZERO1);
         chunk = 1;
-      } else {
+      } else if (dt > aimMs) {
+        chunk = Math.max(1, Math.floor(chunk * (aimMs / dt)));
+      } else if (dt < aimMs / 4) {
         chunk = Math.min(2 * chunk, MAX_CHUNK);
       }
     }
