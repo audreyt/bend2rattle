@@ -224,6 +224,34 @@ loader makes every call name its instance. List recursion remains
 explicit. Copying a remaining slice into an owned vector can be costly;
 the examples do not establish a complexity bound.
 
+## On a real GPU
+
+By default, `bun run verify:gpu` and `bun scripts/gpu-programs.ts` start headless Chrome with SwiftShader
+(WebGPU computed on the CPU), so they run anywhere without a GPU driver. Pass Chrome flags in `CHROME_FLAGS`
+to run the same checks on a real GPU (and set `CHROME` if neither `chromium` nor `google-chrome` is on
+`PATH`):
+
+**macOS (Apple Silicon / Metal):**
+
+```sh
+CHROME_FLAGS="--enable-unsafe-webgpu" bun run verify:gpu
+CHROME_FLAGS="--enable-unsafe-webgpu" bun scripts/gpu-programs.ts path/to/bend --json
+```
+
+**Linux (NVIDIA Vulkan):**
+
+```sh
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
+export CHROME_FLAGS="--enable-unsafe-webgpu --use-angle=vulkan --enable-features=Vulkan --disable-vulkan-surface"
+bun run verify:gpu
+bun scripts/gpu-programs.ts path/to/bend --json
+```
+
+Headless Chromium on Linux falls back to SwiftShader without an error if Vulkan cannot open the card, so
+verify `adapter.info.vendor` and `adapter.info.isFallbackAdapter` (see
+[Checking the adapter](wasm.md#checking-the-adapter)) before trusting a real-GPU run. The tests that expect
+no WebGPU adapter pass `--disable-gpu`, which disables WebGPU on both macOS and Linux.
+
 ## Reference results
 
 Run `bun run check` and `bun run verify:local` after setup. The following

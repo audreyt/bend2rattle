@@ -77,7 +77,10 @@ The `!` has to be in a function that you call. One in `main` counts only there.
 **The answer is the same, or the call runs in WebAssembly.** A GPU does less than Bend, so each kernel
 looks for what it cannot do, throws its answer away, and `report` says why. That happens if
 
-* there is no WebGPU, or the device is lost;
+* there is no WebGPU, or the device is lost. Right after a browser starts, Chrome on Linux can say
+  once that there is no adapter and find it on the next call; `gpu-host.js` asks a second time
+  automatically. Multiple generated modules imported into the same page share one WebGPU device, and
+  drop buffers that a later run does not need;
 * a type has no fixed size, such as a list or a tree, or a value is a function. The translator knows this
   beforehand, and prints `NOT ON THE GPU` with the reason;
 * a `Nat` goes above 2^32-1. WGSL has no larger numbers;
@@ -116,8 +119,11 @@ What a caller can rely on with `approximate: true`:
 
 * **Normal numbers.** `+`, `-`, `*`, `/`, `sqrt`, `neg`, `abs`, `floor`, `ceil`, `trunc`, comparisons and
   integer conversions round normal values (magnitudes from `2^-126` up) to nearest even, as Bend does.
-  WGSL permits up to 2.5 ULP on `/` and `sqrt`, so the kernel refines them with Markstein FMA steps in the
-  middle range and integer remainder correction at extreme exponents.
+  WGSL permits up to 2.5 ULP on `/` and `sqrt`, and gives `fma(a, b, c)` only the accuracy of `a * b + c`,
+  so a driver may round `fma` twice (as SwiftShader on x86-64 does). Each kernel checks at run time from
+  uniform inputs whether `fma` rounds once: where it does, it refines `/` and `sqrt` with Markstein FMA
+  steps in the middle range and integer remainder correction outside it; where it does not, it uses the
+  integer path for every input.
 * **No unintended contraction and one NaN.** Separate helpers for `*` and `+` keep `(a * b) + c` from
   contracting to one FMA, every `NaN` becomes `0x7fc00000`, and `0.0 / subnormal` returns signed `0.0`
   rather than `NaN`.
@@ -125,21 +131,48 @@ What a caller can rely on with `approximate: true`:
 What a caller cannot rely on with `approximate: true`:
 
 * **Subnormal numbers** (`0 < |x| < 2^-126`). WGSL permits a GPU to flush subnormal inputs and results to
-  zero (FTZ). On Apple M5 Max Metal (`apple` / `metal-3`), `+`, `-`, `*`, `ceil`, `sqrt` and comparisons
-  flush subnormals to `0.0` (so `ceil(2^-149)` becomes `0.0` instead of `1.0`, and `0.0 == 2^-149` is
-  `true`). Subnormal quotients from `/` flush to signed `0.0` as well.
-* **Other GPU drivers.** WGSL leaves float rounding looser than IEEE 754; if bit-exact answers on every
-  input including subnormals are required, omit `approximate: true`.
+  zero (FTZ). On Apple M5 Max Metal (`apple` / `metal-3`), NVIDIA GB10 (`nvidia`), NVIDIA RTX 5090
+  (`nvidia` / `blackwell`) and SwiftShader on x86-64 (`google` / `swiftshader`), `+`, `-`, `*`, `/`,
+  `sqrt` and comparisons flush subnormals to `0.0` (so `0.0 == 2^-149` is `true`). On Apple Metal and
+  SwiftShader on x86-64, `ceil` flushes subnormals to `0.0` as well (so `ceil(2^-149)` becomes `0.0`
+  instead of `1.0`).
+* **Untested GPU drivers.** AMD, Intel and phones were not tried. WGSL permits looser float rounding than
+  IEEE 754; if bit-exact answers on every input including subnormals are required, omit `approximate: true`.
 
-Measured on Apple M5 Max Metal (`apple` / `metal-3`, `isFallbackAdapter: false`):
+Measured on NVIDIA RTX 5090 (both the FMA fast path and the forced integer path) and on SwiftShader on
+x86-64 (automatic integer path): **0 differences** across all 16,777,216 normal `sqrt` mantissas, all
+8,388,608 normal `1 / x` reciprocals, 8,280,398 random normal `/` pairs (4,139,950 on SwiftShader),
+2,000,000 closest-to-midpoint `/` pairs (1,000,000 on SwiftShader), and 1,048,576 extreme-exponent `sqrt`
+values, plus 0 normal-number differences in `stress-f32.ts` on both. `nbody` (`2215450620` small,
+`3516450380` big) and `raytrace` (`402971` small, `1924309504` big) match Bend's C bit-for-bit.
 
-* **Before refinement:** hardware `/` differed on 47/200 normal pairs (up to 1 ULP), `sqrt` differed on
-  57/200 normal inputs (up to 2 ULP), `0.0 / 2^-149` gave `NaN`, and `nbody` (`3607980630` vs Bend's
-  `2215450620`) and `raytrace` (`402979` vs `402971`) diverged.
-* **After refinement:** 0 differences across all 16,777,216 normal `f32` `sqrt` mantissas, all 8,388,608
-  normal `1 / x` reciprocals, 702,364 closest-to-midpoint normal `/` pairs, and `stress-f32.ts` normal
-  sweeps. `nbody` (`2215450620` small, `3516450380` big) and `raytrace` (`402971` small, `1924309504` big)
-  match Bend bit-for-bit, with `nbody` big at 49.4 ms vs 44.2 ms before (+11.8%).
+### Checking the adapter
+
+Headless Chromium on Linux falls back to SwiftShader without a warning unless the Vulkan flags are set. To
+see which adapter a page actually opened (asking twice, as `gpu-host.js` does, because a freshly started
+browser on Linux can answer `null` once before finding the card):
+
+```js
+const adapter = (await navigator.gpu.requestAdapter()) ?? (await navigator.gpu.requestAdapter());
+console.log(adapter?.info.vendor, adapter?.info.architecture, adapter?.info.isFallbackAdapter);
+```
+
+A real GPU has `isFallbackAdapter: false` and a hardware vendor such as `"apple"` or `"nvidia"`.
+SwiftShader reports `vendor: "google"`, `architecture: "swiftshader"`, `isFallbackAdapter: true`. See
+[On a real GPU](verification.md#on-a-real-gpu) for the Chrome flags on Linux and macOS.
+
+### What was measured where
+
+All runs below matched Bend's C and WebAssembly answers (`different=0` on all 68 programs in Bend's
+repository with `!`: 21 on GPU, 3 on GPU with `approximate: true`, 37 in WebAssembly, 7 not compared; 0
+normal-number differences in `stress-f32.ts`). AMD, Intel and phones were not tried.
+
+| Adapter (`vendor` / `architecture`) | OS | Big benchmarks (median ms, GPU) | Notes |
+| --- | --- | --- | --- |
+| Apple M5 Max (`apple` / `metal-3`) | macOS ARM64 | `mandelbrot` 19.0 (Wasm 4,504), `nbody` 49.5 (Wasm 4,295), `raytrace` 2,086 (Wasm 6,575), `gameoflife` 2,484 (Wasm 6,281) | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32` |
+| NVIDIA GB10 (`nvidia`) | Linux ARM64 | `bfs` 926, `editdist` 739, `gameoflife` 1,079, `histogram` 5,532, `mandelbrot` 38.5 | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32` (`queens` big skipped after driver reset) |
+| NVIDIA RTX 5090 (`nvidia` / `blackwell`) | Linux x86-64 | `bfs` 329, `editdist` 276, `gameoflife` 710, `histogram` 4,719, `mandelbrot` 25.0, `terrain` 344, `nbody` 51.9, `raytrace` 1,630 | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32`, exhaustive F32 sweeps, 49/49 benchmark sizes on one page |
+| SwiftShader (`google` / `swiftshader`, fallback) | Linux x86-64 | — (CPU emulation) | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32`, exhaustive F32 sweeps (`fma` rounds twice -> integer path) |
 
 ## What is left out
 
