@@ -85,3 +85,26 @@ test("escapes user names that collide with writer or glue identifiers", async ()
   expect(dts).toContain("type b2r_Later<F>");
   expect(dts).toContain("type b2r_Async =");
 });
+
+test("renames user types that collide with Rust prelude, primitives, or support code", async () => {
+  const prelude = [
+    "Copy", "Send", "Sized", "Sync", "Unpin", "Drop",
+    "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce",
+    "Box", "ToOwned", "Clone", "PartialEq", "PartialOrd", "Eq", "Ord",
+    "AsRef", "AsMut", "Into", "From", "Default",
+    "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator",
+    "Option", "ToString", "Vec", "TryFrom", "TryInto", "FromIterator",
+    "Future", "IntoFuture",
+    "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
+    "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+    "std", "core", "alloc",
+    "Self", "Model", "Infallible", "MaybeNan", "FloatCast",
+    "Wire", "Flat", "Words", "Shelf", "Place",
+  ];
+  const types = prelude.map((n, i) => `type ${n} is Data:\n  C${i}{x: Nat}\ndef get${i}(p: ${n}) -> Nat:\n  match p:\n    case C${i}{x}: x`).join("\n");
+  const { files } = await translate(types);
+  const kernelRs = files.find((f) => f.relPath === "wasm/kernel.rs")!.content;
+  for (const n of prelude) {
+    expect(kernelRs).not.toMatch(new RegExp(`^pub struct ${n} \\{`, "m"));
+  }
+});

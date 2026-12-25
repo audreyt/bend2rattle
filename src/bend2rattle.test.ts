@@ -422,4 +422,13 @@ describe("Bend2Rattle compiler", () => {
       expect(kernel).toContain("b_rt_list_get_nat");
     });
   });
+
+  test("rejects boot-mode user types that collide with Rust prelude or support code", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "vec_boot.bend");
+      writeFileSync(kPath, "import Base\ntype Vec is Data:\n  Vec{x: Nat}\ndef f(v: Vec) -> Nat:\n  match v:\n    case Vec{x}: x\n");
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
+      expect(() => extractIrModule(bundle)).toThrow("type name collides with Rust's prelude or support code");
+    });
+  });
 });

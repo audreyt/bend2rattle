@@ -1,6 +1,6 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.ts";
-import { fieldNames, lawNames, literalName, Names, qualifyPrefix, spelling, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
+import { fieldNames, isReservedType, lawNames, literalName, Names, qualifyPrefix, spelling, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
 import { shareArrays } from "./cells.ts";
@@ -562,6 +562,9 @@ function lowerModule(
 
   for (const [fullName, raw] of rawAdts) {
     const shortName = stripPrefix(fullName, kernelNamespace);
+    if (isReservedType(shortName)) {
+      throw new Bend2RattleUnsupportedError(shortName, "type name collides with Rust's prelude or support code; use --structural");
+    }
     const ctors: IrAdtCtor[] = [];
     for (const c of raw.c) {
       const loweredC = bend.term_lower(c.T, 0);

@@ -11,6 +11,7 @@ impl FloatCast<f32> for f64 { fn cast(self) -> f32 { self as f32 } }
 export function plainRust(kernel: string): string {
   return kernel
     .replace(/^#!\[dialect\(Rust\)\]\n/, "")
+    .replace(/^use core::convert::Infallible;\n/m, "use ::core::convert::Infallible;\n")
     .replace(/^use core::marker::Model;\n/m, "")
     .replace(/^use core::num::MaybeNan;\nuse core::num::casts::FloatCast;\n/m, CASTS)
     .replace(/\bMaybeNan::<f(?:32|64)>::new\(/g, "(")

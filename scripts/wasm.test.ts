@@ -544,3 +544,69 @@ def opt_inc(o: Maybe<Nat>) -> Maybe<Nat>:
   expect(() => mod.opt_inc({ $: "Some", value: MAX })).toThrow(RangeError);
   expect(() => mod.opt_inc({ $: "Some", value: OVER })).toThrow(TypeError);
 }, 60_000);
+
+test("compiles and runs user types named Vec and other Rust prelude or support names with --read-back", async () => {
+  const source = `import Base
+
+type Vec is Data:
+  Vec{x: Nat}
+type Box is Data:
+  Box{x: Nat}
+type usize is Data:
+  Usize{x: Nat}
+type std is Data:
+  Std{x: Nat}
+type core is Data:
+  Core{x: Nat}
+type Clone is Data:
+  MkC{x: Nat}
+type From is Data:
+  MkF{x: Nat}
+type TryFrom is Data:
+  MkTF{x: Nat}
+type Option is Data:
+  MkO{x: Nat}
+type Model is Data:
+  MkM{x: Nat}
+type FloatCast is Data:
+  MkFC{x: Nat}
+
+def fst_arr(p: Array<Nat> & Nat) -> Nat:
+  (_, v) = p
+  v
+
+def use_arr(a: Array<Nat>, v: Nat) -> Nat:
+  fst_arr(Array.swap(Nat, Array.new(Nat, 1n, fst_arr(Array.get(Nat, a, 0))), 0, v))
+
+def mix(v: Vec, b: Box, u: usize, s: std, c: core, cl: Clone, fr: From, tf: TryFrom, o: Option, m: Model, fc: FloatCast, a: Array<Nat>) -> Nat:
+  match v:
+    case Vec{x1}:
+      match b:
+        case Box{x2}:
+          match u:
+            case Usize{x3}:
+              match s:
+                case Std{x4}:
+                  match c:
+                    case Core{x5}:
+                      match cl:
+                        case MkC{x6}:
+                          match fr:
+                            case MkF{x7}:
+                              match tf:
+                                case MkTF{x8}:
+                                  match o:
+                                    case MkO{x9}:
+                                      match m:
+                                        case MkM{x10}:
+                                          match fc:
+                                            case MkFC{x11}:
+                                              Nat.add(use_arr(a, x1), Nat.add(x2, Nat.add(x3, Nat.add(x4, Nat.add(x5, Nat.add(x6, Nat.add(x7, Nat.add(x8, Nat.add(x9, Nat.add(x10, x11))))))))))
+`;
+  writeFileSync(join(dir, "prelude.bend"), source);
+  expect(await translate("prelude", {}, ["--read-back"], "prelude.bend")).toEqual({ code: 0, errors: "" });
+  const mod = (await import(join(dir, "prelude/wasm/index.js"))).default;
+  const w = (tag: string, x: number) => ({ $: tag, x });
+  expect(mod.mix(w("Vec", 1), w("Box", 2), w("Usize", 3), w("Std", 4), w("Core", 5),
+    w("MkC", 6), w("MkF", 7), w("MkTF", 8), w("MkO", 9), w("MkM", 10), w("MkFC", 11), [100, 0])).toBe(165);
+}, 60_000);
