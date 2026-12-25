@@ -2,6 +2,11 @@
 // value this way too: a name stands for as many words as its type is wide.
 import type { IrAdt, IrModule, IrType } from "./ir.ts";
 
+/** WGSL allows at most 255 parameters on a function. Above that, a flat function takes one array of words. */
+export const MAX_PARAMS = 255;
+/** Tint rejects any fixed-size array or private value wider than 32,768 bytes (8,192 u32 words). */
+export const MAX_ARRAY = 8192;
+
 /** Why a function is no kernel. The message goes on from "it does not run on the GPU:". */
 export class Refused extends Error {}
 
@@ -68,7 +73,9 @@ export class Layout {
 
   private fields(adt: IrAdt): number {
     const widest = Math.max(0, ...adt.ctors.map((c) => c.fields.reduce((sum, f) => sum + this.width(f.type), 0)));
-    return adt.ctors.length > 1 ? 1 + widest : widest;
+    const width = adt.ctors.length > 1 ? 1 + widest : widest;
+    if (width > MAX_ARRAY) refuse(`it has a ${adt.shortName} of ${width} words, more than the ${MAX_ARRAY} that a GPU value can hold`);
+    return width;
   }
 
   ctor(adtName: string, ctorName: string): CtorLayout {

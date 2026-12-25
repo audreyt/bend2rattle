@@ -4,11 +4,11 @@
 import type { IrExpr, IrModule } from "./ir.ts";
 import { Names, zeros, type Env } from "./gpu_expr.ts";
 import { Flat } from "./gpu_flat.ts";
-import { Refused } from "./gpu_layout.ts";
+import { Refused, refuse } from "./gpu_layout.ts";
 import { planKernel } from "./gpu_plan.ts";
 import { Segments } from "./gpu_segments.ts";
 import { walk } from "./gpu_terms.ts";
-import { HDR, shader, TASK_HEAD } from "./gpu_wgsl.ts";
+import { HDR, STACK, shader, TASK_HEAD } from "./gpu_wgsl.ts";
 
 export interface GpuKernel {
   /** shortName of the function after `!` */
@@ -32,12 +32,16 @@ function kernel(ir: IrModule, fn: string): GpuKernel {
   segments.entry(call, env);
   segments.finish();
   const { entries, frames, forks } = segments;
+  for (const entry of entries) {
+    const need = frames.get(entry.frame)!;
+    if (need > STACK) refuse(`a task needs ${need} words of stack, more than the ${STACK} of a lane`);
+  }
   const root = entries[0]!;
   const task = TASK_HEAD + Math.max(1, ...entries.map((e) => e.args));
   const widest = Math.max(0, ...frames.values());
   // Room for the stack of a fork that is one call below the first frame; a deeper one takes more nodes.
   const node = Math.max(root.answer, HDR + widest + Math.max(0, ...forks.map((f) => f.answers + frames.get(f.frame)!)));
-  const ret = Math.max(1, ...entries.map((e) => e.answer), ...[...plan.defs.values()].map((p) => plan.layout.width(p.def.returnType)));
+  const ret = Math.max(1, ...entries.map((e) => e.answer), ...[...plan.defs.values()].filter((p) => !p.flat).map((p) => plan.layout.width(p.def.returnType)));
   const { heap } = plan.layout;
   return {
     fn,

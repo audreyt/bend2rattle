@@ -131,6 +131,38 @@ describe("the kernels of a module", () => {
     const shape = (name: string) => [defs.get(name)!.flat, defs.get(name)!.loops];
     expect([shape("count"), shape("deep"), shape("gmark"), shape("all")]).toEqual([[true, true], [false, false], [false, false], [false, false]]);
   });
+
+  test("packs flat parameters past 255 words into one array, and refuses what exceeds WGSL or stack limits", async () => {
+    const types = "type W8 is Data:\n  W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}\n" +
+      "type W32 is Data:\n  W32{b0: W8, b1: W8, b2: W8, b3: W8}\n" +
+      "type W128 is Data:\n  W128{c0: W32, c1: W32, c2: W32, c3: W32}\n" +
+      "type W512 is Data:\n  W512{d0: W128, d1: W128, d2: W128, d3: W128}\n" +
+      "type W2048 is Data:\n  W2048{e0: W512, e1: W512, e2: W512, e3: W512}\n" +
+      "type W4096 is Data:\n  W4096{f0: W2048, f1: W2048}\n" +
+      "type W16384 is Data:\n  W16384{g0: W4096, g1: W4096, g2: W4096, g3: W4096}\n";
+    const mks = "def mk8(+x: U32) -> W8:\n  W8{x, x, x, x, x, x, x, x}\n" +
+      "def mk32(+x: U32) -> W32:\n  W32{mk8(x), mk8(x), mk8(x), mk8(x)}\n" +
+      "def mk128(+x: U32) -> W128:\n  W128{mk32(x), mk32(x), mk32(x), mk32(x)}\n" +
+      "def mk512(+x: U32) -> W512:\n  W512{mk128(x), mk128(x), mk128(x), mk128(x)}\n" +
+      "def mk2048(+x: U32) -> W2048:\n  W2048{mk512(x), mk512(x), mk512(x), mk512(x)}\n" +
+      "def mk4096(+x: U32) -> W4096:\n  W4096{mk2048(x), mk2048(x)}\n";
+    const ir = await translate(types + mks +
+      "def first256(a: W128, b: W128) -> U32:\n  match a:\n    case W128{W32{W8{x, _, _, _, _, _, _, _}, _, _, _}, _, _, _}:\n      match b:\n        case W128{W32{W8{y, _, _, _, _, _, _, _}, _, _, _}, _, _, _}:\n          U32.add(x, y)\n" +
+      "def ok(+x: U32) -> U32:\n  first256(mk128(x), mk128(1))\n" +
+      "def deep_entry(a: W512, b: W512) -> U32:\n  0\n" +
+      "def too_many(a: W4096, b: W4096, c: U32) -> U32:\n  c\n" +
+      "def call_many(+x: U32) -> U32:\n  too_many(mk4096(x), mk4096(1), x)\n" +
+      "def huge_val(a: W16384) -> U32:\n  0\n" +
+      marked({ ok: "(+x: U32) -> U32:\n  ok(x)", deep_entry: "(a: W512, b: W512) -> U32:\n  deep_entry(a, b)",
+        call_many: "(+x: U32) -> U32:\n  call_many(x)", huge_val: "(a: W16384) -> U32:\n  huge_val(a)" }));
+    const { kernels, refused } = gpuKernels(ir);
+    expect(kernels.map((k) => k.fn)).toEqual(["ok"]);
+    expect(kernels[0]!.wgsl).toContain("array<u32, 256>");
+    const reasons = new Map(refused.map((r) => [r.fn, r.reason]));
+    expect(reasons.get("deep_entry")).toContain("stack");
+    expect(reasons.get("call_many")).toContain("8193 words");
+    expect(reasons.get("huge_val")).toContain("16384 words");
+  });
 });
 
 describe("the parts of a kernel", () => {

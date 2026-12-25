@@ -1,7 +1,7 @@
 // An expression as WGSL statements. Its value is a list of words, each a name or a
 // literal, so a constructor and a match on one constructor cost nothing.
 import type { IrExpr } from "./ir.ts";
-import { refuse } from "./gpu_layout.ts";
+import { MAX_PARAMS, refuse } from "./gpu_layout.ts";
 import type { Plan } from "./gpu_plan.ts";
 import { canonical, primitive } from "./gpu_prims.ts";
 import type { Call } from "./gpu_terms.ts";
@@ -104,7 +104,8 @@ export class Body {
     if (op) return this.array(op, args as [string, string, ...string[]]);
     const callee = this.plan.defs.get(e.fn)!;
     if (!callee.flat) throw new Error(`${e.fn} needs a stack, and was not given a name`);
-    return this.result(`def${callee.index}(${args.join(", ")})`, this.plan.layout.width(def.returnType));
+    const passed = args.length > MAX_PARAMS ? `array<u32, ${args.length}>(${args.join(", ")})` : args.join(", ");
+    return this.result(`def${callee.index}(${passed})`, this.plan.layout.width(def.returnType));
   }
 
   private result(call: string, width: number): Words {

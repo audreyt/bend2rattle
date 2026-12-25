@@ -179,6 +179,80 @@ def seen(+d: Nat, p: Array<U32> & Array<U32>) -> Array<U32> & (Array<U32> & U32)
 
 def alias(+d: Nat, a: Array<U32>) -> Array<U32> & (Array<U32> & U32):
   seen(d, Array.fork(U32, a))
+
+type W8 is Data:
+  W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
+type W32 is Data:
+  W32{b0: W8, b1: W8, b2: W8, b3: W8}
+type W128 is Data:
+  W128{c0: W32, c1: W32, c2: W32, c3: W32}
+type W512 is Data:
+  W512{d0: W128, d1: W128, d2: W128, d3: W128}
+type W2048 is Data:
+  W2048{e0: W512, e1: W512, e2: W512, e3: W512}
+type W4096 is Data:
+  W4096{f0: W2048, f1: W2048}
+
+def mk8(+x: U32) -> W8:
+  W8{x, x, x, x, x, x, x, x}
+def mk32(+x: U32) -> W32:
+  W32{mk8(x), mk8(x), mk8(x), mk8(x)}
+def mk128(+x: U32) -> W128:
+  W128{mk32(x), mk32(x), mk32(x), mk32(x)}
+def mk512(+x: U32) -> W512:
+  W512{mk128(x), mk128(x), mk128(x), mk128(x)}
+def mk2048(+x: U32) -> W2048:
+  W2048{mk512(x), mk512(x), mk512(x), mk512(x)}
+def mk4096(+x: U32) -> W4096:
+  W4096{mk2048(x), mk2048(x)}
+
+def first256(a: W128, b: W128) -> U32:
+  match a:
+    case W128{W32{W8{x, _, _, _, _, _, _, _}, _, _, _}, _, _, _}:
+      match b:
+        case W128{W32{W8{y, _, _, _, _, _, _, _}, _, _, _}, _, _, _}:
+          U32.add(x, y)
+
+def loop256(n: Nat, a: W128, b: W128) -> U32:
+  match n:
+    case 0n:
+      first256(a, b)
+    case 1n+p:
+      loop256(p, b, a)
+
+def wide_call(+x: U32) -> U32:
+  first256(mk128(x), mk128(1))
+
+def wide_loop(n: Nat, +x: U32) -> U32:
+  loop256(n, mk128(x), mk128(1))
+
+def wide_probe(+x: U32) -> U32:
+  wide_call!(x)
+
+def wide_loop_probe(n: Nat, +x: U32) -> U32:
+  wide_loop!(n, x)
+
+def wide_direct(+x: U32) -> U32:
+  first256!(mk128(x), mk128(1))
+
+def wide_stack(a: W512, b: W512) -> U32:
+  match a:
+    case W512{x, _, _, _}:
+      match b:
+        case W512{y, _, _, _}:
+          first256(x, y)
+
+def wide_stack_probe(+x: U32) -> U32:
+  wide_stack!(mk512(x), mk512(1))
+
+def wide_huge_fn(a: W4096, b: W4096, c: U32) -> U32:
+  c
+
+def wide_huge(+x: U32) -> U32:
+  wide_huge_fn(mk4096(x), mk4096(1), U32.add(x, 1))
+
+def wide_huge_probe(+x: U32) -> U32:
+  wide_huge!(x)
 `;
 
 // WGSL has types named f16 and f32, so the name of the 33rd function of a kernel needs care.
@@ -298,12 +372,23 @@ const REFUSED: readonly (readonly [string, readonly unknown[], RegExp])[] = [
   ["deep", [6_000], /too deep/],
   ["list", [{ $: "Con", head: 4, tail: { $: "Con", head: 5, tail: { $: "Nil" } } }], /recursive/],
   ["float", [0.1], /F32/],
+  ["wide_stack_probe", [41], /stack/],
+  ["wide_huge_probe", [41], /words/],
 ];
 test.each(REFUSED)("computes %s%j in WebAssembly, and says why", async (name, args, why) => {
   const { wasm, gpu, ran } = await call(name, args);
   expect(gpu).toEqual(wasm);
   expect(ran.map((r) => r.where)).toEqual(["wasm"]);
   expect(ran[0]!.reason).toMatch(why);
+  expect(ran[0]!.reason).not.toContain("does not compile");
+});
+
+test("runs kernels with more than 255 words of arguments on the GPU", async () => {
+  for (const [name, args] of [["wide_probe", [41]], ["wide_loop_probe", [5, 41]], ["wide_direct", [41]]] as const) {
+    const { wasm, gpu, ran } = await call(name, args);
+    expect(gpu).toBe(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
 });
 
 test("runs F32 on the GPU if the caller allows it", async () => {
