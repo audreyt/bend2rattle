@@ -397,7 +397,14 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
             report.laws!++;
             report.lawsCheckedBy[fb.name] = "reader";
           }
-        } catch (e) { report.unread.push({ name: `law ${fb.name}`, reason: source.explain(e) }); }
+        } catch (e) {
+          if (e instanceof NaNPayload) {
+            report.outside.push({ name: `law ${fb.name}`, reason: e.message });
+            for (const model of c.models.keys()) used.add(model);
+            continue;
+          }
+          report.unread.push({ name: `law ${fb.name}`, reason: source.explain(e) });
+        }
       }
     }
     // Every law that Bend sees in LAWS.bend and every law in the Rattle crate must be

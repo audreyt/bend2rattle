@@ -6,6 +6,7 @@ import { Catalog, message } from "../catalog.ts";
 import { file } from "../pins.ts";
 import { crateName, lawStatements, links } from "../contracts.ts";
 import { reject } from "../source.ts";
+import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, io, live } from "../types.ts";
 import { isBendData } from "./spec.ts";
 import { containerTypes, FallbackReason as Fallback, signatureTypes } from "./spec_common.ts";
@@ -678,6 +679,24 @@ function checkLawAgainstBook(
   const { bend, book } = catalog.source;
   const decl = book.tlds[`L:${name}`];
   if (decl?.$ !== "Def") reject("LAWS.bend does not have it");
+  const hasFloatBitsExpr = (e: { head: string; args: { head: string; args: unknown[] }[] }): boolean => {
+    if (catalog.models.get(e.head) === "bits" || e.head === "b2r_bits.to_bits") return true;
+    if (e.head === "b2r_bits.of_bits" && e.args.length === 2 &&
+        (e.args[1]!.args.length > 0 || !/^\d+$/.test(e.args[1]!.head))) return true;
+    return e.args.some((a) => hasFloatBitsExpr(a as typeof e));
+  };
+  const hasFloatBitsClaim = (claim: typeof statement.says): boolean =>
+    claim.op === "⊎" ? claim.parts.some(hasFloatBitsClaim) : claim.sides.some(hasFloatBitsExpr);
+  const hasBendFloatBits = (node: unknown): boolean => {
+    if (!node || typeof node !== "object") return false;
+    if ("$" in node && node.$ === "Ref" && "k" in node && node.k === "F32.bits") return true;
+    return Object.values(node).some(hasBendFloatBits);
+  };
+  if (hasFloatBitsClaim(statement.says) ||
+      statement.given.some((g) => "op" in g && hasFloatBitsClaim(g)) ||
+      hasBendFloatBits(JSON.parse(bend.term_key(bend.term_lower(decl.T))))) {
+    throw new NaNPayload(NAN_PAYLOAD_REASON);
+  }
   const open = (t: Open) => bend.term_wnf(book, t) as Open;
   const names: string[] = [];
   const show = (t: Open) => catalog.source.show(bend.term_lower(t, names.length), names);
@@ -2360,6 +2379,11 @@ export async function checkLawsCore(
           continue;
         }
       } catch (e) {
+        if (e instanceof NaNPayload) {
+          outside.push({ name, reason: e.message });
+          for (const model of catalog.models.keys()) used.add(model);
+          continue;
+        }
         errors.push({ name, reason: source.explain(e) });
         continue;
       }
@@ -2388,7 +2412,7 @@ export async function checkLawsCore(
       }
     }
 
-    if (!pairs.length) return { checked, fallback: fb, outside, errors, used: [] };
+    if (!pairs.length) return { checked, fallback: fb, outside, errors, used: [...used] };
 
     const manifestDefs = new Map(rows.rows.map((r) => [r.antt_name, r.bend_name]));
     copyFileSync(CORE_PATH, join(dirname(proofPath), "laws_core.bend"));

@@ -553,8 +553,10 @@ def adjacent():
   {==}
 ```
 
-The reader takes the target's own bits operation for `F32.bits`. That is exact
-for every float except such a NaN.
+Both the core and the reader report `outside` for `F32.bits` and for any
+packing or unpacking between `F32` and raw bits that can construct or observe a
+NaN payload (as well as any law that depends on it). Pure `F32` re-wraps that
+never inspect the bits, such as `F32.min` and `F32.round`, stay confirmed.
 
 ## Limits
 

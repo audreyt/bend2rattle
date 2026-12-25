@@ -102,7 +102,7 @@ export class Reader {
     const model = c.models.get(h);
     if (model) {
       this.used.add(h);
-      if (model === "bits" && xs.length === 1) return app("F32.bits", [this.read(xs[0]!, "F32", scope)]);
+      if (model === "bits" && xs.length === 1) throw new NaNPayload(NAN_PAYLOAD_REASON);
       const [width, rawX] = xs;
       if (xs.length !== 2 || !rawX || width?.head !== "32" || width.args.length) reject(`non-native width for ${h}`);
       if (model === "pack") return ctor("U32", [this.read(rawX, "Word(32n)", scope)]);

@@ -33,7 +33,6 @@ const every = [
   ...two.map((op) => def(`f_${op}`, "a: F32, b: F32", "F32", `F32.${op}(a, b)`)),
   ...comparisons.map((op) => def(`f_${op}`, "a: F32, b: F32", "Bool", `F32.${op}(a, b)`)),
   def("f_literal", "", "F32", "1.5"),
-  def("f_bits", "a: F32", "U32", "F32.bits(a)"),
   def("f_to_u32", "a: F32", "U32", "F32.to_u32(a)"),
   def("f_of_u32", "a: U32", "F32", "U32.to_f32(a)"),
   def("f_of_sum", "a: U32, b: U32", "F32", "U32.to_f32(U32.add(a, b))"),
@@ -56,7 +55,6 @@ const changes: [string, (s: string) => string][] = [
   ["a NaN with other bits as a literal", (s) => s.replace("1069547520", "2143289345")],
   ["the one NaN as a literal", (s) => s.replace("1069547520", "2143289344")],
   ["a literal above 32 bits", (s) => s.replace("1069547520", "5364514816")],
-  ["other bits of a NaN", (s) => s.replace("2143289344 (b2r_bits.to_bits", "2143289345 (b2r_bits.to_bits")],
   ["dropped NaN guard", (s) => s.replace(new RegExp(`f_exp a = \\(cond ${isNaN.replace(/[().]/g, "\\$&")} \\(a\\) (.*)\\)\n`), "f_exp a = $1\n")],
   ["NaN guard on another branch", (s) => s.replace(`f_exp a = (cond ${isNaN}`, `f_exp a = (cond (not ${isNaN})`)],
   ["rounded to 64 bits", (s) => s.replace("b2r_convert.rounded b2r_float.binary32 (b2r_core.exp_model.exp64", "b2r_convert.rounded b2r_float.binary64 (b2r_core.exp_model.exp64")],
@@ -79,8 +77,7 @@ test("checks every operation of the F32 table, and refuses each changed specific
     expect(good.errors).toEqual([]);
     expect(good.fallback).toEqual([]);
     expect(good.outside).toEqual([]);
-    expect(good.checked).toContain("b2r_f32_bits");
-    expect(good.checked.filter((name) => name.startsWith("f_"))).toHaveLength(one.length + two.length + comparisons.length + 7);
+    expect(good.checked.filter((name) => name.startsWith("f_"))).toHaveLength(one.length + two.length + comparisons.length + 6);
 
     for (const [label, change] of changes) {
       const changed = change(honest);
@@ -127,3 +124,53 @@ test("leaves a float taken apart into its bits to the reader", async () => {
     expect(all.checkedBy).toEqual({ F32_min: "reader", least: "reader" });
   });
 });
+
+test("reports outside for F32.bits and refuses false NaN-canonical laws", async () => {
+  // Finding 02: F32.bits in kernel + false Bool law over all F32.
+  const root = mkdtempSync(join(tmpdir(), "b2r-f32-bits-02-"));
+  try {
+    const kernel = join(root, "kernel.bend");
+    const laws = join(root, "LAWS.bend");
+    const crate = join(root, "crate");
+    writeFileSync(kernel, "import Base\n\ndef check(+x: F32) -> Bool:\n  Bool.or(F32.is_eq(x, x), U32.is_eq(F32.bits(x), 2143289344))\n");
+    writeFileSync(laws, "import Base\nimport ./kernel.bend as K\n\nlaw all_nans_canonical:\n  for +x: F32\n  {K.check(x) == True{} : Bool}\n");
+    const made = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "nan_law", "--kernel", kernel, "--laws", laws, "--laws-module", "--allow-unproved-laws", "--out", crate], { cwd: REPO, stderr: "pipe" });
+    if (made.exitCode) throw new Error(made.stderr.toString());
+
+    const core = await checkSpecCore(engine, kernel, crate);
+    expect(core.checked).not.toContain("b2r_f32_bits");
+    expect(core.checked).not.toContain("check");
+
+    const all = await roundtrip(engine, kernel, crate, { laws, proved: false });
+    expect(all.unread).toEqual([]);
+    expect(all.laws).toBe(0);
+    expect(all.outside.map((p) => p.name)).toContain("back_check_1");
+    expect(all.outside.map((p) => p.name)).toContain("law all_nans_canonical");
+
+    // Mutating 2143289344 in b2r_f32_bits must still be rejected as unread (changed primitive model).
+    const specPath = join(crate, "specs/Lib.antt");
+    writeFileSync(specPath, readFileSync(specPath, "utf8").replace("2143289344 (b2r_bits.to_bits", "2143289345 (b2r_bits.to_bits"));
+    const mutated = await roundtrip(engine, kernel, crate, { laws, proved: false });
+    expect(mutated.unread.length).toBeGreaterThan(0);
+
+    // Relative: F32.bits called directly in LAWS.bend on a kernel that never calls F32.bits.
+    const kernel2 = join(root, "kernel2.bend");
+    const laws2 = join(root, "LAWS2.bend");
+    const crate2 = join(root, "crate2");
+    writeFileSync(kernel2, "import Base\n\ndef keep(x: F32) -> F32:\n  x\n");
+    writeFileSync(laws2, "import Base\nimport ./kernel2.bend as K\n\nlaw direct_bits:\n  for +x: F32\n  {Bool.or(F32.is_eq(K.keep(x), K.keep(x)), U32.is_eq(F32.bits(K.keep(x)), 2143289344)) == True{} : Bool}\n");
+    const made2 = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "nan_law_direct", "--kernel", kernel2, "--laws", laws2, "--laws-module", "--allow-unproved-laws", "--out", crate2], { cwd: REPO, stderr: "pipe" });
+    if (made2.exitCode) throw new Error(made2.stderr.toString());
+    // Import b2r_f32_bits in src/laws.rt so contracts.ts parses it and exercises the law checker directly.
+    const lawsRt2 = join(crate2, "src/laws.rt");
+    writeFileSync(lawsRt2, readFileSync(lawsRt2, "utf8").replace("specs use\n        keep", "specs use\n        keep, b2r_f32_bits"));
+    const all2 = await roundtrip(engine, kernel2, crate2, { laws: laws2, proved: false });
+    expect(all2.unread).toEqual([]);
+    expect(all2.laws).toBe(0);
+    expect(all2.outside.map((p) => p.name)).toContain("law direct_bits");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60_000);

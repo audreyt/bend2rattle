@@ -3,6 +3,7 @@ import type { Catalog } from "./catalog.ts";
 import { app, type Scope } from "./clauses.ts";
 import { Reader } from "./reader.ts";
 import { reject } from "./source.ts";
+import { NaNPayload } from "./tables.ts";
 import { io } from "./types.ts";
 
 // Under a binder, Bend's terms are functions. Open them with variables.
@@ -86,6 +87,7 @@ export function readLaw(c: Catalog, name: string, { given, says }: Statement): {
       try {
         text = write(reader, open(type()), claim);
       } catch (e) {
+        if (e instanceof NaNPayload) throw e;
         why ||= c.source.explain(e);
         continue;
       } finally {

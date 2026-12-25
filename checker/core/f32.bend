@@ -47,8 +47,6 @@ def f32_to_u32(+a: T) -> T:
   f32_tree("cond", [
     f32_tree("b2r_compare.lt", [Pa{a}, f32_of_bits(Nu{"1333788672"})]),
     f32_tree("b2r_numbers.float_as_unsigned", [Nu{"32"}, Pa{a}]), Nu{"0"}])
-def f32_to_bits(+a: T) -> T:
-  f32_tree("cond", [f32_is_nan(a), Nu{"2143289344"}, f32_tree("b2r_bits.to_bits", [f32_single(), Pa{a}])])
 
 # --- The Bend side ---
 
@@ -92,7 +90,6 @@ def f32_from_bits(+b: B.Bin) -> Val:
 # two rows, and `<=` too. The same goes for a U32 and a Nat that become an F32.
 def f32_rows(+a: T, +b: T, +xs: List<&2, Val>) -> List<&2, Row>:
   [Row{"#lit", f32_of_bits(a), f32_bin(xs, n => f32_from_bits(n))},
-   Row{"#bits", f32_to_bits(a), f32_val1(xs, x => f32_u(F32.bits(x)))},
    Row{"#add", f32_arith("b2r_arith.add", a, b), f32_val2(xs, x => y => f32_f(F32.add(x, y)))},
    Row{"#sub", f32_arith("b2r_arith.sub", a, b), f32_val2(xs, x => y => f32_f(F32.sub(x, y)))},
    Row{"#mul", f32_arith("b2r_arith.mul", a, b), f32_val2(xs, x => y => f32_f(F32.mul(x, y)))},

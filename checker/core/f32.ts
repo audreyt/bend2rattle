@@ -17,7 +17,6 @@ const wide = (x: string) => `(b2r_convert.rounded b2r_float.binary64 (${x}))`;
 const unlessNaN = (x: string, t: string) => `(cond (b2r_float.is_nan (${x})) (${x}) ${t})`;
 const two = (model: string) => unlessNaN("A", unlessNaN("B", narrow(`${model} ${wide("A")} ${wide("B")}`)));
 operation("#lit", literal("N"), "", "Big");
-operation("#bits", "(cond (b2r_float.is_nan (A)) 2143289344 (b2r_bits.to_bits b2r_float.binary32 (A)))", "B.u32_to_bin(F32.bits($0))", "F32T", "Big");
 operation("#to_u32", `(cond (b2r_compare.lt (A) ${literal(0x4f800000)}) (b2r_numbers.float_as_unsigned 32 (A)) 0)`, "B.u32_to_bin(F32.to_u32($0))", "F32T", "Big");
 operation("#pow", `(cond (b2r_compare.eq (A) ${literal(0x3f800000)} || b2r_compare.eq (B) ${literal(0)}) ${literal(0x3f800000)} ${two("power_model.powf")})`, "F32.pow($0, $1)");
 operation("#atan2", two("arc_model.atan2"), "F32.atan2($0, $1)");

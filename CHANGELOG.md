@@ -84,6 +84,12 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   any `F32` bit-level pack/unpack that can construct or observe a NaN payload (and for any law that
   depends on it), while keeping pure `F32` re-wraps such as `F32.min` and `F32.round` confirmed.
   Check whether your 0.1.0 kernel matches on `F32{w}` or builds `F32{w}` from a `Word(32n)`.
+* **`F32.bits` was assumed exact in the core and reader, allowing a false law about all `F32` to pass `--read-back`.**
+  Because the target maps every NaN to `0x7fc00000` while Bend's `F32.bits` returns each NaN's
+  payload, a `Bool` law such as "every NaN has bits `0x7fc00000`" was provable in AnTT and
+  confirmed in `core` by `--read-back` even though Bend refutes it on `0x7fc00001`. `#bits` has
+  been removed from `checker/core/f32.bend`, and `--read-back` now reports `outside` whenever a
+  function or law uses `F32.bits`. Check whether your 0.1.0 kernel or `LAWS.bend` calls `F32.bits`.
 
 ## 0.1.0 (2026-12-25)
 

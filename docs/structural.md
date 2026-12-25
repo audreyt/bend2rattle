@@ -371,7 +371,9 @@ translator does not read the C or JavaScript.
 * The target has one NaN, with the bits `0x7fc00000`. So does Bend's JavaScript
   runtime. Its C runtime and its checker keep the bits, so a program that builds
   another NaN from a word can tell the two apart there. The translator refuses a
-  case for another NaN, which would never be taken.
+  case for another NaN, which would never be taken, and `--read-back` reports
+  `outside` for `F32.bits` and for any packing or unpacking between `F32` and a
+  word that can construct or observe a NaN payload.
 * Bend stops at a `Nat` above 2^48-1. The target needs a proof that every sum
   and product stays below 2^64, and the Rust projection stops there.
 * An array is a tree here, as in its definition. Bend's runtime keeps it flat,

@@ -1686,7 +1686,6 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   defsByName: Map<string, DefAst>;
   unpackName: string | null;
   packName: string | null;
-  bitsName: string | null;
 } {
   if (catalog.generated.size > 0) {
     for (const first of catalog.generated.keys()) {
@@ -1706,14 +1705,13 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   const guardDefs: DefAst[] = [];
   let unpackName: string | null = null;
   let packName: string | null = null;
-  let bitsName: string | null = null;
   for (const d of allDefs) {
     if (isStrHelperDef(d)) continue;
     if (catalog.functions.has(d.name)) continue;
     const model = catalog.models.get(d.name);
     if (model === "unpack") { unpackName = d.name; continue; }
     if (model === "pack") { packName = d.name; continue; }
-    if (model === "bits") { bitsName = d.name; continue; }
+    if (model === "bits") throw new FallbackReason(TAKEN_APART);
     if (catalog.specs.guards.has(d.name)) {
       guardDefs.push(d);
       continue;
@@ -2171,7 +2169,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName, bitsName };
+  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName };
 }
 
 export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "variants">): string[] {
@@ -2188,7 +2186,7 @@ export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "v
 
 /** What the crate table decodes: numbers of 32 bits, and words whose width something else gives. */
 function tableRanges(
-  { types, typeByCode, fns, lits, sizes, guards, unpackName, packName, bitsName }: ReturnType<typeof buildTable>,
+  { types, typeByCode, fns, lits, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
 ): Range[] {
   const out: Range[] = [];
   for (const info of types) {
@@ -2228,7 +2226,6 @@ function tableRanges(
   for (const g of guards) out.push({ name: g.antt, args: byFn.get(g.target)?.args ?? [WHOLE, "Own{}"], ret: FREE });
   if (unpackName !== null) out.push({ name: unpackName, args: [WHOLE, WHOLE], ret: wide("#0") });
   if (packName !== null) out.push({ name: packName, args: [WHOLE, "Own{}"], ret: LOW });
-  if (bitsName !== null) out.push({ name: bitsName, args: [FREE], ret: LOW });
   return types.some((t) => t.code === "F32T") ? [...out, ...f32Ranges] : out;
 }
 
@@ -2247,7 +2244,6 @@ function renderTable(
   usesBin: boolean,
   unpackName: string | null,
   packName: string | null,
-  bitsName: string | null,
   f32Src: string | null,
   eqsOf: (name: string) => string,
 ): { tableText: string; mirrorLemmasText: string; guardProofsText: string; sizeProofsText: string } {
@@ -3014,9 +3010,6 @@ type Val is Data:
   if (packName !== null) {
     fnCallTemplates.set(packName, { tpl: "spec_m_u32_of_word($0, $1)", argCodes: ["Num", "T_Word"], resCode: "Big" });
   }
-  if (bitsName !== null) {
-    fnCallTemplates.set(bitsName, { tpl: "B.u32_to_bin(F32.bits($0))", argCodes: ["F32T"], resCode: "Big" });
-  }
   if (f32Src !== null) for (const [name, call] of f32Calls) fnCallTemplates.set(name, call);
   const fnEmitInfo: { f: FnEntry; canEmit: boolean; body: string }[] = [];
   for (const f of fns) {
@@ -3138,7 +3131,6 @@ type Val is Data:
   for (const g of guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
   if (unpackName !== null) entry(unpackName, "h", ["Num", "Big"], "T_Word", "spec_m_u32_to_word(a0, a1)");
   if (packName !== null) entry(packName, "h", ["Num", "T_Word"], "Big", "spec_m_u32_of_word(a0, a1)");
-  if (bitsName !== null) entry(bitsName, "h", ["F32T"], "Big", "B.u32_to_bin(F32.bits(a0))");
   for (const { f, canEmit, body } of fnEmitInfo) {
     if (canEmit) entry(f.antt, "f", f.argCodes, f.resultCode, body);
   }
@@ -5172,7 +5164,7 @@ export async function checkSpecCore(
       throw e;
     }
 
-    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName, bitsName } = tableData;
+    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName } = tableData;
 
     // 4. Discover Bend equations in-memory for each function.
     const known = new Map<string, BackLaw[]>();
@@ -5253,7 +5245,7 @@ export async function checkSpecCore(
     let tableRendered: ReturnType<typeof renderTable>;
     try {
       tableRendered = renderTable(
-        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar, usesBin, unpackName, packName, bitsName,
+        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar, usesBin, unpackName, packName,
         f32 ? readFileSync(join(CORE_DIR, "f32.bend"), "utf8") : null, eqsOf,
       );
     } catch (e) {
@@ -5283,7 +5275,6 @@ export async function checkSpecCore(
       ...guards.map((g) => g.antt),
       ...(unpackName ? [unpackName] : []),
       ...(packName ? [packName] : []),
-      ...(bitsName ? [bitsName] : []),
     ]);
     const imports = [
       ...(source.imports.includes("import Base") ? source.imports : ["import Base", ...source.imports]),
@@ -5378,15 +5369,6 @@ export async function checkSpecCore(
           "  match n w:\n    case 0n WNil{}: {==}\n    case 1n+p WCon{b, t}: {==}"));
       }
       checked.push(packName);
-    }
-
-    if (bitsName !== null) {
-      out.push(
-        `law sig_match_${bitsName}:\n  {def_sig(spec(), ${quote(bitsName)}) == Some{[antt_type(F32T{}), antt_type(Big{})]} : Maybe<&2, List<&2, String>>}\ndef sig_match_${bitsName}():\n  {==}\n`,
-        `law def_eqs_${bitsName}:\n  {def_eqs(spec(), ${quote(bitsName)}) == ${eqsOf(bitsName)} : List<&2, Eq>}\ndef def_eqs_${bitsName}():\n  {==}\n`,
-        `law mean_${bitsName}:\n  for +x: F32\n  {run(d_${bitsName}(), ${quote(bitsName)}, [Ok{F32T{}, x}]) == Ok{Big{}, B.u32_to_bin(F32.bits(x))} : Val}\ndef mean_${bitsName}(x):\n  {==}\n`,
-      );
-      checked.push(bitsName);
     }
 
     // Signature & meaning proofs for every program function.
