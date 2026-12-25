@@ -25,6 +25,7 @@ import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, childField, sizeEquations } from "./recursive.ts";
 import { copiedArray, treeClones } from "./recursive_ownership.ts";
 import { quoteString, utf8ByteList } from "./string-literals.ts";
+import type { FlatArrays } from "./wasm_arrays.ts";
 
 export interface EmitOptions {
   crateName: string;
@@ -1222,6 +1223,8 @@ interface RustCtx {
   ir: IrModule;
   readonly textSlices?: ReadonlySet<string>;
   readonly clones?: ReturnType<typeof treeClones>;
+  /** Only in the WebAssembly crate: the Array types that can be one block of memory. */
+  readonly flat?: FlatArrays | undefined;
   /** Variables whose String value is borrowed (&str); all other String vars are owned. */
   borrowed: Set<string>;
 }
@@ -1340,12 +1343,13 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       if (adt.kind === "enum") {
         if (expr.args.length === 0) return `${adt.shortName}::${expr.ctor}`;
         const ctor = adt.ctors.find(c => c.shortName === expr.ctor);
+        const flat = ctx.flat?.has(adt.shortName) ? ctx.flat : undefined;
         const args = expr.args.map((a, i) => {
           const value = emitRustExpr(a, ctx, indent);
           const field = ctor?.fields[i];
-          return field && childField(adt, field, ir.trees) ? `Box::new(${bare(value, ir)})` : bare(value, ir);
+          return !flat && field && childField(adt, field, ir.trees) ? `Box::new(${bare(value, ir)})` : bare(value, ir);
         }).join(", ");
-        return `${adt.shortName}::${expr.ctor}(${args})`;
+        return `${adt.shortName}::${flat ? flat.maker(adt, expr.ctor) : expr.ctor}(${args})`;
       }
       const ctor = adt.ctors[0]!;
       const fields = ctor.fields
@@ -1545,6 +1549,10 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         }
         return `${pad}    ${pat} => ${body},`;
       });
+      // A flat array shows its constructor only after open(), which never returns the flat form.
+      if (first?.kind === "Ctor" && ctx.flat?.has(first.adt)) {
+        return `match ${receiver(scrut, ir)}.open() {\n${armLines.join("\n")}\n${pad}    ${first.adt}::Flat(_) => unreachable!(),\n${pad}}`;
+      }
       return `match ${scrut} {\n${armLines.join("\n")}\n${pad}}`;
     }
   }
@@ -1821,7 +1829,7 @@ function copiedRecords(ir: IrModule): ReadonlySet<string> {
   return copied;
 }
 
-function emitAdtRust(adt: IrAdt, ir: IrModule, copied: boolean): string {
+function emitAdtRust(adt: IrAdt, ir: IrModule, copied: boolean, flat?: FlatArrays): string {
   const lines: string[] = [];
   // Bend may drop any value; Rattle asks each type to say so.
   const drop = ir.structural ? ", Drop" : "";
@@ -1853,6 +1861,8 @@ impl Model for ${adt.shortName} {
         lines.push(`    ${c.shortName}(${tys}),`);
       }
     }
+    const item = flat?.has(adt.shortName) ? rustValueType(adt.ctors[0]!.fields[0]!.type, false) : undefined;
+    if (item) lines.push(`    Flat(Vec<${item}>),`);
     lines.push("}");
     lines.push("");
     lines.push(`impl Model for ${adt.shortName} {`);
@@ -1868,6 +1878,7 @@ impl Model for ${adt.shortName} {
     if (adt.any) lines.push(`    ghost any = { specs.${adt.anyName} };`);
     lines.push("}");
     if (cyclic) lines.push("", ...cloneImpl(adt, ir));
+    if (flat && item) lines.push("", flat.operations(adt, item));
     return lines.join("\n");
   }
 
@@ -1994,7 +2005,7 @@ function emitListGetHelpers(ir: IrModule): string[] {
   return lines;
 }
 
-function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: SpecPlan): string {
+function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, flat?: FlatArrays): string {
   const lines: string[] = [];
   if (ir.adts.some((a) => a.empty)) lines.push("use core::convert::Infallible;");
   if (ir.adts.length > 0) lines.push("use core::marker::Model;");
@@ -2010,7 +2021,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
 
   const copied = copiedRecords(ir);
   for (const adt of ir.adts) {
-    lines.push(emitAdtRust(adt, ir, copied.has(adt.shortName)));
+    lines.push(emitAdtRust(adt, ir, copied.has(adt.shortName), flat));
     lines.push("");
   }
 
@@ -2085,6 +2096,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
     const ctx: RustCtx = {
       ir,
       clones,
+      flat,
       textSlices: new Set(def.params.filter(p => owned && p.type.kind === "List" && p.type.inner.kind === "String")
         .map(p => p.rustName)),
       borrowed: new Set(
@@ -2101,7 +2113,8 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Spe
       def.returnType.kind === "String" ||
       (def.returnType.kind === "Maybe" && def.returnType.inner.kind === "String");
     const ownership = def.returnType.kind === "List" ? "list" : wantOwned ? "string" : "borrow";
-    lines.push(`    ${bare(emitRustExpr(def.body, ctx, 4, ownership), ir)}`);
+    const body = bare(emitRustExpr(def.body, ctx, 4, ownership), ir);
+    lines.push(`    ${flat ? flat.body(def, body) : body}`);
     lines.push("}");
     lines.push("");
   }
@@ -2157,6 +2170,14 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
     lines.push("");
   }
   return `${lines.join("\n").trimEnd()}\n`;
+}
+
+/**
+ * The kernel as the WebAssembly crate has it, before plainRust drops its contracts. `flat` writes its
+ * Array types, so this is not for Rattle. No law is in it: JavaScript cannot call one.
+ */
+export function emitWasmKernel(ir: IrModule, flat: FlatArrays): string {
+  return emitKernelRt(ir, { directByDef: new Map(), witnesses: [], allPlans: [] }, { conditions: new Map() }, flat);
 }
 
 export function emitRattleCrate(

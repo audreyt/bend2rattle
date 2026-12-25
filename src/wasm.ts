@@ -3,11 +3,13 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { emitWasmKernel } from "./emit_rattle.ts";
 import { stripPrefix, type IrAdt, type IrDef, type IrModule, type IrType } from "./ir.ts";
 import type { BendDef, LoadedBendBundle } from "./loader.ts";
 import { qualifyPrefix, StructuralNames } from "./names.ts";
 import { plainRust } from "./plain-rust.ts";
 import { StructuralTypes, telescope } from "./structural.ts";
+import { flatArrays } from "./wasm_arrays.ts";
 import { isLink, wireRust } from "./wasm_codec.ts";
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
@@ -138,6 +140,9 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, kernel: strin
   const functions = found.map(({ name, def, params, arity }, call) =>
     // As a computed key, __proto__ is a name like any other.
     `  [${JSON.stringify(name)}]: define(${JSON.stringify({ name, call, arity, params: params.map(ref), answer: ref(def.returnType) })}),\n`);
+  // JavaScript sees the same values either way. Only the Rust differs, where an Array can be one block.
+  const flat = flatArrays(bundle, ir);
+  const wire = wireRust(ir, found.map((f) => f.def), adts.filter((adt) => !flat?.has(adt.shortName))) + (flat?.wire(adts) ?? "");
   const js = `// Written by bend2rattle; do not edit.
 import { connect, load } from "./host.js";
 
@@ -149,8 +154,8 @@ ${functions.join("")}};
 `;
   return {
     files: [
-      { relPath: "wasm/kernel.rs", content: plainRust(kernel) },
-      { relPath: "wasm/lib.rs", content: wireRust(ir, found.map((f) => f.def), adts) },
+      { relPath: "wasm/kernel.rs", content: plainRust(flat ? emitWasmKernel(ir, flat) : kernel) },
+      { relPath: "wasm/lib.rs", content: wire },
       { relPath: "wasm/host.js", content: readFileSync(join(import.meta.dir, "wasm-host.js"), "utf8") },
       { relPath: "wasm/index.js", content: js },
       { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir) },

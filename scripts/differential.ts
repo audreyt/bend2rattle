@@ -16,6 +16,7 @@ import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { childField } from "../src/recursive.ts";
 import { unapply } from "../src/structural.ts";
 import { buildWasm, hostCall, isProof, runtimeTag as tag, wasmModule, type WasmModule } from "../src/wasm.ts";
+import { flatArrays, type FlatArrays } from "../src/wasm_arrays.ts";
 import { allProbes, compilerDir, lock, programProbes, writeProbe, type Probe } from "./coverage-probes.ts";
 import { plainRust } from "../src/plain-rust.ts";
 
@@ -89,10 +90,9 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
       if (adt.fullName === "Array") {
         const cell = adt.ctors[0]!.fields[0]!;
         const items = samples(cell.type, ir, depth - 1, naturals, width);
-        const boxed = childField(adt, cell, ir.trees);
-        const [leaf, node] = adt.ctors.map((c) => `${adt.shortName}::${c.shortName}`);
-        const build = (xs: readonly Value[]): string => xs.length === 1 ? `${leaf}(${boxed ? `Box::new(${xs[0]!.rust})` : xs[0]!.rust})`
-          : `${node}(Box::new(${build(xs.slice(0, xs.length / 2))}), Box::new(${build(xs.slice(xs.length / 2))}))`;
+        // main.rs makes an array as its kernel does: see rustMakers.
+        const build = (xs: readonly Value[]): string => xs.length === 1 ? `b2r_leaf_${adt.shortName}(${xs[0]!.rust})`
+          : `b2r_node_${adt.shortName}(${build(xs.slice(0, xs.length / 2))}, ${build(xs.slice(xs.length / 2))})`;
         const term = (xs: readonly Value[]): string => xs.length === 1 ? `ALeaf{${xs[0]!.term}}`
           : `ANode{${term(xs.slice(0, xs.length / 2))}, ${term(xs.slice(xs.length / 2))}}`;
         return [1, 2, 4, 8].map((size) => {
@@ -149,11 +149,23 @@ function applications(adt: IrAdt, ir: IrModule) {
 const rustShow = (t: IrType, x: string): string =>
   t.kind === "Adt" ? `show_${t.name}(${x})` : t.kind === "F32" ? `show_f32(${x})` : t.kind === "Char" ? `show_char(*${x})` : `(${x}).to_string()`;
 
+/** What makes the arrays of the samples. With `flat`, a perfect one is a block of memory, as an argument from JavaScript is. */
+function rustMakers(ir: IrModule, flat: FlatArrays | undefined): string[] {
+  return ir.adts.filter((adt) => adt.fullName === "Array").map((adt) => {
+    const { shortName: name, ctors: [leaf, node] } = adt;
+    const cell = leaf!.fields[0]!;
+    const item = cell.type.kind === "Adt" ? cell.type.name : cell.type.kind === "Nat" ? "u64" : cell.type.kind === "Bool" ? "bool" : cell.type.kind === "F32" ? "f32" : "u32";
+    const [one, two] = flat?.has(name) ? [`${name}::leaf(x)`, `${name}::node(xs, ys)`]
+      : [`${name}::${leaf!.shortName}(${childField(adt, cell, ir.trees) ? "Box::new(x)" : "x"})`, `${name}::${node!.shortName}(Box::new(xs), Box::new(ys))`];
+    return `fn b2r_leaf_${name}(x: ${item}) -> ${name} { ${one} }\nfn b2r_node_${name}(xs: ${name}, ys: ${name}) -> ${name} { ${two} }`;
+  });
+}
+
 // Both printers write constructors as Name(field, ...), scalars as numbers.
-function rustPrinters(ir: IrModule): string {
+function rustPrinters(ir: IrModule, flat?: FlatArrays): string {
   const f32 = "fn show_f32(x: &f32) -> String { if x.is_nan() { \"nan\".to_string() } else { x.to_bits().to_string() } }";
   const char = "fn show_char(x: u32) -> String { char::from_u32(x).map_or(0xFFFD, |c| c as u32).to_string() }";
-  return [f32, char, ...ir.adts.map((adt) => {
+  return [f32, char, ...rustMakers(ir, flat), ...ir.adts.map((adt) => {
     const calls = applications(adt, ir);
     if (calls) {
       const own = adt.handle ? `${adt.shortName}::${adt.ctors[0]!.shortName}(id) => format!("${adt.shortName}({},)", id),` : "";
@@ -182,6 +194,8 @@ function rustPrinters(ir: IrModule): string {
         : names.length ? `${adt.shortName}::${c.shortName}(${names.join(", ")})` : `${adt.shortName}::${c.shortName}`;
       return `        ${pattern} => ["${tag(c.fullName)}(".to_string()${c.fields.map((f, i) => `, ${rustShow(f.type, names[i]!)}, ",".to_string()`).join("")}, ")".to_string()].concat(),`;
     });
+    // Bend has the tree, so write that.
+    if (flat?.has(adt.shortName)) arms.push(`        ${adt.shortName}::Flat(_) => show_${adt.shortName}(&x.clone().open()),`);
     return `fn show_${adt.shortName}(x: &${adt.shortName}) -> String {\n    match x {\n${arms.join("\n")}\n    }\n}`;
   })].join("\n");
 }
@@ -523,6 +537,7 @@ export async function differential(only: readonly string[] = [], given?: readonl
       let answerType = "";
       let isStep = false;
       let module: WasmModule | undefined;
+      let flat: FlatArrays | undefined;
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
         ir = extractIrModule(bundle, { structural: true });
@@ -537,7 +552,7 @@ export async function differential(only: readonly string[] = [], given?: readonl
         isStep = result.$ === "ADT" && result.k === "IO.OP";
         widths = live.filter((_, i) => !proofs[i]).map((b) => wordWidth(b.A));
         kernel = emitRattleCrate(bundle, ir, { crateName: "probe" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
-        if (wasm) module = wasmModule(bundle, ir, kernel);
+        if (wasm) [module, flat] = [wasmModule(bundle, ir, kernel), flatArrays(bundle, ir)];
       } catch (error) {
         // coverage.ts reports what the inventory refuses. The longer programs must all pass.
         if (given || programProbes.some((p) => p.name === name)) {
@@ -629,10 +644,11 @@ ${calls.join("\n")}
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
       if (wasm) writeFileSync(join(dir, id, "run.mjs"), WASM_RUN);
-      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\n${rustDrivers(ir)}` +
+      writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir, flat)}\n${rustDrivers(ir)}` +
         (wasm ? WASM_PRINT : "fn main() { std::thread::Builder::new().stack_size(1 << 30).spawn(answers).unwrap().join().unwrap() }\n") + "fn answers() {\n" +
         rows.map((row) => `    println!("{}", ${show(`kernel::${probe.rustName}(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + "\n}\n");
-      writeFileSync(join(dir, id, "kernel.rs"), plainRust(kernel));
+      // The module's own kernel, which differs from the Rattle one where an Array is flat.
+      writeFileSync(join(dir, id, "kernel.rs"), module?.files.find((f) => f.relPath === "wasm/kernel.rs")?.content ?? plainRust(kernel));
       jobs.push({ item, id, rows, host, read: (answer) => asTerm(answer, probe.returnType, ir) });
     };
     for (const [n, item] of probes.entries()) {
