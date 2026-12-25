@@ -68,6 +68,19 @@ fn n_mod(x: u32, y: u32) -> u32 { if (y == 0u) { fail(7u); return 0u; } return x
 `;
 
 export const FLOATS = `
+var<private> f_exact: u32;
+// WGSL gives fma(a, b, c) only the accuracy of a * b + c, so it may round twice (as SwiftShader on
+// x86-64 does). Probe at run time from uniform words that no compiler can fold: single-rounded fma
+// keeps the 2^-46 low bits of the products, while double-rounded a * b + c cancels both to 0.
+// Bitwise | avoids short-circuit CFG blocks that blow up SwiftShader when inlining f_div / f_sqrt.
+fn f_fma_exact() -> u32 {
+  let a = bitcast<f32>(0x3f800001u ^ P.p5);
+  let b = bitcast<f32>(0x3f800001u ^ P.p6);
+  let c = bitcast<f32>(0xbf800002u ^ P.p7);
+  let u = bitcast<f32>(0x3f800003u ^ P.p5);
+  let w = bitcast<f32>(0x3f800004u ^ P.p7);
+  return u32(bitcast<u32>(fma(a, b, c)) != 0x28800000u) | u32(bitcast<u32>(fma(-u, b, w)) != 0xa9400000u);
+}
 fn f_nan(a: u32) -> bool { return (a & 0x7fffffffu) > 0x7f800000u; }
 fn f_fix(a: u32) -> u32 { if (f_nan(a)) { return ${NAN_BITS}u; } return a; }
 fn f_bits(x: f32) -> u32 { return f_fix(bitcast<u32>(x)); }
@@ -113,7 +126,7 @@ fn f_div(a: u32, b: u32) -> u32 {
   let aa = a & 0x7fffffffu;
   let bb = b & 0x7fffffffu;
   // Middle range [2^-57, 2^57): 1/fb, q*fb, and residual never overflow or become subnormal.
-  if (aa - 0x23000000u >= 0x39000000u || bb - 0x23000000u >= 0x39000000u) { return f_div_exact(a, b); }
+  if ((f_exact | u32(aa - 0x23000000u >= 0x39000000u) | u32(bb - 0x23000000u >= 0x39000000u)) != 0u) { return f_div_exact(a, b); }
   let fa = bitcast<f32>(a);
   let fb = bitcast<f32>(b);
   let r0 = 1.0 / fb;
@@ -148,7 +161,7 @@ fn f_sqrt_exact(a: u32) -> u32 {
 }
 fn f_sqrt(a: u32) -> u32 {
   // Middle range [2^-87, 2^87): s*s and residual never overflow or become subnormal.
-  if (a - 0x14000000u >= 0x57000000u) { return f_sqrt_exact(a); }
+  if ((f_exact | u32(a - 0x14000000u >= 0x57000000u)) != 0u) { return f_sqrt_exact(a); }
   let fa = bitcast<f32>(a);
   let y = inverseSqrt(fa);
   let s0 = fa * y;

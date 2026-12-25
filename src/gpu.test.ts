@@ -180,4 +180,12 @@ describe("the parts of a kernel", () => {
     expect([0x7fc00001, 0xffc00000, 0x7f800001, 0x7f800000, 0xff800000, 0x3f800000].map(canonical))
       .toEqual([0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7f800000, 0xff800000, 0x3f800000]);
   });
+
+  test("gates FMA refinement on a runtime probe from uniform words", async () => {
+    const { kernels } = gpuKernels(await translate("def root(x: F32) -> F32:\n  F32.sqrt(x)\n" + marked({ root: "(x: F32) -> F32:\n  root(x)" })));
+    const { wgsl } = kernels[0]!;
+    expect(wgsl).toContain("f_exact = f_fma_exact();");
+    expect(wgsl).toContain("P.p5");
+    expect(wgsl).toContain("(f_exact |");
+  });
 });

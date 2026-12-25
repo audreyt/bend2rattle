@@ -149,6 +149,7 @@ const step = (entries: readonly Entry[]) => `@compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
   forking = ain[3] < P.want;
+  f_exact = f_fma_exact();
   let at = lane.x * TASK;
   let fid = tin[at];
   if (fid == CONT) {
