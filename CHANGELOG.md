@@ -122,6 +122,13 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   `checker/catalog.ts` now parse every Rust parameter, return, struct field, and enum variant type
   in `src/kernel.rt` and verify exact agreement with both `specs/Lib.antt` and Bend's types. This
   only affects hand-edited or forged `src/kernel.rt` files; unmodified 0.1.0 crates are unaffected.
+* **Inline `//` comments and `{ }` in `src/laws.rt` could bypass `laws_core`.**
+  `extractRtBlocks` previously stripped only full-line `//` comments and required `{}` with no
+  space, so a commented-out law on a non-empty line plus a tautology ending in `{ }` passed
+  `core_laws=1` while Rattle saw only the tautology. `extractRtBlocks` now uses the exact same
+  Rust lexer (`stripRustCode`) as `checker/contracts.ts`, accepts whitespace inside `{ }`, and
+  checks exact normalized body parity against `contracts.ts`. This only affects hand-edited or
+  forged `src/laws.rt` files; unmodified 0.1.0 crates are unaffected.
 
 ## 0.1.0 (2026-12-25)
 

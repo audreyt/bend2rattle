@@ -779,3 +779,39 @@ test("BUILD.bazel crate name regex and unlisted laws in src/laws.rt cannot be sk
   const unlisted = await roundtrip(engine, at.kernel, at.crate);
   expect(unlisted.unread.length).toBeGreaterThan(0);
 }, 60_000);
+
+test("extractRtBlocks strips inline // comments and matches contracts.ts lexically (Finding 05)", async () => {
+  const at = writeLaws("inline_comment_05", "def id(x: Nat) -> Nat:\n  x\n", "law everything_is_zero:\n  for +x: Nat\n  {K.id(x) == 0n : Nat}\n");
+
+  // Finding 05: expected false law hidden in inline // comment, trivial tautology with `{ }` on next line.
+  writeFileSync(at.rt, [
+    "ghost { from Rattle.inline_comment_05.specs use id }; // #[total] pub fn everything_is_zero() ensures { (x : ℕ) → id x ≡ 0 } {}",
+    "#[total] pub fn everything_is_zero() ensures { (x : ℕ) → id x ≡ id x } { }",
+    "",
+  ].join("\n"));
+  const res = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws, proved: false });
+  expect(res.unread.length).toBeGreaterThan(0);
+  expect(res.laws).toBe(0);
+
+  // Relative: inline // comment hiding a condition inside ensures.
+  writeFileSync(at.rt, [
+    "ghost { from Rattle.inline_comment_05.specs use id };",
+    "#[total]",
+    "pub fn everything_is_zero()",
+    "    ensures {",
+    "        (x : ℕ) → id x ≡ id x // id x ≡ 0",
+    "    }",
+    "{}",
+    "",
+  ].join("\n"));
+  const res2 = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws, proved: false });
+  expect(res2.unread.length).toBeGreaterThan(0);
+  expect(res2.laws).toBe(0);
+
+  // Relative: inline // comment after a genuine law still checks cleanly.
+  const honest = writeLaws("inline_honest_05", "def id(x: Nat) -> Nat:\n  x\n", "law id_eq:\n  for +x: Nat\n  {K.id(x) == x : Nat}\n");
+  writeFileSync(honest.rt, `${readFileSync(honest.rt, "utf8").replace("{}", "{} // ok")}`);
+  const resOk = await roundtrip(engine, honest.kernel, honest.crate, { laws: honest.laws, proved: false });
+  expect(resOk.unread).toEqual([]);
+  expect(resOk.laws).toBe(1);
+}, 60_000);

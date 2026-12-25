@@ -6,7 +6,7 @@ export type RustSignature = { params: string[]; ret: string };
 
 // Rust code as Rattle reads it: without comments, and with nothing in its texts. The
 // translator writes no block comment and no raw text.
-function code(text: string): string {
+export function stripRustCode(text: string): string {
   return text.replace(/\/\/[^\n]*|\/\*|\br#*"|"(?:[^"\\]|\\[^])*"|'(?:[^'\\\n]|\\.[^'\n]*)'/g, (m) =>
     m.startsWith("//") ? "" : m.startsWith('"') ? '""' : m.startsWith("'") ? "''" : reject("a block comment or a raw text in Rust code"));
 }
@@ -14,7 +14,7 @@ function code(text: string): string {
 /** Every item of a Rust file, on one line each and with its attributes. */
 function items(text: string): string[] {
   const found: string[] = [];
-  for (let rest = code(text).replace(/\s+/g, " ").trim(); rest;) {
+  for (let rest = stripRustCode(text).replace(/\s+/g, " ").trim(); rest;) {
     // The clauses of a contract come before the body, and have braces too.
     let at = /^[^{;]*?(?:(?:requires|ensures) (?:\w+ )?\{[^{}]*\} ?)*(?=[{;]|$)/.exec(rest)![0].length;
     let depth = 0;
@@ -28,6 +28,19 @@ function items(text: string): string[] {
 }
 
 const LAW = /^#\[total\] pub fn (\w+)\(\) ensures (?:\w+ )?\{ ([^{}]*) \} \{ ?\}$/;
+
+/** Normalized ensures body of each law item, using the exact same Rust lexer as contracts.ts. */
+export function lawItemBodies(text: string): Map<string, string> {
+  const bodies = new Map<string, string>();
+  for (const item of items(text)) {
+    const m = LAW.exec(item);
+    if (!m) continue;
+    const [, name, body] = m;
+    if (bodies.has(name!)) reject(`duplicate law ${name}`);
+    bodies.set(name!, body!.trim());
+  }
+  return bodies;
+}
 
 /** Rattle reads src/kernel.rt and src/laws.rt only if src/lib.rt says so. */
 export function crateName(manifest: string, read: (path: string) => string): string {

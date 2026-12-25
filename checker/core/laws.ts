@@ -4,7 +4,7 @@ import { parseSpecs, type Specs } from "../antt.ts";
 import { Source, type Book, type Engine } from "../book.ts";
 import { Catalog, message } from "../catalog.ts";
 import { file } from "../pins.ts";
-import { crateName, lawStatements, links } from "../contracts.ts";
+import { crateName, lawItemBodies, lawStatements, links, stripRustCode } from "../contracts.ts";
 import { reject } from "../source.ts";
 import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, io, live } from "../types.ts";
@@ -811,14 +811,22 @@ function checkLawAgainstBook(
 // ===========================================================================
 
 function extractRtBlocks(text: string): Map<string, { full: string; s1: string; s2: string; label?: string; body: string; s3: string }> {
-  // Ignore comment-only lines so `// #[total] ...` is never matched.
-  const clean = text.split("\n").map((l) => (/^\s*\/\//.test(l) ? "" : l)).join("\n");
+  // Use the exact same Rust lexical stripping as contracts.ts so inline `//`
+  // comments, block comments, raw strings, and string literals can never diverge.
+  const normalized = text.replace(/\r\n/g, "\n");
+  const expected = lawItemBodies(normalized);
+  const clean = stripRustCode(normalized);
   const out = new Map<string, { full: string; s1: string; s2: string; label?: string; body: string; s3: string }>();
-  const re = /#\[total\]([ \n]+)pub fn (\w+)\(\)([ \n]+)ensures (?:(\w+) )?\{([^{}]*)\}([ \n]*)\{\}/g;
+  const re = /#\[total\]([ \n]+)pub fn (\w+)\(\)([ \n]+)ensures (?:(\w+) )?\{([^{}]*)\}([ \n]*)\{[ \n]*\}/g;
   for (const m of clean.matchAll(re)) {
     const name = m[2]!;
     if (out.has(name)) reject(`duplicate law ${name}`);
-    out.set(name, { full: m[0], s1: m[1]!, s2: m[3]!, label: m[4], body: m[5]!, s3: m[6]! });
+    const body = m[5]!;
+    const canonical = expected.get(name);
+    if (canonical === undefined || body.replace(/\s+/g, " ").trim() !== canonical) {
+      reject(`law block ${name} does not match parsed Rust contract`);
+    }
+    out.set(name, { full: m[0], s1: m[1]!, s2: m[3]!, label: m[4], body, s3: m[6]! });
   }
   return out;
 }
