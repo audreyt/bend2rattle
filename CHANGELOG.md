@@ -129,6 +129,14 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   Rust lexer (`stripRustCode`) as `checker/contracts.ts`, accepts whitespace inside `{ }`, and
   checks exact normalized body parity against `contracts.ts`. This only affects hand-edited or
   forged `src/laws.rt` files; unmodified 0.1.0 crates are unaffected.
+* **Import alias spoofing and comment/blank-line truncation in `LAWS.bend` could bypass `laws_core`.**
+  `laws_core` previously assumed alias `K` always meant the kernel and stopped scanning a law at
+  any column-0 `#` comment or blank line without checking its parsed law against Bend's actual
+  `L.<name>` declaration, so `import ./other.bend as K` or a `#` comment before `& ...` could pass
+  `core_laws=1` for a false or weakened law. `extractBendLawBlocks` no longer truncates across
+  comments or blank lines, and `checkLawsCore` now checks every `core` law directly against Bend's
+  own `L.<name>` declaration via `source.agree`. Check any 0.1.0 `LAWS.bend` that imported another
+  file as `K` or put a column-0 comment or blank line inside a law.
 
 ## 0.1.0 (2026-12-25)
 

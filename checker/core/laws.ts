@@ -835,16 +835,32 @@ function extractBendLawBlocks(text: string): { order: string[]; blocks: Map<stri
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const order: string[] = [];
   const blocks = new Map<string, string>();
+  const seen = new Set<string>();
   for (let i = 0; i < lines.length;) {
     const m = /^law\s+(\w+):$/.exec(lines[i]!);
     if (m) {
       const name = m[1]!;
       const blk = [lines[i]!];
       i++;
-      while (i < lines.length && lines[i]!.startsWith("  ")) blk.push(lines[i++]!);
-      if (blocks.has(name)) reject(`duplicate law ${name} in LAWS.bend`);
+      let hasGap = false;
+      while (i < lines.length) {
+        const line = lines[i]!;
+        if (line.startsWith("  ")) {
+          blk.push(line);
+          i++;
+        } else if (/^\s*(?:#.*)?$/.test(line)) {
+          let j = i + 1;
+          while (j < lines.length && /^\s*(?:#.*)?$/.test(lines[j]!)) j++;
+          if (j < lines.length && lines[j]!.startsWith("  ")) {
+            hasGap = true;
+            i = j;
+          } else break;
+        } else break;
+      }
+      if (seen.has(name)) reject(`duplicate law ${name} in LAWS.bend`);
+      seen.add(name);
       order.push(name);
-      blocks.set(name, blk.join("\n"));
+      if (!hasGap) blocks.set(name, blk.join("\n"));
     } else {
       i++;
     }
@@ -1128,7 +1144,7 @@ function buildLawsCoreSource(
   manifestDefs: ReadonlyMap<string, string>,
   lawsText: string,
   lawPairs: readonly LawPair[],
-): { source: string; used: string[] } {
+): { source: string; used: string[]; lawTexts: Map<string, string> } {
   const { helperDefs, preds, proofRecords } = extractLawsHelpers(lawsText);
 
   // Find every AnTT name and type referenced across the laws to check.
@@ -1967,6 +1983,7 @@ function buildLawsCoreSource(
     );
   };
 
+  const lawTexts = new Map<string, string>();
   for (const { name, rt, rtFull, bend, bendFull } of lawPairs) {
     type BBinder = { kind: "val" | "prop" | "and" | "pr"; q: BQ; name: string; ty?: string; prop?: BProp };
     const bendBinders: BBinder[] = [];
@@ -2164,6 +2181,7 @@ function buildLawsCoreSource(
     ].join(" -> ");
     const cForLines = cBinders.map(([q, nm, ty]) => `  for ${q}${nm}: ${ty}\n`).join("");
     const cVnames = cBinders.map(([, nm]) => nm);
+    lawTexts.set(name, `law check_core:\n${cForLines}  ${cConcl}\n`);
 
     if (hasPr) {
       const tname = bendBinders[0]!.ty!;
@@ -2290,7 +2308,7 @@ function buildLawsCoreSource(
     }
   }
 
-  return { source: out.join("\n") + "\n", used: [...literals.keys()] };
+  return { source: out.join("\n") + "\n", used: [...literals.keys()], lawTexts };
 }
 
 // ===========================================================================
@@ -2375,7 +2393,7 @@ export async function checkLawsCore(
 
     // Per-law pre-check (ADT validation + less/outside + exact parsing).
     // Iterate every law in statements (not only regex-matched `order`), so nothing is ever skipped.
-    const allNames = [...order.filter((n) => statements.has(n)), ...[...statements.keys()].filter((n) => !bendBlocks.has(n))];
+    const allNames = [...new Set([...order.filter((n) => statements.has(n)), ...statements.keys()])];
     const pairs: LawPair[] = [];
     for (const name of allNames) {
       if (errors.some((e) => e.name === name)) continue;
@@ -2480,7 +2498,21 @@ export async function checkLawsCore(
         return;
       }
       files++;
-      for (const p of batch) checked.push(p.name);
+      for (const p of batch) {
+        const decl = source.book.tlds[`L:${p.name}`];
+        const cLawText = built.lawTexts.get(p.name)!;
+        let matches = false;
+        try {
+          matches = decl?.$ === "Def" && source.agree(source.states(cLawText, []), decl.T, 0, catalog.omitted);
+        } catch {
+          matches = false;
+        }
+        if (!matches) {
+          errors.push({ name: p.name, reason: `core law ${p.name} does not match L.${p.name} in LAWS.bend` });
+          continue;
+        }
+        checked.push(p.name);
+      }
       for (const u of built.used) used.add(u);
     };
     if (able.length) await verifyBatch(able);

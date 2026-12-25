@@ -815,3 +815,62 @@ test("extractRtBlocks strips inline // comments and matches contracts.ts lexical
   expect(resOk.unread).toEqual([]);
   expect(resOk.laws).toBe(1);
 }, 60_000);
+
+test("refuses LAWS.bend import alias spoofing and comment/blank-line truncation (Finding 06)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-core-laws-06-"));
+  try {
+    // Case A: LAWS.bend imports ./other.bend as K (where other.f(x)=x) and ./kernel.bend as M (kernel.f(x)=0n).
+    const aliasDir = join(dir, "alias");
+    mkdirSync(aliasDir);
+    const aKernel = join(aliasDir, "kernel.bend");
+    const aOther = join(aliasDir, "other.bend");
+    const aLaws = join(aliasDir, "LAWS.bend");
+    const aOut = join(aliasDir, "out");
+    writeFileSync(aKernel, "import Base\n\ndef f(x: Nat) -> Nat:\n  0n\n");
+    writeFileSync(aOther, "import Base\n\ndef f(x: Nat) -> Nat:\n  x\n");
+    writeFileSync(aLaws, "import Base\nimport ./other.bend as K\nimport ./kernel.bend as M\n\nlaw lie:\n  for x: Nat\n  {K.f(x) == 0n : Nat}\n");
+    const madeA = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "alias_lie", "--kernel", aKernel, "--laws", aLaws, "--laws-module", "--allow-unproved-laws", "--out", aOut], { cwd: REPO, stderr: "pipe" });
+    if (madeA.exitCode) throw new Error(madeA.stderr.toString());
+    writeFileSync(join(aOut, "src/laws.rt"), "ghost { from Rattle.alias_lie.specs use f };\n\n#[total]\npub fn lie()\n    ensures { (x : ℕ) → f x ≡ 0 }\n{}\n");
+    const resA = await roundtrip(engine, aKernel, aOut, { laws: aLaws, proved: false });
+    expect(resA.unread.length).toBeGreaterThan(0);
+    expect(resA.laws).toBe(0);
+
+    // Case B: Column-0 comment before `& ...` must not truncate law to weaker half.
+    const truncDir = join(dir, "trunc");
+    mkdirSync(truncDir);
+    const tKernel = join(truncDir, "kernel.bend");
+    const tWeak = join(truncDir, "LAWS_weak.bend");
+    const tFull = join(truncDir, "LAWS.bend");
+    const tBlank = join(truncDir, "LAWS_blank.bend");
+    const tOut = join(truncDir, "out");
+    writeFileSync(tKernel, "import Base\n\ndef zero(x: Nat) -> Nat:\n  0n\n\ndef id(x: Nat) -> Nat:\n  x\n");
+    writeFileSync(tWeak, "import Base\nimport ./kernel.bend as K\n\nlaw both_zero:\n  for +x: Nat\n  {K.zero(x) == 0n : Nat}\n");
+    writeFileSync(tFull, "import Base\nimport ./kernel.bend as K\n\nlaw both_zero:\n  for +x: Nat\n  {K.zero(x) == 0n : Nat}\n# comment at col 0\n  & {K.id(x) == 0n : Nat}\n");
+    writeFileSync(tBlank, "import Base\nimport ./kernel.bend as K\n\nlaw both_zero:\n  for +x: Nat\n  {K.zero(x) == 0n : Nat}\n\n  & {K.id(x) == 0n : Nat}\n");
+    const madeB = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "trunc_lie", "--kernel", tKernel, "--laws", tWeak, "--laws-module", "--allow-unproved-laws", "--out", tOut], { cwd: REPO, stderr: "pipe" });
+    if (madeB.exitCode) throw new Error(madeB.stderr.toString());
+    const resB = await roundtrip(engine, tKernel, tOut, { laws: tFull, proved: false });
+    expect(resB.unread.length).toBeGreaterThan(0);
+    expect(resB.laws).toBe(0);
+    // Relative: blank line before `& ...` must not truncate either.
+    const resBlank = await roundtrip(engine, tKernel, tOut, { laws: tBlank, proved: false });
+    expect(resBlank.unread.length).toBeGreaterThan(0);
+    expect(resBlank.laws).toBe(0);
+
+    // Positive control: honest law with a column-0 comment inside its body still confirms via reader.
+    const tHonest = join(truncDir, "LAWS_honest.bend");
+    const tHonestOut = join(truncDir, "out_honest");
+    writeFileSync(tHonest, "import Base\nimport ./kernel.bend as K\n\nlaw honest_comment:\n  for +x: Nat\n# note inside law\n  {K.zero(x) == 0n : Nat}\n");
+    const madeH = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "trunc_honest", "--kernel", tKernel, "--laws", tHonest, "--laws-module", "--allow-unproved-laws", "--out", tHonestOut], { cwd: REPO, stderr: "pipe" });
+    if (madeH.exitCode) throw new Error(madeH.stderr.toString());
+    const resH = await roundtrip(engine, tKernel, tHonestOut, { laws: tHonest, proved: false });
+    expect(resH.unread).toEqual([]);
+    expect(resH.laws).toBe(1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
