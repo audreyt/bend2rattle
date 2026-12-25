@@ -15,6 +15,9 @@ const DEFAULT_DISPATCH_MS = 250;
 const INITIAL_WORK = 262144;
 const MIN_SLICE = 1;
 const MAX_SLICE = 0x7fffffff;
+/** Watchdog ceilings for opening a device and compiling a shader (SwiftShader can take 20 s on large kernels). */
+const CONNECT_TIMEOUT_MS = 10_000;
+const COMPILE_TIMEOUT_MS = 60_000;
 /** What ctl[0] says, by its code. */
 const ERRORS = [
   "",
@@ -43,6 +46,67 @@ export class GpuUnavailable extends Error {
   }
 }
 
+/**
+ * Track active (awake, non-frozen) elapsed time using periodic ticks, calling `onTimeout` once
+ * `ms` of active time passes. Sleep or tab-freeze clock jumps count as at most one tick and mark
+ * `jumped` so callers do not mistake them for slow GPU compute.
+ */
+function heartbeat(ms, onTimeout) {
+  const tickMs = Math.max(20, Math.min(250, Math.floor(ms / 4)));
+  const doc = globalThis.document;
+  let lastMono = performance.now();
+  let lastWall = Date.now();
+  let activeMs = 0;
+  let jumped = Boolean(doc?.hidden);
+  let timer;
+  const onVis = () => {
+    jumped = true;
+    lastMono = performance.now();
+    lastWall = Date.now();
+  };
+  doc?.addEventListener?.("visibilitychange", onVis);
+  const tick = () => {
+    const nowMono = performance.now();
+    const nowWall = Date.now();
+    const dMono = Math.max(0, nowMono - lastMono);
+    const dWall = Math.max(0, nowWall - lastWall);
+    lastMono = nowMono;
+    lastWall = nowWall;
+    const hidden = Boolean(doc?.hidden);
+    const slept = dWall > tickMs * 4 + 1000 || dMono > tickMs * 4 + 1000;
+    if (slept || hidden) jumped = true;
+    activeMs += slept || hidden ? Math.min(dMono, tickMs) : Math.min(dMono, tickMs * 4);
+    if (activeMs >= ms) {
+      onTimeout();
+      return;
+    }
+    timer = setTimeout(tick, tickMs);
+  };
+  timer = setTimeout(tick, tickMs);
+  return {
+    get jumped() { return jumped; },
+    stop() {
+      clearTimeout(timer);
+      doc?.removeEventListener?.("visibilitychange", onVis);
+    },
+  };
+}
+
+/** Wait for `work()` while the device stays alive and answers within `watchMs` of active time. */
+async function watch(home, watchMs, work) {
+  if (home.lost) throw new GpuUnavailable(home.lost);
+  const t0 = performance.now();
+  const beat = heartbeat(watchMs, () => home.drop("the GPU did not answer in time"));
+  const pending = Promise.resolve().then(work);
+  pending.catch(() => {});
+  try {
+    const value = await Promise.race([pending, home.gone]);
+    return { value, dt: Math.max(0, performance.now() - t0), jumped: beat.jumped };
+  } finally {
+    beat.stop();
+  }
+}
+
 /** The device of this page while it lives, as a promise. */
 let shared;
 
@@ -50,25 +114,48 @@ function connect(adapterOptions) {
   const opening = (async () => {
     if (!globalThis.navigator?.gpu) throw new GpuUnavailable("this browser has no WebGPU");
     let device;
+    let gaveUp = false;
+    let rejectOpen;
+    const timedOut = new Promise((_, reject) => { rejectOpen = reject; });
+    const beat = heartbeat(CONNECT_TIMEOUT_MS, () => {
+      gaveUp = true;
+      rejectOpen(new GpuUnavailable("WebGPU did not answer in time"));
+    });
     try {
-      // Right after its start, Chrome on Linux can say that there is no adapter, and find it when asked again.
-      const adapter = await navigator.gpu.requestAdapter(adapterOptions) ?? await navigator.gpu.requestAdapter(adapterOptions);
-      if (!adapter) throw new GpuUnavailable("WebGPU has no adapter here");
-      // Room for the largest queue and heap that the adapter allows.
-      const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
-      device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
+      const acquire = (async () => {
+        // Right after its start, Chrome on Linux can say that there is no adapter, and find it when asked again.
+        const adapter = await navigator.gpu.requestAdapter(adapterOptions) ?? await navigator.gpu.requestAdapter(adapterOptions);
+        if (!adapter) throw new GpuUnavailable("WebGPU has no adapter here");
+        // Room for the largest queue and heap that the adapter allows.
+        const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
+        const opened = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
+        if (gaveUp) { try { opened.destroy(); } catch {} }
+        return opened;
+      })();
+      acquire.catch(() => {});
+      device = await Promise.race([acquire, timedOut]);
     } catch (cause) {
       throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`WebGPU gave no device: ${cause.message}`);
+    } finally {
+      beat.stop();
     }
     const home = { device, users: 0, lost: null, tail: Promise.resolve(), pipelines: new Map(), buffers: new Map(), seen: new Map() };
     home.forget = (why) => {
       home.lost ??= why;
       if (shared === opening) shared = undefined;
     };
-    home.gone = device.lost.then((info) => {
+    let rejectGone;
+    const dropped = new Promise((_, reject) => { rejectGone = reject; });
+    home.drop = (why) => {
+      home.forget(why);
+      rejectGone(new GpuUnavailable(home.lost));
+      try { device.destroy(); } catch {}
+    };
+    const lost = device.lost.then((info) => {
       home.forget(`the GPU device was lost: ${info.message || info.reason}`);
       throw new GpuUnavailable(home.lost);
     });
+    home.gone = Promise.race([lost, dropped]);
     home.gone.catch(() => {});
     return home;
   })();
@@ -123,20 +210,23 @@ export async function openGpu(options = {}) {
       if (!open) return;
       open = false;
       if (--home.users > 0) return;
-      home.forget("this GPU was closed");
-      home.device.destroy();
+      home.drop("this GPU was closed");
     },
   };
 }
 
 /** Do `work`, and refuse if the device reports an error that no promise carries: what was read may then be stale. */
-async function checked(device, work) {
+async function checked(home, watchMs, work) {
+  const { device } = home;
   for (const kind of SCOPES) device.pushErrorScope(kind);
   try {
     return await work();
   } finally {
-    const error = (await Promise.all(SCOPES.map(() => device.popErrorScope()))).find(Boolean);
-    if (error) throw new GpuUnavailable(`the GPU refused the run: ${error.message}`);
+    if (!home.lost) {
+      const { value } = await watch(home, watchMs, () => Promise.all(SCOPES.map(() => device.popErrorScope())));
+      const error = value.find(Boolean);
+      if (error) throw new GpuUnavailable(`the GPU refused the run: ${error.message}`);
+    }
   }
 }
 
@@ -144,11 +234,12 @@ async function checked(device, work) {
 function pipelines(home, kernel) {
   const key = `${kernel.layout.heap}\n${kernel.wgsl}`;
   let made = home.pipelines.get(key);
-  if (!made) home.pipelines.set(key, made = compile(home.device, kernel));
+  if (!made) home.pipelines.set(key, made = compile(home, kernel));
   return made;
 }
 
-async function compile(device, kernel) {
+async function compile(home, kernel) {
+  const { device } = home;
   const kinds = ["uniform", "storage", "read-only-storage", "storage", "read-only-storage", "storage", "storage", "storage", "storage"];
   const shape = device.createBindGroupLayout({
     entries: kinds.slice(0, kernel.layout.heap ? 9 : 7).map((type, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } })),
@@ -156,25 +247,28 @@ async function compile(device, kernel) {
   // This scope takes the error that getCompilationInfo tells in full.
   device.pushErrorScope("validation");
   const module = device.createShaderModule({ code: kernel.wgsl });
-  const [info] = await Promise.all([module.getCompilationInfo(), device.popErrorScope()]);
+  const { value: [info] } = await watch(home, COMPILE_TIMEOUT_MS, () => Promise.all([module.getCompilationInfo(), device.popErrorScope()]));
   const error = info.messages.find((message) => message.type === "error");
   if (error) throw new GpuUnavailable(`${kernel.fn} does not compile for the GPU: ${error.message} (line ${error.lineNum})`);
   const layout = device.createPipelineLayout({ bindGroupLayouts: [shape] });
   const entry = (entryPoint) => device.createComputePipelineAsync({ layout, compute: { module, entryPoint } });
   try {
-    const [step, reset] = await Promise.all([entry("step"), entry("reset")]);
+    const { value: [step, reset] } = await watch(home, COMPILE_TIMEOUT_MS, () => Promise.all([entry("step"), entry("reset")]));
     return { shape, step, reset };
   } catch (cause) {
-    throw new GpuUnavailable(`${kernel.fn} does not fit the GPU: ${cause.message}`);
+    throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`${kernel.fn} does not fit the GPU: ${cause.message}`);
   }
 }
 
-async function read({ buffer }, words) {
-  if (words === 0) return new Uint32Array(0);
-  await buffer.mapAsync(GPUMapMode.READ, 0, 4 * words);
-  const copy = new Uint32Array(buffer.getMappedRange(0, 4 * words).slice(0));
-  buffer.unmap();
-  return copy;
+async function read(home, watchMs, { buffer }, words) {
+  if (words === 0) return { value: new Uint32Array(0), dt: 0, jumped: false };
+  return watch(home, watchMs, async () => {
+    await buffer.mapAsync(GPUMapMode.READ, 0, 4 * words);
+    if (home.lost) return new Uint32Array(0);
+    const copy = new Uint32Array(buffer.getMappedRange(0, 4 * words).slice(0));
+    buffer.unmap();
+    return copy;
+  });
 }
 
 /** Run the kernel. Each time that it runs out of a room that the caller did not limit, start again with more. */
@@ -218,7 +312,9 @@ async function grow(home, { target, stepCap, slice, dispatchMs, maxBuffer }, giv
 function once(home, caps, seen, kernel, args, heap) {
   const { device } = home;
   const { layout, fn } = kernel;
-  return checked(device, async () => {
+  const dispatchMs = Math.max(1, caps.dispatchMs ?? DEFAULT_DISPATCH_MS);
+  const baseWatchMs = Math.max(200, 20 * dispatchMs);
+  return checked(home, baseWatchMs, async () => {
     if (args.length !== layout.args) throw new GpuUnavailable(`${fn} takes ${layout.args} words of arguments, not ${args.length}`);
     const { shape, step, reset } = await pipelines(home, kernel);
     const { limits, queue } = device;
@@ -259,7 +355,6 @@ function once(home, caps, seen, kernel, args, heap) {
     const start = new Uint32Array(CTL);
     start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
     const fixedSlice = caps.slice !== undefined;
-    const dispatchMs = Math.max(1, caps.dispatchMs ?? DEFAULT_DISPATCH_MS);
     const aimMs = dispatchMs * 0.7;
     const prior = !fixedSlice && seen.dispatchMs === dispatchMs ? seen : undefined;
     let curSlice = fixedSlice ? caps.slice : (prior?.slice ?? INITIAL_WORK);
@@ -282,10 +377,13 @@ function once(home, caps, seen, kernel, args, heap) {
     let stopYield = 0;
     let floorMs = 0;
     let prevSlow = null;
+    let lastMs = 0;
+    let estMs = 0;
     for (let chunk = 4, pair = 0; ; ) {
       const pair0 = pair;
-      const t0 = performance.now();
-      const words = await checked(device, () => {
+      // Derived from dispatchMs and observed slowness: a machine that is merely slow gets headroom.
+      const watchMs = Math.max(baseWatchMs, Math.round(8 * Math.max(lastMs, estMs)));
+      const { value: words, dt, jumped } = await checked(home, watchMs, () => {
         for (let i = 0; i < chunk; i++, pair ^= 1) {
           const pass = encoder.beginComputePass();
           pass.setBindGroup(0, groups[pair]);
@@ -300,9 +398,8 @@ function once(home, caps, seen, kernel, args, heap) {
         encoder.copyBufferToBuffer(ctl.buffer, 0, status.buffer, 0, 4 * CTL);
         queue.submit([encoder.finish()]);
         encoder = device.createCommandEncoder();
-        return read(status, CTL + chunk);
+        return read(home, watchMs, status, CTL + chunk);
       });
-      const dt = Math.max(0, performance.now() - t0);
       const skipped = words[6];
       const executed = chunk - skipped;
       const ran = words.subarray(CTL, CTL + executed).filter((count) => count > 0).length;
@@ -316,10 +413,11 @@ function once(home, caps, seen, kernel, args, heap) {
         break;
       }
       if (ran < executed) throw new GpuUnavailable(`${fn}: the kernel ran out of tasks without an answer`);
+      if (!jumped) lastMs = dt;
       if (words[5] !== stopYield) {
         stopYield = words[5];
         paramsData[6] = stopYield;
-        if (!fixedSlice) {
+        if (!fixedSlice && !jumped) {
           const lastTasks = words[CTL + executed - 1] || 1;
           const scale = Math.max(1, (lastTasks + 15) >>> 4);
           const usedLimit = Math.min(curSlice, curWork > 0 ? Math.max(1, Math.floor(curWork / scale)) : curSlice);
@@ -336,6 +434,7 @@ function once(home, caps, seen, kernel, args, heap) {
             ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 4))))
             : Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(ideal)));
           curWork = Math.min(MAX_SLICE, Math.max(MIN_SLICE, curSlice * scale));
+          estMs = floorMs + (curSlice / usedLimit) * computeDt;
           paramsData[5] = curSlice;
           paramsData[7] = curWork;
           seen.dispatchMs = dispatchMs;
@@ -345,10 +444,10 @@ function once(home, caps, seen, kernel, args, heap) {
         queue.writeBuffer(params.buffer, 20, paramsData.subarray(5, 8));
         if (skipped > 0) queue.writeBuffer(ctl.buffer, 24, ZERO1);
         chunk = 1;
-      } else if (dt > aimMs) {
-        chunk = Math.max(1, Math.floor(chunk * (aimMs / dt)));
-      } else if (dt < aimMs / 4) {
-        chunk = Math.min(2 * chunk, MAX_CHUNK);
+      } else if (!jumped) {
+        if (dt > aimMs) chunk = Math.max(1, Math.floor(chunk * (aimMs / dt)));
+        else if (dt < aimMs / 4) chunk = Math.min(2 * chunk, MAX_CHUNK);
+        estMs = (dt / Math.max(1, ran)) * chunk;
       }
     }
 
@@ -358,7 +457,7 @@ function once(home, caps, seen, kernel, args, heap) {
     if (layout.answer > 0) encoder.copyBufferToBuffer(nodes.buffer, 0, result.buffer, 0, 4 * layout.answer);
     if (heapOut > 0) encoder.copyBufferToBuffer(items.buffer, 0, result.buffer, 4 * layout.answer, 4 * heapOut);
     queue.submit([encoder.finish()]);
-    const out = await read(result, layout.answer + heapOut);
+    const { value: out } = await read(home, Math.max(baseWatchMs, Math.round(8 * lastMs)), result, layout.answer + heapOut);
     // A kernel without a heap has left the items as they were.
     return { answer: out.slice(0, layout.answer), heap: layout.heap ? out.slice(layout.answer) : heap, dispatches };
   });

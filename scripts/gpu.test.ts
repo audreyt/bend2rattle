@@ -728,6 +728,35 @@ test("adapts the step budget to dispatch time without adding dispatches to short
   expect(res.fastSlices[1]!).toBeGreaterThan(res.fastSlices[0]!);
 });
 
+test("falls back to WebAssembly when the GPU never answers, then uses the GPU again", async () => {
+  const res = await evalPage(`(async () => {
+    const { default: K, onGpu } = await import("/out/wasm/index.js");
+    // Warm up once so shader compilation finishes before hanging mapAsync.
+    await onGpu().hash(4);
+    const origMap = GPUBuffer.prototype.mapAsync;
+    const origPop = GPUDevice.prototype.popErrorScope;
+    const ran1 = [];
+    const ran2 = [];
+    let ans1, ans2;
+    GPUBuffer.prototype.mapAsync = () => new Promise(() => {});
+    GPUDevice.prototype.popErrorScope = () => new Promise(() => {});
+    try {
+      ans1 = await onGpu({ report: (r) => ran1.push(r) }).hash(6);
+    } finally {
+      GPUBuffer.prototype.mapAsync = origMap;
+      GPUDevice.prototype.popErrorScope = origPop;
+    }
+    ans2 = await onGpu({ report: (r) => ran2.push(r) }).hash(6);
+    const expected = K.hash(6);
+    return { expected, ans1, ran1, ans2, ran2 };
+  })()`) as { expected: number; ans1: number; ran1: Ran[]; ans2: number; ran2: Ran[] };
+  expect(res.ans1).toBe(res.expected);
+  expect(res.ran1.map((r) => r.where)).toEqual(["wasm"]);
+  expect(res.ran1[0]!.reason).toMatch(/did not answer in time/);
+  expect(res.ans2).toBe(res.expected);
+  expect(res.ran2.map((r) => r.where)).toEqual(["gpu"]);
+});
+
 test("computes everything in WebAssembly where there is no GPU", async () => {
   const page = await open(NO_GPU);
   try {

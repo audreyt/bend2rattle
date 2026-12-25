@@ -339,6 +339,85 @@ test("refuses on a lost device, and opens a new one after it", async () => {
   expect(await inPage<object>(lost, SUM)).toEqual({ refused: [{ refused: expect.any(String) }, { refused: expect.any(String) }], fresh: true, again: sum(7, 13) });
 });
 
+test("ends a hung GPU call in time, drops the device, and opens a fresh one", async () => {
+  const res = await inPage<{ hung: Ran; lost: boolean; after: Ran; fresh: boolean; again: Ran }>(`
+    const [sumK] = $;
+    const g = await host.openGpu({ target: 64, dispatchMs: 15 });
+    const old = g.device;
+    const origMap = GPUBuffer.prototype.mapAsync;
+    const origPop = GPUDevice.prototype.popErrorScope;
+    GPUBuffer.prototype.mapAsync = () => new Promise(() => {});
+    GPUDevice.prototype.popErrorScope = () => new Promise(() => {});
+    let hung, after;
+    try {
+      hung = await go(g, sumK, [7, 0]);
+      after = await go(g, sumK, [1, 0]);
+    } finally {
+      GPUBuffer.prototype.mapAsync = origMap;
+      GPUDevice.prototype.popErrorScope = origPop;
+    }
+    const lost = g.lost;
+    globalThis.gpu = await host.openGpu({ target: 64 });
+    return { hung, lost, after, fresh: gpu.device !== old, again: await go(gpu, sumK, [7, 0]) };
+  `, SUM);
+  expect(res.hung.refused).toMatch(/did not answer in time/);
+  expect(res.lost).toBe(true);
+  expect(res.after.refused).toMatch(/did not answer in time/);
+  expect(res.fresh).toBe(true);
+  expect(res.again).toEqual(sum(7, 13));
+});
+
+test("gives a slow GPU headroom and survives sleep or a background tab", async () => {
+  const res = await inPage<{ slow: Ran; slept: Ran; hidden: Ran }>(`
+    const [sumK] = $;
+    const origMap = GPUBuffer.prototype.mapAsync;
+    const origNow = Date.now;
+    let delays = [];
+    let jumpAt = -1;
+    let offset = 0;
+    let callIdx = 0;
+    Date.now = () => origNow() + offset;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      const idx = callIdx++;
+      const ms = delays[idx] ?? 0;
+      if (ms > 0) {
+        if (idx === jumpAt) {
+          await new Promise((r) => setTimeout(r, ms / 2));
+          offset += 600_000;
+          await new Promise((r) => setTimeout(r, ms / 2));
+        } else {
+          await new Promise((r) => setTimeout(r, ms));
+        }
+      }
+      return origMap.apply(this, a);
+    };
+    const g = await host.openGpu({ target: 64, dispatchMs: 15 });
+    try {
+      // 1. Slow machine: baseWatchMs = 300 ms, submit 1 takes 160 ms -> raises watchMs -> submit 2 takes 500 ms and succeeds.
+      callIdx = 0; jumpAt = -1; delays = [160, 500];
+      const slow = await go(g, sumK, [16, 0]);
+
+      // 2. Computer sleep: wall clock jumps +10 min mid-dispatch; active wait is only ~160 ms, so it succeeds.
+      callIdx = 0; jumpAt = 0; delays = [160];
+      const slept = await go(g, sumK, [7, 0]);
+
+      // 3. Background tab: document.hidden = true during a 220 ms dispatch still succeeds.
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      callIdx = 0; jumpAt = -1; delays = [220];
+      let hidden;
+      try { hidden = await go(g, sumK, [7, 0]); } finally { delete document.hidden; }
+      return { slow, slept, hidden };
+    } finally {
+      g.close();
+      GPUBuffer.prototype.mapAsync = origMap;
+      Date.now = origNow;
+    }
+  `, SUM);
+  expect(res.slow).toEqual(sum(16, 13));
+  expect(res.slept).toEqual(sum(7, 13));
+  expect(res.hidden).toEqual(sum(7, 13));
+});
+
 test("leaves no Chrome, port or profile directory behind", async () => {
   leave();
   await closed;
