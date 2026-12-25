@@ -51,3 +51,37 @@ test("declares texts, arrays, proofs and the arguments past the arity as JavaScr
   expect(types).toContain('"zero": (a0: number, a1: null) => number;');
   expect(types).toContain('"adder": (a0: number) => (a1: number) => number;');
 });
+
+test("escapes user names that collide with writer or glue identifiers", async () => {
+  const { files } = await translate(
+    "type Later is Data:\n  Later{x: U32}\n" +
+    "type Async is Data:\n  Async{x: U32}\n" +
+    "type GpuOptions is Data:\n  GpuOptions{x: U32}\n" +
+    "type Promise is Data:\n  Promise{x: U32}\n" +
+    "type AbortSignal is Data:\n  AbortSignal{x: U32}\n" +
+    "type B2r_box is Data:\n  B2r_box{b2r_v: U32}\n" +
+    "def wants(+b2r_gpu0: U32, +b2r_local0: U32, +b2r_items: U32, +b2r_loop0: U32, +b2r_unused: U32, +rt_list_get_nat: U32) -> U32:\n" +
+    "  U32.add(U32.add(b2r_gpu0, b2r_local0), U32.add(U32.add(b2r_items, b2r_loop0), U32.add(b2r_unused, rt_list_get_nat)))\n" +
+    "def ask(x: U32) -> U32:\n  U32.add(x, 1)\n" +
+    "def bang(x: U32) -> U32:\n  U32.add(x, 2)\n" +
+    "def unfit(x: U32) -> U32:\n  U32.add(x, 3)\n" +
+    "def kernel(x: U32) -> U32:\n  U32.add(x, 4)\n" +
+    "def probe(a: Later, b: Async, c: GpuOptions, d: Promise, e: AbortSignal, f: B2r_box, +x: U32) -> U32:\n" +
+    "  U32.add(wants!(x, x, x, x, x, x), U32.add(ask!(x), U32.add(bang!(x), U32.add(unfit!(x), kernel!(x)))))");
+  const lib = files.find((f) => f.relPath === "wasm/lib.rs")!.content;
+  const kernelRs = files.find((f) => f.relPath === "wasm/kernel.rs")!.content;
+  const dts = files.find((f) => f.relPath === "wasm/index.d.ts")!.content;
+  expect(lib).not.toContain("use super::*;");
+  expect(lib).toContain("super::ask(");
+  expect(lib).toContain("super::kernel::ask(");
+  expect(kernelRs).toContain("b_b2r_gpu0");
+  expect(kernelRs).toContain("b_b2r_local0");
+  expect(kernelRs).toContain("b_b2r_items");
+  expect(kernelRs).toContain("b_rt_list_get_nat");
+  expect(dts).toContain("export type OwnGpuOptions =");
+  expect(dts).toContain("export type OwnPromise =");
+  expect(dts).toContain("export type OwnAbortSignal =");
+  expect(dts).toContain("export type OwnB2r_box =");
+  expect(dts).toContain("type b2r_Later<F>");
+  expect(dts).toContain("type b2r_Async =");
+});

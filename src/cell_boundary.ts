@@ -44,7 +44,9 @@ export class Boundary {
         : start(i + 1, [...args, ref(p.rustName)], next);
     };
     if (frame) params[0] = { ...at(params, 0), type: type(frame.shortName) };
-    const body = frame ? unpack(frame, ref(at(params, 0).rustName), ["frame", "saved"], start(1, [ref("frame")], ref("saved")))
+    const frameVar = frame ? names.claim("frame") : "";
+    const savedVar = frame ? names.claim("saved") : "";
+    const body = frame ? unpack(frame, ref(at(params, 0).rustName), [frameVar, savedVar], start(1, [ref(frameVar)], ref(savedVar)))
       : start(0, [], store.empty);
     store.defs.push({ ...d, params, body, decreasing: undefined });
   }

@@ -30,23 +30,27 @@ const RUST_RESERVED = new Set([
   "self", "Self", "super", "crate", "impl", "trait", "for", "if", "else", "while", "return", "struct", "enum",
   "const", "static", "mut", "async", "await", "dyn", "the",
 ]);
-const TYPES = new Set(["Bool", "List", "Option", "None", "Some", "Type"]);
+const TYPES = new Set(["Bool", "List", "Option", "None", "Some", "Type", "GpuOptions", "Promise", "AbortSignal"]);
 const ANTT_RESERVED = new Set([...SHARED, ...TYPES, "from", "Result", "Ok", "Err", "Unit"]);
+// Prefixes reserved for names that the translator and its Rust/WGSL/Wasm writers invent.
+const isInternal = (name: string): boolean => name.startsWith("b2r_") || name.startsWith("rt_list_");
 
 export function toSnakeIdent(name: string): string {
+  if (name.endsWith(" runtime")) return spelling(name);
   const replaced = name
     .replaceAll(".", "_")
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^A-Za-z0-9_]/g, "_")
     .toLowerCase();
   const base = /^\d/.test(replaced) ? `n_${replaced}` : replaced;
-  return RUST_RESERVED.has(base) ? `b_${base}` : base;
+  return RUST_RESERVED.has(base) || isInternal(base) ? `b_${base}` : base;
 }
 
 export function toAnttIdent(name: string): string {
+  if (name.endsWith(" runtime")) return spelling(name);
   const replaced = name.replaceAll(".", "_").replace(/[^A-Za-z0-9_]/g, "_");
   const base = /^\d/.test(replaced) ? `n_${replaced}` : replaced;
-  return ANTT_RESERVED.has(base) ? `k_${base}` : base;
+  return ANTT_RESERVED.has(base) || isInternal(base.toLowerCase()) ? `k_${base}` : base;
 }
 
 // No Bend identifier contains a space. A private reference can still carry
@@ -194,7 +198,7 @@ export class StructuralNames {
 
   private data(base: string): string {
     const plain = base.replaceAll(/[^\w]/g, "_");
-    if (TYPES.has(plain)) return `Own${plain}`;
+    if (TYPES.has(plain) || isInternal(plain.toLowerCase())) return `Own${plain}`;
     if (plain === plain.toLowerCase() && (RUST_RESERVED.has(plain) || ANTT_RESERVED.has(plain))) return `Own${plain}`;
     return plain;
   }

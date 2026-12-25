@@ -1,6 +1,7 @@
 import type { LTerm } from "./loader.ts";
 import type { IrAdt, IrDef, IrExpr, IrType } from "./ir.ts";
 import { components } from "./graph.ts";
+import { runtimeName } from "./names.ts";
 import { mentions } from "./preconditions.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { isTemplateHelper } from "./templates.ts";
@@ -30,7 +31,7 @@ export function needsReduction(term: LTerm, special: ReadonlySet<string>): boole
 export function freshBinder(reserved: ReadonlySet<string>, next: number) {
   let index = next;
   while (reserved.has(`b2rlocal${index}`)) index++;
-  return { i: -1_000_000 - index, k: `b2r_local${index}`, next: index + 1 };
+  return { i: -1_000_000 - index, k: runtimeName(`b2r_local${index}`), next: index + 1 };
 }
 
 /** A call may need to wait for the host, even through other definitions. */

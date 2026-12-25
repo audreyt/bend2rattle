@@ -140,6 +140,27 @@ describe("the kernels of a module", () => {
     expect(loopTick).not.toContain("atomicLoad");
   });
 
+  test("never collides with writer names in WGSL planning or codegen", async () => {
+    const ir = await translate(
+      "def sum_gpu(+b2r_gpu0: U32, n: Nat) -> U32:\n  match n:\n    case 0n: b2r_gpu0\n    case 1n+p: U32.add(sum_gpu(b2r_gpu0, p), b2r_gpu0)\n" +
+      "def wgsl_names(+P: U32, +S: U32, +ctl: U32, +tin: U32, +tout: U32, +ain: U32, +aout: U32, +nodes: U32, +heap: U32, +shadow: U32, +pc: U32, +fp: U32, +sp: U32, +steps: U32, +limit: U32, +stop_at: U32, +dead: U32, +returning: U32, +forking: U32, +cur: U32, +y_node: U32, +y_cap: U32, +kid_gen: U32, +t_parent: U32, +t_slot: U32, +t_id: U32, +t_gen: U32, +t_solo: U32, +t_width: U32, +ret: U32, +loc_at: U32, +loc_sz: U32, +loc_live: U32, +loc_have: U32, +loc_in: U32, +b2r_gpu0: U32, +b2r_gpu1: U32, +def0: U32, +s0: U32, +t0: U32, +v0: U32, +a0: U32, +r0: U32, +m0: U32, +n0: U32, +k0: U32) -> U32:\n" +
+      "  U32.add(U32.add(U32.add(P, S), U32.add(ctl, tin)), U32.add(U32.add(tout, ain), U32.add(aout, U32.add(nodes, U32.add(heap, U32.add(shadow, U32.add(pc, U32.add(fp, U32.add(sp, U32.add(steps, U32.add(limit, U32.add(stop_at, U32.add(dead, U32.add(returning, U32.add(forking, U32.add(cur, U32.add(y_node, U32.add(y_cap, U32.add(kid_gen, U32.add(t_parent, U32.add(t_slot, U32.add(t_id, U32.add(t_gen, U32.add(t_solo, U32.add(t_width, U32.add(ret, U32.add(loc_at, U32.add(loc_sz, U32.add(loc_live, U32.add(loc_have, U32.add(loc_in, U32.add(b2r_gpu0, U32.add(b2r_gpu1, U32.add(def0, U32.add(s0, U32.add(t0, U32.add(v0, U32.add(a0, U32.add(r0, U32.add(m0, U32.add(n0, k0)))))))))))))))))))))))))))))))))))))))))\n" +
+      "def step(+x: U32) -> U32:\n  U32.add(x, 1)\n" +
+      "def pause(+x: U32) -> U32:\n  U32.add(x, 2)\n" +
+      "def run(+x: U32) -> U32:\n  U32.add(step(x), pause(x))\n" +
+      "def probe(+x: U32, n: Nat) -> U32:\n  U32.add(sum_gpu!(x, n), U32.add(run!(x), wgsl_names!(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)))");
+    const plan = planKernel(ir, "sum_gpu");
+    const param = plan.root.def.params[0]!.rustName;
+    expect(param).toBe("b_b2r_gpu0");
+    // Synthetic let bindings in named() use runtimeName and never share a name with the parameter.
+    const bodyText = JSON.stringify(plan.root.body);
+    expect(bodyText).toContain('"bindings":[{"name":"b2r_gpu0 runtime"');
+    expect(bodyText).toContain('{"kind":"Var","name":"b_b2r_gpu0"}');
+    const { kernels, refused } = gpuKernels(ir);
+    expect(refused).toEqual([]);
+    expect(kernels.map((k) => k.fn).sort()).toEqual(["run", "sum_gpu", "wgsl_names"]);
+  });
+
   test("packs flat parameters past 255 words into one array, and refuses what exceeds WGSL or stack limits", async () => {
     const types = "type W8 is Data:\n  W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}\n" +
       "type W32 is Data:\n  W32{b0: W8, b1: W8, b2: W8, b3: W8}\n" +

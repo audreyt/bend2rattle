@@ -55,13 +55,14 @@ export function bangRust(ir: IrModule, targets: readonly BangTarget[]): string {
       throw new Error(`${adt.shortName} is recursive and has no fixed size`);
     }
   }
-  const signature = (d: IrDef) => `pub fn ${d.rustName}(${d.params.map((p, i) => `a${i}: ${rust(p.type)}`).join(", ")}) -> ${rust(d.returnType)}`;
-  const here = (d: IrDef) => `kernel::${d.rustName}(${d.params.map((_, i) => `a${i}`).join(", ")})`;
+  const own = (t: IrType) => rust(t).replace("kernel::", "super::kernel::");
+  const signature = (d: IrDef) => `pub fn ${d.rustName}(${d.params.map((p, i) => `a${i}: ${own(p.type)}`).join(", ")}) -> ${own(d.returnType)}`;
+  const here = (d: IrDef) => `super::kernel::${d.rustName}(${d.params.map((_, i) => `a${i}`).join(", ")})`;
   const calls = targets.map(({ def, worker, able: runs }, kernel) => {
-    if (!runs) return `\n${signature(worker ?? def)} {\n    wants(${kernel});\n    ${here(worker ?? def)}\n}\n`;
+    if (!runs) return `\n${signature(worker ?? def)} {\n    super::wants(${kernel});\n    ${here(worker ?? def)}\n}\n`;
     if (worker) return "";
     const lays = def.params.map((_, i) => `a${i}.clone().lay(w, heap)`).join(" & ") || "true";
-    return `\n${signature(def)} {\n    if let Some(answer) = ask(${kernel}, |w, heap| ${lays}) { return answer; }\n    ${here(def)}\n}\n`;
+    return `\n${signature(def)} {\n    if let Some(answer) = super::ask(${kernel}, |w, heap| ${lays}) { return answer; }\n    ${here(def)}\n}\n`;
   });
   const shared = targets.flatMap(({ def, worker, able: runs }, kernel) => (runs && worker ? [{ def, worker, kernel }] : []));
   let shelf = "";
@@ -71,5 +72,5 @@ export function bangRust(ir: IrModule, targets: readonly BangTarget[]): string {
     shelf = blocks.rust();
   }
   const code = able.length ? `${FLAT}${ASK}${adts.map(flat).join("")}${shelf}` : "";
-  return `${HOST}${code}\npub mod bang {\n    use super::*;\n${calls.join("")}}\n`;
+  return `${HOST}${code}\npub mod bang {\n${able.length ? "    use super::Flat as _;\n" : ""}${calls.join("")}}\n`;
 }

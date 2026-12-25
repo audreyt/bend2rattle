@@ -391,4 +391,35 @@ describe("Bend2Rattle compiler", () => {
       ).rejects.toThrow(/Disallowed nonlocal\/hub\/foreign/i);
     });
   });
+
+  test("does not shadow user variables named s, v, or b2r_* in Rust output", async () => {
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "shadow.bend");
+      writeFileSync(
+        kPath,
+        [
+          "import Base",
+          "def join_s(a: String, s: String) -> String:",
+          "  String.append(a, s)",
+          "def cons_v(v: Nat, xs: List<&1, Nat>) -> List<&1, Nat>:",
+          "  v <> xs",
+          "def cat_v(v: List<&1, Nat>, w: List<&1, Nat>) -> List<&1, Nat>:",
+          "  List.append(&1, Nat, v, w)",
+          "def keep_b2r(b2r_local0: Nat, b2r_s: Nat, rt_list_get_nat: Nat) -> Nat:",
+          "  Nat.add(b2r_local0, Nat.add(b2r_s, rt_list_get_nat))",
+        ].join("\n") + "\n",
+      );
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
+      const ir = extractIrModule(bundle);
+      const kernel = emitRattleCrate(bundle, ir, { crateName: "shadow" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
+      expect(kernel).toContain("let mut b2r_s =");
+      expect(kernel).toContain("b2r_s.push_str(String::from(s).as_str())");
+      expect(kernel).toContain("let mut b2r_v = Vec::new();");
+      expect(kernel).toContain("b2r_v.push(v);");
+      expect(kernel).toContain("b2r_v.extend_from_slice(&(v));");
+      expect(kernel).toContain("b_b2r_local0");
+      expect(kernel).toContain("b_b2r_s");
+      expect(kernel).toContain("b_rt_list_get_nat");
+    });
+  });
 });

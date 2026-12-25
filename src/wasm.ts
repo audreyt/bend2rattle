@@ -148,12 +148,12 @@ function declarations(functions: readonly HostFunction[], adts: readonly IrAdt[]
     const heads = [args.slice(0, arity).join(", "), ...args.slice(arity)];
     return `  readonly ${JSON.stringify(name)}: ${heads.map((h) => `(${h}) => `).join("")}${declared(def.returnType, ir)};\n`;
   });
-  return `// Written by bend2rattle; do not edit.\n${types.join("")}declare const module: {\n${signatures.join("")}};\nexport default module;\n${bangs ? GPU_TYPES : ""}`;
+  return `// Written by bend2rattle; do not edit.\n${types.join("")}declare const b2r_module: {\n${signatures.join("")}};\nexport default b2r_module;\n${bangs ? GPU_TYPES : ""}`;
 }
 
 const GPU_TYPES = `
-type Later<F> = F extends (...args: infer A) => infer R ? (...args: A) => R extends (...args: never) => unknown ? Later<R> : Promise<R> : never;
-type Async = { readonly [K in keyof typeof module]: Later<(typeof module)[K]> };
+type b2r_Later<F> = F extends (...args: infer A) => infer R ? (...args: A) => R extends (...args: never) => unknown ? b2r_Later<R> : Promise<R> : never;
+type b2r_Async = { readonly [K in keyof typeof b2r_module]: b2r_Later<(typeof b2r_module)[K]> };
 export interface GpuOptions {
   /** Let kernels with F32 run. Their last digits can differ from those of WebAssembly. */
   readonly approximate?: boolean;
@@ -165,8 +165,8 @@ export interface GpuOptions {
   readonly report?: (ran: { readonly call: string; readonly where: "gpu" | "wasm"; readonly reason?: string; readonly dispatches?: number }) => void;
 }
 /** The same functions. What Bend marks with \`!\` runs on the GPU if it can, and in WebAssembly if not. */
-export declare const onGpu: (options?: GpuOptions) => Async;
-export declare const gpu: Async;
+export declare const onGpu: (options?: GpuOptions) => b2r_Async;
+export declare const gpu: b2r_Async;
 `;
 
 /** The sources of the module. `buildWasm` compiles them. */

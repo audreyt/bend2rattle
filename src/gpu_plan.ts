@@ -6,6 +6,7 @@ import { components } from "./graph.ts";
 import { Layout, refuse } from "./gpu_layout.ts";
 import { primitive, rounds } from "./gpu_prims.ts";
 import { baseOp, free, onlyLast, parts, prune, some, walk, type Let } from "./gpu_terms.ts";
+import { runtimeName } from "./names.ts";
 
 export interface Planned {
   readonly def: IrDef;
@@ -260,7 +261,7 @@ export function planKernel(ir: IrModule, fn: string): Plan {
   const plan: Plan = { ir, layout, root: defs.get(root.shortName)!, defs, approximate: approximate(), op, suspends };
   checkAtomics(plan);
   let count = 0;
-  for (const p of defs.values()) if (p.pauses && !p.loopSeg) p.body = named(p.body, suspends, () => `b2r_gpu${count++}`);
+  for (const p of defs.values()) if (p.pauses && !p.loopSeg) p.body = named(p.body, suspends, () => runtimeName(`b2r_gpu${count++}`));
   return plan;
 }
 

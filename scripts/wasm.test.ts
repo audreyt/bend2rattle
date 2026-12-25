@@ -214,3 +214,89 @@ test("--check compares the sources without compiling them", async () => {
   writeFileSync(join(dir, "built/wasm/index.js"), "");
   expect((await translate("built", {}, ["--check"])).errors).toContain("wasm/index.js");
 });
+
+test("compiles and runs user functions, types, and locals named after Rust and glue internals", async () => {
+  const source = `import Base
+
+type Later is Data:
+  Later{x: U32}
+type Async is Data:
+  Async{x: U32}
+type GpuOptions is Data:
+  GpuOptions{x: U32}
+type Promise is Data:
+  Promise{x: U32}
+type AbortSignal is Data:
+  AbortSignal{x: U32}
+type Shelf is Data:
+  Shelf{x: U32}
+type Place is Data:
+  Place{x: U32}
+type Wire is Data:
+  Wire{x: U32}
+type Flat is Data:
+  Flat{x: U32}
+type Words is Data:
+  Words{x: U32}
+
+def wants(+b2r_gpu0: U32, +b2r_local0: U32, +b2r_v: U32, +b2r_items: U32, +b2r_at: U32, +b2r_length: U32, +b2r_size: U32, +b2r_old: U32, +b2r_loop0: U32, +b2r_next0: U32, +b2r_unused: U32, +rt_list_get_nat: U32) -> U32:
+  U32.add(U32.add(U32.add(b2r_gpu0, b2r_local0), U32.add(b2r_v, b2r_items)), U32.add(U32.add(b2r_at, b2r_length), U32.add(U32.add(b2r_size, b2r_old), U32.add(U32.add(b2r_loop0, b2r_next0), U32.add(b2r_unused, rt_list_get_nat)))))
+
+def ask(+x: U32) -> U32:
+  U32.add(x, 1)
+
+def bang(+x: U32) -> U32:
+  U32.add(x, 2)
+
+def unfit(+x: U32) -> U32:
+  U32.add(x, 3)
+
+def call(+x: U32) -> U32:
+  U32.add(x, 4)
+
+def kernel(+x: U32) -> U32:
+  U32.add(x, 5)
+
+def wider(+x: U32) -> U32:
+  U32.add(x, 6)
+
+def put_items(+x: U32) -> U32:
+  U32.add(x, 7)
+
+def b2r_room(+x: U32) -> U32:
+  U32.add(x, 8)
+
+def b2r_answer(+x: U32) -> U32:
+  U32.add(x, 9)
+
+def b2r_call0(+x: U32) -> U32:
+  U32.add(x, 10)
+
+def a0(+a0: U32) -> U32:
+  U32.add(a0, 11)
+
+def snd_u32(p: Array<U32> & U32) -> U32:
+  (_, v) = p
+  v
+
+def shared_wants(p: Array<U32> & Array<U32>, +x: U32) -> U32:
+  (l, r) = p
+  snd_u32(Array.get(U32, Array.join(U32, Array.set(U32, l, 0, x), r), 0))
+
+def run_shared(a: Array<U32>, +x: U32) -> U32:
+  shared_wants!(Array.fork(U32, a), x)
+
+def probe(l: Later, a: Async, g: GpuOptions, p: Promise, s: AbortSignal, sh: Shelf, pl: Place, wi: Wire, fl: Flat, wo: Words, +x: U32) -> U32:
+  U32.add(wants!(x, x, x, x, x, x, x, x, x, x, x, x),
+    U32.add(ask!(x), U32.add(bang!(x), U32.add(unfit!(x), U32.add(call!(x),
+    U32.add(kernel!(x), U32.add(wider!(x), U32.add(put_items!(x),
+    U32.add(b2r_room!(x), U32.add(b2r_answer!(x), U32.add(b2r_call0!(x), a0!(x))))))))))))
+`;
+  writeFileSync(join(dir, "collide.bend"), source);
+  expect(await translate("collide", {}, [], "collide.bend")).toEqual({ code: 0, errors: "" });
+  const mod = (await import(join(dir, "collide/wasm/index.js"))).default;
+  const wrap = (tag: string) => ({ $: tag, x: 1 });
+  expect(mod.probe(wrap("Later"), wrap("Async"), wrap("GpuOptions"), wrap("Promise"), wrap("AbortSignal"),
+    wrap("Shelf"), wrap("Place"), wrap("Wire"), wrap("Flat"), wrap("Words"), 1)).toBe(12 + 11 + 66);
+  expect(mod.run_shared([0, 0], 42)).toBe(42);
+}, 60_000);

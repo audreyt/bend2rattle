@@ -45,6 +45,35 @@ def named(+d: Nat, +seed: U32) -> U32:
 def renamed(+d: Nat) -> U32:
   named!(d, seed())
 
+def sum_gpu(+b2r_gpu0: U32, n: Nat) -> U32:
+  match n:
+    case 0n:
+      b2r_gpu0
+    case 1n+p:
+      U32.add(sum_gpu(b2r_gpu0, p), b2r_gpu0)
+
+def run_shadow(x: U32, n: Nat) -> U32:
+  sum_gpu!(x, n)
+
+def wants(+b2r_gpu0: U32, +b2r_gpu1: U32, +b2r_items: U32, +b2r_loop0: U32, +step: U32, +pause: U32, +ctl: U32, +ret: U32) -> U32:
+  U32.add(U32.add(U32.add(b2r_gpu0, b2r_gpu1), U32.add(b2r_items, b2r_loop0)), U32.add(U32.add(step, pause), U32.add(ctl, ret)))
+
+def ask(+x: U32) -> U32:
+  U32.add(x, 1)
+
+def bang(+x: U32) -> U32:
+  U32.add(x, 2)
+
+def unfit(+x: U32) -> U32:
+  U32.add(x, 3)
+
+def kernel(+x: U32) -> U32:
+  U32.add(x, 4)
+
+def glue_names(+x: U32) -> U32:
+  U32.add(wants!(x, U32.add(x, 1), U32.add(x, 2), U32.add(x, 3), U32.add(x, 4), U32.add(x, 5), U32.add(x, 6), U32.add(x, 7)),
+    U32.add(ask!(x), U32.add(bang!(x), U32.add(unfit!(x), kernel!(x)))))
+
 type Shape is Data:
   Dot{}
   Box{w: U32, h: U32}
@@ -473,6 +502,16 @@ test("runs a function whose parameter has the name of another function", async (
   const { wasm, gpu, ran } = await call("renamed", [6]);
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("never collides with writer or glue names on the GPU", async () => {
+  const shadow = await call("run_shadow", [1, 3]);
+  expect(shadow.wasm).toBe(4);
+  expect(shadow.gpu).toBe(4);
+  expect(shadow.ran.map((r) => r.where)).toEqual(["gpu"]);
+  const glue = await call("glue_names", [10]);
+  expect(glue.gpu).toBe(glue.wasm);
+  expect(glue.ran.map((r) => r.where)).toEqual(["gpu", "gpu", "gpu", "gpu", "gpu"]);
 });
 
 test("runs a kernel of many functions", async () => {

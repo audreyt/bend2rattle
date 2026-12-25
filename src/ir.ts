@@ -1,6 +1,6 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.ts";
-import { fieldNames, lawNames, literalName, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
+import { fieldNames, lawNames, literalName, Names, qualifyPrefix, spelling, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
 import { shareArrays } from "./cells.ts";
@@ -782,7 +782,7 @@ function lowerModule(
       }
       const pType = parseType(b.typeTerm, `${shortName}(${b.name})`);
       const rustParam = seenParamNames.claim(b.name === "_" ? `arg${params.length}` : toSnakeIdent(b.name));
-      params.push({ name: b.name, rustName: rustParam, quant: b.q, type: pType });
+      params.push({ name: spelling(b.name), rustName: rustParam, quant: b.q, type: pType });
     }
     const result: LTerm = frame ? { $: "App", f: { $: "Ref", k: "IO" }, x: frame.result } : ret;
     const returnType = structural?.program(result) ? structural.step(result, `${shortName} return`) : parseType(result, `${shortName} return`);

@@ -49,19 +49,19 @@ export class Shelf {
       return `shelf.lay_${adt.shortName}(*${x} as usize, w)`;
     }
     this.codec(adt, adtOf(inner, this.ir));
-    return `lay_in_${adt.shortName}(${x}, shelf, w)`;
+    return `crate::lay_in_${adt.shortName}(${x}, shelf, w)`;
   }
 
   /** Rust that reads such a value from the words `w`. */
   private pick(type: IrType, inner: IrType, w: string): string {
-    if (!this.holds(type)) return `Flat::pick(${w}, &[])`;
+    if (!this.holds(type)) return `crate::Flat::pick(${w}, &[])`;
     const adt = adtOf(type, this.ir);
     if (adt.fullName === "Array") {
       this.arrays.set(adt.shortName, adt);
       return `shelf.pick_${adt.shortName}(${w}) as u64`;
     }
     this.codec(adt, adtOf(inner, this.ir));
-    return `pick_in_${adt.shortName}(${w}, shelf)`;
+    return `crate::pick_in_${adt.shortName}(${w}, shelf)`;
   }
 
   private codec(adt: IrAdt, inner: IrAdt): void {
@@ -161,20 +161,20 @@ impl Shelf {
       const lays = inputs.map((p, i) => this.lay(def.params[i]!.type, p.type, `&a${i}`)).map((lay) => `fits &= ${lay}; `).join("");
       // A pattern takes the reference apart. A plain name is one already.
       return `
-pub fn ${worker.rustName}(${worker.params.map((p, i) => `a${i}: ${rust(p.type)}`).join(", ")}) -> ${rust(worker.returnType)} {
+pub fn ${worker.rustName}(${worker.params.map((p, i) => `a${i}: ${own(p.type)}`).join(", ")}) -> ${own(worker.returnType)} {
     let cells = a${inputs.length};
-    if wants(${kernel}) == 0 { return kernel::${worker.rustName}(${[...inputs.map((_, i) => `a${i}`), "cells"].join(", ")}); }
-    let shelf = &mut Shelf::new(cells);
+    if super::wants(${kernel}) == 0 { return super::kernel::${worker.rustName}(${[...inputs.map((_, i) => `a${i}`), "cells"].join(", ")}); }
+    let shelf = &mut super::Shelf::new(cells);
     let w = &mut Vec::new();
     let mut fits = true;
     ${lays.replaceAll("*&", "")}
-    if !fits { unfit(${kernel}); }
-    if !fits || !shelf.ask(${kernel}, w, <${rust(def.returnType)} as Flat>::WORDS) {
-        return kernel::${worker.rustName}(${[...inputs.map((_, i) => `a${i}`), "shelf.cells()"].join(", ")});
+    if !fits { super::unfit(${kernel}); }
+    if !fits || !shelf.ask(${kernel}, w, <${own(def.returnType)} as super::Flat>::WORDS) {
+        return super::kernel::${worker.rustName}(${[...inputs.map((_, i) => `a${i}`), "shelf.cells()"].join(", ")});
     }
     let w = &std::mem::take(&mut shelf.answer);
     let value = ${this.pick(def.returnType, answer!.type, "w")};
-    ${rust(worker.returnType)} { ${fields[0]}: value, ${fields[1]}: shelf.cells() }
+    ${own(worker.returnType)} { ${fields[0]}: value, ${fields[1]}: shelf.cells() }
 }
 `;
     }).join("");
