@@ -482,3 +482,65 @@ def t_fn_pair() -> U32:
     expect(mod[fn]()).toBe(42);
   }
 }, 60_000);
+
+test("rejects Nat values above 2^53 - 1 on both input and output, including inside containers", async () => {
+  const source = `import Base
+
+type Hold is Data:
+  Hold{n: Nat}
+
+def inc(n: Nat) -> Nat:
+  Nat.add(n, 1n)
+
+def add2(n: Nat) -> Nat:
+  Nat.add(n, 2n)
+
+def hold_inc(b: Hold) -> Hold:
+  match b:
+    case Hold{n}: Hold{Nat.add(n, 1n)}
+
+def list_inc(xs: List<&2, Nat>) -> List<&2, Nat>:
+  match xs:
+    case Nil{}: []
+    case Con{h, t}: Nat.add(h, 1n) <> list_inc(t)
+
+def arr_inc_pair(p: Array<Nat> & Nat) -> Array<Nat>:
+  (a1, v) = p
+  Array.set(Nat, a1, 0, Nat.add(v, 1n))
+
+def arr_inc(a: Array<Nat>) -> Array<Nat>:
+  arr_inc_pair(Array.get(Nat, a, 0))
+
+def opt_inc(o: Maybe<Nat>) -> Maybe<Nat>:
+  match o:
+    case None{}: None{}
+    case Some{n}: Some{Nat.add(n, 1n)}
+`;
+  writeFileSync(join(dir, "nat53.bend"), source);
+  expect(await translate("nat53", {}, [], "nat53.bend")).toEqual({ code: 0, errors: "" });
+  const mod = (await import(join(dir, "nat53/wasm/index.js"))).default;
+  const MAX = Number.MAX_SAFE_INTEGER;
+  const OVER = 2 ** 53;
+  // Direct Nat: MAX - 1 -> MAX succeeds; MAX -> 2^53 and MAX -> 2^53 + 1 throw RangeError; input 2^53 throws TypeError.
+  expect(mod.inc(MAX - 1)).toBe(MAX);
+  expect(() => mod.inc(MAX)).toThrow(RangeError);
+  expect(() => mod.add2(MAX)).toThrow(RangeError);
+  expect(() => mod.inc(OVER)).toThrow(TypeError);
+  expect(() => mod.inc(OVER + 2)).toThrow(TypeError);
+  // Record
+  expect(mod.hold_inc({ $: "Hold", n: MAX - 1 })).toEqual({ $: "Hold", n: MAX });
+  expect(() => mod.hold_inc({ $: "Hold", n: MAX })).toThrow(RangeError);
+  expect(() => mod.hold_inc({ $: "Hold", n: OVER })).toThrow(TypeError);
+  // List
+  expect(mod.list_inc({ $: "Con", head: MAX - 1, tail: { $: "Nil" } })).toEqual({ $: "Con", head: MAX, tail: { $: "Nil" } });
+  expect(() => mod.list_inc({ $: "Con", head: MAX, tail: { $: "Nil" } })).toThrow(RangeError);
+  expect(() => mod.list_inc({ $: "Con", head: OVER, tail: { $: "Nil" } })).toThrow(TypeError);
+  // Array
+  expect(mod.arr_inc([MAX - 1, 0])).toEqual([MAX, 0]);
+  expect(() => mod.arr_inc([MAX, 0])).toThrow(RangeError);
+  expect(() => mod.arr_inc([OVER, 0])).toThrow(TypeError);
+  // Option
+  expect(mod.opt_inc({ $: "Some", value: MAX - 1 })).toEqual({ $: "Some", value: MAX });
+  expect(() => mod.opt_inc({ $: "Some", value: MAX })).toThrow(RangeError);
+  expect(() => mod.opt_inc({ $: "Some", value: OVER })).toThrow(TypeError);
+}, 60_000);
