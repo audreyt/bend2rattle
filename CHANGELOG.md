@@ -1,14 +1,67 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-26)
 
-* **WebAssembly.** `--wasm` also writes a module that a web page, Node or Bun can import, with types for
-  TypeScript. Values look as in the module that Bend itself writes. It needs `rustc`. No proof covers this
-  code. We compare 24,571 answers with Bend. See
-  [WebAssembly](https://github.com/audreyt/bend2rattle/blob/main/docs/wasm.md).
-* **WebGPU.** In that module, `gpu` has the same functions with promises, and runs what Bend marks with
-  `!` on a GPU. The answer is that of WebAssembly, or the call falls back to it and says why. `F32` needs
-  `approximate: true`. See [On a GPU](https://github.com/audreyt/bend2rattle/blob/main/docs/wasm.md#on-a-gpu).
+WebAssembly and WebGPU. With `--wasm`, bend2rattle now writes a WebAssembly module that a web
+page, Node or Bun can import, with types for TypeScript. Calls that Bend marks with `!` can run on
+a GPU through WebGPU, or fall back to WebAssembly with the reason when they cannot.
+
+```sh
+rustup target add wasm32-unknown-unknown
+bend2rattle --structural --wasm --kernel kernel.bend --crate-name example --out example
+```
+
+The Rattle code that bend2rattle writes has **not changed**. For all 778 small libraries (5,186
+files) and for all 1,372 programs of Bend's repository that are translated, 0.1.0 and 0.2.0 write
+the same bytes, so everything that Rattle proved for 0.1.0 still counts.
+
+### What works
+
+* **WebAssembly (`--wasm`).** Writes `index.js`, `index.d.ts`, `index.wasm`, `host.js`, and the
+  Rust sources behind them. Values look as in the module that Bend itself writes, flat arrays are
+  held as one block of memory, and tail self-calls compile as loops so deep tail recursion does not
+  grow the call stack. We compare 24,571 answers across the 778 small modules with Bend (586
+  through `index.js`, 192 printed from inside). See
+  [WebAssembly](https://github.com/audreyt/bend2rattle/blob/v0.2.0/docs/wasm.md).
+* **WebGPU (`gpu` and `onGpu`).** Runs what Bend marks with `!` as a WGSL compute kernel, and falls
+  back to WebAssembly with a reason when a call does not fit: no WebGPU or lost device, recursive
+  types or functions, a `Nat` above 2^32-1, a race on a shared array, a buffer or stack limit, or
+  `F32` without `approximate: true`. Buffers grow up to `maxBuffer` (default 512 MiB, clamped to
+  the adapter), kernels remember sizes they needed, flat parameters past 255 words are packed into
+  an array, join nodes are reused across sequential solo rounds, and a freshly started browser that
+  says once that there is no adapter is asked again. Multiple generated modules imported into the
+  same page share one WebGPU device and release buffers that later runs do not need.
+* **Normal `F32` rounding with `approximate: true`.** Normal numbers (`|x| >= 2^-126`) round to
+  nearest even as Bend does across `+`, `-`, `*`, `/`, `sqrt`, `neg`, `abs`, `floor`, `ceil`,
+  `trunc`, comparisons and integer conversions, and `0.0 / subnormal` returns signed `0.0` rather
+  than `NaN`. Each kernel checks at run time whether `fma` rounds once; where it does not (as on
+  SwiftShader on x86-64), `/` and `sqrt` use the integer remainder path for every input. Measured
+  with 0 differences across all 16,777,216 normal `sqrt` mantissas, all 8,388,608 normal `1 / x`
+  reciprocals, and millions of random and closest-to-midpoint `/` pairs on NVIDIA RTX 5090 and
+  SwiftShader on x86-64.
+* **Tested on real GPUs and SwiftShader.** Verified on Apple M5 Max (macOS Metal), NVIDIA GB10
+  (ARM64 Linux Vulkan), NVIDIA RTX 5090 (x86-64 Linux Vulkan) and SwiftShader (x86-64 Linux CPU):
+  all 68 programs in Bend's repository with `!` (21 on GPU, 3 on GPU with `approximate: true`, 37
+  in WebAssembly, 7 not compared, 0 different), and 49 benchmark sizes across 11 modules on one
+  page on the RTX 5090 (49 on GPU, 0 different). See
+  [What was measured where](https://github.com/audreyt/bend2rattle/blob/v0.2.0/docs/wasm.md#what-was-measured-where).
+
+### Before you rely on it
+
+* **No proof covers the WebAssembly or WebGPU code.** Rattle proves things about x86-64 code;
+  `index.wasm` is compiled by `rustc` without contracts, and the WGSL kernels are tested against
+  WebAssembly and Bend rather than proved.
+* **Subnormals flush to zero with `approximate: true`.** WGSL allows GPUs to flush subnormal
+  inputs and results (`0 < |x| < 2^-126`) to zero, and Metal, NVIDIA and SwiftShader on x86-64 do.
+  Omit `approximate: true` when bit-exact subnormals or strict IEEE 754 on untested drivers are
+  required. Elementary `F32` functions such as `F32.sin` stay in WebAssembly.
+* **AMD, Intel and phones were not tried.** Only Apple M5 Max, NVIDIA GB10, NVIDIA RTX 5090 and
+  SwiftShader have been tested.
+* **Very long single dispatches.** A sequential leaf workload that holds a GPU in one dispatch past
+  the driver's watchdog limit (such as Bend's largest `queens` benchmark on GB10) can trigger a
+  device reset; when the device is lost, the call falls back to WebAssembly.
+* **`--wasm` needs `rustc` with `wasm32-unknown-unknown`.** Everything else stays as in 0.1.0:
+  Bun 1.4.4 or later, Bash, and Bend 2.0.41.
 
 ## 0.1.0 (2026-12-25)
 

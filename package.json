@@ -1,6 +1,6 @@
 {
   "name": "bend2rattle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Translate programs and laws from Bend 2 into Rattle, and have Bend check each translation",
   "keywords": ["bend", "rattle", "antt", "compiler", "formal-verification", "proof"],
   "homepage": "https://github.com/audreyt/bend2rattle#readme",
