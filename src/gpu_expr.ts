@@ -104,7 +104,7 @@ export class Body {
     if (op) return this.array(op, args as [string, string, ...string[]]);
     const callee = this.plan.defs.get(e.fn)!;
     if (!callee.flat) throw new Error(`${e.fn} needs a stack, and was not given a name`);
-    return this.result(`f${callee.index}(${args.join(", ")})`, this.plan.layout.width(def.returnType));
+    return this.result(`def${callee.index}(${args.join(", ")})`, this.plan.layout.width(def.returnType));
   }
 
   private result(call: string, width: number): Words {

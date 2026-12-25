@@ -32,7 +32,7 @@ export class Flat extends Body {
     const type = width === 0 ? "" : ` -> ${width === 1 ? "u32" : `array<u32, ${width}>`}`;
     return [
       `// ${self.def.shortName}`,
-      `fn f${self.index}(${params.map((p) => `${p}: u32`).join(", ")})${type} {`,
+      `fn def${self.index}(${params.map((p) => `${p}: u32`).join(", ")})${type} {`,
       ...lines,
       // A lane that has failed, or has run too long, leaves the loop with any answer.
       ...(self.loops ? ["loop {", "if (tick()) { break; }", ...body, "}", this.give([], width)] : body),
