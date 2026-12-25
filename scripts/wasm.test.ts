@@ -300,3 +300,92 @@ def probe(l: Later, a: Async, g: GpuOptions, p: Promise, s: AbortSignal, sh: She
     wrap("Shelf"), wrap("Place"), wrap("Wire"), wrap("Flat"), wrap("Words"), 1)).toBe(12 + 11 + 66);
   expect(mod.run_shared([0, 0], 42)).toBe(42);
 }, 60_000);
+
+test("evaluates only the taken branch of literal matches and lazy ifs over shared arrays", async () => {
+  const source = `import Base
+
+def read0(p: Array<U32> & U32) -> U32:
+  (_, v) = p
+  v
+
+def after(a1: Array<U32>, a2: Array<U32>) -> U32:
+  read0(Array.get(U32, Array.join(U32, a1, a2), 0))
+
+def upd_u32(a: Array<U32>, x: U32) -> Array<U32>:
+  match x:
+    case 0: Array.set(U32, a, 0, 111)
+    case 1: Array.set(U32, a, 0, 222)
+    case _: a
+
+def upd_nat(a: Array<U32>, n: Nat) -> Array<U32>:
+  match n:
+    case 10n: Array.set(U32, a, 0, 111)
+    case 20n: Array.set(U32, a, 0, 222)
+    case _: a
+
+def upd_str(a: Array<U32>, s: String) -> Array<U32>:
+  match s:
+    case "x": Array.set(U32, a, 0, 111)
+    case "y": Array.set(U32, a, 0, 222)
+    case _: a
+
+def apply_u(f: U32 -> U32, x: U32, a: Array<U32>) -> Array<U32>:
+  match x:
+    case 0: Array.set(U32, a, 0, f(111))
+    case 1: Array.set(U32, a, 0, f(222))
+    case _: a
+
+def id_u(n: U32) -> U32:
+  n
+
+def sum_pair(p: Nat & Nat) -> Nat:
+  (q, r) = p
+  Nat.add(q, r)
+
+def f_u32(p: Array<U32> & Array<U32>, x: U32) -> U32:
+  (a1, a2) = p
+  after(upd_u32(a1, x), a2)
+
+def f_nontail(p: Array<U32> & Array<U32>, x: U32) -> U32:
+  (a1, a2) = p
+  a1b = apply_u(id_u, x, a1)
+  after(a1b, a2)
+
+def f_nat(p: Array<U32> & Array<U32>, n: Nat) -> U32:
+  (a1, a2) = p
+  after(upd_nat(a1, n), a2)
+
+def f_str(p: Array<U32> & Array<U32>, s: String) -> U32:
+  (a1, a2) = p
+  after(upd_str(a1, s), a2)
+
+def f_divmod(p: Array<U32> & Array<U32>, n: Nat, d: Nat) -> Nat:
+  (a1, a2) = p
+  s = sum_pair(Nat.divmod(n, d))
+  v = after(Array.set(U32, a1, 0, 9), a2)
+  Nat.add(s, U32.to_nat(v))
+
+def t_u32(a: Array<U32>, x: U32) -> U32: f_u32(Array.fork(U32, a), x)
+def t_nontail(a: Array<U32>, x: U32) -> U32: f_nontail(Array.fork(U32, a), x)
+def t_nat(a: Array<U32>, n: Nat) -> U32: f_nat(Array.fork(U32, a), n)
+def t_str(a: Array<U32>, s: String) -> U32: f_str(Array.fork(U32, a), s)
+def t_divmod(a: Array<U32>, n: Nat, d: Nat) -> Nat: f_divmod(Array.fork(U32, a), n, d)
+`;
+  writeFileSync(join(dir, "lit_shared.bend"), source);
+  expect(await translate("lit_shared", {}, [], "lit_shared.bend")).toEqual({ code: 0, errors: "" });
+  const mod = (await import(join(dir, "lit_shared/wasm/index.js"))).default;
+  expect(mod.t_u32([7, 7], 0)).toBe(111);
+  expect(mod.t_u32([7, 7], 1)).toBe(222);
+  expect(mod.t_u32([7, 7], 99)).toBe(7);
+  expect(mod.t_nontail([7, 7], 0)).toBe(111);
+  expect(mod.t_nontail([7, 7], 1)).toBe(222);
+  expect(mod.t_nontail([7, 7], 99)).toBe(7);
+  expect(mod.t_nat([7, 7], 10)).toBe(111);
+  expect(mod.t_nat([7, 7], 20)).toBe(222);
+  expect(mod.t_nat([7, 7], 99)).toBe(7);
+  expect(mod.t_str([7, 7], "x")).toBe(111);
+  expect(mod.t_str([7, 7], "y")).toBe(222);
+  expect(mod.t_str([7, 7], "z")).toBe(7);
+  expect(mod.t_divmod([7, 7], 5, 0)).toBe(14);
+  expect(mod.t_divmod([7, 7], 7, 2)).toBe(13);
+}, 60_000);

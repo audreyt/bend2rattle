@@ -541,4 +541,22 @@ def use(n: Nat) -> Nat:
     expect(kernel).toContain("StepNat::AskNat(FnNatToNat::FnNatToNat1, ");
     expect(kernel).toContain("FnNatToNat::FnNatToNat1 => step(b2r_arg0)");
   });
+
+  test("threads shared-array cells only into the taken branch of a literal match", async () => {
+    const { kernel, specs } = await translate(
+      "def update(a: Array<U32>, x: U32) -> Array<U32>:\n" +
+      "  match x:\n    case 0: Array.set(U32, a, 0, 111)\n    case 1: Array.set(U32, a, 0, 222)\n    case _: a\n" +
+      "def snd_u32(p: Array<U32> & U32) -> U32:\n  (_, v) = p\n  v\n" +
+      "def run_fork(p: Array<U32> & Array<U32>, x: U32) -> U32:\n  (a1, a2) = p\n" +
+      "  snd_u32(Array.get(U32, Array.join(U32, update(a1, x), a2), 0))\n" +
+      "def probe(a: Array<U32>, x: U32) -> U32:\n  run_fork(Array.fork(U32, a), x)");
+    const fnStart = kernel.indexOf("pub fn update_with_cells");
+    const fnBody = kernel.slice(fnStart, kernel.indexOf("\n}\n", fnStart));
+    expect(fnBody).toMatch(/if x == 0 \{\s*array_set_u32_with_cells\(a, 0u32, 111u32, cells\)/);
+    expect(fnBody).toMatch(/else if x == 1 \{\s*array_set_u32_with_cells\(a, 0u32, 222u32, cells\)/);
+    expect(fnBody).toMatch(/else \{\s*WithNat \{ value: a, cells: cells \}/);
+    const specLine = specs.slice(specs.indexOf("update_with_cells a x cells ="), specs.indexOf("\n\n", specs.indexOf("update_with_cells a x cells =")));
+    expect(specLine).toContain("(cond (eqb x 0) ((Array_set_U32_with_cells (a) (0) (111) (cells)))");
+    expect(specLine).toContain("(cond (eqb x 1) ((Array_set_U32_with_cells (a) (0) (222) (cells)))");
+  });
 });
