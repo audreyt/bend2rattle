@@ -303,6 +303,20 @@ test("refuses without an adapter", async () => {
   expect(opened).toMatch(/adapter|WebGPU/);
 });
 
+test("asks again when the first answer is that there is no adapter", async () => {
+  // A copy of the module, because the first one keeps the device that it has.
+  const asked = await inPage<number>(`
+    const ask = GPU.prototype.requestAdapter;
+    let asked = 0;
+    GPU.prototype.requestAdapter = function (...options) { return asked++ ? ask.apply(this, options) : Promise.resolve(null); };
+    try {
+      (await (await import("/gpu-host.js?again")).openGpu()).close();
+      return asked;
+    } finally { GPU.prototype.requestAdapter = ask; }
+  `);
+  expect(asked).toBe(2);
+});
+
 test("queues runs that start at once", async () => {
   const started = "return Promise.all([go(gpu, $[0], [16, 0]), go(gpu, $[1], [0, 3, 0], $[2]), go(gpu, $[0], [7, 0])])";
   expect(await inPage<Ran[]>(started, SUM, TWICE, ITEMS)).toEqual([sum(16, 13), TWICE_ITEMS, sum(7, 13)]);

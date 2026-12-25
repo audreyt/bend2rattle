@@ -44,7 +44,8 @@ function connect(adapterOptions) {
     if (!globalThis.navigator?.gpu) throw new GpuUnavailable("this browser has no WebGPU");
     let device;
     try {
-      const adapter = await navigator.gpu.requestAdapter(adapterOptions);
+      // Right after its start, Chrome on Linux can say that there is no adapter, and find it when asked again.
+      const adapter = await navigator.gpu.requestAdapter(adapterOptions) ?? await navigator.gpu.requestAdapter(adapterOptions);
       if (!adapter) throw new GpuUnavailable("WebGPU has no adapter here");
       // Room for the largest queue and heap that the adapter allows.
       const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
