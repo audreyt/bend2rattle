@@ -112,15 +112,25 @@ fn finish() {
 // tasks get the next one, and what comes after them the one after that.
 const fork = (heap: boolean) => `fn fork(answers: u32, kids: u32, after: u32) -> u32 {
   let count = (HDR + sp + answers + NODE - 1u) / NODE;
-  let first = atomicAdd(&ctl[2], count);
-  if (first >= P.nodeCap || count > P.nodeCap - first) { fail(3u); return 0u; }
-  let at = first * NODE;
+  var first: u32;
   var gen = t_gen;
   kid_gen = t_gen;
   if (t_solo == 1u) {
+    // Only the root continuation carries t_solo == 1u (spawn always passes solo = 0u), so by
+    // induction t_parent == 0u and no ancestor join node exists. Its own previous join node
+    // was already copied into S by step() and the join segment, and every descendant of the
+    // previous fork finished before CONT ran. No node >= 1 can still be alive, so reusing
+    // join nodes from 1 is safe.
+    first = 1u;
+    if (1u >= P.nodeCap || count > P.nodeCap - 1u) { fail(3u); return 0u; }
+    atomicStore(&ctl[2], 1u + count);
     kid_gen = t_gen + 1u;
     gen = t_gen + 2u;${heap ? "\n    atomicStore(&ctl[4], 1u);" : ""}
+  } else {
+    first = atomicAdd(&ctl[2], count);
+    if (first >= P.nodeCap || count > P.nodeCap - first) { fail(3u); return 0u; }
   }
+  let at = first * NODE;
   let head = array<u32, 10>(kids, after, t_parent, t_slot, gen, t_solo, t_id, t_width, sp, fp);
   for (var k = 0u; k < HDR; k++) { atomicStore(&nodes[at + k], head[k]); }
   for (var k = 0u; k < sp; k++) { atomicStore(&nodes[at + HDR + k], S[k]); }

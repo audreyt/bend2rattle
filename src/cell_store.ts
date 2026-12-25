@@ -179,6 +179,20 @@ export class Store {
     for (const group of components(defByName.keys(), (name) => defByName.get(name)?.calls ?? [])) {
       if (group.length > 1) throw new Bend2RattleUnsupportedError(group.join(", "), "mutual recursion through shared array conversions");
     }
-    return { ...ir, ...layout, adtByName, defs: dependencyOrder(this.defs), defByName, recursiveGroups };
+    return {
+      ...ir,
+      ...layout,
+      cellStore: {
+        cells: this.cells.shortName,
+        block: this.block,
+        allocate: this.functions.get("allocate"),
+        take: this.functions.get("take_block"),
+        put: this.functions.get("put_block"),
+      },
+      adtByName,
+      defs: dependencyOrder(this.defs),
+      defByName,
+      recursiveGroups,
+    };
   }
 }

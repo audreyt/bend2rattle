@@ -1266,6 +1266,74 @@ function emitBorrowedString(expr: IrExpr, ctx: RustCtx, indent: number): string 
 
 type ReturnOwnership = "string" | "list" | "borrow";
 
+/** WebAssembly-only self-tail-call loop: fresh mutable parameter slots and argument temporaries. */
+interface TailLoop {
+  readonly fn: string;
+  readonly params: readonly string[];
+  readonly temps: readonly string[];
+}
+
+function hasTailSelfCall(expr: IrExpr, fn: string, bangs: boolean): boolean {
+  switch (expr.kind) {
+    case "Let":
+      return hasTailSelfCall(expr.body, fn, bangs);
+    case "If":
+      return hasTailSelfCall(expr.thenBranch, fn, bangs) || hasTailSelfCall(expr.elseBranch, fn, bangs);
+    case "Match":
+      return expr.arms.some((a) => hasTailSelfCall(a.body, fn, bangs));
+    case "Call":
+      return expr.fn === fn && !(bangs && expr.bang);
+    default:
+      return false;
+  }
+}
+
+function exprBinders(expr: IrExpr, out: Set<string>): void {
+  switch (expr.kind) {
+    case "Var":
+      out.add(expr.name);
+      return;
+    case "Let":
+      for (const b of expr.bindings) {
+        out.add(b.name);
+        exprBinders(b.value, out);
+      }
+      exprBinders(expr.body, out);
+      return;
+    case "If":
+      exprBinders(expr.cond, out);
+      exprBinders(expr.thenBranch, out);
+      exprBinders(expr.elseBranch, out);
+      return;
+    case "Match":
+      exprBinders(expr.scrutinee, out);
+      for (const a of expr.arms) {
+        const p = a.pattern;
+        if (p.kind === "Wildcard" && p.bind) out.add(p.bind);
+        else if (p.kind === "Some" || p.kind === "NatSucc") out.add(p.bind);
+        else if (p.kind === "ListCons") { out.add(p.head); out.add(p.tail); }
+        else if (p.kind === "Ctor") for (const b of p.binds) out.add(b);
+        exprBinders(a.body, out);
+      }
+      return;
+    case "Ctor":
+    case "Call":
+    case "Prim":
+      for (const a of expr.args) exprBinders(a, out);
+      return;
+    case "SomeLit":
+      exprBinders(expr.value, out);
+      return;
+    case "ListCons":
+      exprBinders(expr.head, out);
+      exprBinders(expr.tail, out);
+      return;
+    case "ListLit":
+      for (const x of expr.items) exprBinders(x, out);
+      return;
+  }
+}
+
 const equalityArgs = (e: IrExpr) => e.kind === "Prim" && (e.op === "U32.is_eq" || e.op === "Nat.is_eq") ? e.args : undefined;
 
 function literalChain(expr: IrExpr) {
@@ -1297,7 +1365,7 @@ function receiver(code: string, ir: IrModule): string {
   return ir.structural && /^[\w.:]+$/.test(rest) ? code : `(${bare(code, ir)})`;
 }
 
-function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: ReturnOwnership = "borrow"): string {
+function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: ReturnOwnership = "borrow", tail?: TailLoop): string {
   const { ir } = ctx;
   const pad = " ".repeat(indent);
   const ownedWanted = ir.ownedMode && ownership === "string";
@@ -1478,25 +1546,28 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
     }
     case "Call": {
       const def = ir.defByName.get(expr.fn)!;
-      const args = expr.args
-        .map((arg, i) => {
-          const pt = def.params[i]!.type;
-          if (pt.kind === "String") return emitBorrowedString(arg, ctx, indent);
-          if (pt.kind === "List") return `&(${emitRustExpr(arg, ctx, indent)})`;
-          if (pt.kind === "Maybe" && pt.inner.kind === "String" && ir.ownedMode) {
-            if (arg.kind === "Var" && !ctx.borrowed.has(arg.name)) return `${arg.name}.clone()`;
-            return emitRustExpr(arg, ctx, indent);
-          }
-          return bare(emitRustExpr(arg, ctx, indent), ir);
-        })
-        .join(", ");
-      return `${ctx.bangs && expr.bang ? "crate::bang::" : ""}${def.rustName}(${args})`;
+      const argExprs = expr.args.map((arg, i) => {
+        const pt = def.params[i]!.type;
+        if (pt.kind === "String") return emitBorrowedString(arg, ctx, indent);
+        if (pt.kind === "List") return `&(${emitRustExpr(arg, ctx, indent)})`;
+        if (pt.kind === "Maybe" && pt.inner.kind === "String" && ir.ownedMode) {
+          if (arg.kind === "Var" && !ctx.borrowed.has(arg.name)) return `${arg.name}.clone()`;
+          return emitRustExpr(arg, ctx, indent);
+        }
+        return bare(emitRustExpr(arg, ctx, indent), ir);
+      });
+      if (tail && expr.fn === tail.fn && !(ctx.bangs && expr.bang)) {
+        if (tail.params.length === 0) return "continue";
+        const assign = tail.params.map((p, i) => `${pad}    ${p} = ${tail.temps[i]};`).join("\n");
+        return `{\n${pad}    let (${tail.temps.join(", ")},) = (${argExprs.join(", ")},);\n${assign}\n${pad}    continue;\n${pad}}`;
+      }
+      return `${ctx.bangs && expr.bang ? "crate::bang::" : ""}${def.rustName}(${argExprs.join(", ")})`;
     }
     case "If": {
       if (expr.literal) {
         const { rows, fallback } = literalChain(expr);
         const block = (x: IrExpr) => {
-          const body = bare(emitRustExpr(x, ctx, indent + 4, ownership), ir);
+          const body = bare(emitRustExpr(x, ctx, indent + 4, ownership, tail), ir);
           return body.includes("\n") ? `{\n${pad}    ${body}\n${pad}}` : `{ ${body} }`;
         };
         const tests = rows.map(({ cond, thenBranch }) => {
@@ -1508,8 +1579,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         return [...tests, block(fallback)].join(`\n${pad}else `);
       }
       const c = bare(emitRustExpr(expr.cond, ctx, indent), ir);
-      const t = bare(emitRustExpr(expr.thenBranch, ctx, indent + 4, ownership), ir);
-      const e = bare(emitRustExpr(expr.elseBranch, ctx, indent + 4, ownership), ir);
+      const t = bare(emitRustExpr(expr.thenBranch, ctx, indent + 4, ownership, tail), ir);
+      const e = bare(emitRustExpr(expr.elseBranch, ctx, indent + 4, ownership, tail), ir);
       return `if ${c} {\n${pad}    ${t}\n${pad}} else {\n${pad}    ${e}\n${pad}}`;
     }
     case "Let": {
@@ -1522,7 +1593,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           return `${pad}    let ${b.name} = ${bare(val, ir)};`;
         })
         .join("\n");
-      const body = bare(emitRustExpr(expr.body, nextCtx, indent + 4, ownership), ir);
+      const body = bare(emitRustExpr(expr.body, nextCtx, indent + 4, ownership, tail), ir);
       return `{\n${stmts}\n${pad}    ${body}\n${pad}}`;
     }
     case "Match": {
@@ -1530,16 +1601,16 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
       const first = expr.arms[0]?.pattern;
       if (first?.kind === "Ctor" && ir.adtByName.get(first.adt)!.empty) return `match ${scrut}.never {}`;
       if (first && (first.kind === "ListNil" || first.kind === "ListCons")) {
-        return emitListMatch(expr, ctx, indent, scrut, ownership);
+        return emitListMatch(expr, ctx, indent, scrut, ownership, tail);
       }
       if (first && (first.kind === "NatZero" || first.kind === "NatSucc")) {
-        return emitNatMatch(expr, ctx, indent, scrut, ownership);
+        return emitNatMatch(expr, ctx, indent, scrut, ownership, tail);
       }
       const armLines = expr.arms.map((arm) => {
         const pat = emitRustPattern(arm.pattern, ir);
         const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed) };
         if (arm.pattern.kind === "Some" && !ir.ownedMode) armCtx.borrowed.add(arm.pattern.bind);
-        const body = bare(emitRustExpr(arm.body, armCtx, indent + 8, ownership), ir);
+        const body = bare(emitRustExpr(arm.body, armCtx, indent + 8, ownership, tail), ir);
         if (arm.pattern.kind === "Ctor" && ir.trees?.sizes.has(arm.pattern.adt)) {
           const adt = ir.adtByName.get(arm.pattern.adt);
           if (!adt) throw new Bend2RattleUnsupportedError(arm.pattern.adt, "missing tree type");
@@ -1566,6 +1637,7 @@ function emitListMatch(
   indent: number,
   scrut: string,
   ownership: ReturnOwnership,
+  tail?: TailLoop,
 ): string {
   const pad = " ".repeat(indent);
   const nilArm = expr.arms.find((a) => a.pattern.kind === "ListNil");
@@ -1575,7 +1647,7 @@ function emitListMatch(
     if (!arm) return "";
     const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed) };
     for (const b of binds) armCtx.borrowed.add(b);
-    return emitRustExpr(arm.body, armCtx, indent + 8, ownership);
+    return emitRustExpr(arm.body, armCtx, indent + 8, ownership, tail);
   };
   const nilBody = nilArm
     ? emitArm(nilArm, [])
@@ -1591,7 +1663,7 @@ function emitListMatch(
     const armCtx: RustCtx = { ...ctx, borrowed: new Set(ctx.borrowed), textSlices: next };
     armCtx.borrowed.add(p.head);
     const value = `${scrut}[0]${text ? ".as_str()" : ""}`;
-    consBody = `${pad}    let ${p.head} = ${value};\n${pad}    let ${p.tail} = &${scrut}[1..];\n${pad}    ${emitRustExpr(consArm.body, armCtx, indent + 8, ownership)}`;
+    consBody = `${pad}    let ${p.head} = ${value};\n${pad}    let ${p.tail} = &${scrut}[1..];\n${pad}    ${emitRustExpr(consArm.body, armCtx, indent + 8, ownership, tail)}`;
   } else if (wildcard) {
     consBody = `${pad}    ${emitArm(wildcard, wildcard.pattern.kind === "Wildcard" && wildcard.pattern.bind ? [wildcard.pattern.bind] : [])}`;
   } else {
@@ -1606,6 +1678,7 @@ function emitNatMatch(
   indent: number,
   scrut: string,
   ownership: ReturnOwnership,
+  tail?: TailLoop,
 ): string {
   const pad = " ".repeat(indent);
   const zeroArm = expr.arms.find((a) => a.pattern.kind === "NatZero");
@@ -1613,7 +1686,7 @@ function emitNatMatch(
   const wildcard = expr.arms.find((a) => a.pattern.kind === "Wildcard");
   const emitArm = (arm: (typeof expr.arms)[number] | undefined): string => {
     if (!arm) return "unreachable!()";
-    const body = emitRustExpr(arm.body, ctx, indent + 8, ownership);
+    const body = emitRustExpr(arm.body, ctx, indent + 8, ownership, tail);
     return arm.pattern.kind === "Wildcard" && arm.pattern.bind ? `{ let ${arm.pattern.bind} = ${scrut}; ${body} }` : body;
   };
   const zeroBody = zeroArm ? emitArm(zeroArm) : wildcard ? emitArm(wildcard) : "unreachable!()";
@@ -1864,7 +1937,9 @@ impl Model for ${adt.shortName} {
       }
     }
     const item = flat?.has(adt.shortName) ? rustValueType(adt.ctors[0]!.fields[0]!.type, false) : undefined;
+    const block = flat?.isCells(adt.shortName) ? rustValueType(flat.cellBlock()!, false) : undefined;
     if (item) lines.push(`    Flat(Vec<${item}>),`);
+    if (block) lines.push(`    Flat(Vec<${block}>),`);
     lines.push("}");
     lines.push("");
     lines.push(`impl Model for ${adt.shortName} {`);
@@ -1881,6 +1956,7 @@ impl Model for ${adt.shortName} {
     lines.push("}");
     if (cyclic) lines.push("", ...cloneImpl(adt, ir));
     if (flat && item) lines.push("", flat.operations(adt, item));
+    if (flat && block) lines.push("", flat.cellOps(adt, block));
     return lines.join("\n");
   }
 
@@ -2008,9 +2084,9 @@ function emitListGetHelpers(ir: IrModule): string[] {
 }
 
 /** What the kernel of the WebAssembly crate has and the one for Rattle does not. */
-export interface WasmKernel { readonly flat?: FlatArrays | undefined; readonly bangs?: boolean }
+export interface WasmKernel { readonly flat?: FlatArrays | undefined; readonly bangs?: boolean; readonly loops?: boolean }
 
-function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, { flat, bangs }: WasmKernel = {}): string {
+function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, { flat, bangs, loops }: WasmKernel = {}): string {
   const lines: string[] = [];
   if (ir.adts.some((a) => a.empty)) lines.push("use core::convert::Infallible;");
   if (ir.adts.length > 0) lines.push("use core::marker::Model;");
@@ -2068,8 +2144,24 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
     const lt = needsLt ? "a" : null;
     const ltDecl = lt ? "<'a>" : "";
     const retRust = rustReturnType(def.returnType, owned, lt);
+    const useLoop = Boolean(loops)
+      && !hasBorrowedType(def.returnType)
+      && !def.params.some((p) => hasBorrowedType(p.type))
+      && (!flat || flat.body(def, "X") === "X")
+      && hasTailSelfCall(def.body, def.shortName, Boolean(bangs));
+    let tail: TailLoop | undefined;
+    if (useLoop) {
+      const used = new Set(def.params.map((p) => p.rustName));
+      exprBinders(def.body, used);
+      const fresh = new Names(used);
+      tail = {
+        fn: def.shortName,
+        params: def.params.map((_, i) => fresh.claim(`b2r_loop${i}`)),
+        temps: def.params.map((_, i) => fresh.claim(`b2r_next${i}`)),
+      };
+    }
     const paramList = def.params
-      .map((p) => `${p.rustName}: ${rustParamType(p.type, owned)}`)
+      .map((p, i) => `${tail ? `mut ${tail.params[i]}` : p.rustName}: ${rustParamType(p.type, owned)}`)
       .join(", ");
 
     if (def.literal !== undefined) lines.push(`// ${def.literal}`);
@@ -2119,8 +2211,14 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
       def.returnType.kind === "String" ||
       (def.returnType.kind === "Maybe" && def.returnType.inner.kind === "String");
     const ownership = def.returnType.kind === "List" ? "list" : wantOwned ? "string" : "borrow";
-    const body = bare(emitRustExpr(def.body, ctx, 4, ownership), ir);
-    lines.push(`    ${flat ? flat.body(def, body) : body}`);
+    if (tail) {
+      const body = bare(emitRustExpr(def.body, ctx, 8, ownership, tail), ir);
+      const bind = def.params.map((p, i) => `        let ${p.rustName} = ${tail.params[i]};`);
+      lines.push("    loop {", ...bind, `        return ${body};`, "    }");
+    } else {
+      const body = bare(emitRustExpr(def.body, ctx, 4, ownership), ir);
+      lines.push(`    ${flat ? flat.body(def, body) : body}`);
+    }
     lines.push("}");
     lines.push("");
   }

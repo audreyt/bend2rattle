@@ -210,6 +210,38 @@ def scratch_many(+n: Nat, +k: U32, +acc: U32) -> U32:
 def scratch(+n: Nat) -> U32:
   scratch_many!(n, 1, 0)
 
+def tail_fill(+n: Nat, +i: U32, a: Array<U32>) -> Array<U32>:
+  match n:
+    case 0n:
+      Array.set(U32, a, i, i)
+    case 1n+p:
+      tail_fill(p, U32.add(i, 1), Array.set(U32, a, i, i))
+
+def rounds_leaf(+i: U32, +work: Nat) -> U32:
+  match work:
+    case 0n:
+      U32.add(i, 1)
+    case 1n+w:
+      scratch_snd(Array.get(U32, tail_fill(w, 0, Array.new(U32, 4n, 0)), 0))
+
+def rounds_par(+d: Nat, +i: U32, +work: Nat) -> U32:
+  match d:
+    case 0n:
+      rounds_leaf(i, work)
+    case 1n+p:
+      a b = rounds_par(p, U32.mul(i, 2), work) rounds_par(p, U32.add(U32.mul(i, 2), 1), work)
+      U32.add(a, b)
+
+def rounds_run(+r: Nat, +d: Nat, +work: Nat, +acc: U32) -> U32:
+  match r:
+    case 0n:
+      acc
+    case 1n+q:
+      rounds_run(q, d, work, U32.add(acc, rounds_par(d, 0, work)))
+
+def rounds_probe(+r: Nat, +d: Nat, +work: Nat) -> U32:
+  rounds_run!(r, d, work, 0)
+
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
 type W32 is Data:
@@ -296,29 +328,33 @@ type Call = (name: string, args: readonly unknown[], options?: { readonly approx
 
 const dir = mkdtempSync(join(tmpdir(), "b2r-gpu-"));
 let call: Call;
+let evalPage: (code: string) => Promise<unknown>;
 let close = () => {};
 let closed: Promise<void> | undefined;
 
 /** A page that has the module, until `done`. */
-async function open(flags?: readonly string[]): Promise<{ readonly call: Call; readonly close: () => void; readonly closed: Promise<void> }> {
+async function open(flags?: readonly string[]): Promise<{ readonly call: Call; readonly evalPage: (code: string) => Promise<unknown>; readonly close: () => void; readonly closed: Promise<void> }> {
   const { promise: done, resolve: finish } = Promise.withResolvers<void>();
-  const { promise: ready, resolve: start, reject } = Promise.withResolvers<Call>();
+  const { promise: ready, resolve: start, reject } = Promise.withResolvers<{ call: Call; evalPage: (code: string) => Promise<unknown> }>();
   const running = withBrowser(async (page) => {
-    start(async (name, args, options = {}) => {
-      const said = await page.evaluate(`(async () => {
-        const { default: K, onGpu } = await import("/out/wasm/index.js");
-        const ran = [];
-        const [name, args, options] = ${JSON.stringify([name, args, options])};
-        const wasm = K[name](...structuredClone(args));
-        const gpu = await onGpu({ ...options, report: (r) => ran.push(r) })[name](...structuredClone(args));
-        return JSON.stringify({ wasm, gpu, ran });
-      })()`);
-      return JSON.parse(String(said));
+    start({
+      call: async (name, args, options = {}) => {
+        const said = await page.evaluate(`(async () => {
+          const { default: K, onGpu } = await import("/out/wasm/index.js");
+          const ran = [];
+          const [name, args, options] = ${JSON.stringify([name, args, options])};
+          const wasm = K[name](...structuredClone(args));
+          const gpu = await onGpu({ ...options, report: (r) => ran.push(r) })[name](...structuredClone(args));
+          return JSON.stringify({ wasm, gpu, ran });
+        })()`);
+        return JSON.parse(String(said));
+      },
+      evalPage: (code) => page.evaluate(code),
     });
     await done;
   }, dir, flags);
   running.catch(reject);
-  return { call: await ready, close: finish, closed: running };
+  return { ...(await ready), close: finish, closed: running };
 }
 
 beforeAll(async () => {
@@ -327,7 +363,7 @@ beforeAll(async () => {
     "--kernel", join(dir, "kernel.bend"), "--out", join(dir, "out")], { env: process.env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
   const [errors, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
   if (code !== 0) throw new Error(errors);
-  ({ call, close, closed } = await open());
+  ({ call, evalPage, close, closed } = await open());
 }, 90_000);
 afterAll(async () => {
   close();
@@ -453,6 +489,33 @@ test("reuses scratch arrays in flat functions and respects maxBuffer", async () 
   expect(tight.gpu).toBe(tight.wasm);
   expect(tight.ran.map((r) => r.where)).toEqual(["wasm"]);
   expect(tight.ran[0]!.reason).toContain("heap");
+});
+
+test("reuses join nodes across sequential rounds on the GPU", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const k = ks.find((x) => x.fn === "rounds_run");
+    const g = await openGpu({ target: 1024, nodeCap: 8192 });
+    try {
+      const r = await g.run(k, new Uint32Array([20, 10, 0, 0]));
+      return { answer: r.answer[0], expected: K.rounds_probe(20, 10, 0), dispatches: r.dispatches };
+    } catch (e) {
+      if (!(e instanceof GpuUnavailable)) throw e;
+      return { refused: e.message };
+    } finally {
+      g.close();
+    }
+  })()`) as { answer?: number; expected?: number; refused?: string };
+  expect(res.refused).toBeUndefined();
+  expect(res.answer).toBe(res.expected);
+});
+
+test("turns tail self-calls into loops in WebAssembly in Chrome too", async () => {
+  const { wasm, gpu, ran } = await call("rounds_probe", [1, 0, 20000]);
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

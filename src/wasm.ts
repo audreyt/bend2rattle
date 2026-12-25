@@ -168,7 +168,7 @@ export declare const gpu: Async;
 `;
 
 /** The sources of the module. `buildWasm` compiles them. */
-export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, kernel: string): WasmModule {
+export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: string): WasmModule {
   const { found, leftOut } = select(bundle, ir);
   const used = new Set<string>();
   for (const { def } of found) for (const type of [def.returnType, ...def.params.map((p) => p.type)]) obstacle(type, ir, used);
@@ -208,7 +208,7 @@ export const gpu = onGpu();
 ` : ""}`;
   return {
     files: [
-      { relPath: "wasm/kernel.rs", content: plainRust(flat || bangs ? emitWasmKernel(ir, { flat, bangs }) : kernel) },
+      { relPath: "wasm/kernel.rs", content: plainRust(emitWasmKernel(ir, { flat, bangs, loops: true })) },
       { relPath: "wasm/lib.rs", content: wire + bangRust(ir, targets) },
       { relPath: "wasm/host.js", content: copy("wasm-host.js") },
       { relPath: "wasm/index.js", content: js },

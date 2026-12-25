@@ -292,6 +292,14 @@ export interface IrProgram {
 export interface IrModule {
   /** Before arrays became cells, if they did. */
   readonly shared?: IrModule;
+  /** The list of array blocks and its operations, when shared arrays use a cell store. */
+  readonly cellStore?: {
+    readonly cells: string;
+    readonly block: IrType;
+    readonly allocate?: string | undefined;
+    readonly take?: string | undefined;
+    readonly put?: string | undefined;
+  };
   /** Source `!` calls whose function was expanded in place, so no call is left to mark. */
   readonly lostMarks?: readonly string[];
   readonly support?: ReturnType<StructuralNames["support"]>;

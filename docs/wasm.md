@@ -180,5 +180,5 @@ WebAssembly. So it says nothing about speed, or about the driver of a real GPU.
 
 An `Array` is one block of memory here, not the tree that Rattle proves things about. Writing and reading
 back 65,536 items took 0.4 ms in Bun 1.4 and Node 26 on an Apple M4, and 75 ms when it was a tree. An array
-still crosses from JavaScript item by item. There is one thread. A function that calls itself last is not
-always a loop, so 65,536 such calls in a row can be too deep. Split them in two levels of 256.
+still crosses from JavaScript item by item. There is one thread. A function that calls itself in tail
+position becomes a loop in WebAssembly, so deep tail recursion does not grow the stack.

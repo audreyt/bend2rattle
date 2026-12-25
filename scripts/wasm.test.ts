@@ -39,6 +39,20 @@ def put(a: Array<Nat>, +i: U32, v: Nat) -> Array<Nat>:
 
 def add3(a: U32, b: U32, c: U32) -> U32:
   (a + b + c : U32)
+
+def spin(+n: Nat, +i: U32, a: Array<U32>) -> Array<U32>:
+  match n:
+    case 0n:
+      Array.set(U32, a, i, i)
+    case 1n+p:
+      spin(p, U32.inc(i), Array.set(U32, a, i, i))
+
+def count_down(+n: Nat, +acc: Nat) -> Nat:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      count_down(p, Nat.add(acc, 1n))
 `;
 
 // Two names for one array, so that it lives in the store of blocks: n writes through one, then n reads.
@@ -76,6 +90,8 @@ interface Module {
   readonly beside: (a: readonly number[], i: number) => number;
   readonly put: (a: readonly number[], i: number, v: number) => readonly number[];
   readonly add3: (a: number, b: number, c?: number) => unknown;
+  readonly spin: (n: number, i: number, a: readonly number[]) => readonly number[];
+  readonly count_down: (n: number, acc: number) => number;
 }
 
 const numbers = (length: number): List => {
@@ -111,6 +127,11 @@ test("goes on after recursions that were too deep", () => {
   // Each leaves the stack pointer where it stopped, so a second or third would break the instance for good.
   for (let i = 0; i < 5; i++) expect(() => K.join(numbers(300_000), numbers(1))).toThrow("join stopped");
   expect(K.join(numbers(1), numbers(1))).toEqual({ $: "Con", head: 0, tail: numbers(1) });
+});
+
+test("turns tail self-calls into loops so deep tail recursion does not overflow the stack", () => {
+  expect(K.spin(100_000, 0, [0, 0, 0, 0])).toEqual([100_000, 99_997, 99_998, 99_999]);
+  expect(K.count_down(100_000, 0)).toBe(100_000);
 });
 
 test("carries a Nat that needs more than 32 bits", () => {

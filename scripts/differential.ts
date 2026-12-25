@@ -197,7 +197,7 @@ function rustPrinters(ir: IrModule, flat?: FlatArrays): string {
       return `        ${pattern} => ["${tag(c.fullName)}(".to_string()${c.fields.map((f, i) => `, ${rustShow(f.type, names[i]!)}, ",".to_string()`).join("")}, ")".to_string()].concat(),`;
     });
     // Bend has the tree, so write that.
-    if (flat?.has(adt.shortName)) arms.push(`        ${adt.shortName}::Flat(_) => show_${adt.shortName}(&x.clone().open()),`);
+    if (flat?.has(adt.shortName) || flat?.isCells(adt.shortName)) arms.push(`        ${adt.shortName}::Flat(_) => show_${adt.shortName}(&x.clone().open()),`);
     return `fn show_${adt.shortName}(x: &${adt.shortName}) -> String {\n    match x {\n${arms.join("\n")}\n    }\n}`;
   })].join("\n");
 }

@@ -182,7 +182,6 @@ pub fn ${worker.rustName}(${worker.params.map((p, i) => `a${i}: ${rust(p.type)}`
 
   /** The type that the functions use. Ask for it after them. */
   rust(): string {
-    const [none, more] = this.cells.ctors.map((c) => `kernel::${this.cells.shortName}::${c.shortName}`);
     return `
 struct Place { number: usize, from: u32, log2: u32, back: fn(&[u32]) -> ${rust(this.block)} }
 
@@ -190,13 +189,8 @@ struct Place { number: usize, from: u32, log2: u32, back: fn(&[u32]) -> ${rust(t
 struct Shelf { cells: Vec<${rust(this.block)}>, heap: Vec<u32>, places: Vec<Place>, answer: Vec<u32> }
 
 impl Shelf {
-    fn new(mut list: kernel::${this.cells.shortName}) -> Self {
-        let mut cells = Vec::new();
-        while let ${more}(block, rest) = list {
-            cells.push(block);
-            list = *rest;
-        }
-        Shelf { cells, heap: Vec::new(), places: Vec::new(), answer: Vec::new() }
+    fn new(list: kernel::${this.cells.shortName}) -> Self {
+        Shelf { cells: list.into_vec(), heap: Vec::new(), places: Vec::new(), answer: Vec::new() }
     }
 
     /// False if the call has to run here. Otherwise the blocks are as the GPU left them.
@@ -214,7 +208,7 @@ impl Shelf {
     }
 
     fn cells(&mut self) -> kernel::${this.cells.shortName} {
-        std::mem::take(&mut self.cells).into_iter().rev().fold(${none}, |rest, block| ${more}(block, Box::new(rest)))
+        kernel::${this.cells.shortName}::Flat(std::mem::take(&mut self.cells))
     }
 }
 ${[...this.arrays.values()].map((adt) => this.onShelf(adt)).join("")}${[...this.codecs.values()].join("")}`;
