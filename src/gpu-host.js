@@ -1,0 +1,252 @@
+// The edge between JavaScript and WebGPU: it runs the kernels that bend2rattle writes
+// for the calls after `!`. Written by bend2rattle; do not edit.
+//
+// A kernel is a queue of tasks. One dispatch runs the tasks of one buffer and writes
+// those of the next dispatch into the other. Whatever goes wrong becomes a
+// GpuUnavailable, and the caller computes the answer in wasm instead: the GPU gives
+// the same answer or none.
+
+const CTL = 16;
+const MAX_CHUNK = 256;
+/** What ctl[0] says, by its code. */
+const ERRORS = [
+  "",
+  "a Nat went above 2^32 - 1",
+  "the recursion was too deep for a lane of the GPU",
+  "it forked more often than there are join nodes",
+  "it made more tasks at once than the queue holds",
+  "its arrays need more room than the heap has",
+  "two branches that run at once may touch the same array item",
+  "it reached a branch that the types rule out, or an array with unequal halves",
+  "one lane ran for too many steps",
+];
+const SCOPES = ["validation", "out-of-memory", "internal"];
+
+/** What went wrong, for the caller to fall back on. `reason` is a short sentence. */
+export class GpuUnavailable extends Error {
+  constructor(reason) {
+    super(reason);
+    this.name = "GpuUnavailable";
+  }
+}
+
+/** The device of this page while it lives, as a promise. */
+let shared;
+
+function connect(adapterOptions) {
+  const opening = (async () => {
+    if (!globalThis.navigator?.gpu) throw new GpuUnavailable("this browser has no WebGPU");
+    let device;
+    try {
+      const adapter = await navigator.gpu.requestAdapter(adapterOptions);
+      if (!adapter) throw new GpuUnavailable("WebGPU has no adapter here");
+      // Room for the largest queue and heap that the adapter allows.
+      const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits;
+      device = await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } });
+    } catch (cause) {
+      throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`WebGPU gave no device: ${cause.message}`);
+    }
+    const home = { device, users: 0, lost: null, tail: Promise.resolve(), pipelines: new Map(), buffers: new Map() };
+    home.forget = (why) => {
+      home.lost ??= why;
+      if (shared === opening) shared = undefined;
+    };
+    home.gone = device.lost.then((info) => {
+      home.forget(`the GPU device was lost: ${info.message || info.reason}`);
+      throw new GpuUnavailable(home.lost);
+    });
+    home.gone.catch(() => {});
+    return home;
+  })();
+  opening.catch(() => { if (shared === opening) shared = undefined; });
+  return opening;
+}
+
+/**
+ * One device for the page: every open one shares it, each with its own caps, and
+ * `adapterOptions` count only when the device is made. Throws GpuUnavailable without
+ * WebGPU or an adapter.
+ */
+export async function openGpu(options = {}) {
+  const { target = 16384, taskCap = 8 * target, nodeCap = 8 * target, stepCap = 1 << 22, adapterOptions } = options;
+  const home = await (shared ??= connect(adapterOptions));
+  home.users++;
+  let open = true;
+  return {
+    device: home.device,
+    /**
+     * `args`: a Uint32Array in the flat layout. `heap`: the items that the arrays of
+     * `args` point into. `heapCap`: the words that the heap may grow to. Runs wait for
+     * each other: they share the buffers.
+     */
+    run(kernel, args, heap = new Uint32Array(0), heapCap = Math.max(4 * heap.length, 1 << 16)) {
+      const turn = home.tail.then(async () => {
+        if (!open) throw new GpuUnavailable("this GPU was closed");
+        if (home.lost) throw new GpuUnavailable(home.lost);
+        const work = once(home, { target, taskCap, nodeCap, stepCap, heapCap }, kernel, args, heap);
+        // A lost device may leave a promise of WebGPU unsettled for good.
+        work.catch(() => {});
+        try {
+          return await Promise.race([work, home.gone]);
+        } catch (cause) {
+          throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`the GPU failed: ${cause?.message ?? cause}`);
+        }
+      });
+      home.tail = turn.catch(() => {});
+      return turn;
+    },
+    /** The device ends with its last user. */
+    close() {
+      if (!open) return;
+      open = false;
+      if (--home.users > 0) return;
+      home.forget("this GPU was closed");
+      home.device.destroy();
+    },
+  };
+}
+
+/** Do `work`, and refuse if the device reports an error that no promise carries: what was read may then be stale. */
+async function checked(device, work) {
+  for (const kind of SCOPES) device.pushErrorScope(kind);
+  try {
+    return await work();
+  } finally {
+    const error = (await Promise.all(SCOPES.map(() => device.popErrorScope()))).find(Boolean);
+    if (error) throw new GpuUnavailable(`the GPU refused the run: ${error.message}`);
+  }
+}
+
+/** Compile a kernel once. Its layout is explicit, and the same for both entry points. */
+function pipelines(home, kernel) {
+  const key = `${kernel.layout.heap}\n${kernel.wgsl}`;
+  let made = home.pipelines.get(key);
+  if (!made) home.pipelines.set(key, made = compile(home.device, kernel));
+  return made;
+}
+
+async function compile(device, kernel) {
+  const kinds = ["uniform", "storage", "read-only-storage", "storage", "read-only-storage", "storage", "storage", "storage", "storage"];
+  const shape = device.createBindGroupLayout({
+    entries: kinds.slice(0, kernel.layout.heap ? 9 : 7).map((type, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } })),
+  });
+  // This scope takes the error that getCompilationInfo tells in full.
+  device.pushErrorScope("validation");
+  const module = device.createShaderModule({ code: kernel.wgsl });
+  const [info] = await Promise.all([module.getCompilationInfo(), device.popErrorScope()]);
+  const error = info.messages.find((message) => message.type === "error");
+  if (error) throw new GpuUnavailable(`${kernel.fn} does not compile for the GPU: ${error.message} (line ${error.lineNum})`);
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [shape] });
+  const entry = (entryPoint) => device.createComputePipelineAsync({ layout, compute: { module, entryPoint } });
+  try {
+    const [step, reset] = await Promise.all([entry("step"), entry("reset")]);
+    return { shape, step, reset };
+  } catch (cause) {
+    throw new GpuUnavailable(`${kernel.fn} does not fit the GPU: ${cause.message}`);
+  }
+}
+
+async function read({ buffer }, words) {
+  if (words === 0) return new Uint32Array(0);
+  await buffer.mapAsync(GPUMapMode.READ, 0, 4 * words);
+  const copy = new Uint32Array(buffer.getMappedRange(0, 4 * words).slice(0));
+  buffer.unmap();
+  return copy;
+}
+
+/** One run, alone on the device. */
+function once(home, caps, kernel, args, heap) {
+  const { device } = home;
+  const { layout, fn } = kernel;
+  return checked(device, async () => {
+    if (args.length !== layout.args) throw new GpuUnavailable(`${fn} takes ${layout.args} words of arguments, not ${args.length}`);
+    const { shape, step, reset } = await pipelines(home, kernel);
+    const { limits, queue } = device;
+    const most = Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4;
+    // One dispatch has at most 64 lanes for each of its workgroups.
+    const taskCap = Math.min(caps.taskCap, Math.floor(most / layout.task), 64 * limits.maxComputeWorkgroupsPerDimension);
+    const nodeCap = Math.min(caps.nodeCap, Math.floor(most / Math.max(layout.node, 1)));
+    const heapCap = layout.heap ? Math.min(caps.heapCap, most) : 0;
+    if (layout.heap && heap.length > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`);
+
+    const U = GPUBufferUsage;
+    const room = (name, words, usage) => {
+      const size = 4 * Math.max(words, 1);
+      let buffer = home.buffers.get(name);
+      if (!buffer || buffer.size < size) {
+        buffer?.destroy();
+        home.buffers.set(name, buffer = device.createBuffer({ size, usage }));
+      }
+      // Bound and cleared by this size, whatever a larger run left behind it.
+      return { buffer, size };
+    };
+    const params = room("P", 8, U.UNIFORM | U.COPY_DST);
+    const ctl = room("ctl", CTL, U.STORAGE | U.COPY_SRC | U.COPY_DST);
+    const tasks = [0, 1].map((i) => room(`tasks${i}`, Math.max(taskCap, 1) * layout.task, U.STORAGE | U.COPY_DST));
+    const counts = [0, 1].map((i) => room(`counts${i}`, 4, U.STORAGE | U.INDIRECT | U.COPY_SRC | U.COPY_DST));
+    const nodes = room("nodes", Math.max(nodeCap * layout.node, layout.answer), U.STORAGE | U.COPY_SRC | U.COPY_DST);
+    const items = room("heap", heapCap, U.STORAGE | U.COPY_SRC | U.COPY_DST);
+    const shadow = room("shadow", heapCap, U.STORAGE | U.COPY_DST);
+    const status = room("status", CTL + MAX_CHUNK, U.MAP_READ | U.COPY_DST);
+    const bound = ({ buffer, size }, binding) => ({ binding, resource: { buffer, size } });
+    // The second group reads what the first wrote, and the other way round.
+    const groups = [0, 1].map((i) => device.createBindGroup({
+      layout: shape,
+      entries: [params, ctl, tasks[i], tasks[1 - i], counts[i], counts[1 - i], nodes, items, shadow].slice(0, layout.heap ? 9 : 7).map(bound),
+    }));
+
+    // No error, not done, node 0 is the root's, the heap holds the items given, and the root task has id 0.
+    const start = new Uint32Array(CTL);
+    start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
+    queue.writeBuffer(params.buffer, 0, new Uint32Array([caps.target, taskCap, nodeCap, heapCap, caps.stepCap, 0, 0, 0]));
+    queue.writeBuffer(ctl.buffer, 0, start);
+    queue.writeBuffer(tasks[0].buffer, 0, new Uint32Array([0, 0, 0, 0, 0, 1, ...args]));
+    queue.writeBuffer(counts[0].buffer, 0, new Uint32Array([1, 1, 1, 1]));
+    let encoder = device.createCommandEncoder();
+    encoder.clearBuffer(nodes.buffer, 0, nodes.size);
+    if (layout.heap) {
+      if (heap.length > 0) queue.writeBuffer(items.buffer, 0, heap);
+      if (items.size > 4 * heap.length) encoder.clearBuffer(items.buffer, 4 * heap.length, items.size - 4 * heap.length);
+      encoder.clearBuffer(shadow.buffer, 0, shadow.size);
+    }
+
+    let dispatches = 0;
+    let used = 0;
+    for (let chunk = 4, pair = 0; ; chunk = Math.min(2 * chunk, MAX_CHUNK)) {
+      const words = await checked(device, () => {
+        for (let i = 0; i < chunk; i++, pair ^= 1) {
+          const pass = encoder.beginComputePass();
+          pass.setBindGroup(0, groups[pair]);
+          pass.setPipeline(reset);
+          pass.dispatchWorkgroups(1);
+          pass.setPipeline(step);
+          pass.dispatchWorkgroupsIndirect(counts[pair].buffer, 0);
+          pass.end();
+          // The tasks that this dispatch had: with none it did nothing, and so will all after it.
+          encoder.copyBufferToBuffer(counts[pair].buffer, 12, status.buffer, 4 * (CTL + i), 4);
+        }
+        encoder.copyBufferToBuffer(ctl.buffer, 0, status.buffer, 0, 4 * CTL);
+        queue.submit([encoder.finish()]);
+        encoder = device.createCommandEncoder();
+        return read(status, CTL + chunk);
+      });
+      const ran = words.subarray(CTL).filter((count) => count > 0).length;
+      dispatches += ran;
+      if (words[0] !== 0) throw new GpuUnavailable(`${fn}: ${ERRORS[words[0]] ?? `the kernel reported the unknown error ${words[0]}`}`);
+      if (words[1] !== 0) {
+        used = words[3];
+        break;
+      }
+      if (ran < chunk) throw new GpuUnavailable(`${fn}: the kernel ran out of tasks without an answer`);
+    }
+
+    if (used > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`);
+    const result = room("result", layout.answer + used, U.MAP_READ | U.COPY_DST);
+    if (layout.answer > 0) encoder.copyBufferToBuffer(nodes.buffer, 0, result.buffer, 0, 4 * layout.answer);
+    if (used > 0) encoder.copyBufferToBuffer(items.buffer, 0, result.buffer, 4 * layout.answer, 4 * used);
+    queue.submit([encoder.finish()]);
+    const out = await read(result, layout.answer + used);
+    // A kernel without a heap has left the items as they were.
+    return { answer: out.slice(0, layout.answer), heap: layout.heap ? out.slice(layout.answer) : heap, dispatches };
+  });
+}

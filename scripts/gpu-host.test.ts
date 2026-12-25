@@ -1,0 +1,255 @@
+// What src/gpu-host.js does in a page of headless Chrome, with WebGPU on SwiftShader.
+// The kernels are written by hand to the contract that src/gpu.ts emits to.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Page, withBrowser } from "./gpu-browser.ts";
+
+interface Kernel {
+  readonly fn: string;
+  readonly wgsl: string;
+  readonly layout: { readonly args: number; readonly answer: number; readonly task: number; readonly node: number; readonly heap: boolean };
+  readonly approximate: boolean;
+}
+interface Ran { readonly answer?: readonly number[]; readonly heap?: readonly number[]; readonly dispatches?: number; readonly refused?: string }
+
+// `target` is a reserved word of WGSL, so P names it `lanes`.
+const COMMON = `
+struct Params { lanes: u32, taskCap: u32, nodeCap: u32, heapCap: u32, stepCap: u32, p5: u32, p6: u32, p7: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> ctl: array<atomic<u32>, 16>;
+@group(0) @binding(2) var<storage, read> tin: array<u32>;
+@group(0) @binding(3) var<storage, read_write> tout: array<u32>;
+@group(0) @binding(4) var<storage, read> ain: array<u32, 4>;
+@group(0) @binding(5) var<storage, read_write> aout: array<atomic<u32>, 4>;
+@group(0) @binding(6) var<storage, read_write> nodes: array<atomic<u32>>;
+
+fn fail(code: u32) {
+  loop {
+    let was = atomicCompareExchangeWeak(&ctl[0], 0u, code);
+    if (was.exchanged || was.old_value != 0u) { break; }
+  }
+}
+@compute @workgroup_size(1) fn reset() {
+  atomicStore(&aout[0], 0u); atomicStore(&aout[1], 1u); atomicStore(&aout[2], 1u); atomicStore(&aout[3], 0u);
+}
+`;
+
+/** sum(depth, index): the leaves below it are numbered from index << depth, and each is worth its number + 1. */
+const SUM: Kernel = {
+  fn: "sum",
+  layout: { args: 2, answer: 1, task: 8, node: 5, heap: false },
+  approximate: false,
+  wgsl: `${COMMON}
+const TASK = 8u;
+const NODE = 5u; // pending, parent, slot, and the two answers
+fn push(fid: u32, parent: u32, slot: u32, gen: u32, a: u32, b: u32) {
+  let i = atomicAdd(&aout[3], 1u);
+  if (i >= P.taskCap) { fail(4u); return; }
+  atomicMax(&aout[0], i / 64u + 1u);
+  let at = i * TASK;
+  tout[at] = fid; tout[at + 1u] = parent; tout[at + 2u] = slot; tout[at + 3u] = atomicAdd(&ctl[4], 1u);
+  tout[at + 4u] = gen; tout[at + 5u] = 0u; tout[at + 6u] = a; tout[at + 7u] = b;
+}
+fn finish(parent: u32, slot: u32, gen: u32, value: u32) {
+  if (parent == 0u) { atomicStore(&nodes[0], value); atomicStore(&ctl[1], 1u); return; }
+  let base = parent * NODE;
+  atomicStore(&nodes[base + 3u + slot], value);
+  if (atomicSub(&nodes[base], 1u) == 1u) { push(1u, parent, 0u, gen, 0u, 0u); }
+}
+@compute @workgroup_size(64) fn step(@builtin(global_invocation_id) lane: vec3u) {
+  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
+  let at = lane.x * TASK;
+  let parent = tin[at + 1u]; let slot = tin[at + 2u]; let gen = tin[at + 4u];
+  if (tin[at] == 1u) {
+    // After the join: parent is the node that both answers are in.
+    let base = parent * NODE;
+    finish(atomicLoad(&nodes[base + 1u]), atomicLoad(&nodes[base + 2u]), gen, atomicLoad(&nodes[base + 3u]) + atomicLoad(&nodes[base + 4u]));
+    return;
+  }
+  let depth = tin[at + 6u]; let index = tin[at + 7u];
+  if (depth > 0u && ain[3] < P.lanes) {
+    let node = atomicAdd(&ctl[2], 1u);
+    if (node >= P.nodeCap) { fail(3u); return; }
+    let base = node * NODE;
+    atomicStore(&nodes[base], 2u); atomicStore(&nodes[base + 1u], parent); atomicStore(&nodes[base + 2u], slot);
+    push(0u, node, 0u, gen + 1u, depth - 1u, 2u * index);
+    push(0u, node, 1u, gen + 1u, depth - 1u, 2u * index + 1u);
+    return;
+  }
+  var sum = 0u;
+  for (var i = 0u; i < (1u << depth); i++) {
+    if (i >= P.stepCap) { fail(8u); return; }
+    sum += (index << depth) + i + 1u;
+  }
+  finish(parent, slot, gen, sum);
+}`,
+};
+
+/** twice(array, again): doubles the items in place, and answers their sum and a new array of them in reverse. */
+const TWICE: Kernel = {
+  fn: "twice",
+  layout: { args: 3, answer: 3, task: 9, node: 1, heap: true },
+  approximate: false,
+  wgsl: `${COMMON}
+@group(0) @binding(7) var<storage, read_write> items: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> shadow: array<atomic<u32>>;
+@compute @workgroup_size(64) fn step(@builtin(global_invocation_id) lane: vec3u) {
+  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
+  let first = tin[6]; let n = 1u << tin[7];
+  let to = atomicAdd(&ctl[3], n);
+  if (to + n > P.heapCap) { fail(5u); return; }
+  var sum = 0u;
+  for (var i = 0u; i < n; i++) {
+    // A word of the shadow that is not 0 was touched before: in this run, or in one that the runtime did not clear.
+    if (atomicExchange(&shadow[first + i], 1u) != 0u) { fail(6u); return; }
+    let item = 2u * atomicLoad(&items[first + i]);
+    atomicStore(&items[first + i], item);
+    atomicStore(&items[to + n - 1u - i], item);
+    sum += item;
+  }
+  if (tin[8] == 1u && atomicExchange(&shadow[first], 1u) != 0u) { fail(6u); return; }
+  atomicStore(&nodes[0], sum); atomicStore(&nodes[1], to); atomicStore(&nodes[2], tin[7]);
+  atomicStore(&ctl[1], 1u);
+}`,
+};
+
+/** stop(code): answers 7 for 0, ends without an answer for 100, and else reports the code. */
+const STOP: Kernel = {
+  fn: "stop",
+  layout: { args: 1, answer: 1, task: 7, node: 1, heap: false },
+  approximate: false,
+  wgsl: `${COMMON}
+@compute @workgroup_size(64) fn step(@builtin(global_invocation_id) lane: vec3u) {
+  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
+  let code = tin[6];
+  if (code == 100u) { return; }
+  if (code != 0u) { fail(code); return; }
+  atomicStore(&nodes[0], 7u);
+  atomicStore(&ctl[1], 1u);
+}`,
+};
+
+// Neither a Uint32Array nor a class crosses the DevTools protocol.
+const SETUP = `(async () => {
+  globalThis.host = await import("/gpu-host.js");
+  globalThis.go = async (gpu, kernel, args, heap = [], ...more) => {
+    try {
+      const { answer, heap: items, dispatches } = await gpu.run(kernel, new Uint32Array(args), new Uint32Array(heap), ...more);
+      return { answer: [...answer], heap: [...items], dispatches };
+    } catch (error) {
+      if (!(error instanceof host.GpuUnavailable)) throw error;
+      return { refused: error.message };
+    }
+  };
+  globalThis.goWith = async (options, ...run) => {
+    const own = await host.openGpu(options);
+    try { return await go(own, ...run); } finally { own.close(); }
+  };
+  globalThis.gpu = await host.openGpu({ target: 64 });
+})()`;
+
+const SRC = join(import.meta.dir, "../src");
+const ITEMS = [1, 2, 3, 4, 5, 6, 7, 8];
+const TWICE_ITEMS = { answer: [72, 8, 3], heap: [2, 4, 6, 8, 10, 12, 14, 16, 16, 14, 12, 10, 8, 6, 4, 2], dispatches: 1 };
+const sum = (d: number, dispatches: number): Ran => ({ answer: [2 ** d * (2 ** d + 1) / 2], heap: [], dispatches });
+const urls: string[] = [];
+let page: Page;
+let leave = () => {};
+let closed: Promise<void> = Promise.resolve();
+
+const inPage = <T>(body: string, ...args: unknown[]) => page.evaluate(`(async (...$) => { ${body} })(...${JSON.stringify(args)})`) as Promise<T>;
+const run = (kernel: Kernel, args: readonly number[], ...more: unknown[]) => inPage<Ran>("return go(gpu, ...$)", kernel, args, ...more);
+const runWith = (options: object, kernel: Kernel, args: readonly number[]) => inPage<Ran>("return goWith(...$)", options, kernel, args);
+const why = async (ran: Promise<Ran>) => {
+  const { refused } = await ran;
+  if (refused === undefined) throw new Error("it was not refused");
+  return refused.slice(refused.indexOf(": ") + 2);
+};
+
+beforeAll(async () => {
+  const opened = Promise.withResolvers<Page>();
+  const left = new Promise<void>((done) => { leave = done; });
+  closed = withBrowser((it) => { opened.resolve(it); return left; }, SRC);
+  closed.catch(opened.reject);
+  page = await opened.promise;
+  urls.push(page.url);
+  await page.evaluate(SETUP);
+}, 60_000);
+afterAll(async () => {
+  leave();
+  await closed;
+});
+
+// With 64 lanes it forks at 1, 2, ... 32 tasks, runs 64 tasks to their ends, and joins in as many dispatches again.
+test.each([[0, 1], [1, 3], [7, 13], [16, 13]])("sums 2^%i leaves in %i dispatches", async (d, dispatches) => {
+  expect(await run(SUM, [d, 0])).toEqual(sum(d, dispatches));
+});
+
+test("forks down to 16384 tasks with the caps it has by itself", async () => {
+  expect(await runWith({}, SUM, [16, 0])).toEqual(sum(16, 29));
+});
+
+test("carries the heap in and out, and clears the shadow between runs", async () => {
+  for (let i = 0; i < 2; i++) expect(await run(TWICE, [0, 3, 0], ITEMS)).toEqual(TWICE_ITEMS);
+  expect(await run(TWICE, [0, 3, 0], ITEMS, 16)).toEqual(TWICE_ITEMS);
+});
+
+test("gives each error of a kernel its own reason", async () => {
+  const reasons: string[] = [];
+  for (const code of [1, 2, 3, 4, 5, 6, 7, 8, 9, 100]) reasons.push(await why(run(STOP, [code])));
+  expect(new Set(reasons).size).toBe(reasons.length);
+  expect(await why(runWith({ target: 64, nodeCap: 4 }, SUM, [7, 0]))).toBe(reasons[2]!);
+  expect(await why(runWith({ target: 64, taskCap: 8 }, SUM, [7, 0]))).toBe(reasons[3]!);
+  expect(await why(run(TWICE, [0, 3, 0], ITEMS, 12))).toBe(reasons[4]!);
+  expect(await why(run(TWICE, [0, 3, 1], ITEMS))).toBe(reasons[5]!);
+  expect(await why(runWith({ target: 1, stepCap: 10 }, SUM, [7, 0]))).toBe(reasons[7]!);
+  expect(await run(STOP, [0])).toEqual({ answer: [7], heap: [], dispatches: 1 });
+});
+
+test("quotes the error of a kernel that does not compile", async () => {
+  expect((await run({ ...STOP, wgsl: STOP.wgsl.replace("fail(code)", "fail(nope)") }, [0])).refused).toContain("nope");
+  expect((await run({ ...STOP, wgsl: STOP.wgsl.replace("fn reset", "fn rest") }, [0])).refused).toContain("reset");
+  expect((await run(STOP, [0])).answer).toEqual([7]);
+});
+
+test("refuses without an adapter", async () => {
+  const opened = await withBrowser((plain) => {
+    urls.push(plain.url);
+    return plain.evaluate(`import("/gpu-host.js").then(({ openGpu, GpuUnavailable }) => openGpu().then(() => "opened", (error) => error instanceof GpuUnavailable ? "refused" : String(error)))`);
+  }, SRC, []);
+  expect(opened).toBe("refused");
+});
+
+test("queues runs that start at once", async () => {
+  const started = "return Promise.all([go(gpu, $[0], [16, 0]), go(gpu, $[1], [0, 3, 0], $[2]), go(gpu, $[0], [7, 0])])";
+  expect(await inPage<Ran[]>(started, SUM, TWICE, ITEMS)).toEqual([sum(16, 13), TWICE_ITEMS, sum(7, 13)]);
+});
+
+test("shares one device, which outlives all but its last user", async () => {
+  const shared = "const other = await host.openGpu(); const same = other.device === gpu.device; other.close(); return [same, await go(other, $[0], [0])]";
+  expect(await inPage<[boolean, Ran]>(shared, STOP)).toEqual([true, { refused: expect.any(String) }]);
+  expect((await run(STOP, [0])).answer).toEqual([7]);
+});
+
+test("refuses on a lost device, and opens a new one after it", async () => {
+  const lost = `const old = gpu.device;
+    const during = go(gpu, $[0], [16, 0]);
+    old.destroy();
+    const refused = [await during, await go(gpu, $[0], [1, 0])];
+    await old.lost;
+    globalThis.gpu = await host.openGpu({ target: 64 });
+    return { refused, fresh: gpu.device !== old, again: await go(gpu, $[0], [7, 0]) };`;
+  expect(await inPage<object>(lost, SUM)).toEqual({ refused: [{ refused: expect.any(String) }, { refused: expect.any(String) }], fresh: true, again: sum(7, 13) });
+});
+
+test("leaves no Chrome, port or profile directory behind", async () => {
+  leave();
+  await closed;
+  const mine = `b2r-gpu-${process.pid}-`;
+  expect(readdirSync(tmpdir()).filter((name) => name.startsWith(mine))).toEqual([]);
+  expect((await Bun.$`ps -eo args`.text()).split("\n").filter((line) => line.includes(mine))).toEqual([]);
+  expect(urls.length).toBe(2);
+  for (const url of urls) await expect(fetch(url)).rejects.toThrow();
+});
