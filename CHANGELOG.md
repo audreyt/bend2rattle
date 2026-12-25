@@ -58,15 +58,18 @@ proved for 0.1.0 still counts. Outside those crates, this release fixes edge cas
 ### Fixed since 0.1.0
 
 * **False `--read-back` refusals and missing dispatchers for shared arrays.** In `--structural`
-  mode, three valid shapes could fail: (1) programs with closures or mutual recursion that used
+  mode, five valid shapes could fail: (1) programs with closures or mutual recursion that used
   `U32` or `F32` helpers wrote names ending in ` runtime` into `bend2rattle.manifest.json`, causing
   `--read-back` to stop with `misnamed specification ... runtime`; (2) passing a guarded expression
   such as `U32.max(a, b)` into `U32.div`, `U32.mod`, `U32.shln`, `U32.shrn`, or `F32.atan2` caused
-  `--read-back` to refuse the guard as too strong (`asks for more than the function needs`); and
+  `--read-back` to refuse the guard as too strong (`asks for more than the function needs`);
   (3) combining `Array.fork` with `IO.spawn` or stored closures omitted the public `start_*` or
-  `apply_*` dispatcher from `src/kernel.rt`, so a Rust host failed to compile against it. This
-  concerned you only if `--read-back` printed one of those refusals or your Rust host failed to
-  find `start_*`/`apply_*`; it never let a wrong translation pass.
+  `apply_*` dispatcher from `src/kernel.rt`, so a Rust host failed to compile against it; (4) a
+  `#` comment or trailing spaces behind a `for` binder in `LAWS.bend` caused `--read-back` to fail
+  parsing the generated proof file; and (5) importing the kernel module under a name other than `K`
+  in `LAWS.bend` (such as `import ./kernel.bend as Prog`) caused `--read-back` to fail with
+  `expected : Empty`. This concerned you only if `--read-back` printed one of those refusals or
+  your Rust host failed to find `start_*`/`apply_*`; it never let a wrong translation pass.
 * **Broken Rust, missing specs, colliding names, and panicking `Nat.sub` in default mode.** Without
   `--structural`, some accepted programs printed `EMITTED` yet wrote Rust or AnTT that failed to
   compile or computed the wrong answer: functions returning borrowed `String`, `Maybe<String>` or

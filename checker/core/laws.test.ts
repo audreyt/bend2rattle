@@ -742,3 +742,85 @@ law kept:
     expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread.length, to).toBeGreaterThan(0);
   }
 }, 120_000);
+
+test("reads back laws with comments behind binders and non-K kernel import aliases, and rejects mutations", async () => {
+  const dir = mkdtempSync(join(scratch, "law-19-"));
+  const kernel = join(dir, "kernel.bend");
+  writeFileSync(
+    kernel,
+    `import Base
+
+type Light is Data:
+  Red{}
+  Green{}
+
+def id(x: Nat) -> Nat:
+  x
+
+def flip(l: Light) -> Light:
+  match l:
+    case Red{}: Green{}
+    case Green{}: Red{}
+`,
+  );
+
+  // 19a: comment and trailing whitespace behind value binders (plus prop/conclusion comments)
+  const lawsA = join(dir, "laws_a.bend");
+  const crateA = join(dir, "crate_a");
+  writeFileSync(
+    lawsA,
+    `import Base
+import ./kernel.bend as K
+
+law a:
+  for +n: Nat # any
+  {K.id(n) == n : Nat}
+
+law b:
+  for +n: Nat   
+  for e: {n == n : Nat} # prop
+  {K.id(n) == n : Nat} # concl
+`,
+  );
+  translate("a", kernel, lawsA, crateA);
+  const resA = await roundtrip(engine, kernel, crateA, { laws: lawsA });
+  expect(resA.unread).toEqual([]);
+  expect(resA.outside).toEqual([]);
+  expect(resA.laws).toBe(2);
+
+  // Mutating 19a must still be rejected.
+  const rtA = readFileSync(join(crateA, "src/laws.rt"), "utf8");
+  writeFileSync(join(crateA, "src/laws.rt"), rtA.replace("id n ≡ n", "id n ≡ 0"));
+  expect((await roundtrip(engine, kernel, crateA, { laws: lawsA })).unread.length).toBeGreaterThan(0);
+
+  // 19b: kernel imported under a non-K alias (functions, ADTs, constructors)
+  const lawsB = join(dir, "laws_b.bend");
+  const crateB = join(dir, "crate_b");
+  writeFileSync(
+    lawsB,
+    `import Base
+import ./kernel.bend as Prog
+
+law a:
+  for +n: Nat
+  {Prog.id(n) == n : Nat}
+
+law b:
+  for +l: Prog.Light
+  {Prog.flip(Prog.flip(l)) == l : Prog.Light}
+
+law c:
+  {Prog.flip(Prog.Red{}) == Prog.Green{} : Prog.Light}
+`,
+  );
+  translate("b", kernel, lawsB, crateB);
+  const resB = await roundtrip(engine, kernel, crateB, { laws: lawsB });
+  expect(resB.unread).toEqual([]);
+  expect(resB.outside).toEqual([]);
+  expect(resB.laws).toBe(3);
+
+  // Mutating 19b must still be rejected.
+  const rtB = readFileSync(join(crateB, "src/laws.rt"), "utf8");
+  writeFileSync(join(crateB, "src/laws.rt"), rtB.replace("id n ≡ n", "id n ≡ 0"));
+  expect((await roundtrip(engine, kernel, crateB, { laws: lawsB })).unread.length).toBeGreaterThan(0);
+}, 60_000);
