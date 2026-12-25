@@ -763,7 +763,7 @@ class Specializer {
       return this.expand(def, binders, args, depth, true);
     }
     this.used.add(def.name);
-    const label = !parts.length && (this.bundle.libraryNames.has(def.name) || keep && fixed.every((v) => !v)) ? def.name
+    const label = !parts.length && !def.name.includes(" ") && (this.bundle.libraryNames.has(def.name) || keep && fixed.every((v) => !v)) ? def.name
       : types.names.generated(JSON.stringify([def.name, ...parts]), [spelling(def.name), ...parts].join("."));
     if (!this.opened.has(label)) {
       // Rebuild the signature without its erased binders.

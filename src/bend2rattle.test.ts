@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { Bend2RattleUnsupportedError, extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
 import { runBend2Rattle } from "./cli.ts";
+import { commitOutputFiles } from "./out.ts";
+import { plainRust } from "./plain-rust.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const EXAMPLE = join(REPO_ROOT, "examples", "press");
@@ -516,6 +518,375 @@ describe("Bend2Rattle compiler", () => {
       writeFileSync(kPath, "import Base\ntype Vec is Data:\n  Vec{x: Nat}\ndef f(v: Vec) -> Nat:\n  match v:\n    case Vec{x}: x\n");
       const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
       expect(() => extractIrModule(bundle)).toThrow("type name collides with Rust's prelude or support code");
+    });
+  });
+
+
+  test("default mode compiles every accepted type and operation with valid specs and saturating Nat.sub", async () => {
+    const cases: readonly (readonly [string, string])[] = [
+      // Scalar, borrowed, container, and user ADT parameter/return types
+      ["id_bool", "def id(x: Bool) -> Bool:\n  x"],
+      ["id_nat", "def id(x: Nat) -> Nat:\n  x"],
+      ["id_string", "def id(s: String) -> String:\n  s"],
+      ["pick_string_two", "def pick(b: Bool, a: String, c: String) -> String:\n  Bool.pick(String, b, a, c)"],
+      ["id_maybe_bool", "def id(x: Maybe<&2, Bool>) -> Maybe<&2, Bool>:\n  x"],
+      ["id_maybe_nat", "def id(x: Maybe<&2, Nat>) -> Maybe<&2, Nat>:\n  x"],
+      ["id_maybe_str", "def id(x: Maybe<&2, String>) -> Maybe<&2, String>:\n  x"],
+      ["id_maybe_adt", "type A is Data:\n  A1{}\n  A2{}\ndef id(x: Maybe<&2, A>) -> Maybe<&2, A>:\n  x"],
+      ["id_list_bool", "def id(xs: List<&2, Bool>) -> List<&2, Bool>:\n  xs"],
+      ["id_list_nat", "def id(xs: List<&2, Nat>) -> List<&2, Nat>:\n  xs"],
+      ["id_list_str", "def id(xs: List<&2, String>) -> List<&2, String>:\n  xs"],
+      ["id_list_adt", "type A is Data:\n  A1{}\n  A2{}\ndef id(xs: List<&2, A>) -> List<&2, A>:\n  xs"],
+      ["struct_adt", "type P is Data:\n  Mk{a: Nat, b: Bool}\ndef f(p: P) -> P:\n  match p:\n    case Mk{a, b}: Mk{Nat.add(a, 1n), Bool.not(b)}"],
+      ["enum_adt", "type E is Data:\n  E0{}\n  E1{x: Nat}\ndef f(e: E) -> Nat:\n  match e:\n    case E0{}: 0n\n    case E1{x}: x"],
+      // Literals, constructors, Bool/Nat/String/List primitives
+      ["bool_prims", "def f(+a: Bool, +b: Bool) -> Bool:\n  Bool.or(Bool.and(a, b), Bool.not(a))"],
+      ["nat_cmp_minmax", "def f(+a: Nat, +b: Nat) -> Bool:\n  Bool.and(Nat.is_eq(Nat.max(a, b), Nat.min(a, b)), Bool.and(Nat.is_lt(a, b), Bool.and(Nat.is_le(a, b), Bool.and(Nat.is_gt(a, b), Nat.is_ge(a, b)))))"],
+      ["nat_add_sub_succ", "def f(+a: Nat, +b: Nat) -> Nat:\n  Nat.add(1n+a, Nat.sub(0n, b))"],
+      ["nat_show", "def f(n: Nat) -> String:\n  Nat.show(n)"],
+      ["str_prims", "def f(+a: String, +b: String) -> Bool:\n  Bool.and(String.eq(a, b), Bool.and(String.is_empty(a), String.starts_with(a, b)))"],
+      ["str_append", "def f(a: String, b: String) -> String:\n  String.append(a, b)"],
+      ["list_len_str", "def f(xs: List<&2, String>) -> Nat:\n  List.length(&2, String, xs)"],
+      ["list_empty_str", "def f(xs: List<&2, String>) -> Bool:\n  List.is_empty(&2, String, xs)"],
+      ["list_get_nat", "def f(xs: List<&2, Nat>, i: Nat) -> Maybe<&2, Nat>:\n  List.get(&2, Nat, xs, i)"],
+      ["list_get_str", "def f(xs: List<&2, String>, i: Nat) -> Maybe<&2, String>:\n  List.get(&2, String, xs, i)"],
+      ["list_head_str", "def f(xs: List<&2, String>) -> Maybe<&2, String>:\n  List.head(&2, String, xs)"],
+      ["list_append_str", "def f(xs: List<&2, String>, ys: List<&2, String>) -> List<&2, String>:\n  List.append(&2, String, xs, ys)"],
+      ["list_cons_str", "def f(s: String, xs: List<&2, String>) -> List<&2, String>:\n  s <> xs"],
+      ["list_last_str", "def f(xs: List<&2, String>) -> Maybe<&2, String>:\n  List.last(&2, String, xs)"],
+      ["list_contains_str", "def f(xs: List<&2, String>, s: String) -> Bool:\n  List.contains(String, String.eq, xs, s)"],
+      ["maybe_some_str", "def f(s: String) -> Maybe<&2, String>:\n  Some{s}"],
+      ["match_nat", "def f(n: Nat) -> Nat:\n  match n:\n    case 0n: 0n\n    case 1n+p: p"],
+      ["match_maybe_str", "def f(m: Maybe<&2, String>) -> String:\n  match m:\n    case None{}: \"\"\n    case Some{s}: s"],
+      ["match_list_str", "def f(xs: List<&2, String>) -> String:\n  match xs:\n    case []: \"\"\n    case h <> t: h"],
+      // Snake-case collision edge cases
+      ["dup_struct_fields", "type P is Data:\n  Mk{aB: Nat, a_b: Nat}\ndef get(p: P) -> Nat:\n  match p:\n    case Mk{aB, a_b}: Nat.add(aB, a_b)"],
+      ["dup_enum_fields", "type E is Data:\n  Mk{aB: Nat, a_b: Nat}\n  Empty{}\ndef get(e: E) -> Nat:\n  match e:\n    case Mk{aB, a_b}: Nat.add(aB, a_b)\n    case Empty{}: 0n"],
+      ["dup_lets_shadow", "def f(+x: Nat) -> Nat:\n  +aB = Nat.add(x, 1n)\n  +a_b = Nat.add(x, 2n)\n  Nat.add(aB, a_b)"],
+    ];
+
+    await withTempDir(async (dir) => {
+      for (const [name, body] of cases) {
+        const kPath = join(dir, `${name}.bend`);
+        writeFileSync(kPath, `import Base\n\n${body}\n`);
+        const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
+        const ir = extractIrModule(bundle);
+        const emitted = emitRattleCrate(bundle, ir, { crateName: `d_${name}` });
+        const kernel = emitted.files.find((f) => f.relPath === "src/kernel.rt")!.content;
+        const specs = emitted.files.find((f) => f.relPath === "specs/Lib.antt")!.content;
+
+        // Every specs.<ident> mentioned in src/kernel.rt must be defined in specs/Lib.antt.
+        const defined = new Set<string>();
+        for (const m of specs.matchAll(/^(?:abbrev|unfoldable|pub data)\s+(?:pub\s+)?([\w-]+)/gm)) defined.add(m[1]!);
+        for (const m of specs.matchAll(/^\s+([A-Za-z_]\w*)\s*:/gm)) defined.add(m[1]!);
+        const missing = [...kernel.matchAll(/\bspecs\.([\w-]+)/g)].map((m) => m[1]!).filter((s) => !defined.has(s));
+        expect(missing, `${name} undefined specs`).toEqual([]);
+
+        // Compile emitted Rust with rustc.
+        const rs = join(dir, `${name}.rs`);
+        const rlib = join(dir, `${name}.rlib`);
+        writeFileSync(rs, plainRust(kernel));
+        const built = Bun.spawnSync(["rustc", "--edition=2021", "--crate-type", "lib", rs, "-o", rlib], { stderr: "pipe" });
+        expect(built.exitCode, `${name} rustc failed:\n${built.stderr.toString()}`).toBe(0);
+      }
+
+      // Runtime check: Nat.sub(0n, 1n) saturates to 0 and colliding let bindings stay distinct.
+      const subRs = join(dir, "run_sub.rs");
+      writeFileSync(
+        subRs,
+        readFileSync(join(dir, "nat_add_sub_succ.rs"), "utf8") +
+          "\nfn main() { assert_eq!(f(0, 1), 1); assert_eq!(f(0, 99), 1); }\n",
+      );
+      expect(Bun.spawnSync(["rustc", "--edition=2021", subRs, "-o", join(dir, "run_sub")]).exitCode).toBe(0);
+      expect(Bun.spawnSync([join(dir, "run_sub")]).exitCode).toBe(0);
+
+      const letRs = join(dir, "run_let.rs");
+      writeFileSync(
+        letRs,
+        readFileSync(join(dir, "dup_lets_shadow.rs"), "utf8") +
+          "\nfn main() { assert_eq!(f(10), 23); }\n",
+      );
+      expect(Bun.spawnSync(["rustc", "--edition=2021", letRs, "-o", join(dir, "run_let")]).exitCode).toBe(0);
+      expect(Bun.spawnSync([join(dir, "run_let")]).exitCode).toBe(0);
+    });
+  }, 60_000);
+
+  test("default mode refuses owned String/List operations combined with List.last or List.contains", async () => {
+    await withTempDir(async (dir) => {
+      for (const [name, src] of [
+        ["last_owned", "def f(xs: List<&2, String>) -> Maybe<&2, String>:\n  List.last(&2, String, xs)\ndef g(a: String, b: String) -> String:\n  String.append(a, b)"],
+        ["contains_owned", "def f(xs: List<&2, String>, s: String) -> Bool:\n  List.contains(String, String.eq, xs, s)\ndef g(a: String, b: String) -> String:\n  String.append(a, b)"],
+      ] as const) {
+        const kPath = join(dir, `${name}.bend`);
+        writeFileSync(kPath, `import Base\n\n${src}\n`);
+        const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
+        expect(() => extractIrModule(bundle)).toThrow(/--structural/);
+      }
+    });
+  });
+
+  test("README front-page transfer example runs verbatim with --structural --read-back", async () => {
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+    const match = readme.match(/<!-- from examples\/transfer\/kernel\.bend -->\n```python\n([\s\S]*?)```/);
+    expect(match).not.toBeNull();
+    const snippet = match![1]!;
+    expect(snippet).toContain("import Base");
+
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "transfer_copy.bend");
+      const outDir = join(dir, "out");
+      writeFileSync(kPath, snippet);
+      const cli = join(REPO_ROOT, "src", "cli.ts");
+      const res = Bun.spawnSync(
+        ["bun", cli, "--structural", "--read-back", "--kernel", kPath, "--out", outDir],
+        { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(res.exitCode, res.stderr.toString()).toBe(0);
+      const out = res.stdout.toString();
+      expect(out).toContain("ROUNDTRIP functions=2 equations=2 confirmed=2 core=2 reader=0 outside=0 unread=0");
+      expect(out).toContain("Bend2Rattle EMITTED crate=transfer_copy");
+    });
+  }, 30_000);
+
+  test("CLI help, crate-name defaults, actionable errors, mode checks, and clean --out", async () => {
+    const cli = join(REPO_ROOT, "src", "cli.ts");
+    const runCli = (args: string[]) =>
+      Bun.spawnSync(["bun", cli, ...args], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
+
+    // UX-1: bare CLI, -h, --help exit 0 with usage; positional arg gives guidance
+    for (const args of [[], ["-h"], ["--help"]]) {
+      const r = runCli(args);
+      expect(r.exitCode, `args=${args.join(" ")}`).toBe(0);
+      expect(r.stdout.toString()).toContain("usage: bend2rattle");
+    }
+    expect(runCli(["-V"]).exitCode).toBe(0);
+    const pos = runCli(["foo.bend"]);
+    expect(pos.exitCode).toBe(1);
+    expect(pos.stderr.toString()).toContain("--kernel FILE.bend --out DIR");
+
+    await withTempDir(async (dir) => {
+      const kTransfer = join(dir, "transfer.bend");
+      writeFileSync(
+        kTransfer,
+        "import Base\ndef transfer(+a: Nat, +b: Nat) -> Nat & Nat:\n  (a, b)\n",
+      );
+      const kNoBase = join(dir, "no_base.bend");
+      writeFileSync(kNoBase, "def id(x: Nat) -> Nat:\n  x\n");
+      const kHello = join(dir, "my-hello.bend");
+      writeFileSync(kHello, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+      const kLaws = join(dir, "laws.bend");
+      writeFileSync(kLaws, "import Base\nimport ./my-hello.bend as K\nlaw id_id:\n  for x: Nat\n  {K.id(x) == x : Nat}\n");
+      const kProof = join(dir, "proof.bend");
+      writeFileSync(kProof, "import Base\nimport ./my-hello.bend as K\nimport ./laws.bend as L\ndef L.id_id(x):\n  {==}\n");
+
+      // UX-2 & UX-3: missing import Base hints import Base; default mode hints --structural
+      const rNoBase = runCli(["--structural", "--kernel", kNoBase, "--out", join(dir, "o_nb")]);
+      expect(rNoBase.exitCode).toBe(1);
+      expect(rNoBase.stderr.toString()).toContain('add "import Base"');
+
+      const rDefault = runCli(["--kernel", kTransfer, "--out", join(dir, "o_def")]);
+      expect(rDefault.exitCode).toBe(1);
+      expect(rDefault.stderr.toString()).toContain("--structural");
+      expect(rDefault.stderr.toString()).not.toContain("AST node 'App'");
+
+      // UX-4: crate name defaults from --kernel (never press_gen); invalid name suggests a valid one
+      const outDir = join(dir, "o_clean");
+      const rDefCrate = runCli(["--structural", "--kernel", kHello, "--laws", kLaws, "--laws-module", "--allow-unproved-laws", "--out", outDir]);
+      expect(rDefCrate.exitCode, rDefCrate.stderr.toString()).toBe(0);
+      expect(rDefCrate.stdout.toString()).toContain("crate=my_hello");
+      expect(rDefCrate.stdout.toString()).not.toContain("press_gen");
+      expect(existsSync(join(outDir, "src", "laws.rt"))).toBe(true);
+
+      const rBadCrate = runCli(["--structural", "--kernel", kHello, "--crate-name", "my-app", "--out", join(dir, "o_bad")]);
+      expect(rBadCrate.exitCode).toBe(1);
+      expect(rBadCrate.stderr.toString()).toContain("my_app");
+
+      // UX-5: --closures/--dependent refuse --laws accurately (never blame --validate-scalars or silently ignore)
+      for (const mode of ["--closures", "--dependent"]) {
+        const rUnproved = runCli([mode, "--kernel", kHello, "--laws", kLaws, "--allow-unproved-laws", "--out", join(dir, "o_c1")]);
+        expect(rUnproved.exitCode).toBe(1);
+        expect(rUnproved.stderr.toString()).toContain("--structural --laws");
+        expect(rUnproved.stderr.toString()).not.toContain("--validate-scalars");
+
+        const rProved = runCli([mode, "--kernel", kHello, "--laws", kLaws, "--proof", kProof, "--out", join(dir, "o_c2")]);
+        expect(rProved.exitCode).toBe(1);
+        expect(rProved.stderr.toString()).toContain("--structural --laws");
+      }
+
+      // UX-6: re-emitting into outDir removes stale src/laws.rt while keeping unrelated user files
+      writeFileSync(join(outDir, "notes.txt"), "keep me\n");
+      const rReemit = runCli(["--structural", "--kernel", kHello, "--out", outDir]);
+      expect(rReemit.exitCode, rReemit.stderr.toString()).toBe(0);
+      expect(existsSync(join(outDir, "src", "laws.rt"))).toBe(false);
+      expect(readFileSync(join(outDir, "notes.txt"), "utf8")).toBe("keep me\n");
+
+      // UX-6 safety: a user's source file inside --out/src is preserved untouched
+      const overlapDir = join(dir, "overlap");
+      mkdirSync(join(overlapDir, "src"), { recursive: true });
+      const innerKernel = join(overlapDir, "src", "k.bend");
+      writeFileSync(innerKernel, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+      const rOverlap = runCli(["--structural", "--kernel", innerKernel, "--out", overlapDir]);
+      expect(rOverlap.exitCode, rOverlap.stderr.toString()).toBe(0);
+      expect(readFileSync(innerKernel, "utf8")).toBe("import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+    });
+  }, 30_000);
+
+  test("--out preserves user files, symlinks, and edited generated files; removes stale files and rolls back atomically", async () => {
+    const cli = join(REPO_ROOT, "src", "cli.ts");
+    const runCli = (args: string[]) =>
+      Bun.spawnSync(["bun", cli, ...args], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
+
+    await withTempDir(async (dir) => {
+      const kPath = join(dir, "kernel.bend");
+      writeFileSync(kPath, "import Base\ndef id(x: Nat) -> Nat:\n  x\n");
+      const lPath = join(dir, "LAWS.bend");
+      writeFileSync(lPath, "import Base\nimport ./kernel.bend as K\nlaw id_id:\n  for x: Nat\n  {K.id(x) == x : Nat}\n");
+
+      // 1. User project files in --out/src and --out/proofs must survive intact.
+      const mine = join(dir, "mine");
+      mkdirSync(join(mine, "src"), { recursive: true });
+      mkdirSync(join(mine, "proofs"), { recursive: true });
+      const userMain = "fn main() { /* a week of my work */ }\n";
+      const userProof = "my own proof\n";
+      writeFileSync(join(mine, "src", "main.rs"), userMain);
+      writeFileSync(join(mine, "proofs", "mine.txt"), userProof);
+
+      // 2. A symlink in --out/src pointing elsewhere must never be removed or followed.
+      const outside = join(dir, "outside");
+      mkdirSync(outside, { recursive: true });
+      const secretPath = join(outside, "secret.txt");
+      writeFileSync(secretPath, "do not touch\n");
+      const extraLink = join(mine, "src", "link.rs");
+      symlinkSync(secretPath, extraLink);
+
+      const r1 = runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", mine]);
+      expect(r1.exitCode, r1.stderr.toString()).toBe(0);
+      expect(readFileSync(join(mine, "src", "main.rs"), "utf8")).toBe(userMain);
+      expect(readFileSync(join(mine, "proofs", "mine.txt"), "utf8")).toBe(userProof);
+      expect(lstatSync(extraLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+      expect(existsSync(join(mine, "src", "laws.rt"))).toBe(true);
+
+      // 3. Re-running without --laws removes unmodified stale src/laws.rt while keeping user files and symlinks.
+      const r2 = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", mine]);
+      expect(r2.exitCode, r2.stderr.toString()).toBe(0);
+      expect(existsSync(join(mine, "src", "laws.rt"))).toBe(false);
+      expect(readFileSync(join(mine, "src", "main.rs"), "utf8")).toBe(userMain);
+      expect(readFileSync(join(mine, "proofs", "mine.txt"), "utf8")).toBe(userProof);
+      expect(lstatSync(extraLink).isSymbolicLink()).toBe(true);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+
+      // 4. A modified stale file (src/laws.rt edited by user) stays and is named in output.
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", mine]).exitCode).toBe(0);
+      const editedLaws = readFileSync(join(mine, "src", "laws.rt"), "utf8") + "\n// user hand-written note\n";
+      writeFileSync(join(mine, "src", "laws.rt"), editedLaws);
+      const r3 = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", mine]);
+      expect(r3.exitCode, r3.stderr.toString()).toBe(0);
+      expect(readFileSync(join(mine, "src", "laws.rt"), "utf8")).toBe(editedLaws);
+      expect(r3.stdout.toString()).toContain("KEPT src/laws.rt");
+
+      // 5. A modified target file (proofs/Lib.antt edited by user) refuses overwrite and leaves everything intact.
+      const editedProof = readFileSync(join(mine, "proofs", "Lib.antt"), "utf8") + "\n-- user hand proof\n";
+      writeFileSync(join(mine, "proofs", "Lib.antt"), editedProof);
+      const r4 = runCli(["--structural", "--kernel", kPath, "--crate-name", "t2", "--out", mine]);
+      expect(r4.exitCode).toBe(1);
+      expect(r4.stderr.toString()).toContain("proofs/Lib.antt");
+      expect(readFileSync(join(mine, "proofs", "Lib.antt"), "utf8")).toBe(editedProof);
+      // BUILD.bazel must still be the old crate "t", not half-updated to "t2".
+      expect(readFileSync(join(mine, "BUILD.bazel"), "utf8")).toContain('name = "t"');
+
+      // 6. Symlink at target path or parent subdir is refused without touching target outside --out.
+      const symOut = join(dir, "sym_out");
+      mkdirSync(symOut, { recursive: true });
+      symlinkSync(outside, join(symOut, "src"));
+      const rSymDir = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", symOut]);
+      expect(rSymDir.exitCode).toBe(1);
+      expect(rSymDir.stderr.toString()).toContain("symlink");
+      expect(existsSync(join(outside, "kernel.rt"))).toBe(false);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+
+      // Symlink replacing a stale tracked file is never removed and outside target stays untouched.
+      const symStale = join(dir, "sym_stale");
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", symStale]).exitCode).toBe(0);
+      rmSync(join(symStale, "src", "laws.rt"));
+      symlinkSync(secretPath, join(symStale, "src", "laws.rt"));
+      const rSymStale = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", symStale]);
+      expect(rSymStale.exitCode, rSymStale.stderr.toString()).toBe(0);
+      expect(lstatSync(join(symStale, "src", "laws.rt")).isSymbolicLink()).toBe(true);
+      expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
+      expect(rSymStale.stdout.toString()).toContain("KEPT src/laws.rt");
+
+      // 7. A 0.1.0 directory (manifest without generated_files) removes stale 0.1.0 src/laws.rt and keeps user files.
+      const legacy = join(dir, "legacy010");
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", legacy]).exitCode).toBe(0);
+      const legacyManifest = JSON.parse(readFileSync(join(legacy, "bend2rattle.manifest.json"), "utf8")) as Record<string, unknown>;
+      delete legacyManifest.generated_files;
+      writeFileSync(join(legacy, "bend2rattle.manifest.json"), JSON.stringify(legacyManifest, null, 2) + "\n");
+      writeFileSync(join(legacy, "src", "main.rs"), userMain);
+      const rLegacy = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", legacy]);
+      expect(rLegacy.exitCode, rLegacy.stderr.toString()).toBe(0);
+      expect(existsSync(join(legacy, "src", "laws.rt"))).toBe(false);
+      expect(readFileSync(join(legacy, "src", "main.rs"), "utf8")).toBe(userMain);
+
+      // 8. Mid-commit failure rolls back completely: old files restored, no half-written state or temp dirs left.
+      const rbDir = join(dir, "rollback");
+      expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "old_c", "--out", rbDir]).exitCode).toBe(0);
+      const oldBuild = readFileSync(join(rbDir, "BUILD.bazel"), "utf8");
+      const oldKernel = readFileSync(join(rbDir, "src", "kernel.rt"), "utf8");
+      const oldLaws = readFileSync(join(rbDir, "src", "laws.rt"), "utf8");
+      const oldManifest = readFileSync(join(rbDir, "bend2rattle.manifest.json"), "utf8");
+      const newFiles = [
+        { relPath: "BUILD.bazel", content: oldBuild.replace("old_c", "new_c") },
+        { relPath: "src/kernel.rt", content: oldKernel + "\n// v2\n" },
+        { relPath: "src/extra_new.rt", content: "// brand new\n" },
+        { relPath: "bend2rattle.manifest.json", content: oldManifest.replace("old_c", "new_c") },
+      ];
+      expect(() =>
+        commitOutputFiles(rbDir, newFiles, [], {
+          beforeSwap(rel) {
+            if (rel === "src/extra_new.rt") throw new Error("simulated disk failure");
+          },
+        }),
+      ).toThrow("simulated disk failure");
+      expect(readFileSync(join(rbDir, "BUILD.bazel"), "utf8")).toBe(oldBuild);
+      expect(readFileSync(join(rbDir, "src", "kernel.rt"), "utf8")).toBe(oldKernel);
+      expect(readFileSync(join(rbDir, "src", "laws.rt"), "utf8")).toBe(oldLaws);
+      expect(readFileSync(join(rbDir, "bend2rattle.manifest.json"), "utf8")).toBe(oldManifest);
+      expect(existsSync(join(rbDir, "src", "extra_new.rt"))).toBe(false);
+      expect(readdirSync(rbDir).filter((n) => n.startsWith(".bend2rattle-tmp-"))).toEqual([]);
+    });
+  }, 30_000);
+
+  test("plainRust strips column-0 ghost blocks and multiline contract clauses", async () => {
+    const sample = [
+      "#![dialect(Rust)]",
+      "ghost { use specs::*; };",
+      "#[total]",
+      "pub fn law_ok()",
+      "    requires {",
+      "        (x : ℕ) → x ≡ x",
+      "    }",
+      "    ensures nested {",
+      "        { (x : ℕ) → x ≡ x }",
+      "    }",
+      "{",
+      "    ghost {",
+      "        let _ = 1;",
+      "    };",
+      "}",
+      "",
+    ].join("\n");
+    const stripped = plainRust(sample);
+    expect(stripped).not.toContain("ghost");
+    expect(stripped).not.toContain("requires");
+    expect(stripped).not.toContain("ensures");
+
+    await withTempDir(async (dir) => {
+      const rs = join(dir, "stripped.rs");
+      const rlib = join(dir, "stripped.rlib");
+      writeFileSync(rs, stripped);
+      const built = Bun.spawnSync(["rustc", "--edition=2021", "--crate-type", "lib", rs, "-o", rlib], { stderr: "pipe" });
+      expect(built.exitCode, built.stderr.toString()).toBe(0);
     });
   });
 });

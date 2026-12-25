@@ -1,5 +1,6 @@
-import type { IrDef, IrExpr, IrModule } from "./ir.ts";
+import type { IrDef, IrExpr, IrModule, IrType } from "./ir.ts";
 import { Names } from "./names.ts";
+import type { StructuralTypes } from "./structural.ts";
 
 // Two things hold in Bend that the target has to be told: a Nat has no upper
 // bound that a proof can see, while a u64 has one, and the index of a type can
@@ -63,8 +64,8 @@ export function callCount(def: IrDef): IrDef {
   };
 }
 
-/** The conditions, by the short name of the function that each belongs to. */
-export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
+/** The definitions that compute a sum, product, impossible branch, or call another guarded one. */
+export function guardedDefs(ir: Pick<IrModule, "defs">): Set<string> {
   const needed = new Set<string>();
   for (let before = -1; before !== needed.size;) {
     before = needed.size;
@@ -72,6 +73,105 @@ export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
       if (mentions(def.body, (e) => grows(e) || e.kind === "Impossible" || (e.kind === "Call" && needed.has(e.fn)))) needed.add(def.shortName);
     }
   }
+  return needed;
+}
+
+// Primitives whose AnTT model puts an operand inside a cond branch even though
+// Rust evaluates it unconditionally. Binding a guarded operand first keeps the
+// spec and its `_fits` guard aligned without weakening guard checking.
+const HIDDEN_OPERAND: Readonly<Record<string, { readonly index: number; readonly type: IrType }>> = {
+  "U32.div": { index: 0, type: { kind: "U32" } },
+  "U32.mod": { index: 0, type: { kind: "U32" } },
+  "U32.shln": { index: 0, type: { kind: "U32" } },
+  "U32.shrn": { index: 0, type: { kind: "U32" } },
+  "F32.atan2": { index: 1, type: { kind: "F32" } },
+};
+
+const needsGuard = (e: IrExpr, needed: ReadonlySet<string>) =>
+  mentions(e, (x) => grows(x) || x.kind === "Impossible" || (x.kind === "Call" && needed.has(x.fn)));
+
+const isMatch = (e: IrExpr): boolean => e.kind === "Let" ? isMatch(e.body) : e.kind === "Match";
+
+/** Bind guarded operands of conditional primitives before the primitive itself. */
+export function hoistGuardedOperands(ir: IrModule, types: StructuralTypes): void {
+  const needed = guardedDefs(ir);
+  if (!needed.size) return;
+  for (const def of ir.defs) {
+    if (!needed.has(def.shortName)) continue;
+    const locals = types.names.locals(def.params.map((p) => p.rustName));
+    mentions(def.body, (e) => {
+      if (e.kind === "Var") locals.claim(e.name);
+      else if (e.kind === "Let") for (const b of e.bindings) locals.claim(b.name);
+      else if (e.kind === "Match") {
+        for (const a of e.arms) {
+          if (a.pattern.kind === "Ctor") for (const b of a.pattern.binds) locals.claim(b);
+          else if ((a.pattern.kind === "NatSucc" || a.pattern.kind === "Wildcard") && a.pattern.bind) locals.claim(a.pattern.bind);
+        }
+      }
+      return false;
+    });
+    const rewrite = (e: IrExpr): IrExpr => {
+      switch (e.kind) {
+        case "Prim": {
+          const args = e.args.map(rewrite);
+          const hidden = HIDDEN_OPERAND[e.op];
+          const operand = hidden && args[hidden.index];
+          if (!hidden || !operand || operand.kind === "Var" || !needsGuard(operand, needed)) {
+            return args.every((a, i) => a === e.args[i]) ? e : { ...e, args };
+          }
+          const bindings: Extract<IrExpr, { kind: "Let" }>["bindings"] = [];
+          const next = [...args];
+          // Preserve left-to-right evaluation when hoisting a later operand.
+          if (hidden.index > 0) {
+            for (let i = 0; i < hidden.index; i++) {
+              const prev = next[i]!;
+              if (prev.kind === "Var" || prev.kind === "NatLit" || prev.kind === "U32Lit" || prev.kind === "F32Lit" || prev.kind === "BoolLit") continue;
+              const name = locals.claim("b2r_arg");
+              bindings.push({ name, value: prev, ...(isMatch(prev) ? { type: hidden.type } : {}) });
+              next[i] = { kind: "Var", name };
+            }
+          }
+          const name = locals.claim("b2r_arg");
+          bindings.push({ name, value: operand, ...(isMatch(operand) ? { type: hidden.type } : {}) });
+          next[hidden.index] = { kind: "Var", name };
+          return { kind: "Let", bindings, body: { ...e, args: next } };
+        }
+        case "Call":
+        case "Ctor": {
+          const args = e.args.map(rewrite);
+          return args.every((a, i) => a === e.args[i]) ? e : { ...e, args };
+        }
+        case "If": {
+          const [cond, thenBranch, elseBranch] = [rewrite(e.cond), rewrite(e.thenBranch), rewrite(e.elseBranch)];
+          return cond === e.cond && thenBranch === e.thenBranch && elseBranch === e.elseBranch ? e : { ...e, cond, thenBranch, elseBranch };
+        }
+        case "Let": {
+          const bindings = e.bindings.map((b) => {
+            const value = rewrite(b.value);
+            return value === b.value ? b : { ...b, value };
+          });
+          const body = rewrite(e.body);
+          return body === e.body && bindings.every((b, i) => b === e.bindings[i]) ? e : { ...e, bindings, body };
+        }
+        case "Match": {
+          const scrutinee = rewrite(e.scrutinee);
+          const arms = e.arms.map((a) => {
+            const body = rewrite(a.body);
+            return body === a.body ? a : { ...a, body };
+          });
+          return scrutinee === e.scrutinee && arms.every((a, i) => a === e.arms[i]) ? e : { ...e, scrutinee, arms };
+        }
+        default:
+          return e;
+      }
+    };
+    def.body = rewrite(def.body);
+  }
+}
+
+/** The conditions, by the short name of the function that each belongs to. */
+export function preconditions(ir: IrModule): ReadonlyMap<string, IrDef> {
+  const needed = guardedDefs(ir);
   // Base has a Nat.read.fits. No name in Bend has a space.
   const nameOf = (shortName: string) => `${shortName} fits`;
   const fits = collect(TRUE, "Bool.and", (e) => {

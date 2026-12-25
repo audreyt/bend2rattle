@@ -62,7 +62,7 @@ export function shareArrays(ir: IrModule, types: StructuralTypes, sources: Sourc
       if (raw && source !== "Array.set.fin") return lift(d, source, layout, store, ref(cells), result, locals);
       return sequence({ layout, store, workers, locals, result, reader, d }, ref(cells));
     });
-    if (sources.entries.has(d.fullName) || boundary.resuming(d)) boundary.entry(d, worker, reader);
+    if (sources.entries.has(d.fullName) || boundary.exported(d)) boundary.entry(d, worker, reader);
   }
   return { ...store.finish(ir), shared };
 }

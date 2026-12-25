@@ -135,6 +135,8 @@ It prints a directory. Look at `transfer/src/laws.rt` and
 
 <!-- from examples/transfer/kernel.bend -->
 ```python
+import Base
+
 # Move money from one account to another, if there is enough.
 def transfer(+amount: Nat, +payer: Nat, +payee: Nat) -> Nat & Nat:
   Bool.pick(Nat & Nat, Nat.is_le(amount, payer),

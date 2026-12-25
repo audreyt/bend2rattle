@@ -565,6 +565,7 @@ function parseBendLaw(block: string, predNames: ReadonlySet<string>): BendLaw {
       if (!p.eof()) fallback(`trailing text in Bend prop binder ${tyStr}`);
       binders.push({ kind: "prop", q, name: vname, prop });
     } else {
+      if (tyStr.includes("#") || /\s$/.test(tyStr)) fallback(`comment or trailing whitespace in Bend binder ${tyStr}`);
       binders.push({ kind: "val", q, name: vname, ty: tyStr });
     }
     idx++;
@@ -953,9 +954,19 @@ function collectRtNames(body: RtBody, refs: Set<string>, types: Set<string>): vo
   visitBody(body, new Set());
 }
 
+const CORE_QUALIFIERS = new Set([
+  "K", "Nat", "Bool", "String", "List", "Maybe", "Char", "U32", "F32",
+  "Pair", "Either", "Word", "Array", "Empty", "Equal", "Cmp", "Result",
+]);
+
 function collectBendUses(trees: readonly BendLaw[]) {
   const found = new Map<string, readonly string[]>();
   const annotations = new Set<string>();
+  const checkQual = (s: string) => {
+    for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
+      if (!CORE_QUALIFIERS.has(m[1]!)) fallback(`non-K module qualifier ${m[1]}`);
+    }
+  };
   const visitBt = (t: BT) => {
     // The law interpreter counts a numeral up from its digits, with a call
     // for each step. With Bend 2.0.41 on Bun 1.4.4 it reads 6000 and runs out
@@ -965,11 +976,12 @@ function collectBendUses(trees: readonly BendLaw[]) {
     if (t.tag === "BCall") {
       // cond omits the type argument. Ops only has monomorphic calls.
       if (t.name === "Bool.pick") fallback("polymorphic Bool.pick");
+      checkQual(t.name);
       if (t.tpls.length) found.set(t.name, t.tpls);
       visitBt(t.args);
     } else if (t.tag === "BSucc") visitBt(t.x);
     else if (t.tag === "BCons") { visitBt(t.h); visitBt(t.t); }
-    else if (t.tag === "BCon") visitBt(t.args);
+    else if (t.tag === "BCon") { checkQual(t.name); visitBt(t.args); }
     else if (t.tag === "BList") visitBt(t.items);
     else if (t.tag === "BTOne") visitBt(t.x);
     else if (t.tag === "BTMore") { visitBt(t.x); visitBt(t.rest); }
@@ -977,13 +989,13 @@ function collectBendUses(trees: readonly BendLaw[]) {
   const visitProp = (p: BProp) => {
     switch (p.tag) {
       case "BPPred": visitBt(p.args); break;
-      case "BPEq": case "BPNe": annotations.add(p.ty); visitBt(p.l); visitBt(p.r); break;
+      case "BPEq": case "BPNe": checkQual(p.ty); annotations.add(p.ty); visitBt(p.l); visitBt(p.r); break;
       case "BPAnd": case "BPOrBar": case "BPOrCall": visitProp(p.a); visitProp(p.b); break;
     }
   };
   const visitLaw = (b: BLaw) => {
     if (b.tag === "BLawEnd") visitProp(b.prop);
-    else if (b.tag === "BLawForVal") { annotations.add(b.ty); visitLaw(b.rest); }
+    else if (b.tag === "BLawForVal") { checkQual(b.ty); annotations.add(b.ty); visitLaw(b.rest); }
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);

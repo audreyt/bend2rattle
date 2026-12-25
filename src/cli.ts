@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
+import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
 import { compileWasm, wasmModule } from "./wasm.ts";
@@ -21,10 +22,10 @@ setup downloads the Bend compiler that this version is made for, and checks it. 
   --laws-module           put the laws in src/laws.rt, one function for each
   --proof FILE.bend       check the proofs of the laws first
   --allow-unproved-laws   accept laws without a proof; Rattle has to find one
-  --crate-name NAME       lower case, digits and _
+  --crate-name NAME       lower case, digits and _ (defaults to the --kernel filename)
   --wasm                  also write a WebAssembly module for JavaScript; needs rustc
   --check                 write nothing; compare DIR with what would be written
-  --version, --help
+  --version, -h, --help
 
 Other modes and options: https://github.com/audreyt/bend2rattle/blob/main/docs/modes.md`;
 
@@ -53,35 +54,51 @@ interface CliArgs {
 const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back", "--wasm"]);
 const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
+function defaultCrateName(kernelPath: string): string {
+  const stem = basename(kernelPath).replace(/\.[^.]+$/, "");
+  const cleaned = stem.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  if (!cleaned) return "kernel";
+  return /^[a-z]/.test(cleaned) ? cleaned : `k_${cleaned}`;
+}
+
 function parseArgs(argv: string[]): CliArgs {
   const map = new Map<string, string>();
   const flags = new Set<string>();
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (!arg || flags.has(arg) || map.has(arg)) throw new TypeError(`Invalid or repeated option: ${arg}`);
+    if (!arg || flags.has(arg) || map.has(arg)) {
+      throw new TypeError(`Option ${arg} was passed more than once. Pass each option at most once (run --help for usage).`);
+    }
     if (switches.has(arg)) {
       flags.add(arg);
       continue;
     }
+    if (!options.has(arg)) {
+      if (!arg.startsWith("-")) {
+        throw new TypeError(`Unexpected positional argument: ${arg}. Pass input with --kernel FILE.bend --out DIR (run bend2rattle --help for usage).`);
+      }
+      throw new TypeError(`Unknown CLI option: ${arg}. Run bend2rattle --help to see supported options.`);
+    }
     const value = argv[++i];
-    if (!options.has(arg) || !value || value.startsWith("--")) {
-      throw new TypeError(`Invalid CLI argument: ${arg}`);
+    if (!value || value.startsWith("--")) {
+      throw new TypeError(`Option ${arg} requires a value. Run bend2rattle --help for usage.`);
     }
     map.set(arg, value);
   }
-  const required = (k: string): string => {
+  const required = (k: string, placeholder: string): string => {
     const v = map.get(k);
-    if (!v) throw new Error(`Missing required option: ${k}`);
+    if (!v) throw new Error(`Missing required option: ${k} ${placeholder}. Pass --kernel FILE.bend --out DIR (or run --help for usage).`);
     return v;
   };
+  const kernel = required("--kernel", "FILE.bend");
   return {
     compilerLock: map.get("--compiler-lock") ?? defaultLock,
     compilerCache: map.get("--compiler-cache"),
-    kernel: required("--kernel"),
+    kernel,
     laws: map.get("--laws"),
     proof: map.get("--proof"),
-    out: required("--out"),
-    crateName: map.get("--crate-name") ?? "press_gen",
+    out: required("--out", "DIR"),
+    crateName: map.get("--crate-name") ?? defaultCrateName(kernel),
     wire: map.get("--wire"),
     allowUnprovedLaws: flags.has("--allow-unproved-laws"),
     check: flags.has("--check"),
@@ -99,9 +116,6 @@ function parseArgs(argv: string[]): CliArgs {
 
 async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: string) {
   if (args.closures || args.dependent) {
-    if (args.validateScalars || args.allowUnprovedLaws) {
-      throw new TypeError("Extension modes require checked input and do not implement --validate-scalars");
-    }
     const emitted = args.closures
       ? await (await import("./closures.ts")).emitClosures(bundle, args.crateName, wireSource)
       : await (await import("./dependent.ts")).emitDependent(bundle, args.crateName, wireSource, args.implementation);
@@ -132,8 +146,6 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
   } };
 }
 
-interface OutputFile { readonly relPath: string; readonly content: string | Uint8Array }
-
 function write(files: readonly OutputFile[], dir: string): void {
   for (const file of files) {
     const target = join(dir, file.relPath);
@@ -152,7 +164,11 @@ async function readBack(files: readonly OutputFile[], kernel: string, laws: stri
     const report = await roundtrip(await compiler(), kernel, dir, { laws, proved });
     const open = [...report.unread, ...report.outside];
     if (open.length || report.confirmed !== report.equations) {
-      throw new Error(["--read-back wrote nothing. Bend did not confirm:", ...open.map((p) => `  ${p.name}: ${p.reason.replace(/\s+/g, " ").slice(0, 300)}`)].join("\n"));
+      throw new Error([
+        "--read-back wrote nothing. Bend did not confirm:",
+        ...open.map((p) => `  ${p.name}: ${p.reason.replace(/\s+/g, " ").slice(0, 300)}`),
+        "Re-run without --read-back to emit without Bend's check, or see docs/roundtrip.md.",
+      ].join("\n"));
     }
     for (const line of formatAttribution(report)) console.log(line);
     console.log(summary(report));
@@ -166,18 +182,39 @@ async function readBack(files: readonly OutputFile[], kernel: string, laws: stri
 }
 
 export async function runBend2Rattle(args: CliArgs) {
-  if (args.readBack && !args.structural) throw new TypeError("--read-back requires --structural");
-  if (args.wasm && !args.structural) throw new TypeError("--wasm requires --structural");
-  if (args.implementation !== undefined && !args.dependent) {
-    throw new TypeError("--implementation requires --dependent");
+  if (args.readBack && !args.structural) {
+    throw new TypeError("--read-back requires --structural. Add --structural to your command.");
   }
-  if (args.lawsModule && (!args.laws || args.closures || args.dependent)) {
-    throw new TypeError("--laws-module requires --laws, without --closures or --dependent");
+  if (args.wasm && !args.structural) {
+    throw new TypeError("--wasm requires --structural. Add --structural to your command.");
+  }
+  if (args.implementation !== undefined && !args.dependent) {
+    throw new TypeError("--implementation requires --dependent. Add --dependent or remove --implementation.");
   }
   if ([args.closures, args.dependent, args.recursive, args.structural].filter(Boolean).length > 1) {
-    throw new TypeError("Choose only one of --recursive, --closures, --dependent, --structural");
+    throw new TypeError("Choose only one of --recursive, --closures, --dependent, --structural.");
   }
-  if (!/^[a-z][a-z0-9_]*$/.test(args.crateName)) throw new TypeError("Invalid crate name");
+  if (args.closures || args.dependent) {
+    const mode = args.closures ? "--closures" : "--dependent";
+    if (args.laws || args.proof || args.allowUnprovedLaws || args.lawsModule) {
+      throw new TypeError(`${mode} does not translate laws (--laws, --proof, --allow-unproved-laws, --laws-module); use --structural --laws LAWS.bend instead.`);
+    }
+    if (args.validateScalars) {
+      throw new TypeError(`${mode} does not support --validate-scalars; use default mode or --structural --read-back instead.`);
+    }
+  }
+  if (args.lawsModule && !args.laws) {
+    throw new TypeError("--laws-module requires --laws FILE.bend. Pass --laws FILE.bend alongside --laws-module.");
+  }
+  if (args.allowUnprovedLaws && !args.laws) {
+    throw new TypeError("--allow-unproved-laws requires --laws FILE.bend. Pass --laws FILE.bend or remove --allow-unproved-laws.");
+  }
+  if (!/^[a-z][a-z0-9_]*$/.test(args.crateName)) {
+    const suggestion = defaultCrateName(args.crateName);
+    throw new TypeError(
+      `Invalid --crate-name '${args.crateName}': must start with a lowercase ASCII letter and contain only lowercase letters, digits, and '_' (e.g. --crate-name ${suggestion}).`,
+    );
+  }
   const bundle = await loadVerifiedBendBundle({
     compilerLockPath: args.compilerLock,
     compilerCacheDir: args.compilerCache,
@@ -187,52 +224,63 @@ export async function runBend2Rattle(args: CliArgs) {
     allowUnprovedLaws: args.allowUnprovedLaws,
     structural: args.structural,
   });
+  if (args.wire && !existsSync(resolve(args.wire))) {
+    throw new Error(`Wire file not found: ${args.wire}. Check the path passed to --wire.`);
+  }
   const wire = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
   const emitted = await lower(args, bundle, wire);
   const { wasm } = emitted;
   if (wasm && !wasm.exported.length) {
-    throw new Error(["--wasm wrote nothing. JavaScript can call no function of this file:", ...wasm.leftOut.map((d) => `  ${d.name}: ${d.reason}`)].join("\n"));
+    throw new Error([
+      "--wasm wrote nothing. JavaScript can call no function of this file:",
+      ...wasm.leftOut.map((d) => `  ${d.name}: ${d.reason}`),
+      "Add a top-level function with WebAssembly-supported types (or remove --wasm). See docs/wasm.md.",
+    ].join("\n"));
   }
-  const files: OutputFile[] = [
+  const rawFiles: OutputFile[] = [
     ...emitted.files,
     ...(args.readBack ? await readBack(emitted.files, args.kernel, args.laws, bundle.lawsProved) : []),
     ...(wasm?.files ?? []),
   ];
+  const files = withGeneratedFiles(rawFiles, Boolean(wasm));
   const outDir = resolve(args.out);
+  let kept: KeptFile[] = [];
   if (args.check) {
     for (const file of files) {
       const target = join(outDir, file.relPath);
       if (!existsSync(target)) {
-        throw new Error(`Generated file missing in --check mode: ${file.relPath}`);
+        throw new Error(`Generated file missing in --check mode: ${file.relPath}. Re-run without --check to regenerate ${outDir}.`);
       }
       const existing = readFileSync(target, "utf8");
       if (existing !== file.content) {
-        throw new Error(`Generated file differs from emitted bytes: ${file.relPath}`);
+        throw new Error(`Generated file differs from emitted bytes: ${file.relPath}. Re-run without --check to update ${outDir}.`);
       }
     }
   } else {
     // Another rustc gives other bytes, so --check leaves these out.
     if (wasm) files.push({ relPath: "wasm/index.wasm", content: await compileWasm(wasm) });
-    write(files, outDir);
+    const inputs = [args.kernel, args.laws, args.proof, args.wire].filter((p): p is string => Boolean(p));
+    ({ kept } = commitOutputFiles(outDir, files, inputs));
   }
 
-  return { fileCount: files.length, wasm, ...emitted.counts };
+  return { fileCount: files.length, wasm, kept, ...emitted.counts };
 }
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   if (argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);
   await (async () => {
+    if (argv.length === 0 || argv.includes("-h") || argv.includes("--help")) return console.log(usage);
     if (argv.length === 1) {
       if (argv[0] === "setup") return await setup();
-      if (argv[0] === "--version") return console.log(manifest.version);
-      if (argv[0] === "--help") return console.log(usage);
+      if (argv[0] === "--version" || argv[0] === "-V") return console.log(manifest.version);
     }
     const args = parseArgs(argv);
     const summary = await runBend2Rattle(args);
     const counts = summary.defCount === undefined ? "" :
       ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;
     console.log(`Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount}${counts}`);
+    for (const { relPath, reason } of summary.kept) console.log(`KEPT ${relPath}: ${reason}`);
     if (summary.wasm) {
       console.log(`WASM wasm/index.js functions=${summary.wasm.exported.length}`);
       for (const { name, reason } of summary.wasm.leftOut) console.log(`NOT IN WASM ${name}: ${reason}`);

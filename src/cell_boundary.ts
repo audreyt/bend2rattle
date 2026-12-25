@@ -7,6 +7,7 @@ type Then = (values: IrExpr[], cells: IrExpr) => IrExpr;
 
 export class Boundary {
   private readonly frames = new Map<string, IrAdt>();
+  private readonly dispatchers = new Set<string>();
 
   constructor(private readonly layout: CellTypes, private readonly store: Store) {
     for (const program of layout.ir.programs ?? []) {
@@ -20,9 +21,13 @@ export class Boundary {
         c.fields[c.fields.length - 1] = { ...next, type: type(frame.shortName) };
       }
     }
+    for (const adt of layout.ir.adts) {
+      if (adt.given?.start) this.dispatchers.add(adt.given.start);
+      if (adt.given?.apply) this.dispatchers.add(adt.given.apply);
+    }
   }
 
-  resuming(d: IrDef) { return this.frames.has(d.shortName); }
+  exported(d: IrDef) { return this.frames.has(d.shortName) || this.dispatchers.has(d.shortName); }
 
   entry(d: IrDef, worker: string, reader: number) {
     const { store, layout } = this;

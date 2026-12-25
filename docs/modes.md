@@ -12,10 +12,18 @@ bun src/cli.ts --compiler-lock bend-compiler.lock.json \
   --kernel examples/probe.bend --crate-name probe --out out/probe
 ```
 
-Start with a fresh output directory. Repeat with `--check` to compare each
-expected file with the bytes on disk. That check does not remove or detect
-unrelated files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt`
-and `out/probe/bend2rattle.manifest.json` together.
+Writing to `--out` records every generated file and its SHA-256 digest under
+`generated_files` in `bend2rattle.manifest.json`, stages new files before
+swapping them in (rolling back on error), and removes only unmodified stale
+files that an earlier run wrote (or the exact known files of a 0.1.0 run when
+its manifest is present). It never removes directories, symlinks, or your own
+files in `--out` (even inside `src/` or `proofs/`), keeps modified stale files
+with a `KEPT` message, and refuses to overwrite a file that you changed or did
+not generate with bend2rattle. If `--crate-name` is omitted, it is derived from
+the `--kernel` filename. Repeat with `--check` to compare each expected file
+with the bytes on disk; `--check` writes nothing and does not detect unrelated
+files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt` and
+`out/probe/bend2rattle.manifest.json` together.
 
 For `String.starts_with(s, p)`, either `String` operand can be a parameter
 or a literal. Run `bash scripts/prefix.sh --rust` to check the
@@ -95,6 +103,8 @@ reference evaluation and does not establish purity or termination.
   polymorphism.
 * `--allow-unproved-laws` permits open law headers for exploration. A manifest with
   `bend_proof_verified: true` records a Bend check, not a Rattle verdict.
+* `--closures` and `--dependent` do not translate `--laws`; use
+  `--structural --laws LAWS.bend` to translate laws.
 * `--wire` adds handwritten target code. The example wire accepts natural numbers up
   to `2^53 - 1`. That input bound alone does not establish that intermediate
-  arithmetic fits or that subtraction is safe.
+  addition or multiplication fits in `u64` (`Nat.sub` saturates at `0`).
