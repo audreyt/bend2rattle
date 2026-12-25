@@ -105,7 +105,8 @@ function anttType(t: IrType, prefixSpecs: boolean): string {
 }
 
 /** Rust type for a parameter (always borrowed for String/List). */
-function rustParamType(t: IrType, owned: boolean): string {
+function rustParamType(t: IrType, owned: boolean, borrowedLifetime: string | null = null): string {
+  const lt = borrowedLifetime ? `'${borrowedLifetime} ` : "";
   switch (t.kind) {
     case "Bool":
       return "bool";
@@ -117,12 +118,12 @@ function rustParamType(t: IrType, owned: boolean): string {
     case "F32":
       return "MaybeNan<f32>";
     case "String":
-      return "&str";
+      return `&${lt}str`;
     case "Maybe":
-      if (t.inner.kind === "String") return owned ? "Option<String>" : "Option<&str>";
+      if (t.inner.kind === "String") return owned ? "Option<String>" : `Option<&${lt}str>`;
       return `Option<${rustValueType(t.inner, owned)}>`;
     case "List":
-      if (t.inner.kind === "String" && !owned) return "&[&str]";
+      if (t.inner.kind === "String" && !owned) return `&${lt}[&${lt}str]`;
       return `&[${rustValueType(t.inner, owned)}]`;
     case "Adt":
       return t.name;
@@ -175,7 +176,7 @@ function rustReturnType(t: IrType, owned: boolean, borrowedLifetime: string | nu
 }
 
 function hasBorrowedType(t: IrType): boolean {
-  return t.kind === "String" || t.kind === "Maybe" || t.kind === "List";
+  return t.kind === "String" || ((t.kind === "Maybe" || t.kind === "List") && t.inner.kind === "String");
 }
 
 // A let and the scrutinee of an elim supply no expected type. In
@@ -758,11 +759,24 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
     lines.push("");
   }
 
-  if (ir.usesListLastStr || ir.usesListContainsStr) {
+  const usesType = (pred: (t: IrType) => boolean) =>
+    ir.defs.some((d) => pred(d.returnType) || d.params.some((p) => pred(p.type))) ||
+    ir.laws.some((l) => l.binders.some((b) => pred(b.type)));
+  const needsDerefStrs = !ir.ownedMode && (
+    ir.usesListLastStr || ir.usesListContainsStr || ir.listGetElems.has("String") ||
+    usesType((t) => t.kind === "List" && t.inner.kind === "String")
+  );
+  const needsOptStrNow = !ir.ownedMode && (
+    ir.usesListLastStr || ir.usesListContainsStr || ir.listGetElems.has("String") ||
+    usesType((t) => t.kind === "Maybe" && t.inner.kind === "String")
+  );
+  if (needsDerefStrs) {
     lines.push("abbrev pub deref_strs : List (RefValue (List ℕ)) → List (List ℕ)");
     lines.push("deref_strs [] = []");
     lines.push("deref_strs (x ∷ xs) = x.now ∷ deref_strs xs");
     lines.push("");
+  }
+  if (needsOptStrNow) {
     lines.push("abbrev pub opt_str_now : Option (RefValue (List ℕ)) → Option (List ℕ)");
     lines.push("opt_str_now None = None");
     lines.push("opt_str_now (Some x) = Some x.now");
@@ -1458,8 +1472,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           return `(${a[0]} + ${a[1]})`;
         case "Nat.sub":
           // Bend's subtraction stops at zero.
-          if (ir.structural) return `${receiver(a[0]!, ir)}.saturating_sub(${bare(a[1]!, ir)})`;
-          return `(${a[0]} - ${a[1]})`;
+          return `${receiver(a[0]!, ir)}.saturating_sub(${bare(a[1]!, ir)})`;
         case "Nat.mul":
           return `(${a[0]} * ${a[1]})`;
         case "Nat.div":
@@ -1785,7 +1798,7 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
     const ltDecl = lt ? "<'a>" : "";
     const retRust = rustReturnType(plan.returnType, ir.ownedMode, lt);
     const paramList = plan.params
-      .map((p) => `${p.rustName}: ${rustParamType(p.type, ir.ownedMode)}`)
+      .map((p) => `${p.rustName}: ${rustParamType(p.type, ir.ownedMode, lt)}`)
       .join(", ");
     const env = new Map<string, string>();
     for (const p of plan.params) {
@@ -2161,7 +2174,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
       };
     }
     const paramList = def.params
-      .map((p, i) => `${tail ? `mut ${tail.params[i]}` : p.rustName}: ${rustParamType(p.type, owned)}`)
+      .map((p, i) => `${tail ? `mut ${tail.params[i]}` : p.rustName}: ${rustParamType(p.type, owned, lt)}`)
       .join(", ");
 
     if (def.literal !== undefined) lines.push(`// ${def.literal}`);

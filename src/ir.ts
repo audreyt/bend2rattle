@@ -565,6 +565,7 @@ function lowerModule(
       const loweredC = bend.term_lower(c.T, 0);
       const { binders } = splitAll(loweredC);
       const fields: IrAdtField[] = [];
+      const fieldUsed = new Names();
       for (const b of binders) {
         if (b.q === "None") {
           throw new Bend2RattleUnsupportedError(
@@ -579,7 +580,7 @@ function lowerModule(
             `field type '${ft.kind}' inside user ADT is unsupported in the boot subset (only scalar Bool/Nat/Adt fields; keep strings and lists in top-level tables)`,
           );
         }
-        fields.push({ name: b.name, rustName: toSnakeIdent(b.name), type: ft });
+        fields.push({ name: b.name, rustName: fieldUsed.claim(toSnakeIdent(b.name)), type: ft });
       }
       ctors.push({
         fullName: c.k,
@@ -836,7 +837,14 @@ function lowerModule(
   const localName = (name: string, env: ReadonlyMap<number, string>): string => {
     const base = toSnakeIdent(name);
     if (structural) return structural.names.locals([...env.values(), nextParam, answerParam]).claim(base, "_", 1);
-    if (!layout.trees && !structural) return base;
+    if (!layout.trees && !structural) {
+      if (base === "_") return base;
+      const taken = new Set(env.values());
+      let result = base;
+      let suffix = 0;
+      while (taken.has(result)) result = `${base}_${++suffix}`;
+      return result;
+    }
     const taken = new Set([...env.values(), ...seenRust, ...seenAntt]);
     let result = base;
     let suffix = 0;
@@ -2552,6 +2560,12 @@ function lowerModule(
       usesListConstruction ||
       defs.some((d) => d.returnType.kind === "List"),
   };
+  if (!structural && ir.ownedMode && (ir.usesListLastStr || ir.usesListContainsStr)) {
+    throw new Bend2RattleUnsupportedError(
+      ir.usesListLastStr ? "List.last" : "List.contains",
+      "String list helpers cannot be combined with owned String or List operations in default mode; pass --structural",
+    );
+  }
   if (ir.trees && !structural) checkTreeRecursion(ir, ir.trees);
   if (structural) hoistGuardedOperands(ir, structural);
   return structural ? shareArrays(ir, structural, prepared) : ir;

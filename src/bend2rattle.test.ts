@@ -6,6 +6,7 @@ import { emitRattleCrate } from "./emit_rattle.ts";
 import { Bend2RattleUnsupportedError, extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
 import { runBend2Rattle } from "./cli.ts";
+import { plainRust } from "./plain-rust.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const EXAMPLE = join(REPO_ROOT, "examples", "press");
@@ -389,6 +390,109 @@ describe("Bend2Rattle compiler", () => {
           kernelPath: kPath,
         }),
       ).rejects.toThrow(/Disallowed nonlocal\/hub\/foreign/i);
+    });
+  });
+
+  test("default mode compiles every accepted type and operation with valid specs and saturating Nat.sub", async () => {
+    const cases: readonly (readonly [string, string])[] = [
+      // Scalar, borrowed, container, and user ADT parameter/return types
+      ["id_bool", "def id(x: Bool) -> Bool:\n  x"],
+      ["id_nat", "def id(x: Nat) -> Nat:\n  x"],
+      ["id_string", "def id(s: String) -> String:\n  s"],
+      ["pick_string_two", "def pick(b: Bool, a: String, c: String) -> String:\n  Bool.pick(String, b, a, c)"],
+      ["id_maybe_bool", "def id(x: Maybe<&2, Bool>) -> Maybe<&2, Bool>:\n  x"],
+      ["id_maybe_nat", "def id(x: Maybe<&2, Nat>) -> Maybe<&2, Nat>:\n  x"],
+      ["id_maybe_str", "def id(x: Maybe<&2, String>) -> Maybe<&2, String>:\n  x"],
+      ["id_maybe_adt", "type A is Data:\n  A1{}\n  A2{}\ndef id(x: Maybe<&2, A>) -> Maybe<&2, A>:\n  x"],
+      ["id_list_bool", "def id(xs: List<&2, Bool>) -> List<&2, Bool>:\n  xs"],
+      ["id_list_nat", "def id(xs: List<&2, Nat>) -> List<&2, Nat>:\n  xs"],
+      ["id_list_str", "def id(xs: List<&2, String>) -> List<&2, String>:\n  xs"],
+      ["id_list_adt", "type A is Data:\n  A1{}\n  A2{}\ndef id(xs: List<&2, A>) -> List<&2, A>:\n  xs"],
+      ["struct_adt", "type P is Data:\n  Mk{a: Nat, b: Bool}\ndef f(p: P) -> P:\n  match p:\n    case Mk{a, b}: Mk{Nat.add(a, 1n), Bool.not(b)}"],
+      ["enum_adt", "type E is Data:\n  E0{}\n  E1{x: Nat}\ndef f(e: E) -> Nat:\n  match e:\n    case E0{}: 0n\n    case E1{x}: x"],
+      // Literals, constructors, Bool/Nat/String/List primitives
+      ["bool_prims", "def f(+a: Bool, +b: Bool) -> Bool:\n  Bool.or(Bool.and(a, b), Bool.not(a))"],
+      ["nat_cmp_minmax", "def f(+a: Nat, +b: Nat) -> Bool:\n  Bool.and(Nat.is_eq(Nat.max(a, b), Nat.min(a, b)), Bool.and(Nat.is_lt(a, b), Bool.and(Nat.is_le(a, b), Bool.and(Nat.is_gt(a, b), Nat.is_ge(a, b)))))"],
+      ["nat_add_sub_succ", "def f(+a: Nat, +b: Nat) -> Nat:\n  Nat.add(1n+a, Nat.sub(0n, b))"],
+      ["nat_show", "def f(n: Nat) -> String:\n  Nat.show(n)"],
+      ["str_prims", "def f(+a: String, +b: String) -> Bool:\n  Bool.and(String.eq(a, b), Bool.and(String.is_empty(a), String.starts_with(a, b)))"],
+      ["str_append", "def f(a: String, b: String) -> String:\n  String.append(a, b)"],
+      ["list_len_str", "def f(xs: List<&2, String>) -> Nat:\n  List.length(&2, String, xs)"],
+      ["list_empty_str", "def f(xs: List<&2, String>) -> Bool:\n  List.is_empty(&2, String, xs)"],
+      ["list_get_nat", "def f(xs: List<&2, Nat>, i: Nat) -> Maybe<&2, Nat>:\n  List.get(&2, Nat, xs, i)"],
+      ["list_get_str", "def f(xs: List<&2, String>, i: Nat) -> Maybe<&2, String>:\n  List.get(&2, String, xs, i)"],
+      ["list_head_str", "def f(xs: List<&2, String>) -> Maybe<&2, String>:\n  List.head(&2, String, xs)"],
+      ["list_append_str", "def f(xs: List<&2, String>, ys: List<&2, String>) -> List<&2, String>:\n  List.append(&2, String, xs, ys)"],
+      ["list_cons_str", "def f(s: String, xs: List<&2, String>) -> List<&2, String>:\n  s <> xs"],
+      ["list_last_str", "def f(xs: List<&2, String>) -> Maybe<&2, String>:\n  List.last(&2, String, xs)"],
+      ["list_contains_str", "def f(xs: List<&2, String>, s: String) -> Bool:\n  List.contains(String, String.eq, xs, s)"],
+      ["maybe_some_str", "def f(s: String) -> Maybe<&2, String>:\n  Some{s}"],
+      ["match_nat", "def f(n: Nat) -> Nat:\n  match n:\n    case 0n: 0n\n    case 1n+p: p"],
+      ["match_maybe_str", "def f(m: Maybe<&2, String>) -> String:\n  match m:\n    case None{}: \"\"\n    case Some{s}: s"],
+      ["match_list_str", "def f(xs: List<&2, String>) -> String:\n  match xs:\n    case []: \"\"\n    case h <> t: h"],
+      // Snake-case collision edge cases
+      ["dup_struct_fields", "type P is Data:\n  Mk{aB: Nat, a_b: Nat}\ndef get(p: P) -> Nat:\n  match p:\n    case Mk{aB, a_b}: Nat.add(aB, a_b)"],
+      ["dup_enum_fields", "type E is Data:\n  Mk{aB: Nat, a_b: Nat}\n  Empty{}\ndef get(e: E) -> Nat:\n  match e:\n    case Mk{aB, a_b}: Nat.add(aB, a_b)\n    case Empty{}: 0n"],
+      ["dup_lets_shadow", "def f(+x: Nat) -> Nat:\n  +aB = Nat.add(x, 1n)\n  +a_b = Nat.add(x, 2n)\n  Nat.add(aB, a_b)"],
+    ];
+
+    await withTempDir(async (dir) => {
+      for (const [name, body] of cases) {
+        const kPath = join(dir, `${name}.bend`);
+        writeFileSync(kPath, `import Base\n\n${body}\n`);
+        const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
+        const ir = extractIrModule(bundle);
+        const emitted = emitRattleCrate(bundle, ir, { crateName: `d_${name}` });
+        const kernel = emitted.files.find((f) => f.relPath === "src/kernel.rt")!.content;
+        const specs = emitted.files.find((f) => f.relPath === "specs/Lib.antt")!.content;
+
+        // Every specs.<ident> mentioned in src/kernel.rt must be defined in specs/Lib.antt.
+        const defined = new Set<string>();
+        for (const m of specs.matchAll(/^(?:abbrev|unfoldable|pub data)\s+(?:pub\s+)?([\w-]+)/gm)) defined.add(m[1]!);
+        for (const m of specs.matchAll(/^\s+([A-Za-z_]\w*)\s*:/gm)) defined.add(m[1]!);
+        const missing = [...kernel.matchAll(/\bspecs\.([\w-]+)/g)].map((m) => m[1]!).filter((s) => !defined.has(s));
+        expect(missing, `${name} undefined specs`).toEqual([]);
+
+        // Compile emitted Rust with rustc.
+        const rs = join(dir, `${name}.rs`);
+        const rlib = join(dir, `${name}.rlib`);
+        writeFileSync(rs, plainRust(kernel).replace(/^ghost \{[^}]*\};\n/gm, ""));
+        const built = Bun.spawnSync(["rustc", "--edition=2021", "--crate-type", "lib", rs, "-o", rlib], { stderr: "pipe" });
+        expect(built.exitCode, `${name} rustc failed:\n${built.stderr.toString()}`).toBe(0);
+      }
+
+      // Runtime check: Nat.sub(0n, 1n) saturates to 0 and colliding let bindings stay distinct.
+      const subRs = join(dir, "run_sub.rs");
+      writeFileSync(
+        subRs,
+        readFileSync(join(dir, "nat_add_sub_succ.rs"), "utf8") +
+          "\nfn main() { assert_eq!(f(0, 1), 1); assert_eq!(f(0, 99), 1); }\n",
+      );
+      expect(Bun.spawnSync(["rustc", "--edition=2021", subRs, "-o", join(dir, "run_sub")]).exitCode).toBe(0);
+      expect(Bun.spawnSync([join(dir, "run_sub")]).exitCode).toBe(0);
+
+      const letRs = join(dir, "run_let.rs");
+      writeFileSync(
+        letRs,
+        readFileSync(join(dir, "dup_lets_shadow.rs"), "utf8") +
+          "\nfn main() { assert_eq!(f(10), 23); }\n",
+      );
+      expect(Bun.spawnSync(["rustc", "--edition=2021", letRs, "-o", join(dir, "run_let")]).exitCode).toBe(0);
+      expect(Bun.spawnSync([join(dir, "run_let")]).exitCode).toBe(0);
+    });
+  }, 60_000);
+
+  test("default mode refuses owned String/List operations combined with List.last or List.contains", async () => {
+    await withTempDir(async (dir) => {
+      for (const [name, src] of [
+        ["last_owned", "def f(xs: List<&2, String>) -> Maybe<&2, String>:\n  List.last(&2, String, xs)\ndef g(a: String, b: String) -> String:\n  String.append(a, b)"],
+        ["contains_owned", "def f(xs: List<&2, String>, s: String) -> Bool:\n  List.contains(String, String.eq, xs, s)\ndef g(a: String, b: String) -> String:\n  String.append(a, b)"],
+      ] as const) {
+        const kPath = join(dir, `${name}.bend`);
+        writeFileSync(kPath, `import Base\n\n${src}\n`);
+        const bundle = await loadVerifiedBendBundle({ compilerLockPath: COMPILER_LOCK, kernelPath: kPath });
+        expect(() => extractIrModule(bundle)).toThrow(/--structural/);
+      }
     });
   });
 });
