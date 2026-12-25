@@ -1,6 +1,6 @@
 import { cover, type Definition, type Specs } from "./antt.ts";
-import { type Signature, type Source, type Term } from "./book.ts";
-import { args, arrow, io, label, live, specialize, Types } from "./types.ts";
+import { type Signature, type Source, subst, type Term } from "./book.ts";
+import { args, arrow, io, label, live, root, specialize, Types } from "./types.ts";
 import { model, type Model } from "./words.ts";
 import type { links } from "./contracts.ts";
 import { reject } from "./source.ts";
@@ -155,6 +155,15 @@ export class Catalog extends Types {
       this.functions.set(name, { ...f, def, frame: { answer, result, target } });
       this.generated.delete(name);
     }
+    targets.check(specs.data, specs.defs);
+    for (const [name, fn] of this.functions) {
+      const rustSig = targets.signatures.get(name);
+      if (!rustSig) continue;
+      try {
+        this.checkFunctionRustTypes(name, fn, rustSig, targets.models, targets.adtFields);
+      } catch (e) { this.errors.push({ name, reason: message(e) }); }
+    }
+    this.checkAdtRustFields(targets.models, targets.adtFields);
     for (const key of required) {
       const sig = source.signature(source.book.tlds[key]!.T);
       const generic = sig.params.some((p) => typeLevel(p.type) || p.type === "Quant");
@@ -169,6 +178,103 @@ export class Catalog extends Types {
   /** Whether a datatype holds the steps of an IO program. A kernel can have a Step of its own. */
   isStep(target: string): boolean {
     return target.startsWith("Step") && !![...this.data.get(target)!.keys()][0]?.startsWith("Emit");
+  }
+
+  private checkRustBendType(rustType: string, bendType: string, anttType: string, models: ReadonlyMap<string, string>, bound: string[], where: string) {
+    const norm = this.normalize(bendType, bound);
+    const expected = norm === "Nat" ? "u64" : norm === "U32" || norm === "Char" ? "u32"
+      : norm === "Bool" ? "bool" : norm === "F32" ? "MaybeNan<f32>" : undefined;
+    if (expected) {
+      if (rustType !== expected) reject(`Rust type ${rustType} does not match Bend ${norm} (expected ${expected}) in ${where}`);
+      return;
+    }
+    if (anttType === "ℕ") reject(`Rust type ${rustType} does not match Bend ${norm} in ${where}`);
+    if (anttType === "Bool") {
+      if (rustType !== "bool") reject(`Rust type ${rustType} does not match Bool in ${where}`);
+      return;
+    }
+    if (anttType === "b2r_float.Float") {
+      if (rustType !== "MaybeNan<f32>") reject(`Rust type ${rustType} does not match F32 in ${where}`);
+      return;
+    }
+    if (models.get(rustType) !== anttType) reject(`Rust type ${rustType} does not model ${anttType} in ${where}`);
+  }
+
+  private checkFunctionRustTypes(
+    name: string,
+    fn: Function,
+    rustSig: { params: string[]; ret: string },
+    models: ReadonlyMap<string, string>,
+    adtFields: ReadonlyMap<string, ReadonlyMap<string, string[]>>,
+  ) {
+    const bound = fn.params.map((p) => p.name);
+    const liveParams = fn.params.filter((p) => live(p) && !fn.fixed.has(p.name));
+    const expectedLen = liveParams.length + (fn.frame ? 1 : 0);
+    if (rustSig.params.length !== expectedLen) reject(`wrong Rust parameter count for ${name}`);
+    for (let i = 0; i < liveParams.length; i++) {
+      this.checkRustBendType(rustSig.params[i]!, liveParams[i]!.type, fn.def.types[i]!, models, bound, name);
+    }
+    if (fn.frame) {
+      const frameAntt = fn.def.types.at(-2)!;
+      if (models.get(rustSig.params.at(-1)!) !== frameAntt) reject(`Rust frame type ${rustSig.params.at(-1)} does not model ${frameAntt} in ${name}`);
+    }
+    const retAntt = fn.def.types.at(-1)!;
+    if (this.data.has(retAntt) && this.isStep(retAntt)) {
+      if (models.get(rustSig.ret) !== retAntt) reject(`Rust return type ${rustSig.ret} does not model ${retAntt} in ${name}`);
+      const emitted = [...this.data.get(retAntt)!][0];
+      const rustFields = emitted && adtFields.get(retAntt)?.get(emitted[0]);
+      if (emitted && emitted[1].length === 1 && rustFields?.length === 1) {
+        const unwrapIo = (t: string) => io(t) ?? (root(t) === "IO.OP" ? args(t)[0] : undefined);
+        const answerBend = fn.frame ? fn.frame.result : (unwrapIo(fn.result) ?? fn.result);
+        this.checkRustBendType(rustFields[0]!, answerBend, emitted[1][0]!, models, bound, `${retAntt}.${emitted[0]}`);
+      }
+    } else {
+      const retBend = fn.frame ? fn.frame.result : fn.result;
+      this.checkRustBendType(rustSig.ret, retBend, retAntt, models, bound, name);
+    }
+  }
+
+  private checkAdtRustFields(models: ReadonlyMap<string, string>, adtFields: ReadonlyMap<string, ReadonlyMap<string, string[]>>) {
+    const queue: [string, string][] = [...this.byTarget.entries()];
+    const visited = new Set<string>();
+    while (queue.length) {
+      const [anttName, bendType] = queue.shift()!;
+      if (visited.has(anttName)) continue;
+      visited.add(anttName);
+      const rustByTag = adtFields.get(anttName);
+      const schema = this.data.get(anttName);
+      if (!rustByTag || !schema) continue;
+      const base = root(bendType);
+      if (this.isStep(anttName) || anttName.startsWith("Frames") || anttName.startsWith("Fn") ||
+          anttName === "Hidden" || base === "Word" || base === "Set" || base.startsWith("@") || io(bendType)) continue;
+      let vs;
+      try { vs = this.variants(bendType, anttName); } catch { continue; }
+      for (const v of vs) {
+        const rustFields = rustByTag.get(v.tag);
+        const anttFields = schema.get(v.tag);
+        if (!rustFields || !anttFields) continue;
+        const liveFields = v.fields.filter((f) => !f.erased && !f.proof);
+        if (liveFields.length !== rustFields.length) continue;
+        const bound = v.fields.map((f) => f.name);
+        for (let i = 0; i < liveFields.length; i++) {
+          const ft = subst(liveFields[i]!.type, new Map());
+          const anttField = anttFields[i]!;
+          const isAdt = this.data.has(anttField) && !["ℕ", "Bool", "b2r_float.Float"].includes(anttField);
+          try {
+            if (isAdt) {
+              if (models.get(rustFields[i]!) !== anttField) {
+                reject(`Rust type ${rustFields[i]} does not model ${anttField} in ${anttName}.${v.tag}`);
+              }
+            } else {
+              this.checkRustBendType(rustFields[i]!, ft, anttField, models, bound, `${anttName}.${v.tag}`);
+            }
+          } catch (e) { this.errors.push({ name: anttName, reason: message(e) }); }
+          if (isAdt && !visited.has(anttField)) {
+            queue.push([anttField, ft]);
+          }
+        }
+      }
+    }
   }
 
   private resolve(name: string, def: Definition): Function | undefined {

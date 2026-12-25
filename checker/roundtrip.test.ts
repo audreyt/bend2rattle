@@ -27,9 +27,9 @@ pub fn pick(b: bool, n: u64) -> u64
 `;
 const row = (name: string) => ({ bend_name: name, antt_name: name, rust_name: name });
 const link = row("pick");
-const signature = (name: string, params: readonly string[]) => `#[total]
-pub fn ${name}(${params.map((x) => `${x}: T`).join(", ")}) -> T
-    ensures def_eq { result ≡ specs.${name}${params.map((x) => ` (${x})`).join("")} }
+const signature = (name: string, params: readonly (readonly [string, string])[], ret: string) => `#[total]
+pub fn ${name}(${params.map(([x, t]) => `${x}: ${t}`).join(", ")}) -> ${ret}
+    ensures def_eq { result ≡ specs.${name}${params.map(([x]) => ` (${x})`).join("")} }
 { todo!() }
 `;
 
@@ -133,16 +133,23 @@ low w = (elim w [ WNil ↦ false | WCon b r ↦ b ])
 abbrev pub pick : Bool → Word → ℕ → Bool
 pick b w zero = true
 pick b w (suc p) = (elim (keep w b) [ WNil ↦ false | WCon c r ↦ ${answer} ])`;
-  const names = { keep: ["w", "b"], low: ["w"], pick: ["b", "w", "n"] };
-  const rt = Object.entries(names).map(([name, xs]) => signature(name, xs)).join("\n");
-  const rows = Object.keys(names).map(row);
+  const wordRt = `pub enum Word { WNil, WCon(bool, Box<Word>) }
+impl Model for Word { ghost Value = { specs.Word }; ghost WNil = { specs.WNil }; ghost WCon = { λ b r. specs.WCon b r }; }
+`;
+  const sigs: [string, [string, string][], string][] = [
+    ["keep", [["w", "Word"], ["b", "bool"]], "Word"],
+    ["low", [["w", "Word"]], "bool"],
+    ["pick", [["b", "bool"], ["w", "Word"], ["n", "u64"]], "bool"],
+  ];
+  const rt = wordRt + sigs.map(([name, xs, ret]) => signature(name, xs, ret)).join("\n");
+  const rows = sigs.map(([name]) => row(name));
   expect((await check(equations("c"), kernel, rt, rows)).report.unread).toEqual([]);
   expect((await check(equations("true"), kernel, rt, rows)).report.unread.map((p) => p.name)).toEqual(["back_pick_2"]);
 });
 
 test("a function of LAWS.bend has to say the same too", async () => {
   const laws = "import Base\nimport ./input.bend as K\n\ndef none(b: Bool) -> Nat:\n  K.pick(b, 0n)\n\nlaw open:\n  for b: Bool\n  {none(b) == 0n : Nat}\n";
-  const rt = `${contract}\n${signature("none", ["b"])}`;
+  const rt = `${contract}\n${signature("none", [["b", "bool"]], "u64")}`;
   const read = (answer: number) => check(`${spec}\nabbrev pub none : Bool → ℕ\nnone b = pick b ${answer}`, source, rt, [link, row("none")], laws, { open: "(b : Bool) → specs.none b ≡ 0" });
   const { report, back } = await read(0);
   expect(report).toEqual({ functions: 2, equations: 3, confirmed: 3, laws: 1, checkedBy: { pick: "reader", none: "reader" }, lawsCheckedBy: { open: "core" }, unread: [], outside: [] });
@@ -278,13 +285,16 @@ unfoldable pub pick : Empty → Bool → ℕ
 pick e b = (elim b [ true ↦ 1 | false ↦ 0 ])
 abbrev pub pick_fits : Empty → Bool → Bool
 pick_fits e b = (elim b [ true ↦ true | false ↦ false ])`;
-  const rt = signature("pick", ["e", "b"]).replace("ensures", "requires fits { specs.pick_fits (e) (b) ≡ true }\n    ensures");
+  const emptyRt = `pub struct Empty { pub never: Infallible }
+impl Model for Empty { ghost Value = { specs.Empty }; ghost Empty = { λ never. specs.EmptyNever }; }
+`;
+  const rt = emptyRt + signature("pick", [["e", "Empty"], ["b", "bool"]], "u64").replace("ensures", "requires fits { specs.pick_fits (e) (b) ≡ true }\n    ensures");
   expect((await check(equations, kernel, rt)).report).toMatchObject({ confirmed: 2, unread: [] });
 });
 
 test("a function of the kernel cannot be a guard", async () => {
   const kernel = `${source}\ndef pick_fits(b: Bool, n: Nat) -> Bool:\n  False{}\n`;
-  const rt = `${requires("specs.pick_fits (b) (n)")}\n${signature("pick_fits", ["b", "n"])}`;
+  const rt = `${requires("specs.pick_fits (b) (n)")}\n${signature("pick_fits", [["b", "bool"], ["n", "u64"]], "bool")}`;
   const { report } = await check(limited("false"), kernel, rt, [link, row("pick_fits")]);
   expect(report.unread).toEqual([{ name: "pick_fits", reason: "it is a function, and no guard" }]);
 });
@@ -300,7 +310,10 @@ def get(b: Box) -> Nat:
     case Box{n, secret}: n
 `;
   const laws = "import Base\nimport ./input.bend as K\n\nlaw same:\n  for a: K.Box\n  for b: K.Box\n  for h: {K.get(a) == K.get(b) : Nat}\n  {a == b : K.Box}\n";
-  const { report } = await check("pub data Box : Type 0 where\n  MkBox : ℕ → Box\nunfoldable pub get : Box → ℕ\nget (MkBox n) = n", kernel, signature("get", ["b"]), [row("get")],
+  const boxRt = `pub struct Box { pub n: u64 }
+impl Model for Box { ghost Value = { specs.Box }; ghost Box = { λ n. specs.MkBox n }; }
+`;
+  const { report } = await check("pub data Box : Type 0 where\n  MkBox : ℕ → Box\nunfoldable pub get : Box → ℕ\nget (MkBox n) = n", kernel, boxRt + signature("get", [["b", "Box"]], "u64"), [row("get")],
     laws, { same: "(a b : specs.Box) → specs.get a ≡ specs.get b → a ≡ b" });
   expect(report).toMatchObject({ confirmed: 1, laws: 0, unread: [], outside: [{ name: "law same", reason: "Rattle does not have secret, which is a part of K.Box" }] });
 });
@@ -405,4 +418,64 @@ law false_in_bend_true_in_rattle:
   expect(pure.outside).toEqual([]);
   expect(pure.confirmed).toBe(pure.equations);
   expect(pure.confirmed).toBeGreaterThan(0);
+}, 60_000);
+
+test("rejects narrowed or mismatched Rust parameter, return, and ADT field types", async () => {
+  const { emitRattleCrate } = await import("../src/emit_rattle.ts");
+  const { extractIrModule } = await import("../src/ir.ts");
+  const { loadVerifiedBendBundle } = await import("../src/loader.ts");
+  const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
+
+  const withEmitted = async (kernelText: string, mutateRt: (rt: string) => string) => {
+    const dir = mkdtempSync(join(tmpdir(), "b2r-rust-ty-09-"));
+    try {
+      const kernelPath = join(dir, "kernel.bend");
+      writeFileSync(kernelPath, kernelText);
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
+      const ir = extractIrModule(bundle, { structural: true });
+      const out = join(dir, "crate");
+      const emitted = emitRattleCrate(bundle, ir, { crateName: "rust_ty" });
+      for (const f of emitted.files) {
+        const target = join(out, f.relPath);
+        mkdirSync(join(target, ".."), { recursive: true });
+        writeFileSync(target, f.relPath === "src/kernel.rt" ? mutateRt(f.content) : f.content);
+      }
+      return await roundtrip(engine, kernelPath, out);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // Finding 09: narrowing U32 params to u8 in src/kernel.rt must fail.
+  const narrowedU8 = await withEmitted(
+    "import Base\n\ndef add(a: U32, b: U32) -> U32:\n  U32.add(a, b)\n",
+    () => `#[total]\npub fn add(a: u8, b: u8) -> u32\n    ensures def_eq { result ≡ specs.add (a) (b) }\n{\n    (a as u32) + (b as u32)\n}\n`,
+  );
+  expect(narrowedU8.unread.length).toBeGreaterThan(0);
+
+  // Relative: narrowing Nat (u64) param to u32, or widening U32 (u32) to u64.
+  const narrowedU32 = await withEmitted(
+    "import Base\n\ndef inc(n: Nat) -> Nat:\n  1n+n\n",
+    (rt) => rt.replace("pub fn inc(n: u64) -> u64", "pub fn inc(n: u32) -> u64"),
+  );
+  expect(narrowedU32.unread.length).toBeGreaterThan(0);
+
+  const widenedU64 = await withEmitted(
+    "import Base\n\ndef same(x: U32) -> U32:\n  x\n",
+    (rt) => rt.replace("pub fn same(x: u32) -> u32", "pub fn same(x: u64) -> u32"),
+  );
+  expect(widenedU64.unread.length).toBeGreaterThan(0);
+
+  // Relative: narrowed struct field (u8 / u32 instead of u64 for Nat) or enum field (u8 instead of u32 for U32).
+  const badStructField = await withEmitted(
+    "import Base\n\ntype Box is Data:\n  Box{n: Nat}\n\ndef get(b: Box) -> Nat:\n  match b:\n    case Box{n}: n\n",
+    (rt) => rt.replace("pub n: u64,", "pub n: u32,"),
+  );
+  expect(badStructField.unread.length).toBeGreaterThan(0);
+
+  const badEnumField = await withEmitted(
+    "import Base\n\ntype Item is Data:\n  One{x: U32}\n  Empty{}\n\ndef read(i: Item) -> U32:\n  match i:\n    case One{x}: x\n    case Empty{}: 0\n",
+    (rt) => rt.replace("One(u32),", "One(u8),"),
+  );
+  expect(badEnumField.unread.length).toBeGreaterThan(0);
 }, 60_000);

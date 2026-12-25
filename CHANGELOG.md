@@ -115,6 +115,13 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   names, `wd_add`/`wd_tail` reject sentinel bases, `wd_fits` enforces asymmetric width subtyping,
   and `rg_wide_both` computes the proper join. This only affects forged proof/spec files;
   unmodified 0.1.0 crates are unaffected.
+* **`checker/contracts.ts` ignored Rust parameter, return, and ADT field types.**
+  Narrowing a Rust function parameter or ADT field (for example `u8` instead of `u32`, or `u32`
+  instead of `u64` for `Nat`) still satisfied Rattle's `Model` and passed `--read-back` with
+  `core=1` while dropping part of the Bend input domain. `checker/contracts.ts` and
+  `checker/catalog.ts` now parse every Rust parameter, return, struct field, and enum variant type
+  in `src/kernel.rt` and verify exact agreement with both `specs/Lib.antt` and Bend's types. This
+  only affects hand-edited or forged `src/kernel.rt` files; unmodified 0.1.0 crates are unaffected.
 
 ## 0.1.0 (2026-12-25)
 
