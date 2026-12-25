@@ -77,7 +77,9 @@ The `!` has to be in a function that you call. One in `main` counts only there.
 **The answer is the same, or the call runs in WebAssembly.** A GPU does less than Bend, so each kernel
 looks for what it cannot do, throws its answer away, and `report` says why. That happens if
 
-* there is no WebGPU, or the device is lost;
+* there is no WebGPU, the device is lost, or the GPU does not answer in time. In the last two cases the
+  module gives up the device, computes the answer in WebAssembly, and opens a fresh device on the next
+  call; see [Long runs and timeouts](#long-runs-and-timeouts);
 * a type has no fixed size, such as a list or a tree, or a value is a function. The translator knows this
   beforehand, and prints `NOT ON THE GPU` with the reason;
 * a `Nat` goes above 2^32-1. WGSL has no larger numbers;
@@ -102,6 +104,53 @@ knows which is first, so a kernel accepts only what does not depend on it: tasks
 items, tasks that only read, and `Array.atomic.add`, `min`, `max`, `and`, `or` and `xor` if nobody uses the
 old value that they return. It keeps a note for each item of who used it, and stops when two tasks
 collide. It can stop for a program that is right. It does not take one that is wrong.
+
+### Long runs and timeouts
+
+A single GPU dispatch that holds the card for seconds can make the driver kill the context and leave the
+page waiting forever. Kernels avoid long dispatches and bound every wait:
+
+* **Pause and resume.** Each lane has a step budget for the current dispatch. When the budget runs out, the
+  lane puts its stack aside into the node buffer, marks itself as paused, and goes on in the next dispatch
+  with the same answer — across forks, joins, tail loops and shared arrays. A task that pauses several times
+  reuses its yield node instead of growing the node buffer without bound.
+* **Adaptive step budget.** Fast and slow GPUs differ by a factor of a hundred, so a fixed step count is not
+  enough. The host starts with a small budget (`262,144` in 16-lane-step units: `262,144` steps per lane up
+  to 16 lanes, down to `256` at 16,384 lanes) and adjusts it after each yielding submit toward a ceiling of
+  250 ms per dispatch (`dispatchMs`, default `250`). It remembers the budget calibrated at the peak lane
+  count for the next call to the same kernel. Short calls that finish inside the budget add no dispatches.
+* **Every call ends.** Each submit, shader compile (60 s ceiling) and device open (10 s ceiling) runs under
+  a watchdog. For dispatches, the limit starts at `max(200 ms, 20 * dispatchMs)` (5 s by default) and grows
+  to `8 *` the recent or expected submit time, so a slow machine keeps its answer. The watchdog counts awake
+  time in ticks of at most 250 ms, discounts large clock jumps from computer sleep, and counts slowly while
+  `document.hidden` is true so sleeping or backgrounding a tab does not cause a false timeout. If the GPU
+  still does not answer in time, the host drops and destroys the device, falls back to WebAssembly with the
+  reason `"the GPU did not answer in time"`, and opens a fresh device on the next call.
+* **Cancelling a call.** Pass an `AbortSignal` to stop a GPU call you no longer want:
+
+  ```js
+  const ac = new AbortController();
+  const pending = onGpu({ signal: ac.signal }).squares(16);
+  ac.abort(); // rejects with AbortError; does not fall back to WebAssembly
+  ```
+
+  Cancellation rejects with `signal.reason` (or `AbortError`), stops submitting further dispatches, and keeps
+  the shared GPU device open for later calls. Once a call has fallen back to synchronous WebAssembly, the
+  signal cannot interrupt it.
+
+Measured in headless Chrome on SwiftShader (`google` / `swiftshader`, `isFallbackAdapter: true`):
+
+* **`queens(15, 15, 4000)`:** longest submit dropped from 4,500 ms to 205 ms, and total time from
+  4,527.6 ms (29 dispatches) to 2,013.1 ms (42 dispatches).
+* **`gameoflife(10, 32)`:** longest submit dropped from 2,654 ms to 191 ms, with total time at 3,259.5 ms
+  (38 dispatches) vs 3,305.2 ms (21 dispatches) before.
+* **`raytrace(6, 80)`:** longest submit dropped from 803 ms to 329 ms, with total time at 865.1 ms
+  (33 dispatches) vs 849.7 ms (29 dispatches) before.
+* **Short runs:** `bfs(10)` (21 dispatches), `editdist(6)` (13), `histogram(14, 6, 4)` (145),
+  `histogram(16, 8, 8)` (385), `mandelbrot(8, 51)` (45), `nbody(10, 300)` (21), `queens(13, 13, 2000)`
+  (27), `terrain(8, 5)` (17) and `stencil3d` (33) kept the same dispatch counts.
+
+Real GPU timings on Apple Metal and NVIDIA are not measured on this machine.
 
 ### Floating point (`approximate: true`)
 
