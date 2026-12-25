@@ -35,8 +35,8 @@ export type LTerm =
   /** `b` when the source calls it as `f!(..)`. */
   | { $: "Ref"; k: string; b?: boolean }
   | { $: "Sub"; i: number; v: unknown; f: LTerm }
-  /** `p` for a source `a b = f(x) g(y)`. No value sees the name of another. */
-  | { $: "Let"; k: string[]; i: number[]; q: Quant[]; v: LTerm[]; f: LTerm; p?: boolean }
+  /** `p` for a source `a b = f(x) g(y)`; `e` for an eager binding from an expanded call. */
+  | { $: "Let"; k: string[]; i: number[]; q: Quant[]; v: LTerm[]; f: LTerm; p?: boolean; e?: boolean }
   | { $: "Typ"; g: LTerm }
   | { $: "Qnt" }
   | { $: "Qua"; q: Quant }

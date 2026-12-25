@@ -140,12 +140,14 @@ export type IrExpr =
    * `bang` for a source `f!(..)`. It asks for another place to run, and changes no answer.
    */
   | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[]; bang?: true }
-  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean }
+  /** `strict` for `Bool.pick`: evaluates both branches before choosing. */
+  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean; strict?: boolean }
   /**
    * `parallel` for a source `a b = f(x) g(y)`: all that is left of it is in this one Let, and no
-   * value mentions the name of another. A value that needs no computation is not bound at all.
+   * value mentions the name of another. `strict` for bindings from an expanded call, which must
+   * run even when unused. A value that needs no computation is not bound at all.
    */
-  | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr; parallel?: true }
+  | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr; parallel?: true; strict?: true }
   | {
       kind: "Match";
       scrutinee: IrExpr;
@@ -1432,7 +1434,7 @@ function lowerModule(
         if (type) variableTypes.set(term.i[j]!, type);
       }
       const body = lowerExpr(term.f, nextEnv, ctx, mode, callsOut, expected);
-      return { kind: "Let", bindings, body, ...(term.p && { parallel: true }) };
+      return { kind: "Let", bindings, body, ...(term.p && { parallel: true }), ...(term.e && { strict: true }) };
     }
 
     if (term.$ === "Ref") {
@@ -1537,6 +1539,7 @@ function lowerModule(
             cond: lowerExpr(args[1]!, env, ctx, mode, callsOut, { kind: "Bool" }),
             thenBranch: lowerExpr(args[2]!, env, ctx, mode, callsOut, resultType),
             elseBranch: lowerExpr(args[3]!, env, ctx, mode, callsOut, resultType),
+            strict: true,
           };
         }
         if (structural) {

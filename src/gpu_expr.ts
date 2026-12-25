@@ -85,7 +85,19 @@ export class Body {
       }
       case "Prim": return [this.temp(primitive(e.op, e.args.map((a) => this.one(a, env))))];
       case "Call": return this.call(e, env);
-      case "If": return this.choose([{ test: this.test(e.cond, env), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }], env);
+      case "If": {
+        if (e.strict) {
+          const cond = this.one(e.cond, env);
+          const yes = this.expr(e.thenBranch, env);
+          const no = this.expr(e.elseBranch, env);
+          const width = Math.max(yes.length, no.length);
+          if (width === 0) return [];
+          if (width === 1) return [this.temp(`select(${no[0] ?? "0u"}, ${yes[0] ?? "0u"}, ${cond} != 0u)`)];
+          const pick = this.temp(`${cond} != 0u`);
+          return Array.from({ length: width }, (_, i) => this.temp(`select(${no[i] ?? "0u"}, ${yes[i] ?? "0u"}, ${pick})`));
+        }
+        return this.choose([{ test: this.test(e.cond, env), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }], env);
+      }
       case "Let": {
         let scope = env;
         for (const b of e.bindings) scope = bound(scope, b.name, this.expr(b.value, e.parallel ? env : scope));

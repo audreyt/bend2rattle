@@ -65,12 +65,17 @@ export function prune(e: IrExpr): IrExpr {
     case "Match": return { ...e, scrutinee: prune(e.scrutinee), arms: e.arms.map((a) => ({ ...a, body: prune(a.body) })) };
     case "Let": {
       const body = prune(e.body);
+      if (e.strict) return { ...e, bindings: e.bindings.map((b) => ({ ...b, value: prune(b.value) })), body };
       const live = free(body);
+      if (e.parallel) {
+        const kept = e.bindings.filter((b) => live.has(b.name)).map((b) => ({ ...b, value: prune(b.value) }));
+        return kept.length > 0 ? { ...e, bindings: kept, body } : body;
+      }
       const kept: Let["bindings"] = [];
       for (const b of e.bindings.toReversed()) {
         if (!live.has(b.name)) continue;
         const value = prune(b.value);
-        if (!e.parallel) live.delete(b.name);
+        live.delete(b.name);
         for (const name of free(value)) live.add(name);
         kept.unshift({ ...b, value });
       }
@@ -85,7 +90,7 @@ export function onlyLast(e: IrExpr, name: string): boolean {
   const calls = (x: IrExpr) => some(x, (y) => y.kind === "Call" && y.fn === name);
   switch (e.kind) {
     case "Let": return !e.bindings.some((b) => calls(b.value)) && onlyLast(e.body, name);
-    case "If": return !calls(e.cond) && onlyLast(e.thenBranch, name) && onlyLast(e.elseBranch, name);
+    case "If": return e.strict ? !calls(e) : !calls(e.cond) && onlyLast(e.thenBranch, name) && onlyLast(e.elseBranch, name);
     case "Match": return !calls(e.scrutinee) && e.arms.every((a) => onlyLast(a.body, name));
     case "Call": return !e.args.some(calls);
     default: return !calls(e);

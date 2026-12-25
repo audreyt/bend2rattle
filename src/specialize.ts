@@ -296,14 +296,53 @@ class Specializer {
               this.reduce(cond, [], depth + 1)));
           }
           if (this.structural) result = this.structural.arrows(result);
-          for (const _arg of tail) {
+          if (!this.structural) {
+            for (const _arg of tail) {
+              if (result.$ !== "All") {
+                throw new Bend2RattleUnsupportedError(term.k, "unknown callback result type");
+              }
+              result = result.B;
+            }
+            return [result, this.reduce(cond, [], depth + 1), this.reduce(yes, tail, depth + 1),
+              this.reduce(no, tail, depth + 1)].reduce<LTerm>(app, term);
+          }
+          const kept: { readonly k: string; readonly i: number; readonly v: LTerm }[] = [];
+          const condVal = this.reduce(cond, [], depth + 1);
+          let condArg: LTerm = condVal;
+          const tailArgs: Suspension[] = [];
+          for (const arg of tail) {
             if (result.$ !== "All") {
               throw new Bend2RattleUnsupportedError(term.k, "unknown callback result type");
             }
-            result = result.B;
+            const expected = result.A;
+            const erased = result.q.$ === "None" || isStatic(expected);
+            if (!erased && this.structural.isFunction(expected)) {
+              result = result.B;
+              tailArgs.push(arg);
+              continue;
+            }
+            const v = this.reduce(arg, [], depth + 1);
+            result = erased ? substitute(result.B, result.i, v) : result.B;
+            if (erased || v.$ === "Var" || this.isProofValue(v) || isConstant(v) || this.isFunctionValue(v)) {
+              tailArgs.push(suspend(v));
+              continue;
+            }
+            const { i, k } = this.fresh();
+            kept.push({ k, i, v: v.$ === "Ctr" || matches(v) ? { $: "Ann", x: v, T: expected } : v });
+            tailArgs.push(suspend({ $: "Var", k, i }));
           }
-          return [result, this.reduce(cond, [], depth + 1), this.reduce(yes, tail, depth + 1),
-            this.reduce(no, tail, depth + 1)].reduce<LTerm>(app, term);
+          if (kept.length > 0 && condVal.$ !== "Var" && !isConstant(condVal)) {
+            const { i, k } = this.fresh();
+            kept.unshift({ k, i, v: condVal });
+            condArg = { $: "Var", k, i };
+          }
+          this.expanded(term);
+          const body = app(
+            match([["True", this.reduce(yes, tailArgs, depth + 1)], ["False", this.reduce(no, tailArgs, depth + 1)]]),
+            condArg,
+          );
+          if (kept.length === 0) return body;
+          return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f: body, e: true };
         }
         return proceed(term);
       }
@@ -831,7 +870,7 @@ class Specializer {
     });
     const f = this.reduce(suspend(def.body), actual, depth + 1);
     if (kept.length === 0) return f;
-    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f };
+    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f, e: true };
   }
 
   /** Whether this function and the one being entered call each other, and this is the one to fold. */

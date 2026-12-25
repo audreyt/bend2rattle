@@ -113,6 +113,16 @@ interface Scope {
 
 type Then = (value: IrExpr, cells: IrExpr) => IrExpr;
 
+function patternBinds(p: Extract<IrExpr, { kind: "Match" }>["arms"][number]["pattern"]): string[] {
+  switch (p.kind) {
+    case "Wildcard": return p.bind ? [p.bind] : [];
+    case "Some": case "NatSucc": return [p.bind];
+    case "ListCons": return [p.head, p.tail];
+    case "Ctor": return p.binds;
+    default: return [];
+  }
+}
+
 // Bend counts uses in every arm and every live argument, but not in
 // the value of another unused let. Do this before introducing cells.
 function liveLets(body: IrExpr) {
@@ -130,13 +140,26 @@ function liveLets(body: IrExpr) {
         const inner = new Map(scope);
         for (const b of e.bindings) inner.set(b.name, b);
         visit(e.body, inner);
-        for (const b of e.bindings.toReversed()) {
-          inner.delete(b.name);
-          if (used.has(b)) visit(b.value, inner);
+        if (e.parallel) {
+          for (const b of e.bindings) if (e.strict || used.has(b)) { used.add(b); visit(b.value, scope); }
+        } else {
+          for (const b of e.bindings.toReversed()) {
+            if (scope.has(b.name)) inner.set(b.name, scope.get(b.name)!);
+            else inner.delete(b.name);
+            if (e.strict || used.has(b)) { used.add(b); visit(b.value, inner); }
+          }
         }
         return;
       }
-      case "Match": walk(e.scrutinee); return e.arms.forEach((a) => walk(a.body));
+      case "Match":
+        walk(e.scrutinee);
+        return e.arms.forEach((a) => {
+          const names = patternBinds(a.pattern);
+          if (!names.length) return walk(a.body);
+          const arm = new Map(scope);
+          for (const n of names) arm.delete(n);
+          visit(a.body, arm);
+        });
       case "If": walk(e.cond); walk(e.thenBranch); return walk(e.elseBranch);
       case "Prim": case "Call": case "Ctor": return e.args.forEach(walk);
       default: return;
