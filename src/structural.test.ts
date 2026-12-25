@@ -541,4 +541,41 @@ def use(n: Nat) -> Nat:
     expect(kernel).toContain("StepNat::AskNat(FnNatToNat::FnNatToNat1, ");
     expect(kernel).toContain("FnNatToNat::FnNatToNat1 => step(b2r_arg0)");
   });
+
+  test("threads shared-array cells only into the taken branch of a literal match", async () => {
+    const { kernel, specs } = await translate(
+      "def update(a: Array<U32>, x: U32) -> Array<U32>:\n" +
+      "  match x:\n    case 0: Array.set(U32, a, 0, 111)\n    case 1: Array.set(U32, a, 0, 222)\n    case _: a\n" +
+      "def snd_u32(p: Array<U32> & U32) -> U32:\n  (_, v) = p\n  v\n" +
+      "def run_fork(p: Array<U32> & Array<U32>, x: U32) -> U32:\n  (a1, a2) = p\n" +
+      "  snd_u32(Array.get(U32, Array.join(U32, update(a1, x), a2), 0))\n" +
+      "def probe(a: Array<U32>, x: U32) -> U32:\n  run_fork(Array.fork(U32, a), x)");
+    const fnStart = kernel.indexOf("pub fn update_with_cells");
+    const fnBody = kernel.slice(fnStart, kernel.indexOf("\n}\n", fnStart));
+    expect(fnBody).toMatch(/if x == 0 \{\s*array_set_u32_with_cells\(a, 0u32, 111u32, cells\)/);
+    expect(fnBody).toMatch(/else if x == 1 \{\s*array_set_u32_with_cells\(a, 0u32, 222u32, cells\)/);
+    expect(fnBody).toMatch(/else \{\s*WithNat \{ value: a, cells: cells \}/);
+    const specLine = specs.slice(specs.indexOf("update_with_cells a x cells ="), specs.indexOf("\n\n", specs.indexOf("update_with_cells a x cells =")));
+    expect(specLine).toContain("(cond (eqb x 0) ((Array_set_U32_with_cells (a) (0) (111) (cells)))");
+    expect(specLine).toContain("(cond (eqb x 1) ((Array_set_U32_with_cells (a) (0) (222) (cells)))");
+  });
+
+  test("binds zero-argument array producers and curried array arguments once", async () => {
+    const { kernel } = await translate(
+      "def fresh() -> Array<U32>:\n  Array.new(U32, 1n, 0)\n" +
+      "def snd_u32(p: Array<U32> & U32, v: U32) -> U32:\n  (_, _) = p\n  v\n" +
+      "def after_get(a1: Array<U32>, p: Array<U32> & U32) -> U32:\n  (a2, v) = p\n  snd_u32(Array.get(U32, Array.join(U32, a1, a2), 0), v)\n" +
+      "def use_pair(p: Array<U32> & Array<U32>) -> U32:\n  (a1, a2) = p\n  after_get(Array.set(U32, a1, 0, 42), Array.get(U32, a2, 0))\n" +
+      "@unsafe\ndef probe() -> U32:\n  +a = fresh()\n  use_pair((a, a))\n" +
+      "@unsafe\ndef probe_leaf() -> U32:\n  +a = {ALeaf{0} : Array<U32>}\n  use_pair((a, a))\n" +
+      "@unsafe\ndef mk_user() -> Array<U32> -> U32:\n  +a => use_pair((a, a))\n" +
+      "@unsafe\ndef probe_curried() -> U32:\n  mk_user()(Array.new(U32, 1n, 0))");
+    const bodyOf = (fn: string) => {
+      const start = kernel.indexOf(`pub fn ${fn}`);
+      return kernel.slice(start, kernel.indexOf("\n}\n", start));
+    };
+    expect(bodyOf("probe_with_cells").match(/fresh_with_cells\(/g)?.length).toBe(1);
+    expect(bodyOf("probe_leaf_with_cells").match(/allocate\(/g)?.length).toBe(1);
+    expect(bodyOf("probe_curried_with_cells").match(/array_new_u32_with_cells\(/g)?.length).toBe(1);
+  });
 });

@@ -81,8 +81,9 @@ export class Flat extends Body {
         return this.last(e.body, scope, shape);
       }
       case "If":
-        return this.chain([{ test: this.test(e.cond, env), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }],
+        if (!e.strict) return this.chain([{ test: this.test(e.cond, env), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }],
           (c) => this.last(c.body, env, shape));
+        break;
       case "Match":
         return this.chain(this.cases(e.arms, this.expr(e.scrutinee, env)), (c) => this.last(c.body, this.enter(c, env), shape),
           () => this.out.push(...this.give([], shape.width, shape.mark)));

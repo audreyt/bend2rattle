@@ -19,6 +19,12 @@ only if Bend proves that the definitions in `specs/` say the same as your progra
 Bend names come first. If two names look the same in Rust or AnTT, the first
 in the source keeps that spelling. The other gets a number, as in `probe_2`.
 Generated names, including frames and their resume functions, come last.
+Names reserved by Rust's prelude, primitive types, or translator support code
+(such as `Vec`, `Box`, `Option`, `usize`, `std`, or `Model`) are kept free, so
+a Bend type with one of those names gets a number (`Vec2`, `Box2`) or, for a
+user `String`, `OwnString`. User names starting with internal prefixes (`b2r_`
+or `rt_list_`) get a `b_` prefix so they never shadow generated bindings in
+Rust, WGSL, or WebAssembly glue.
 If you call a type `Text`, Bend's `String` becomes `Text2`. A constructor with
 the name of a type, or with one that Rattle keeps for itself, gets `Mk` in
 front, as in `MkUnit`. When two imports
@@ -245,9 +251,14 @@ uses one array twice. `Array.join(a, b)` returns `a`, but the call that gives
 
 The translation picks one order, that of Bend's single-threaded JavaScript
 runtime. Arguments and fields run from left to right. In `l r = f(a) g(a)`,
-`f` runs first. A match runs only the chosen arm. A `let` used in just one
-arm runs before the choice, even when the other arm wins. An unused `let`
-does not run. If it was the only use of another `let`, neither runs.
+`f` runs first. A match — including a match on number, character, or string
+literals — runs only the chosen arm. `Bool.pick` is a function call, so it
+evaluates its condition and both branch arguments from left to right before
+choosing; when it returns a function applied to arguments, those arguments run
+once and only the chosen function runs. A `let` used in just one arm runs
+before the choice, even when the other arm wins, and a bound zero-argument
+array producer or literal runs once rather than being duplicated at each use.
+An unused `let` does not run. If it was the only use of another `let`, neither runs.
 
 This is one answer Bend can give. When two lanes race on a cell, running
 them together can give another. The proof is for the fixed order. It does

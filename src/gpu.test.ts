@@ -140,6 +140,27 @@ describe("the kernels of a module", () => {
     expect(loopTick).not.toContain("atomicLoad");
   });
 
+  test("never collides with writer names in WGSL planning or codegen", async () => {
+    const ir = await translate(
+      "def sum_gpu(+b2r_gpu0: U32, n: Nat) -> U32:\n  match n:\n    case 0n: b2r_gpu0\n    case 1n+p: U32.add(sum_gpu(b2r_gpu0, p), b2r_gpu0)\n" +
+      "def wgsl_names(+P: U32, +S: U32, +ctl: U32, +tin: U32, +tout: U32, +ain: U32, +aout: U32, +nodes: U32, +heap: U32, +shadow: U32, +pc: U32, +fp: U32, +sp: U32, +steps: U32, +limit: U32, +stop_at: U32, +dead: U32, +returning: U32, +forking: U32, +cur: U32, +y_node: U32, +y_cap: U32, +kid_gen: U32, +t_parent: U32, +t_slot: U32, +t_id: U32, +t_gen: U32, +t_solo: U32, +t_width: U32, +ret: U32, +loc_at: U32, +loc_sz: U32, +loc_live: U32, +loc_have: U32, +loc_in: U32, +b2r_gpu0: U32, +b2r_gpu1: U32, +def0: U32, +s0: U32, +t0: U32, +v0: U32, +a0: U32, +r0: U32, +m0: U32, +n0: U32, +k0: U32) -> U32:\n" +
+      "  U32.add(U32.add(U32.add(P, S), U32.add(ctl, tin)), U32.add(U32.add(tout, ain), U32.add(aout, U32.add(nodes, U32.add(heap, U32.add(shadow, U32.add(pc, U32.add(fp, U32.add(sp, U32.add(steps, U32.add(limit, U32.add(stop_at, U32.add(dead, U32.add(returning, U32.add(forking, U32.add(cur, U32.add(y_node, U32.add(y_cap, U32.add(kid_gen, U32.add(t_parent, U32.add(t_slot, U32.add(t_id, U32.add(t_gen, U32.add(t_solo, U32.add(t_width, U32.add(ret, U32.add(loc_at, U32.add(loc_sz, U32.add(loc_live, U32.add(loc_have, U32.add(loc_in, U32.add(b2r_gpu0, U32.add(b2r_gpu1, U32.add(def0, U32.add(s0, U32.add(t0, U32.add(v0, U32.add(a0, U32.add(r0, U32.add(m0, U32.add(n0, k0)))))))))))))))))))))))))))))))))))))))))\n" +
+      "def step(+x: U32) -> U32:\n  U32.add(x, 1)\n" +
+      "def pause(+x: U32) -> U32:\n  U32.add(x, 2)\n" +
+      "def run(+x: U32) -> U32:\n  U32.add(step(x), pause(x))\n" +
+      "def probe(+x: U32, n: Nat) -> U32:\n  U32.add(sum_gpu!(x, n), U32.add(run!(x), wgsl_names!(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x)))");
+    const plan = planKernel(ir, "sum_gpu");
+    const param = plan.root.def.params[0]!.rustName;
+    expect(param).toBe("b_b2r_gpu0");
+    // Synthetic let bindings in named() use runtimeName and never share a name with the parameter.
+    const bodyText = JSON.stringify(plan.root.body);
+    expect(bodyText).toContain('"bindings":[{"name":"b2r_gpu0 runtime"');
+    expect(bodyText).toContain('{"kind":"Var","name":"b_b2r_gpu0"}');
+    const { kernels, refused } = gpuKernels(ir);
+    expect(refused).toEqual([]);
+    expect(kernels.map((k) => k.fn).sort()).toEqual(["run", "sum_gpu", "wgsl_names"]);
+  });
+
   test("packs flat parameters past 255 words into one array, and refuses what exceeds WGSL or stack limits", async () => {
     const types = "type W8 is Data:\n  W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}\n" +
       "type W32 is Data:\n  W32{b0: W8, b1: W8, b2: W8, b3: W8}\n" +
@@ -182,6 +203,38 @@ describe("the parts of a kernel", () => {
     const lets: IrExpr = { kind: "Let", bindings: [{ name: "a", value: call("write") }, { name: "kept", value: call("f") }, { name: "b", value: call("h", name("a")) }], body };
     expect(prune(lets)).toEqual({ kind: "Let", bindings: [{ name: "kept", value: call("f") }], body });
     expect(prune({ kind: "Let", bindings: [{ name: "a", value: call("write") }], body: { kind: "U32Lit", value: 3 } })).toEqual({ kind: "U32Lit", value: 3 });
+    const strict: IrExpr = { kind: "Let", strict: true, bindings: [{ name: "a", value: call("write") }], body: { kind: "U32Lit", value: 3 } };
+    expect(prune(strict)).toEqual(strict);
+    const par: IrExpr = { kind: "Let", parallel: true, bindings: [{ name: "a", value: call("w1") }, { name: "b", value: call("w2", name("a")) }], body: name("b") };
+    expect(prune(par)).toEqual({ kind: "Let", parallel: true, bindings: [{ name: "b", value: call("w2", name("a")) }], body: name("b") });
+  });
+
+  test("evaluates Bool.pick strictly in WGSL across flat, loop, and suspending kernels", async () => {
+    const ir = await translate(
+      "def read0(p: Array<U32> & U32) -> U32:\n  (_, v) = p\n  v\n" +
+      "def set_rec(n: Nat, a: Array<U32>, v: U32) -> Array<U32>:\n  match n:\n    case 0n: Array.set(U32, a, 0, v)\n    case 1n+p: set_rec(p, a, v)\n" +
+      "@unsafe\ndef pick_flat(p: Array<U32> & Array<U32>, c: Bool) -> U32:\n  (+a1, a2) = p\n" +
+      "  a1b = Bool.pick(Array<U32>, c, Array.set(U32, a1, 0, 111), Array.set(U32, a1, 0, 222))\n  read0(Array.get(U32, Array.join(U32, a1b, a2), 0))\n" +
+      "@unsafe\ndef pick_susp(p: Array<U32> & Array<U32>, c: Bool, +n: Nat) -> U32:\n  (+a1, a2) = p\n" +
+      "  a1b = Bool.pick(Array<U32>, c, set_rec(n, a1, 111), set_rec(n, a1, 222))\n  read0(Array.get(U32, Array.join(U32, a1b, a2), 0))\n" +
+      "def k_flat(a: Array<U32>, c: Bool) -> U32:\n  pick_flat(Array.fork(U32, a), c)\n" +
+      "def k_susp(a: Array<U32>, c: Bool, +n: Nat) -> U32:\n  pick_susp(Array.fork(U32, a), c, n)\n" +
+      marked({ k_flat: "(a: Array<U32>, c: Bool) -> U32:\n  k_flat(a, c)", k_susp: "(a: Array<U32>, c: Bool, +n: Nat) -> U32:\n  k_susp(a, c, n)" }));
+    const { kernels, refused } = gpuKernels(ir);
+    expect(refused).toEqual([]);
+    const byName = new Map(kernels.map((k) => [k.fn, k.wgsl]));
+    const fnText = (wgsl: string, marker: string) => {
+      const at = wgsl.indexOf(marker);
+      return wgsl.slice(at, wgsl.indexOf("\n}\n", at));
+    };
+    const flatBody = fnText(byName.get("k_flat")!, "// pick_flat");
+    expect(flatBody).toContain("select(");
+    expect(flatBody.indexOf("111u")).toBeLessThan(flatBody.indexOf("222u"));
+    expect(flatBody.indexOf("222u")).toBeLessThan(flatBody.indexOf("select("));
+    expect(flatBody).not.toContain("} else {");
+    const suspWgsl = byName.get("k_susp")!;
+    const suspSegs = suspWgsl.slice(suspWgsl.indexOf("fn s1()"), suspWgsl.indexOf("fn run()"));
+    expect(suspSegs).toContain("select(");
   });
 
   test("has one NaN, as the words from wasm do", () => {

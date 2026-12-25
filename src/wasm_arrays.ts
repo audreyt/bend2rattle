@@ -57,12 +57,12 @@ export class FlatArrays {
   cellOps(adt: IrAdt, block: string): string {
     const [none, more] = adt.ctors.map((c) => c.shortName);
     return `impl ${adt.shortName} {
-    pub fn into_vec(self) -> Vec<${block}> {
+    pub fn into_vec(self) -> ::std::vec::Vec<${block}> {
         match self {
             Self::Flat(v) => v,
-            Self::${none} => Vec::new(),
+            Self::${none} => ::std::vec::Vec::new(),
             mut list => {
-                let mut v = Vec::new();
+                let mut v = ::std::vec::Vec::new();
                 while let Self::${more}(b, rest) = list { v.push(b); list = *rest; }
                 v
             }
@@ -73,7 +73,7 @@ export class FlatArrays {
         match self {
             Self::Flat(mut v) if !v.is_empty() => {
                 let head = v.remove(0);
-                Self::${more}(head, Box::new(Self::Flat(v)))
+                Self::${more}(head, ::std::boxed::Box::new(Self::Flat(v)))
             }
             Self::Flat(_) => Self::${none},
             list => list,
@@ -91,7 +91,7 @@ export class FlatArrays {
   operations(adt: IrAdt, item: string): string {
     const [leaf, node] = adt.ctors.map((c) => c.shortName);
     return `impl ${adt.shortName} {
-    pub fn leaf(item: ${item}) -> Self { Self::Flat(vec![item]) }
+    pub fn leaf(item: ${item}) -> Self { Self::Flat(::std::vec![item]) }
 
     /// Two perfect halves of one length are a perfect tree. Any other two stay a node.
     pub fn node(xs: Self, ys: Self) -> Self {
@@ -100,7 +100,7 @@ export class FlatArrays {
                 xs.extend(ys);
                 Self::Flat(xs)
             }
-            (xs, ys) => Self::${node}(Box::new(xs), Box::new(ys)),
+            (xs, ys) => Self::${node}(::std::boxed::Box::new(xs), ::std::boxed::Box::new(ys)),
         }
     }
 
@@ -109,7 +109,7 @@ export class FlatArrays {
         match self {
             Self::Flat(mut xs) if xs.len() > 1 => {
                 let ys = xs.split_off(xs.len() / 2);
-                Self::${node}(Box::new(Self::Flat(xs)), Box::new(Self::Flat(ys)))
+                Self::${node}(::std::boxed::Box::new(Self::Flat(xs)), ::std::boxed::Box::new(Self::Flat(ys)))
             }
             Self::Flat(mut xs) => Self::${leaf}(xs.pop().unwrap()),
             tree => tree,
@@ -176,15 +176,15 @@ ${[...steps, answer].map((line) => `            ${line}`).join("\n")}
         const [depth, value] = [a, i];
         // The tree would need as much room and more, so what does not fit stops here as it does there.
         return `{
-        let b2r_length = u32::try_from(${depth}).ok().and_then(|depth| 1usize.checked_shl(depth)).expect("an Array of 2^d items does not fit");
-        ${name}::Flat(vec![${value}; b2r_length])
+        let b2r_length = <u32 as ::core::convert::TryFrom<_>>::try_from(${depth}).ok().and_then(|depth| 1usize.checked_shl(depth)).expect("an Array of 2^d items does not fit");
+        ${name}::Flat(::std::vec![${value}; b2r_length])
     }`;
       }
       case "size":
         return takes(array) ? path(["let b2r_size = b2r_items.len() as u32;"], pair({ kind: "U32" })?.(flat, "b2r_size")) : body;
       case "swap":
         if (!takes(array, { kind: "U32" }, item)) return body;
-        return path([at, `let b2r_old = std::mem::replace(&mut b2r_items[b2r_at], ${v});`], pair(item)?.(flat, "b2r_old"));
+        return path([at, `let b2r_old = ::std::mem::replace(&mut b2r_items[b2r_at], ${v});`], pair(item)?.(flat, "b2r_old"));
       case "set":
         if (!takes(array, { kind: "U32" }, item) || !same(def.returnType, array)) return body;
         return path([at, `b2r_items[b2r_at] = ${v};`], flat);

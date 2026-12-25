@@ -113,6 +113,16 @@ interface Scope {
 
 type Then = (value: IrExpr, cells: IrExpr) => IrExpr;
 
+function patternBinds(p: Extract<IrExpr, { kind: "Match" }>["arms"][number]["pattern"]): string[] {
+  switch (p.kind) {
+    case "Wildcard": return p.bind ? [p.bind] : [];
+    case "Some": case "NatSucc": return [p.bind];
+    case "ListCons": return [p.head, p.tail];
+    case "Ctor": return p.binds;
+    default: return [];
+  }
+}
+
 // Bend counts uses in every arm and every live argument, but not in
 // the value of another unused let. Do this before introducing cells.
 function liveLets(body: IrExpr) {
@@ -130,13 +140,26 @@ function liveLets(body: IrExpr) {
         const inner = new Map(scope);
         for (const b of e.bindings) inner.set(b.name, b);
         visit(e.body, inner);
-        for (const b of e.bindings.toReversed()) {
-          inner.delete(b.name);
-          if (used.has(b)) visit(b.value, inner);
+        if (e.parallel) {
+          for (const b of e.bindings) if (e.strict || used.has(b)) { used.add(b); visit(b.value, scope); }
+        } else {
+          for (const b of e.bindings.toReversed()) {
+            if (scope.has(b.name)) inner.set(b.name, scope.get(b.name)!);
+            else inner.delete(b.name);
+            if (e.strict || used.has(b)) { used.add(b); visit(b.value, inner); }
+          }
         }
         return;
       }
-      case "Match": walk(e.scrutinee); return e.arms.forEach((a) => walk(a.body));
+      case "Match":
+        walk(e.scrutinee);
+        return e.arms.forEach((a) => {
+          const names = patternBinds(a.pattern);
+          if (!names.length) return walk(a.body);
+          const arm = new Map(scope);
+          for (const n of names) arm.delete(n);
+          visit(a.body, arm);
+        });
       case "If": walk(e.cond); walk(e.thenBranch); return walk(e.elseBranch);
       case "Prim": case "Call": case "Ctor": return e.args.forEach(walk);
       default: return;
@@ -149,8 +172,9 @@ function liveLets(body: IrExpr) {
 function sequence({ layout, store, workers, locals, result, reader, d }: Scope, initial: IrExpr): IrExpr {
   const live = liveLets(d.body);
   const finish: Then = (value, cells) => make(result, value, cells);
+  const direct = new WeakMap<Then, IrAdt>([[finish, result]]);
   const bind = (pair: IrAdt, effect: IrExpr, then: Then): IrExpr => {
-    if (then === finish) return effect;
+    if (direct.get(then) === pair) return effect;
     const value = locals.claim("value");
     const cells = locals.claim("cells");
     return unpack(pair, effect, [value, cells], then(ref(value), ref(cells)));
@@ -161,14 +185,20 @@ function sequence({ layout, store, workers, locals, result, reader, d }: Scope, 
     const tree = layout.trees.get(label(p.type));
     if (tree) subtrees.set(p.rustName, tree);
   }
-  const visit = (e: IrExpr, cells: IrExpr, then: Then): IrExpr => {
+  const pure = (x: IrExpr): boolean => !mentions(x, (y) =>
+    (y.kind === "Call" && workers.has(y.fn)) ||
+    (y.kind === "Ctor" && layout.trees.has(y.adt)) ||
+    (y.kind === "Match" && y.arms[0]?.pattern.kind === "Ctor" && layout.trees.has(y.arms[0].pattern.adt)) ||
+    (y.kind === "Var" && subtrees.has(y.name)) ||
+    y.kind === "Impossible");
+  const visit = (e: IrExpr, cells: IrExpr, then: Then, target: IrAdt = result): IrExpr => {
     const each = (args: IrExpr[], done: (xs: IrExpr[], state: IrExpr) => IrExpr, xs: IrExpr[] = [], state = cells): IrExpr => {
       const arg = args[xs.length];
       if (!arg) return done(xs, state);
       if (e.kind === "Call" && e.fn === d.shortName && reader === xs.length && arg.kind === "Var" && subtrees.has(arg.name)) {
         return each(args, done, [...xs, arg], state);
       }
-      return visit(arg, state, (value, next) => each(args, done, [...xs, value], next));
+      return visit(arg, state, (value, next) => each(args, done, [...xs, value], next), target);
     };
     switch (e.kind) {
       case "Var": {
@@ -196,20 +226,47 @@ function sequence({ layout, store, workers, locals, result, reader, d }: Scope, 
       case "Let": {
         const step = (i: number, state: IrExpr): IrExpr => {
           const b = e.bindings[i];
-          if (!b) return visit(e.body, state, then);
+          if (!b) return visit(e.body, state, then, target);
           if (!live.has(b)) return step(i + 1, state);
           return visit(b.value, state, (value, next) => ({
             kind: "Let", bindings: [{ name: b.name, value, type: b.type && layout.inner(b.type) }], body: step(i + 1, next),
-          }));
+          }), target);
         };
         return step(0, cells);
       }
       // Bool.pick is a call. Its arguments run before its match on the
-      // boolean. The other Ifs (cmp and divmod) have pure alternatives.
-      case "If": return each([e.cond, e.thenBranch, e.elseBranch], (args, next) => then({
-        kind: "If", cond: at(args, 0), resultType: layout.inner(e.resultType),
-        thenBranch: at(args, 1), elseBranch: at(args, 2),
-      }, next));
+      // boolean. Any other If (literal match, cmp, divmod) only runs its taken branch.
+      case "If": {
+        if (e.strict) {
+          return each([e.cond, e.thenBranch, e.elseBranch], (args, next) => then({
+            kind: "If", cond: at(args, 0), resultType: layout.inner(e.resultType),
+            thenBranch: at(args, 1), elseBranch: at(args, 2), strict: true,
+          }, next));
+        }
+        if (pure(e.thenBranch) && pure(e.elseBranch)) {
+          return visit(e.cond, cells, (cond, next) => then({
+            kind: "If", cond, resultType: layout.inner(e.resultType), ...(e.literal && { literal: true }),
+            thenBranch: visit(e.thenBranch, next, (v) => v, target),
+            elseBranch: visit(e.elseBranch, next, (v) => v, target),
+          }, next), target);
+        }
+        const pair = direct.get(then) ?? store.result(layout.inner(e.resultType));
+        let done: Then;
+        if (direct.get(then) === pair) done = then;
+        else {
+          done = (value, next) => make(pair, value, next);
+          direct.set(done, pair);
+        }
+        const build = (x: Extract<IrExpr, { kind: "If" }>, state: IrExpr): IrExpr =>
+          visit(x.cond, state, (cond, next) => ({
+            kind: "If", cond, resultType: type(pair.shortName), ...(x.literal && { literal: true }),
+            thenBranch: visit(x.thenBranch, next, done, pair),
+            elseBranch: x.elseBranch.kind === "If" && !x.elseBranch.strict
+              ? build(x.elseBranch, next)
+              : visit(x.elseBranch, next, done, pair),
+          }), pair);
+        return bind(pair, build(e, cells), then);
+      }
       case "Match": {
         const direct = e.scrutinee.kind === "Var" && subtrees.has(e.scrutinee.name);
         const pattern = e.arms[0]?.pattern;
@@ -220,16 +277,16 @@ function sequence({ layout, store, workers, locals, result, reader, d }: Scope, 
             if (p.kind !== "Ctor") {
               if (tree && p.kind === "Wildcard" && p.bind) {
                 if (!direct) return { pattern: { kind: "Wildcard" } as const, body: {
-                  kind: "Let" as const, bindings: [{ name: p.bind, value }], body: visit(body, next, then),
+                  kind: "Let" as const, bindings: [{ name: p.bind, value }], body: visit(body, next, then, target),
                 } };
                 if (mentions(body, (x) => x.kind === "Var" && x.name === p.bind)) {
                   const part = locals.claim("part");
                   const after = locals.claim("cells");
                   return { pattern: { ...p, bind: part }, body: unpack(store.result(nat), store.add(tree, ref(part), next),
-                    [p.bind, after], visit(body, ref(after), then)) };
+                    [p.bind, after], visit(body, ref(after), then, target)) };
                 }
               }
-              return { pattern: p, body: visit(body, next, then) };
+              return { pattern: p, body: visit(body, next, then, target) };
             }
             const mapped = layout.variant(p, !!tree);
             if (tree && p.ctor !== first(layout.original(p.adt)).shortName) {
@@ -238,7 +295,7 @@ function sequence({ layout, store, workers, locals, result, reader, d }: Scope, 
               const binds = [...p.binds];
               const half = (i: number, state: IrExpr): IrExpr => {
                 const name = p.binds[i];
-                if (!name) return visit(body, state, then);
+                if (!name) return visit(body, state, then, target);
                 if (!mentions(body, (x) => x.kind === "Var" && x.name === name)) return half(i + 1, state);
                 if (direct && mentions(body, (x) => {
                   const arg = x.kind === "Call" && x.fn === d.shortName && x.args[reader];
@@ -254,12 +311,12 @@ function sequence({ layout, store, workers, locals, result, reader, d }: Scope, 
               };
               return { pattern: { ...mapped, binds }, body: half(0, next) };
             }
-            return { pattern: mapped, body: visit(body, next, then) };
+            return { pattern: mapped, body: visit(body, next, then, target) };
           }),
         });
-        return direct ? match(e.scrutinee, cells) : visit(e.scrutinee, cells, match);
+        return direct ? match(e.scrutinee, cells) : visit(e.scrutinee, cells, match, target);
       }
-      case "Impossible": return store.impossible(type(result.shortName));
+      case "Impossible": return store.impossible(type(target.shortName));
       case "NatLit": case "BoolLit": case "U32Lit": case "F32Lit": return then(e, cells);
       default: throw new Bend2RattleUnsupportedError(d.shortName, `cannot sequence ${e.kind} with shared arrays`);
     }

@@ -104,6 +104,10 @@ class Specializer {
   private remaining = LIMIT;
   /** How often each callback was called in it. */
   private readonly copies = new Map<LTerm, number>();
+  private readonly constantDefs = new Map<string, boolean>();
+  private readonly arrayDefs = new Map<string, boolean>();
+  private readonly directArrayCtors = new Set<string>();
+  private readonly arrayCtors: ReadonlySet<string>;
   private next = 0;
 
   constructor(
@@ -117,6 +121,8 @@ class Specializer {
   ) {
     this.templates = instances(bundle, structural !== undefined);
     this.special = new Set([...helpers.keys(), ...curried.keys(), ...this.templates.keys()]);
+    const array = bundle.book.tlds.Array;
+    this.arrayCtors = new Set(array?.$ === "ADT" ? array.c.map((c) => c.k) : []);
   }
 
   private fresh() {
@@ -296,14 +302,53 @@ class Specializer {
               this.reduce(cond, [], depth + 1)));
           }
           if (this.structural) result = this.structural.arrows(result);
-          for (const _arg of tail) {
+          if (!this.structural) {
+            for (const _arg of tail) {
+              if (result.$ !== "All") {
+                throw new Bend2RattleUnsupportedError(term.k, "unknown callback result type");
+              }
+              result = result.B;
+            }
+            return [result, this.reduce(cond, [], depth + 1), this.reduce(yes, tail, depth + 1),
+              this.reduce(no, tail, depth + 1)].reduce<LTerm>(app, term);
+          }
+          const kept: { readonly k: string; readonly i: number; readonly v: LTerm }[] = [];
+          const condVal = this.reduce(cond, [], depth + 1);
+          let condArg: LTerm = condVal;
+          const tailArgs: Suspension[] = [];
+          for (const arg of tail) {
             if (result.$ !== "All") {
               throw new Bend2RattleUnsupportedError(term.k, "unknown callback result type");
             }
-            result = result.B;
+            const expected = result.A;
+            const erased = result.q.$ === "None" || isStatic(expected);
+            if (!erased && this.structural.isFunction(expected)) {
+              result = result.B;
+              tailArgs.push(arg);
+              continue;
+            }
+            const v = this.reduce(arg, [], depth + 1);
+            result = erased ? substitute(result.B, result.i, v) : result.B;
+            if (erased || v.$ === "Var" || this.isProofValue(v) || this.isConstant(v) || this.isFunctionValue(v)) {
+              tailArgs.push(suspend(v));
+              continue;
+            }
+            const { i, k } = this.fresh();
+            kept.push({ k, i, v: v.$ === "Ctr" || matches(v) ? { $: "Ann", x: v, T: expected } : v });
+            tailArgs.push(suspend({ $: "Var", k, i }));
           }
-          return [result, this.reduce(cond, [], depth + 1), this.reduce(yes, tail, depth + 1),
-            this.reduce(no, tail, depth + 1)].reduce<LTerm>(app, term);
+          if (kept.length > 0 && condVal.$ !== "Var" && !this.isConstant(condVal)) {
+            const { i, k } = this.fresh();
+            kept.unshift({ k, i, v: condVal });
+            condArg = { $: "Var", k, i };
+          }
+          this.expanded(term);
+          const body = app(
+            match([["True", this.reduce(yes, tailArgs, depth + 1)], ["False", this.reduce(no, tailArgs, depth + 1)]]),
+            condArg,
+          );
+          if (kept.length === 0) return body;
+          return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f: body, e: true };
         }
         return proceed(term);
       }
@@ -325,6 +370,20 @@ class Specializer {
       case "All": {
         const inner = new Map(scope);
         if (term.$ === "Lam" && args[0]) {
+          if (this.structural && term.q?.$ !== "None" && !this.deferArg(args[0]) &&
+              (uses(term.f, term.i) > 1 || this.touchesArray(args[0]))) {
+            const v = this.reduce(args[0], [], depth + 1);
+            if (v.$ !== "Var" && !this.isConstant(v) && !this.isTypeTerm(v) && !this.isProofValue(v) && !this.isFunctionValue(v) &&
+                !matches(v) && (v.$ !== "Ctr" || this.arrayCtors.has(v.k))) {
+              const { i, k } = this.fresh();
+              inner.set(term.i, suspend({ $: "Var", k, i }));
+              const f = this.reduce({ term: term.f, scope: inner }, args.slice(1), depth + 1);
+              if (this.isTypeTerm(f)) return substitute(f, i, v);
+              return { $: "Let", k: [k], i: [i], q: [{ $: "Many" }], v: [v], f, e: true };
+            }
+            inner.set(term.i, suspend(v));
+            return { node: { term: term.f, scope: inner }, args: args.slice(1) };
+          }
           inner.set(term.i, args[0]);
           return { node: { term: term.f, scope: inner }, args: args.slice(1) };
         }
@@ -813,7 +872,8 @@ class Specializer {
     const kept: { readonly k: string; readonly i: number; readonly v: LTerm }[] = [];
     let type = def.type;
     const actual = args.map((arg, n): Suspension => {
-      const binder = binders[n];
+      if (this.structural && type.$ !== "All") type = this.structural.arrows(type);
+      const binder = type.$ === "All" ? type : binders[n];
       const expected = type.$ === "All" ? type.A : undefined;
       // Expand a function where it is called.
       if (!expected || (!capture && binder?.q.$ !== "None" && this.structural!.isFunction(expected))) {
@@ -822,7 +882,7 @@ class Specializer {
       }
       const v = this.reduce(arg, [], depth + 1);
       if (type.$ === "All") type = type.q.$ === "None" || isStatic(type.A) ? substitute(type.B, type.i, v) : type.B;
-      if (!binder || binder.q.$ === "None" || isStatic(binder.A) || v.$ === "Var" || this.isProofValue(v) || (!capture && (isConstant(v) || this.isFunctionValue(v)))) return suspend(v);
+      if (!binder || binder.q.$ === "None" || isStatic(binder.A) || v.$ === "Var" || this.isProofValue(v) || (!capture && (this.isConstant(v) || this.isFunctionValue(v)))) return suspend(v);
       const { i, k } = this.fresh();
       if (capture) this.noteFunction(i, expected);
       // A constructor alone does not say which copy of its datatype it builds.
@@ -831,7 +891,7 @@ class Specializer {
     });
     const f = this.reduce(suspend(def.body), actual, depth + 1);
     if (kept.length === 0) return f;
-    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f };
+    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map(() => ({ $: "Many" })), v: kept.map((b) => b.v), f, e: true };
   }
 
   /** Whether this function and the one being entered call each other, and this is the one to fold. */
@@ -863,7 +923,9 @@ class Specializer {
     const known = this.references.get(name);
     if (known) return known;
     const def = this.definition(name);
-    const found = collectNames(def?.v && !isNative(name) ? this.bundle.bend.term_lower(def.v, 0) : undefined);
+    const body = def?.v && !isNative(name) ? this.bundle.bend.term_lower(def.v, 0) : undefined;
+    const found = collectNames(body);
+    if (body && this.hasArrayCtor(body)) this.directArrayCtors.add(name);
     this.references.set(name, found);
     return found;
   }
@@ -883,7 +945,7 @@ class Specializer {
       const node = { term: x, scope };
       const v = this.reduce(node, [], depth + 1);
       const T = x.$ === "App" ? this.note(node)?.() : undefined;
-      if (isConstant(v) || this.isFunctionValue(v) || this.isProofValue(v) || (T && this.structural?.arrows(T).$ === "All")) {
+      if (this.isConstant(v) || this.isTypeTerm(v) || this.isFunctionValue(v) || this.isProofValue(v) || (T && this.structural?.arrows(T).$ === "All")) {
         inner.set(term.i[j]!, suspend(v));
         continue;
       }
@@ -897,6 +959,113 @@ class Specializer {
     // The values were reduced where the let stands, so they still do not see each other.
     return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map((b) => b.q), v: kept.map((b) => b.v), f,
       ...(term.p && { p: true }) };
+  }
+
+  /** Whether `term` stands for a type or quantity rather than a run-time value. */
+  private isTypeTerm(term: LTerm): boolean {
+    if (term.$ === "ADT" || term.$ === "All" || term.$ === "Typ" || term.$ === "Qnt" || term.$ === "Qua" || term.$ === "Min" || term.$ === "Eql") return true;
+    if (term.$ === "Ann") return this.isTypeTerm(term.x);
+    const { head } = unapply(term);
+    return head.$ === "Ref" && (head.k.startsWith("#") || this.bundle.book.tlds[head.k]?.$ === "ADT" || this.structural?.isTypeLevel(head.k) === true);
+  }
+
+  private hasArrayCtor(term: unknown): boolean {
+    if (this.arrayCtors.size === 0 || typeof term !== "object" || term === null) return false;
+    if ("$" in term && term.$ === "Ctr" && "k" in term && typeof term.k === "string" && this.arrayCtors.has(term.k)) return true;
+    return Object.values(term).some((t) => this.hasArrayCtor(t));
+  }
+
+  private defTouchesArray(name: string): boolean {
+    const known = this.arrayDefs.get(name);
+    if (known !== undefined) return known;
+    const seen = new Set<string>();
+    const queue = [name];
+    for (let cur = queue.pop(); cur !== undefined; cur = queue.pop()) {
+      if (cur.startsWith("Array.")) {
+        this.arrayDefs.set(name, true);
+        return true;
+      }
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const cached = this.arrayDefs.get(cur);
+      if (cached === true) {
+        this.arrayDefs.set(name, true);
+        return true;
+      }
+      if (cached === false) continue;
+      const nexts = this.callees(cur);
+      if (this.directArrayCtors.has(cur)) {
+        this.arrayDefs.set(name, true);
+        return true;
+      }
+      for (const next of nexts) if (!seen.has(next)) queue.push(next);
+    }
+    this.arrayDefs.set(name, false);
+    return false;
+  }
+
+  private touchesArray({ term, scope }: Suspension, seen = new Set<Suspension>()): boolean {
+    if (this.arrayCtors.size === 0) return false;
+    switch (term.$) {
+      case "Ref":
+        return this.defTouchesArray(term.k);
+      case "Ctr":
+        return this.arrayCtors.has(term.k) || term.x.some((x) => this.touchesArray({ term: x, scope }, seen));
+      case "Var": {
+        const bound = scope.get(term.i);
+        if (!bound || seen.has(bound)) return false;
+        seen.add(bound);
+        return this.touchesArray(bound, seen);
+      }
+      case "App":
+        return this.touchesArray({ term: term.f, scope }, seen) || this.touchesArray({ term: term.x, scope }, seen);
+      case "Ann":
+        return this.touchesArray({ term: term.x, scope }, seen);
+      case "Let":
+        return term.v.some((v) => this.touchesArray({ term: v, scope }, seen)) || this.touchesArray({ term: term.f, scope }, seen);
+      case "Switch":
+        return term.rows.some((r) => this.touchesArray({ term: r.test, scope }, seen) || this.touchesArray({ term: r.body, scope }, seen)) ||
+          this.touchesArray({ term: term.fallback, scope }, seen);
+      case "Mat":
+        return this.touchesArray({ term: term.h, scope }, seen) || this.touchesArray({ term: term.m, scope }, seen);
+      default:
+        return false;
+    }
+  }
+
+  /** Built from non-array constructors, literals, static types, or pure constant 0-arg defs. */
+  private isConstant(term: LTerm): boolean {
+    if (term.$ === "Text" || term.$ === "Values") return true;
+    if (term.$ === "Ref") {
+      if (term.b) return false;
+      if (this.isTypeTerm(term)) return true;
+      return this.isConstantDef(term.k);
+    }
+    if (term.$ === "Ctr") {
+      if (this.arrayCtors.has(term.k)) return false;
+      return term.x.every((x) => this.isConstant(x));
+    }
+    return false;
+  }
+
+  private isConstantDef(name: string): boolean {
+    const known = this.constantDefs.get(name);
+    if (known !== undefined) return known;
+    this.constantDefs.set(name, false);
+    const def = this.definition(name);
+    if (!def?.v || def.n !== 0 || def.i) return false;
+    let body = this.bundle.bend.term_lower(def.v, 0);
+    while (body.$ === "Ann") body = body.x;
+    const constant = this.isConstant(body);
+    this.constantDefs.set(name, constant);
+    return constant;
+  }
+
+  /** Whether a lambda argument should stay suspended rather than being evaluated into a let. */
+  private deferArg({ term, scope }: Suspension): boolean {
+    if (term.$ === "Var") return !scope.has(term.i);
+    if (term.$ === "Lam" || term.$ === "Mat" || term.$ === "Efq" || term.$ === "Rfl" || term.$ === "Text" || term.$ === "Values") return true;
+    return this.isTypeTerm(term) || this.isFunctionValue(term);
   }
 
   private isProofValue(term: LTerm): boolean {
@@ -913,13 +1082,18 @@ class Specializer {
     if (term.$ === "Lam" || term.$ === "Mat" || term.$ === "Efq") return true;
     let head: LTerm = term;
     let count = 0;
+    const args: LTerm[] = [];
     while (head.$ === "App") {
+      args.unshift(head.x);
       head = head.f;
       count++;
     }
     if (term.$ === "Ctr") return term.x.some((x) => this.isFunctionValue(x));
     if (term.$ === "Ann") return this.isFunctionValue(term.x);
     if (term.$ === "Let") return this.isFunctionValue(term.f);
+    if (head.$ === "Ref" && head.k === "Bool.pick" && count === 4 && this.structural) {
+      return this.structural.isFunction(args[0]!) || this.structural.program(args[0]!) !== undefined;
+    }
     // A match in function position can still return a function. In
     // particular, the two arguments that run an IO program go to each arm.
     if (this.closures && head.$ === "Mat" && count === 1) {
@@ -1038,11 +1212,6 @@ function matches(term: LTerm): boolean {
   if (term.$ === "Let") return matches(term.f);
   const { head } = unapply(term);
   return head.$ === "Mat" || head.$ === "Efq";
-}
-
-/** Built from constructors only, so there is nothing to compute. */
-function isConstant(term: LTerm): boolean {
-  return term.$ === "Text" || term.$ === "Values" || term.$ === "Ref" || (term.$ === "Ctr" && term.x.every(isConstant));
 }
 
 /** Whether a program can go one of several ways here. */

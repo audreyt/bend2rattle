@@ -11,9 +11,43 @@ rustup target add wasm32-unknown-unknown
 bend2rattle --structural --wasm --kernel kernel.bend --crate-name example --out example
 ```
 
-The Rattle code that bend2rattle writes has **not changed**. For all 778 small libraries (5,186
-files) and for all 1,372 programs of Bend's repository that are translated, 0.1.0 and 0.2.0 write
-the same bytes, so everything that Rattle proved for 0.1.0 still counts.
+For the 778 small libraries, 767 write the exact same bytes as 0.1.0, none are lost, and 11 change
+because of the fixes below (5 rename user types colliding with Rust's prelude such as `Vec` and
+`Box`, 5 escape user names starting with `b2r_` — one overlaps with `Box`, 1 fixes `Bool.pick`
+returning a function, and 1 binds a zero-argument call once). For the programs of Bend's repository
+compared locally (1,370 translated on both), 1,336 write the same bytes, none are lost, and 34
+change (29 rename types or constructors colliding with Rust prelude or support names, and 5 bind
+zero-argument or array-producing calls once).
+
+### Fixed since 0.1.0
+
+* **Shared-array literal `match` ran every branch.** In programs with `Array.fork` or `@unsafe`
+  aliased arrays, matching on number, character, or string literals (or a lazy `if` over shared
+  arrays) evaluated every arm before picking the result, producing wrong answers in both
+  `specs/Lib.antt` and `src/kernel.rt`. Only programs with shared arrays and a literal `match` (or
+  lazy `if` such as `Nat.divmod` over shared arrays) were affected; `--read-back` already refused
+  shared arrays.
+* **Zero-argument array producers and literals were duplicated.** Binding a zero-argument function
+  that allocates an array (such as `+a = fresh()`), an `ALeaf`/`ANode` constructor, or a curried
+  array argument and using it more than once created distinct arrays instead of sharing one, in both
+  `specs/Lib.antt` and `src/kernel.rt`. Only `@unsafe` programs that aliased such a binding (or
+  bound a non-constant zero-argument call expecting it to run once) were affected; `--read-back`
+  already refused `@unsafe` shared arrays.
+* **`Bool.pick` returning a function and unused higher-order call arguments over shared arrays.**
+  Applying `Bool.pick(A -> B, c, f, g)(arg)` duplicated `arg` and ran both branches, and an unused
+  argument to an inlined higher-order function could drop its shared-array effect. Only shared-array
+  programs using `Bool.pick` on functions or unused higher-order call arguments were affected. (In
+  0.2.0, the GPU backend also now evaluates `Bool.pick` strictly left-to-right and keeps user names
+  disjoint from WGSL and glue internals.)
+* **User names colliding with internal Rust bindings.** User variables named `s` or `v` inside
+  boot-mode `String.append`/`List.append`/list operations, or user names starting with `b2r_` or
+  `rt_list_`, could shadow translator-generated bindings. Only programs with those exact variable or
+  definition names were affected.
+* **User types colliding with Rust prelude, primitive, or support names.** User types named `Vec`,
+  `Box`, `Option`, `Result`, `usize`, `std`, `Model`, or other Rust prelude/primitive/support names
+  could collide with Rust's standard library or support types in generated Rust (and broke `--wasm`
+  flat-array compilation in 0.2.0). Any program defining a type with one of those names now gets a
+  disambiguated target name (such as `Vec2`, `Box2`, `OwnString`) or is rejected in boot mode.
 
 ### What works
 

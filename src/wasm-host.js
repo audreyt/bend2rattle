@@ -10,7 +10,7 @@
 // last one first. So neither side needs a stack as deep as the list is long.
 
 const WORD = 2 ** 32;
-const NAT_LIMIT = 2 ** 53;
+const NAT_HIGH_LIMIT = 0x1fffff;
 const float = new DataView(new ArrayBuffer(4));
 
 /** Get the module's bytes, in a browser or from a file, and compile them. */
@@ -76,7 +76,7 @@ function put(types, type, value, out) {
       out.push(value ? 1 : 0);
       return;
     case "Nat":
-      if (!Number.isInteger(value) || value < 0 || value > NAT_LIMIT) throw wrong("a Nat, a whole number from 0 to 2^53", value);
+      if (!Number.isSafeInteger(value) || value < 0) throw wrong("a Nat, a whole number from 0 to 2^53 - 1", value);
       out.push(value % WORD, Math.floor(value / WORD));
       return;
     case "U32":
@@ -116,9 +116,9 @@ function get(types, type, words) {
     case "Bool": return words.next().value === 1;
     case "Nat": {
       const low = words.next().value;
-      const value = words.next().value * WORD + low;
-      if (value > NAT_LIMIT) throw new RangeError("the answer has a Nat above 2^53, which a JavaScript number cannot hold");
-      return value;
+      const high = words.next().value;
+      if (high > NAT_HIGH_LIMIT) throw new RangeError("the answer has a Nat above 2^53 - 1, which a JavaScript number cannot hold");
+      return high * WORD + low;
     }
     case "U32": return words.next().value;
     case "F32":

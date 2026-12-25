@@ -80,9 +80,11 @@ export function reads(expr: IrExpr) {
 }
 
 export function define(sig: Pick<Signature, "name" | "params">, returnType: IrType, body: IrExpr): IrDef {
+  const internal = sig.name.startsWith("b2r_");
   return {
-    fullName: sig.name, shortName: sig.name, rustName: toSnakeIdent(sig.name),
-    anttName: toAnttIdent(sig.name), params: [...sig.params], returnType, body,
+    fullName: sig.name, shortName: sig.name,
+    rustName: internal ? sig.name : toSnakeIdent(sig.name),
+    anttName: internal ? sig.name : toAnttIdent(sig.name), params: [...sig.params], returnType, body,
     calls: reads(body).calls, recursive: false,
   };
 }

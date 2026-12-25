@@ -45,6 +45,35 @@ def named(+d: Nat, +seed: U32) -> U32:
 def renamed(+d: Nat) -> U32:
   named!(d, seed())
 
+def sum_gpu(+b2r_gpu0: U32, n: Nat) -> U32:
+  match n:
+    case 0n:
+      b2r_gpu0
+    case 1n+p:
+      U32.add(sum_gpu(b2r_gpu0, p), b2r_gpu0)
+
+def run_shadow(x: U32, n: Nat) -> U32:
+  sum_gpu!(x, n)
+
+def wants(+b2r_gpu0: U32, +b2r_gpu1: U32, +b2r_items: U32, +b2r_loop0: U32, +step: U32, +pause: U32, +ctl: U32, +ret: U32) -> U32:
+  U32.add(U32.add(U32.add(b2r_gpu0, b2r_gpu1), U32.add(b2r_items, b2r_loop0)), U32.add(U32.add(step, pause), U32.add(ctl, ret)))
+
+def ask(+x: U32) -> U32:
+  U32.add(x, 1)
+
+def bang(+x: U32) -> U32:
+  U32.add(x, 2)
+
+def unfit(+x: U32) -> U32:
+  U32.add(x, 3)
+
+def kernel(+x: U32) -> U32:
+  U32.add(x, 4)
+
+def glue_names(+x: U32) -> U32:
+  U32.add(wants!(x, U32.add(x, 1), U32.add(x, 2), U32.add(x, 3), U32.add(x, 4), U32.add(x, 5), U32.add(x, 6), U32.add(x, 7)),
+    U32.add(ask!(x), U32.add(bang!(x), U32.add(unfit!(x), kernel!(x)))))
+
 type Shape is Data:
   Dot{}
   Box{w: U32, h: U32}
@@ -405,6 +434,124 @@ def wide_huge(+x: U32) -> U32:
 
 def wide_huge_probe(+x: U32) -> U32:
   wide_huge!(x)
+
+def eff_read0(p: Array<U32> & U32) -> U32:
+  (_, v) = p
+  v
+
+def eff_after(a1: Array<U32>, a2: Array<U32>) -> U32:
+  eff_read0(Array.get(U32, Array.join(U32, a1, a2), 0))
+
+def eff_set_rec(n: Nat, a: Array<U32>, +v: U32) -> Array<U32>:
+  match n:
+    case 0n:
+      Array.set(U32, a, 0, v)
+    case 1n+p:
+      eff_set_rec(p, a, v)
+
+def eff_cond_write(a: Array<U32>, +v: U32, c: Bool) -> Bool:
+  x = Array.set(U32, a, 0, v)
+  _ = eff_read0(Array.get(U32, x, 0))
+  c
+
+def eff_add_pair(p: Array<U32> & U32, +d: U32) -> Array<U32>:
+  (a1, v) = p
+  Array.set(U32, a1, 0, U32.add(v, d))
+
+def eff_add1(a: Array<U32>) -> Array<U32>:
+  eff_add_pair(Array.get(U32, a, 0), 1)
+
+def eff_add10(a: Array<U32>) -> Array<U32>:
+  eff_add_pair(Array.get(U32, a, 0), 10)
+
+def eff_ignore_ho(f: U32 -> U32, x: Array<U32>, a: Array<U32>) -> U32:
+  U32.add(f(0), eff_read0(Array.get(U32, a, 0)))
+
+def eff_id(n: U32) -> U32:
+  n
+
+@unsafe
+def eff_pick_fork(p: Array<U32> & Array<U32>, c: Bool) -> U32:
+  (+a1, a2) = p
+  a1b = Bool.pick(Array<U32>, c, Array.set(U32, a1, 0, 111), Array.set(U32, a1, 0, 222))
+  eff_after(a1b, a2)
+
+@unsafe
+def eff_pick_susp_fork(p: Array<U32> & Array<U32>, c: Bool, +n: Nat) -> U32:
+  (+a1, a2) = p
+  a1b = Bool.pick(Array<U32>, c, eff_set_rec(n, a1, 111), eff_set_rec(n, a1, 222))
+  eff_after(a1b, a2)
+
+@unsafe
+def eff_pick_order_fork(p: Array<U32> & Array<U32>, c: Bool) -> U32:
+  (+a1, a2) = p
+  a1b = Bool.pick(Array<U32>, eff_cond_write(a1, 10, c), Array.set(U32, a1, 0, 20), Array.set(U32, a1, 0, 30))
+  eff_after(a1b, a2)
+
+@unsafe
+def eff_pick_fn_fork(p: Array<U32> & Array<U32>, c: Bool) -> U32:
+  (+a1, a2) = p
+  a1b = Bool.pick(Array<U32> -> Array<U32>, c, eff_add1, eff_add10)(Array.set(U32, a1, 0, 5))
+  eff_after(a1b, a2)
+
+@unsafe
+def eff_unused_let_fork(p: Array<U32> & Array<U32>) -> U32:
+  (+a1, a2) = p
+  _u = Array.set(U32, a1, 0, 777)
+  eff_read0(Array.get(U32, a2, 0))
+
+@unsafe
+def eff_ignore_ho_fork(p: Array<U32> & Array<U32>) -> U32:
+  (+a1, a2) = p
+  eff_ignore_ho(eff_id, Array.set(U32, a1, 0, 999), a2)
+
+@unsafe
+def eff_par_race_fork(p: Array<U32> & Array<U32>, +n: Nat) -> U32:
+  (a1, a2) = p
+  b1 b2 = eff_set_rec(n, a1, 11) eff_set_rec(n, a2, 22)
+  eff_after(b1, b2)
+
+def eff_pick_mut(a: Array<U32>, c: Bool) -> U32:
+  eff_pick_fork(Array.fork(U32, a), c)
+
+def eff_pick_susp(a: Array<U32>, c: Bool, +n: Nat) -> U32:
+  eff_pick_susp_fork(Array.fork(U32, a), c, n)
+
+def eff_pick_order(a: Array<U32>, c: Bool) -> U32:
+  eff_pick_order_fork(Array.fork(U32, a), c)
+
+def eff_pick_fn(a: Array<U32>, c: Bool) -> U32:
+  eff_pick_fn_fork(Array.fork(U32, a), c)
+
+def eff_unused_let(a: Array<U32>) -> U32:
+  eff_unused_let_fork(Array.fork(U32, a))
+
+def eff_ignore_ho_run(a: Array<U32>) -> U32:
+  eff_ignore_ho_fork(Array.fork(U32, a))
+
+def eff_par_race(a: Array<U32>, +n: Nat) -> U32:
+  eff_par_race_fork(Array.fork(U32, a), n)
+
+def run_eff_pick(a: Array<U32>, c: Bool) -> U32:
+  eff_pick_mut!(a, c)
+
+def run_eff_pick_susp(a: Array<U32>, c: Bool, +n: Nat) -> U32:
+  eff_pick_susp!(a, c, n)
+
+def run_eff_pick_order(a: Array<U32>, c: Bool) -> U32:
+  eff_pick_order!(a, c)
+
+def run_eff_pick_fn(a: Array<U32>, c: Bool) -> U32:
+  eff_pick_fn!(a, c)
+
+def run_eff_unused_let(a: Array<U32>) -> U32:
+  eff_unused_let!(a)
+
+def run_eff_ignore_ho(a: Array<U32>) -> U32:
+  eff_ignore_ho_run!(a)
+
+def run_eff_par_race(a: Array<U32>, +n: Nat) -> U32:
+  eff_par_race!(a, n)
 `;
 
 // WGSL has types named f16 and f32, so the name of the 33rd function of a kernel needs care.
@@ -473,6 +620,48 @@ test("runs a function whose parameter has the name of another function", async (
   const { wasm, gpu, ran } = await call("renamed", [6]);
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("never collides with writer or glue names on the GPU", async () => {
+  const shadow = await call("run_shadow", [1, 3]);
+  expect(shadow.wasm).toBe(4);
+  expect(shadow.gpu).toBe(4);
+  expect(shadow.ran.map((r) => r.where)).toEqual(["gpu"]);
+  const glue = await call("glue_names", [10]);
+  expect(glue.gpu).toBe(glue.wasm);
+  expect(glue.ran.map((r) => r.where)).toEqual(["gpu", "gpu", "gpu", "gpu", "gpu"]);
+});
+
+test("matches Bend's shared-array effect order and count in Bool.pick and lets on GPU and Wasm", async () => {
+  for (const c of [true, false]) {
+    const flat = await call("run_eff_pick", [[0, 0], c]);
+    expect(flat.wasm).toBe(222);
+    expect(flat.gpu).toBe(222);
+    expect(flat.ran.map((r) => r.where)).toEqual(["gpu"]);
+    const susp = await call("run_eff_pick_susp", [[0, 0], c, 3]);
+    expect(susp.wasm).toBe(222);
+    expect(susp.gpu).toBe(222);
+    expect(susp.ran.map((r) => r.where)).toEqual(["gpu"]);
+    const ordered = await call("run_eff_pick_order", [[0, 0], c]);
+    expect(ordered.wasm).toBe(30);
+    expect(ordered.gpu).toBe(30);
+    expect(ordered.ran.map((r) => r.where)).toEqual(["gpu"]);
+    const fn = await call("run_eff_pick_fn", [[0, 0], c]);
+    expect(fn.wasm).toBe(c ? 6 : 15);
+    expect(fn.gpu).toBe(c ? 6 : 15);
+    expect(fn.ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
+  const unused = await call("run_eff_unused_let", [[0, 0]]);
+  expect(unused.wasm).toBe(0);
+  expect(unused.gpu).toBe(0);
+  expect(unused.ran.map((r) => r.where)).toEqual(["gpu"]);
+  const ho = await call("run_eff_ignore_ho", [[0, 0]]);
+  expect(ho.wasm).toBe(999);
+  expect(ho.gpu).toBe(999);
+  expect(ho.ran.map((r) => r.where)).toEqual(["gpu"]);
+  const race = await call("run_eff_par_race", [[0, 0], 2]);
+  expect(race.wasm).toBe(22);
+  expect(race.gpu).toBe(22);
 });
 
 test("runs a kernel of many functions", async () => {

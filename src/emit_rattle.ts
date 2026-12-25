@@ -1484,15 +1484,16 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
     case "ListNil":
       return "Vec::new()";
     case "ListLit": {
-      const pushes = expr.items
-        .map((x) => `${pad}    v.push(${emitRustExpr(x, ctx, indent + 4)});`)
-        .join("\n");
-      return `{\n${pad}    let mut v = Vec::new();\n${pushes}\n${pad}    v\n${pad}}`;
+      const items = expr.items.map((x) => emitRustExpr(x, ctx, indent + 4));
+      const v = expr.items.some((x) => mentionsVar(x, "v")) ? "b2r_v" : "v";
+      const pushes = items.map((x) => `${pad}    ${v}.push(${x});`).join("\n");
+      return `{\n${pad}    let mut ${v} = Vec::new();\n${pushes}\n${pad}    ${v}\n${pad}}`;
     }
     case "ListCons": {
       const head = emitRustExpr(expr.head, ctx, indent + 4, expr.elem.kind === "String" ? "string" : "borrow");
       const tail = emitRustExpr(expr.tail, ctx, indent + 4);
-      return `{\n${pad}    let mut v = Vec::new();\n${pad}    v.push(${head});\n${pad}    v.extend_from_slice(&(${tail}));\n${pad}    v\n${pad}}`;
+      const v = mentionsVar(expr.head, "v") || mentionsVar(expr.tail, "v") ? "b2r_v" : "v";
+      return `{\n${pad}    let mut ${v} = Vec::new();\n${pad}    ${v}.push(${head});\n${pad}    ${v}.extend_from_slice(&(${tail}));\n${pad}    ${v}\n${pad}}`;
     }
     case "Ctor": {
       const adt = ir.adtByName.get(expr.adt)!;
@@ -1607,7 +1608,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           return `(${emitBorrowedString(expr.args[0]!, ctx, indent)}.is_empty())`;
         case "String.append": {
           const [left, right] = expr.args.map(x => emitRustExpr(x, ctx, indent + 4, "string"));
-          return `{\n${pad}    let mut s = ${left}.clone();\n${pad}    s.push_str(${right}.as_str());\n${pad}    s\n${pad}}`;
+          const s = mentionsVar(expr.args[1]!, "s") ? "b2r_s" : "s";
+          return `{\n${pad}    let mut ${s} = ${left}.clone();\n${pad}    ${s}.push_str(${right}.as_str());\n${pad}    ${s}\n${pad}}`;
         }
         case "List.last_str":
           return `rt_list_last_str(${a[0]})`;
@@ -1623,8 +1625,10 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           const helper = listGetHelper(expr.elem, ir.ownedMode);
           return `${helper}(${a[0]}, 0)`;
         }
-        case "List.append":
-          return `{\n${pad}    let mut v = Vec::new();\n${pad}    v.extend_from_slice(&(${a[0]}));\n${pad}    v.extend_from_slice(&(${a[1]}));\n${pad}    v\n${pad}}`;
+        case "List.append": {
+          const v = mentionsVar(expr.args[0]!, "v") || mentionsVar(expr.args[1]!, "v") ? "b2r_v" : "v";
+          return `{\n${pad}    let mut ${v} = Vec::new();\n${pad}    ${v}.extend_from_slice(&(${a[0]}));\n${pad}    ${v}.extend_from_slice(&(${a[1]}));\n${pad}    ${v}\n${pad}}`;
+        }
         case "List.is_empty":
           return `(${a[0]}).len() == 0`;
         default:
@@ -1918,6 +1922,31 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
   lines.push(`    ensures ${clauseName(plan.law)} { ${quantPrefix}${prop} }`);
   lines.push("{}");
   return lines.join("\n");
+}
+
+function mentionsVar(e: IrExpr, name: string): boolean {
+  switch (e.kind) {
+    case "Var":
+      return e.name === name;
+    case "SomeLit":
+      return mentionsVar(e.value, name);
+    case "ListCons":
+      return mentionsVar(e.head, name) || mentionsVar(e.tail, name);
+    case "ListLit":
+      return e.items.some((x) => mentionsVar(x, name));
+    case "Ctor":
+    case "Prim":
+    case "Call":
+      return e.args.some((x) => mentionsVar(x, name));
+    case "If":
+      return mentionsVar(e.cond, name) || mentionsVar(e.thenBranch, name) || mentionsVar(e.elseBranch, name);
+    case "Let":
+      return e.bindings.some((b) => mentionsVar(b.value, name)) || mentionsVar(e.body, name);
+    case "Match":
+      return mentionsVar(e.scrutinee, name) || e.arms.some((a) => mentionsVar(a.body, name));
+    default:
+      return false;
+  }
 }
 
 function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {

@@ -42,7 +42,8 @@ go from one to the other.
 
 Three things differ from Bend's own module. A value of the wrong type throws a `TypeError`. An
 `Array` is copied, so the caller's own stays as it was. And Bend stops at a `Nat` above 2^48-1, where
-this goes on to 2^64 inside the module, and to 2^53 in what it returns.
+this goes on to 2^64-1 inside the module, and accepts and returns whole numbers up to 2^53-1 (throwing
+a `TypeError` on a larger input and a `RangeError` on a larger answer).
 
 ## On a GPU
 

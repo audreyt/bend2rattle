@@ -30,23 +30,52 @@ const RUST_RESERVED = new Set([
   "self", "Self", "super", "crate", "impl", "trait", "for", "if", "else", "while", "return", "struct", "enum",
   "const", "static", "mut", "async", "await", "dyn", "the",
 ]);
-const TYPES = new Set(["Bool", "List", "Option", "None", "Some", "Type"]);
+const TYPES = new Set(["Bool", "List", "Option", "None", "Some", "Type", "GpuOptions", "Promise", "AbortSignal"]);
+const RUST_PRELUDE = [
+  // Rust 2021 and 2024 std::prelude types, traits, and variants.
+  "Copy", "Send", "Sized", "Sync", "Unpin", "Drop",
+  "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce",
+  "Box", "ToOwned", "Clone", "PartialEq", "PartialOrd", "Eq", "Ord",
+  "AsRef", "AsMut", "Into", "From", "Default",
+  "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator",
+  "Option", "Some", "None", "Result", "Ok", "Err",
+  "ToString", "Vec", "TryFrom", "TryInto", "FromIterator",
+  "Future", "IntoFuture",
+  // Rust primitive types and standard library crate roots.
+  "bool", "char", "str",
+  "i8", "i16", "i32", "i64", "i128", "isize",
+  "u8", "u16", "u32", "u64", "u128", "usize",
+  "f32", "f64",
+  "std", "core", "alloc",
+];
+const SUPPORT_TYPES = [
+  "Self", "Model", "Infallible", "MaybeNan", "FloatCast",
+  "Wire", "Flat", "Words", "Shelf", "Place",
+];
+const RESERVED_TYPES = new Set([...TYPES, ...RUST_PRELUDE, ...SUPPORT_TYPES, "String"]);
 const ANTT_RESERVED = new Set([...SHARED, ...TYPES, "from", "Result", "Ok", "Err", "Unit"]);
+// Prefixes reserved for names that the translator and its Rust/WGSL/Wasm writers invent.
+const isInternal = (name: string): boolean => name.startsWith("b2r_") || name.startsWith("rt_list_");
+
+export const isReservedType = (name: string): boolean =>
+  RESERVED_TYPES.has(name) || RUST_RESERVED.has(name) || isInternal(name.toLowerCase());
 
 export function toSnakeIdent(name: string): string {
+  if (name.endsWith(" runtime")) return spelling(name);
   const replaced = name
     .replaceAll(".", "_")
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[^A-Za-z0-9_]/g, "_")
     .toLowerCase();
   const base = /^\d/.test(replaced) ? `n_${replaced}` : replaced;
-  return RUST_RESERVED.has(base) ? `b_${base}` : base;
+  return RUST_RESERVED.has(base) || isInternal(base) ? `b_${base}` : base;
 }
 
 export function toAnttIdent(name: string): string {
+  if (name.endsWith(" runtime")) return spelling(name);
   const replaced = name.replaceAll(".", "_").replace(/[^A-Za-z0-9_]/g, "_");
   const base = /^\d/.test(replaced) ? `n_${replaced}` : replaced;
-  return ANTT_RESERVED.has(base) ? `k_${base}` : base;
+  return ANTT_RESERVED.has(base) || isInternal(base.toLowerCase()) ? `k_${base}` : base;
 }
 
 // No Bend identifier contains a space. A private reference can still carry
@@ -129,9 +158,8 @@ export class StructuralNames {
   private readonly ambiguous = new Set<string>();
   readonly renamed = new Map<string, string>();
 
-  constructor(private readonly bundle: LoadedBendBundle, kernel: (name: string) => boolean, boxed: boolean) {
-    this.specs = new Names([...RATTLE, ...IMPORTS, "Self", "Model", "Clone", "Copy", "Drop", "Infallible",
-      "MaybeNan", "FloatCast", "bool", "u32", "u64", "f32", "f64", ...(boxed ? ["Box"] : [])]);
+  constructor(private readonly bundle: LoadedBendBundle, kernel: (name: string) => boolean, _boxed: boolean) {
+    this.specs = new Names([...RATTLE, ...IMPORTS, ...RUST_PRELUDE, ...SUPPORT_TYPES]);
     const names = [...new Set(bundle.book.order)].filter((name) =>
       kernel(name) || (bundle.libraryNames.has(name) && !bundle.baseNames.has(name)));
     const locals = new Set<string>();
@@ -194,13 +222,15 @@ export class StructuralNames {
 
   private data(base: string): string {
     const plain = base.replaceAll(/[^\w]/g, "_");
-    if (TYPES.has(plain)) return `Own${plain}`;
+    if (TYPES.has(plain) || isInternal(plain.toLowerCase())) return `Own${plain}`;
     if (plain === plain.toLowerCase() && (RUST_RESERVED.has(plain) || ANTT_RESERVED.has(plain))) return `Own${plain}`;
     return plain;
   }
 
   type(source: string, base: string, args: readonly string[]): string {
-    const plain = this.data(base + args.join(""));
+    const plain = !this.bundle.baseNames.has(source) && base === "String" && args.length === 0
+      ? "OwnString"
+      : this.data(base + args.join(""));
     // Rust lets a type and a function share a name, but Rattle then renames one.
     const name = this.specs.name(JSON.stringify([source, ...args]), plain, "", this.rust);
     if (name !== plain || this.ambiguous.has(this.local(source))) {
@@ -217,7 +247,7 @@ export class StructuralNames {
   ctor(type: string, source: string, suffix: string): string {
     const plain = this.ctorBase(source, suffix);
     // Rattle's Model calls the type of the specs Value, next to the constructors.
-    const base = this.specs.taken.has(plain) || plain === "Value" ? `Mk${plain}` : plain;
+    const base = this.specs.taken.has(plain) || plain === "Value" || plain === "String" ? `Mk${plain}` : plain;
     const name = this.specs.name(`ctor ${type} ${source}`, base, "");
     const local = this.local(source);
     if (name !== plain && (name !== `Mk${plain}` || local.includes(":"))) {

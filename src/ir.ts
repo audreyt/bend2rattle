@@ -1,6 +1,6 @@
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.ts";
-import { fieldNames, lawNames, literalName, Names, qualifyPrefix, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
+import { fieldNames, isReservedType, lawNames, literalName, Names, qualifyPrefix, spelling, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
 export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
 import { shareArrays } from "./cells.ts";
@@ -140,12 +140,14 @@ export type IrExpr =
    * `bang` for a source `f!(..)`. It asks for another place to run, and changes no answer.
    */
   | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[]; bang?: true }
-  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean }
+  /** `strict` for `Bool.pick`: evaluates both branches before choosing. */
+  | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean; strict?: boolean }
   /**
    * `parallel` for a source `a b = f(x) g(y)`: all that is left of it is in this one Let, and no
-   * value mentions the name of another. A value that needs no computation is not bound at all.
+   * value mentions the name of another. `strict` for bindings from an expanded call, which must
+   * run even when unused. A value that needs no computation is not bound at all.
    */
-  | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr; parallel?: true }
+  | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr; parallel?: true; strict?: true }
   | {
       kind: "Match";
       scrutinee: IrExpr;
@@ -560,6 +562,9 @@ function lowerModule(
 
   for (const [fullName, raw] of rawAdts) {
     const shortName = stripPrefix(fullName, kernelNamespace);
+    if (isReservedType(shortName)) {
+      throw new Bend2RattleUnsupportedError(shortName, "type name collides with Rust's prelude or support code; use --structural");
+    }
     const ctors: IrAdtCtor[] = [];
     for (const c of raw.c) {
       const loweredC = bend.term_lower(c.T, 0);
@@ -782,7 +787,7 @@ function lowerModule(
       }
       const pType = parseType(b.typeTerm, `${shortName}(${b.name})`);
       const rustParam = seenParamNames.claim(b.name === "_" ? `arg${params.length}` : toSnakeIdent(b.name));
-      params.push({ name: b.name, rustName: rustParam, quant: b.q, type: pType });
+      params.push({ name: spelling(b.name), rustName: rustParam, quant: b.q, type: pType });
     }
     const result: LTerm = frame ? { $: "App", f: { $: "Ref", k: "IO" }, x: frame.result } : ret;
     const returnType = structural?.program(result) ? structural.step(result, `${shortName} return`) : parseType(result, `${shortName} return`);
@@ -1432,7 +1437,7 @@ function lowerModule(
         if (type) variableTypes.set(term.i[j]!, type);
       }
       const body = lowerExpr(term.f, nextEnv, ctx, mode, callsOut, expected);
-      return { kind: "Let", bindings, body, ...(term.p && { parallel: true }) };
+      return { kind: "Let", bindings, body, ...(term.p && { parallel: true }), ...(term.e && { strict: true }) };
     }
 
     if (term.$ === "Ref") {
@@ -1537,6 +1542,7 @@ function lowerModule(
             cond: lowerExpr(args[1]!, env, ctx, mode, callsOut, { kind: "Bool" }),
             thenBranch: lowerExpr(args[2]!, env, ctx, mode, callsOut, resultType),
             elseBranch: lowerExpr(args[3]!, env, ctx, mode, callsOut, resultType),
+            strict: true,
           };
         }
         if (structural) {

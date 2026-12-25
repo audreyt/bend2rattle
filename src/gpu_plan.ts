@@ -6,6 +6,7 @@ import { components } from "./graph.ts";
 import { Layout, refuse } from "./gpu_layout.ts";
 import { primitive, rounds } from "./gpu_prims.ts";
 import { baseOp, free, onlyLast, parts, prune, some, walk, type Let } from "./gpu_terms.ts";
+import { runtimeName } from "./names.ts";
 
 export interface Planned {
   readonly def: IrDef;
@@ -229,7 +230,10 @@ function named(body: IrExpr, suspends: (e: IrExpr) => boolean, fresh: () => stri
   const norm = (e: IrExpr): IrExpr => {
     switch (e.kind) {
       case "Let": return { ...e, bindings: e.bindings.map((b) => ({ ...b, value: norm(b.value) })), body: norm(e.body) };
-      case "If": return held([e.cond], ([cond]) => ({ ...e, cond: cond!, thenBranch: norm(e.thenBranch), elseBranch: norm(e.elseBranch) }));
+      case "If": return e.strict
+        ? held([e.cond, e.thenBranch, e.elseBranch], ([cond, thenBranch, elseBranch]) =>
+          ({ ...e, cond: cond!, thenBranch: thenBranch!, elseBranch: elseBranch! }))
+        : held([e.cond], ([cond]) => ({ ...e, cond: cond!, thenBranch: norm(e.thenBranch), elseBranch: norm(e.elseBranch) }));
       case "Match": return held([e.scrutinee], ([scrutinee]) => ({ ...e, scrutinee: scrutinee!, arms: e.arms.map((a) => ({ ...a, body: norm(a.body) })) }));
       case "Ctor": case "Prim": case "Call": return held(e.args, (args) => ({ ...e, args }));
       default: return e;
@@ -260,7 +264,7 @@ export function planKernel(ir: IrModule, fn: string): Plan {
   const plan: Plan = { ir, layout, root: defs.get(root.shortName)!, defs, approximate: approximate(), op, suspends };
   checkAtomics(plan);
   let count = 0;
-  for (const p of defs.values()) if (p.pauses && !p.loopSeg) p.body = named(p.body, suspends, () => `b2r_gpu${count++}`);
+  for (const p of defs.values()) if (p.pauses && !p.loopSeg) p.body = named(p.body, suspends, () => runtimeName(`b2r_gpu${count++}`));
   return plan;
 }
 
@@ -269,7 +273,7 @@ function tailOnly(e: IrExpr, isTarget: (fn: string) => boolean): boolean {
   const calls = (x: IrExpr) => some(x, (y) => y.kind === "Call" && isTarget(y.fn));
   switch (e.kind) {
     case "Let": return !e.bindings.some((b) => calls(b.value)) && tailOnly(e.body, isTarget);
-    case "If": return !calls(e.cond) && tailOnly(e.thenBranch, isTarget) && tailOnly(e.elseBranch, isTarget);
+    case "If": return e.strict ? !calls(e) : !calls(e.cond) && tailOnly(e.thenBranch, isTarget) && tailOnly(e.elseBranch, isTarget);
     case "Match": return !calls(e.scrutinee) && e.arms.every((a) => tailOnly(a.body, isTarget));
     case "Call": return !e.args.some(calls);
     default: return !calls(e);

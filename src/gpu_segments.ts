@@ -131,8 +131,9 @@ export class Segments extends Body {
           return last(e.body, next);
         }
         case "If":
-          return this.chain([{ test: this.test(e.cond, scope), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }],
+          if (!e.strict) return this.chain([{ test: this.test(e.cond, scope), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }],
             (c) => last(c.body, scope));
+          break;
         case "Match":
           return this.chain(this.cases(e.arms, this.expr(e.scrutinee, scope)), (c) => last(c.body, this.enter(c, scope)),
             () => this.out.push(...give([])));
@@ -210,6 +211,7 @@ export class Segments extends Body {
     switch (e.kind) {
       case "Let": return this.lets(e, env, dest);
       case "If":
+        if (e.strict) throw new Error("a strict If that suspends has no name");
         return this.branches([{ test: this.test(e.cond, env), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }], env, dest);
       case "Match": return this.branches(this.cases(e.arms, this.expr(e.scrutinee, env)), env, dest);
       case "Call": return this.jump(e, env, dest);
