@@ -805,7 +805,7 @@ function extractRtBlocks(text: string): Map<string, { full: string; s1: string; 
 }
 
 function extractBendLawBlocks(text: string): { order: string[]; blocks: Map<string, string> } {
-  const lines = text.split("\n");
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
   const order: string[] = [];
   const blocks = new Map<string, string>();
   for (let i = 0; i < lines.length;) {
@@ -2347,10 +2347,12 @@ export async function checkLawsCore(
     }
 
     // Per-law pre-check (ADT validation + less/outside + exact parsing).
+    // Iterate every law in statements (not only regex-matched `order`), so nothing is ever skipped.
+    const allNames = [...order.filter((n) => statements.has(n)), ...[...statements.keys()].filter((n) => !bendBlocks.has(n))];
     const pairs: LawPair[] = [];
-    for (const name of order) {
-      const statement = statements.get(name);
-      if (!statement) continue;
+    for (const name of allNames) {
+      if (errors.some((e) => e.name === name)) continue;
+      const statement = statements.get(name)!;
       try {
         const { less } = checkLawAgainstBook(catalog, name, statement);
         if (less && !opts?.proved) {
@@ -2362,8 +2364,16 @@ export async function checkLawsCore(
         continue;
       }
 
-      const rtInfo = rtByLaw.get(name)!;
-      const bendFull = bendBlocks.get(name)!;
+      const rtInfo = rtByLaw.get(name);
+      const bendFull = bendBlocks.get(name);
+      if (!bendFull) {
+        fb.push({ name, reason: `law header not in core syntax: ${name}` });
+        continue;
+      }
+      if (!rtInfo) {
+        errors.push({ name, reason: `missing Rattle law block for ${name}` });
+        continue;
+      }
       try {
         const rt = parseRtLaw(rtInfo.fn, rtInfo.s1, rtInfo.s2, rtInfo.body, rtInfo.s3, rtInfo.label);
         if (/\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);

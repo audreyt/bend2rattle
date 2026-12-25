@@ -742,3 +742,40 @@ law kept:
     expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread.length, to).toBeGreaterThan(0);
   }
 }, 120_000);
+
+test("laws with header comments, space before colon, or CRLF are never silently skipped", async () => {
+  const cases = [
+    ["inline_comment", "law kept: # comment on header\n  for +n: Nat\n  {K.id(n) == n : Nat}\n"],
+    ["space_colon", "law kept :\n  for +n: Nat\n  {K.id(n) == n : Nat}\n"],
+    ["crlf", "law kept:\r\n  for +n: Nat\r\n  {K.id(n) == n : Nat}\r\n"],
+  ] as const;
+  for (const [tag, body] of cases) {
+    const at = writeLaws(`skip_${tag}`, "def id(n: Nat) -> Nat:\n  n\n", body);
+    const honest = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+    expect(honest.unread, `${tag} honest unread`).toEqual([]);
+    expect(honest.laws, `${tag} honest count`).toBe(1);
+
+    writeFileSync(at.rt, "#[total]\npub fn kept()\n    ensures { 0 ≡ 0 }\n{}\n");
+    const forged = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+    expect(forged.unread.length, `${tag} forged refused`).toBeGreaterThan(0);
+  }
+}, 120_000);
+
+test("BUILD.bazel crate name regex and unlisted laws in src/laws.rt cannot be skipped", async () => {
+  const at = writeLaws("skip_relatives", "def id(n: Nat) -> Nat:\n  n\n", "law kept:\n  for +n: Nat\n  {K.id(n) == n : Nat}\n");
+  // Single-quoted name in BUILD.bazel must not be silently ignored.
+  const bazelPath = join(at.crate, "BUILD.bazel");
+  const origBazel = readFileSync(bazelPath, "utf8");
+  writeFileSync(bazelPath, `${origBazel}\nrattle_library(name='other')\n`);
+  const badBazel = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+  expect(badBazel.unread.length).toBeGreaterThan(0);
+  writeFileSync(bazelPath, origBazel);
+
+  // Unlisted law in src/laws.rt when manifest.laws is empty must be refused.
+  const manifestPath = join(at.crate, "bend2rattle.manifest.json");
+  const m = JSON.parse(readFileSync(manifestPath, "utf8"));
+  m.laws = [];
+  writeFileSync(manifestPath, JSON.stringify(m));
+  const unlisted = await roundtrip(engine, at.kernel, at.crate);
+  expect(unlisted.unread.length).toBeGreaterThan(0);
+}, 60_000);

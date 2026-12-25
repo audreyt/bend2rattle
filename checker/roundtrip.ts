@@ -319,7 +319,11 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       }
     }
     const statements = lawStatements(manifest, spec, read);
-    if (statements.size) report.laws = 0;
+    const bendLaws = Object.entries(source.book.tlds)
+      .filter(([key, d]) => key.startsWith("L:") && d.$ === "Def" && d.l)
+      .map(([key]) => key.slice(2));
+    const bendLawSet = new Set(bendLaws);
+    if (statements.size || bendLaws.length) report.laws = 0;
     if (statements.size && !laws) report.unread.push({ name: "laws", reason: "needs --laws LAWS.bend" });
     else if (statements.size && laws) {
       report.lawsCheckedBy = {};
@@ -341,7 +345,10 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       }
       for (const fb of coreLaws.fallback) {
         const statement = statements.get(fb.name);
-        if (!statement) continue;
+        if (!statement) {
+          report.unread.push({ name: `law ${fb.name}`, reason: "Rattle does not state this law" });
+          continue;
+        }
         progress?.(`law ${fb.name} (reader)`);
         (report.fallback ??= []).push({ name: `law ${fb.name}`, reason: fb.reason });
         try {
@@ -356,10 +363,38 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         } catch (e) { report.unread.push({ name: `law ${fb.name}`, reason: source.explain(e) }); }
       }
     }
-    if (!statements.size || !laws) {
-      for (const [key, d] of Object.entries(source.book.tlds)) {
-        if (key.startsWith("L:") && d.$ === "Def" && d.l && !statements.has(key.slice(2))) report.unread.push({ name: `law ${key.slice(2)}`, reason: "Rattle does not prove it" });
+    // Every law that Bend sees in LAWS.bend and every law in the Rattle crate must be
+    // accounted for by Bend's own book, never by a regex over source text.
+    const outsideLaws = new Set(report.outside.filter((p) => p.name.startsWith("law ")).map((p) => p.name.slice(4)));
+    const unreadLaws = new Set(report.unread.filter((p) => p.name.startsWith("law ")).map((p) => p.name.slice(4)));
+    for (const name of bendLaws) {
+      if (!statements.has(name)) {
+        if (!unreadLaws.has(name)) {
+          report.unread.push({ name: `law ${name}`, reason: "Rattle does not prove it" });
+          unreadLaws.add(name);
+        }
+      } else if (!report.lawsCheckedBy?.[name] && !outsideLaws.has(name) && !unreadLaws.has(name)) {
+        report.unread.push({ name: `law ${name}`, reason: "Bend sees this law, but read-back did not check it" });
+        unreadLaws.add(name);
       }
+    }
+    for (const name of statements.keys()) {
+      if (!bendLawSet.has(name)) {
+        if (laws && !unreadLaws.has(name)) {
+          report.unread.push({ name: `law ${name}`, reason: "LAWS.bend does not have it" });
+          unreadLaws.add(name);
+        }
+      } else if (!report.lawsCheckedBy?.[name] && !outsideLaws.has(name) && !unreadLaws.has(name)) {
+        report.unread.push({ name: `law ${name}`, reason: "Rattle states this law, but read-back did not check it" });
+        unreadLaws.add(name);
+      }
+    }
+    if ((bendLaws.length || statements.size) && !report.unread.length &&
+        ((report.laws ?? 0) + outsideLaws.size !== bendLaws.length || bendLaws.length !== statements.size)) {
+      report.unread.push({
+        name: "laws",
+        reason: `law count mismatch: Bend saw ${bendLaws.length}, Rattle stated ${statements.size}, read-back accounted for ${(report.laws ?? 0) + outsideLaws.size}`,
+      });
     }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);

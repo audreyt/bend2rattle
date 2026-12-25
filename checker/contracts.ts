@@ -33,7 +33,7 @@ export function crateName(manifest: string, read: (path: string) => string): str
   const { crate_name: name, laws = [] }: { crate_name?: unknown; laws?: { placement: string }[] } = JSON.parse(manifest);
   const lib = /^(?:#!\[targets\(""\)\] )?pub mod kernel;( pub mod laws;)?$/.exec(items(read("src/lib.rt")).join(" "));
   if (!lib || (!lib[1] && laws.some((l) => l.placement === "laws_module"))) reject("src/lib.rt does not have the modules of this crate");
-  const built = [...read("BUILD.bazel").replace(/#.*/g, "").matchAll(/\bname = "(\w+)"/g)].map((m) => m[1]);
+  const built = [...read("BUILD.bazel").replace(/#.*/g, "").matchAll(/\bname\s*=\s*["']([^"']+)["']/g)].map((m) => m[1]);
   if (typeof name !== "string" || built.join() !== name) reject("the manifest and BUILD.bazel name different crates");
   return name;
 }
@@ -140,6 +140,10 @@ export function lawStatements(manifest: string, specs: Specs, read: (path: strin
     }
     return found;
   };
+  // Always inspect src/kernel.rt, and src/laws.rt whenever src/lib.rt exposes it, so
+  // unlisted laws cannot sit outside manifest.laws unchecked.
+  files.set("src/kernel.rt", load("src/kernel.rt"));
+  if (/\bpub mod laws;/.test(items(read("src/lib.rt")).join(" "))) files.set("src/laws.rt", load("src/laws.rt"));
   const result = new Map<string, Statement>();
   for (const { name, placement, rattle_fn } of laws) {
     const module = placement === "laws_module";

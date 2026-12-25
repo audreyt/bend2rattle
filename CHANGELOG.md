@@ -69,6 +69,15 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
 * **`--wasm` needs `rustc` with `wasm32-unknown-unknown`.** Everything else stays as in 0.1.0:
   Bun 1.4.4 or later, Bash, and Bend 2.0.41.
 
+### Fixed since 0.1.0
+
+* **Laws with a comment, space, or CRLF on the header were silently skipped by `--read-back`.**
+  A `LAWS.bend` header such as `law foo: # note`, `law foo :`, or CRLF line endings was translated
+  into `src/laws.rt` while `--read-back` checked zero laws and exited 0. `--read-back` now counts
+  laws directly from Bend's own parsed book and rejects any missing or unchecked law, and also
+  checks single-quoted `BUILD.bazel` names and unlisted laws in `src/laws.rt`. If a 0.1.0 run
+  reported fewer `laws=` than `LAWS.bend` declared, re-check the crate with 0.2.0.
+
 ## 0.1.0 (2026-12-25)
 
 The first release. bend2rattle takes a program in [Bend 2](https://github.com/bendlang/bend)

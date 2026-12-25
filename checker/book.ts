@@ -171,16 +171,21 @@ export class Source {
   // lead to K. Resolve the imports of LAWS.bend here instead, and those of a
   // module that only LAWS.bend leads to.
   private async loadBeside(path: string, ns: string, root: string, seen: Map<string, string | null>) {
-    const text = file(path).toString();
+    const text = file(path).toString().replace(/\r\n/g, "\n");
     const packages = process.env.BEND_LIB ?? join(homedir(), ".bend/lib");
     const store = existsSync(packages) ? realpathSync(packages) : packages;
     const aliases: Record<string, string> = {};
-    for (const [, spec, alias] of text.matchAll(/^import[ \t]+(\S+)[ \t]+as[ \t]+(\w+)/gm)) {
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!/^import\b/.test(line)) continue;
+      if (/^import\s+Base\s*(?:#.*)?$/.test(line)) continue;
+      const m = /^import\s+(\S+)\s+as\s+(\w+)\s*(?:#.*)?$/.exec(line) ?? reject(`unsupported import: ${line}`);
+      const [, spec, alias] = m;
       const target = this.graph.get(path)?.get(spec!) ?? reject(`unresolved import ${spec}`);
       if (!seen.has(target)) await this.loadBeside(target, relative(target.startsWith(store + sep) ? store : root, target).replace(/\.bend$/, ""), root, seen);
       aliases[alias!] = seen.get(target)!;
     }
-    this.bend.parse_book(this.book, dirname(path) + sep, text.replace(/^import\b.*$/gm, ""), ns, aliases);
+    this.bend.parse_book(this.book, dirname(path) + sep, text.replace(/^[ \t]*import\b.*$/gm, ""), ns, aliases);
     seen.set(path, ns);
   }
 
@@ -323,7 +328,7 @@ export class Source {
 
   async checkFile(path: string) {
     const { seen } = this.engine;
-    const base = /^import Base$/m.test(file(path).toString()) ? this.engine.base : this.base;
+    const base = /^import Base(?:\s*#.*)?\r?$/m.test(file(path).toString()) ? this.engine.base : this.base;
     const b = fork(base);
     try {
       await this.bend.book_load(b, path, "", new Map(seen));
