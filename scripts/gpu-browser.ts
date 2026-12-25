@@ -14,6 +14,11 @@ export interface Page {
 /** WebGPU on the CPU. */
 export const SWIFTSHADER: readonly string[] = ["--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader", "--enable-features=Vulkan"];
 
+/** Chrome flags from `$CHROME_FLAGS` when set, else SwiftShader. */
+export function defaultFlags(): readonly string[] {
+  return process.env.CHROME_FLAGS === undefined ? SWIFTSHADER : process.env.CHROME_FLAGS.trim().split(/\s+/).filter(Boolean);
+}
+
 type Json = Record<string, unknown>;
 interface Reply { readonly id?: number; readonly method?: string; readonly result?: Json; readonly error?: { readonly message: string } }
 interface Evaluated { readonly result?: { readonly value?: unknown }; readonly exceptionDetails?: { readonly text: string; readonly exception?: { readonly description?: string } } }
@@ -65,7 +70,7 @@ async function devtools(url: string) {
 }
 
 /** Serve `dir` on 127.0.0.1, open a page there, and close all of it whatever `run` does. */
-export async function withBrowser<T>(run: (page: Page) => Promise<T>, dir: string, flags: readonly string[] = SWIFTSHADER): Promise<T> {
+export async function withBrowser<T>(run: (page: Page) => Promise<T>, dir: string, flags: readonly string[] = defaultFlags()): Promise<T> {
   const root = resolve(dir);
   const server = Bun.serve({
     hostname: "127.0.0.1",
