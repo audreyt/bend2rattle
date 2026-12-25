@@ -98,12 +98,29 @@ def pick_did(b: Bool, t: Unit -> List<&2, Did>, f: Unit -> List<&2, Did>) -> Lis
   match b:
     case True{}: t(Unit{})
     case False{}: f(Unit{})
+def uses_var(t: T, +v: String) -> Bool:
+  match t:
+    case Nm{s}: String.eq(v, s)
+    case Pa{u}: uses_var(u, v)
+    case Ap{f, x}: Bool.or(uses_var(f, v), uses_var(x, v))
+    case ApNl{f, x}: Bool.or(uses_var(f, v), uses_var(x, v))
+    case Op{_, x, y}: Bool.or(uses_var(x, v), uses_var(y, v))
+    case Le{+w, _, x, +u}:
+      Bool.or(
+        Bool.and(uses_var(u, w), uses_var(x, v)),
+        Bool.and(Bool.not(String.eq(v, w)), uses_var(u, v)))
+    case El{x, arms}: Bool.or(uses_var(x, v), uses_var(arms, v))
+    case Ar{_, vs, u, n}: Bool.or(Bool.and(Bool.not(str_in(v, vs)), uses_var(u, v)), uses_var(n, v))
+    case _: False{}
 def found(t: T, +env: List<&2, Sb>, look: Look, +acc: List<&2, Did>) -> List<&2, Did>:
   match t look:
     case Nm{s} Here{}: Does{sb_look(env, s)} <> acc
     case Ap{+f, +x} Here{}: does(f, x, env, found(f, env, Here{}, pick_did(choice(f), _ => acc, _ => found(x, env, Here{}, acc))))
     case Op{+o, +x, +y} Here{}: Does{plain(Op{o, x, y}, env, Here{})} <> found(x, env, Here{}, found(y, env, Here{}, acc))
-    case Le{v, _, +x, u} Here{}: found(x, env, Here{}, found(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, acc))
+    case Le{+v, _, +x, +u} Here{}:
+      pick_did(uses_var(u, v),
+        _ => found(x, env, Here{}, found(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, acc)),
+        _ => found(u, env, Here{}, acc))
     case El{+x, +arms} Here{}:
       +px = plain(x, env, Here{})
       found(x, env, Here{}, opened(List<&2, Did>, known(px, []), c => xs => found(arms, env, Arm{c, xs, No{}}, acc), _ => Opens{px, arms, env} <> acc))
@@ -137,8 +154,98 @@ def in_arm(did: List<&2, Did>, +c: String) -> List<&2, Did>:
     case Nil{}: []
     case Opens{x, arms, env} <> r: found(arms, env, Arm{c, [], field(c, x)}, in_arm(r, c))
     case _ <> r: in_arm(r, c)
-def fits_tail(+s: String) -> Bool:
-  str_in(s, ["_fits", "_fits_here", "_fits_here_here"])
+def fits_heres(s: String) -> Bool:
+  match s:
+    case SNil{}: True{}
+    case SCon{c0, SCon{c1, SCon{c2, SCon{c3, SCon{c4, r}}}}}:
+      Bool.and(Char.is_eq(c0, '_'), Bool.and(Char.is_eq(c1, 'h'), Bool.and(Char.is_eq(c2, 'e'), Bool.and(Char.is_eq(c3, 'r'), Bool.and(Char.is_eq(c4, 'e'), fits_heres(r))))))
+    case _: False{}
+def fits_tail(s: String) -> Bool:
+  match s:
+    case SCon{c0, SCon{c1, SCon{c2, SCon{c3, SCon{c4, r}}}}}:
+      Bool.and(Char.is_eq(c0, '_'), Bool.and(Char.is_eq(c1, 'f'), Bool.and(Char.is_eq(c2, 'i'), Bool.and(Char.is_eq(c3, 't'), Bool.and(Char.is_eq(c4, 's'), fits_heres(r))))))
+    case _: False{}
+def dec_digit(+c: Char) -> Nat:
+  Bool.pick(Nat, Char.is_eq(c, '1'), 1n,
+  Bool.pick(Nat, Char.is_eq(c, '2'), 2n,
+  Bool.pick(Nat, Char.is_eq(c, '3'), 3n,
+  Bool.pick(Nat, Char.is_eq(c, '4'), 4n,
+  Bool.pick(Nat, Char.is_eq(c, '5'), 5n,
+  Bool.pick(Nat, Char.is_eq(c, '6'), 6n,
+  Bool.pick(Nat, Char.is_eq(c, '7'), 7n,
+  Bool.pick(Nat, Char.is_eq(c, '8'), 8n,
+  Bool.pick(Nat, Char.is_eq(c, '9'), 9n, 0n)))))))))
+def dec_cons(+d: Nat, r: List<&2, Nat>) -> List<&2, Nat>:
+  match r:
+    case Nil{}: Bool.pick(List<&2, Nat>, Nat.is_eq(d, 0n), Nil{}, [d])
+    case x <> xs: d <> (x <> xs)
+def dec_str(s: String, acc: List<&2, Nat>) -> List<&2, Nat>:
+  match s:
+    case SNil{}: acc
+    case SCon{c, r}: dec_str(r, dec_cons(dec_digit(c), acc))
+def dec_u64_lim() -> List<&2, Nat>:
+  [6n, 1n, 6n, 1n, 5n, 5n, 9n, 0n, 7n, 3n, 7n, 0n, 4n, 4n, 7n, 6n, 4n, 4n, 8n, 1n]
+def dec_lt_go(a: List<&2, Nat>, b: List<&2, Nat>, acc: Bool) -> Bool:
+  match a b:
+    case Nil{} Nil{}: acc
+    case Nil{} _ <> _: True{}
+    case _ <> _ Nil{}: False{}
+    case +x <> r +y <> q: dec_lt_go(r, q, Bool.pick(Bool, Nat.is_eq(x, y), acc, Nat.is_lt(x, y)))
+def dec_lt_u64(a: List<&2, Nat>) -> Bool:
+  dec_lt_go(a, dec_u64_lim(), False{})
+def dec_add(a: List<&2, Nat>, b: List<&2, Nat>, +carry: Nat) -> List<&2, Nat>:
+  match a b:
+    case Nil{} Nil{}: Bool.pick(List<&2, Nat>, Nat.is_eq(carry, 0n), Nil{}, [carry])
+    case x <> r Nil{}:
+      +s = Nat.add(x, carry)
+      +over = Nat.is_ge(s, 10n)
+      dec_cons(Bool.pick(Nat, over, Nat.sub(s, 10n), s), dec_add(r, Nil{}, Bool.pick(Nat, over, 1n, 0n)))
+    case Nil{} y <> q:
+      +s = Nat.add(y, carry)
+      +over = Nat.is_ge(s, 10n)
+      dec_cons(Bool.pick(Nat, over, Nat.sub(s, 10n), s), dec_add(Nil{}, q, Bool.pick(Nat, over, 1n, 0n)))
+    case x <> r y <> q:
+      +s = Nat.add(Nat.add(x, y), carry)
+      +over = Nat.is_ge(s, 10n)
+      dec_cons(Bool.pick(Nat, over, Nat.sub(s, 10n), s), dec_add(r, q, Bool.pick(Nat, over, 1n, 0n)))
+def dec_mul_d(a: List<&2, Nat>, +d: Nat, +carry: Nat) -> List<&2, Nat>:
+  match a:
+    case Nil{}: Bool.pick(List<&2, Nat>, Nat.is_eq(carry, 0n), Nil{}, [carry])
+    case x <> r:
+      +p = Nat.add(Nat.mul(x, d), carry)
+      +q = Nat.div(p, 10n)
+      dec_cons(Nat.sub(p, Nat.mul(q, 10n)), dec_mul_d(r, d, q))
+def dec_mul(a: List<&2, Nat>, +b: List<&2, Nat>) -> List<&2, Nat>:
+  match a:
+    case Nil{}: Nil{}
+    case +d <> r:
+      +tail = dec_mul(r, b)
+      +hi = Bool.pick(List<&2, Nat>, dec_lt_u64(tail), dec_cons(0n, tail), dec_u64_lim())
+      Bool.pick(List<&2, Nat>, Nat.is_eq(d, 0n), hi, dec_add(dec_mul_d(b, d, 0n), hi, 0n))
+def min_dec(t: T) -> List<&2, Nat>:
+  match t:
+    case Nu{s}: dec_str(s, Nil{})
+    case Pa{u}: min_dec(u)
+    case Ap{Nm{s}, x}: Bool.pick(List<&2, Nat>, String.eq(s, "suc"), dec_add(min_dec(x), [1n], 0n), Nil{})
+    case Op{+o, x, y}:
+      +a = min_dec(x)
+      +b = min_dec(y)
+      Bool.pick(List<&2, Nat>, String.eq(o, "+"), dec_add(a, b, 0n),
+        Bool.pick(List<&2, Nat>, String.eq(o, "*"), dec_mul(a, b), Nil{}))
+    case _: Nil{}
+def nums_lt_u64(t: T) -> Bool:
+  match t:
+    case Nu{s}: dec_lt_u64(dec_str(s, Nil{}))
+    case Pa{u}: nums_lt_u64(u)
+    case Ap{f, x}: Bool.and(nums_lt_u64(f), nums_lt_u64(x))
+    case ApNl{f, x}: Bool.and(nums_lt_u64(f), nums_lt_u64(x))
+    case Op{_, x, y}: Bool.and(nums_lt_u64(x), nums_lt_u64(y))
+    case Le{_, _, x, u}: Bool.and(nums_lt_u64(x), nums_lt_u64(u))
+    case El{x, arms}: Bool.and(nums_lt_u64(x), nums_lt_u64(arms))
+    case Ar{_, _, u, n}: Bool.and(nums_lt_u64(u), nums_lt_u64(n))
+    case _: True{}
+def u64_plausible(+s: T) -> Bool:
+  Bool.and(nums_lt_u64(s), dec_lt_u64(min_dec(s)))
 def owner_go(s: String) -> Maybe<&2, String>:
   match s:
     case SNil{}: None{}
@@ -164,7 +271,7 @@ def call_met(+t: T, +did: List<&2, Did>, guards: List<&2, String>) -> Bool:
 def met(t: T, +did: List<&2, Did>, +guards: List<&2, String>) -> Bool:
   match t:
     case Ap{Ap{Nm{+f}, +s}, Nu{+n}}:
-      Bool.pick(Bool, String.eq(f, "ltb"), Bool.and(String.eq(n, "18446744073709551616"), Bool.and(grows(s), in_did(did, s))), call_met(Ap{Ap{Nm{f}, s}, Nu{n}}, did, guards))
+      Bool.pick(Bool, String.eq(f, "ltb"), Bool.and(String.eq(n, "18446744073709551616"), Bool.and(grows(s), Bool.and(u64_plausible(s), in_did(did, s)))), call_met(Ap{Ap{Nm{f}, s}, Nu{n}}, did, guards))
     case +g: call_met(g, did, guards)
 def asks(t: T, +env: List<&2, Sb>, look: Look, +did: List<&2, Did>, +guards: List<&2, String>) -> Bool:
   match t look:
@@ -253,9 +360,13 @@ def all_guards_ok(names: List<&2, String>, +sf: SpecFile, +guards: List<&2, Stri
   match names:
     case Nil{}: True{}
     case name <> r: Bool.and(guard_ok(sf, name, guards), all_guards_ok(r, sf, guards))
+def guard_owners(names: List<&2, String>) -> List<&2, String>:
+  match names:
+    case Nil{}: []
+    case name <> r: owner(name) <> guard_owners(r)
 def guards_ok(+sf: SpecFile, functions: List<&2, String>, required: List<&2, String>) -> Bool:
   +guards = guards_of(file_defs(sf), all_def_names(file_defs(sf)), functions)
-  Bool.and(all_str_in(required, guards), all_guards_ok(guards, sf, guards))
+  Bool.and(no_dups(guard_owners(guards)), Bool.and(all_str_in(required, guards), all_guards_ok(guards, sf, guards)))
 
 # --- A guard may be false only where the types leave no input ---
 # no_false gives such an answer no value. For each guard that rules_out names, the proof file

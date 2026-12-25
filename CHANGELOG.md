@@ -98,6 +98,15 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   alpha-renames binders away from function parameters, `result`, and live environment identifiers,
   and never lifts a call whose arguments reference locally shadowed variables. Check any 0.1.0
   default-mode `ensures` clause where a law binder shared a name with a function parameter.
+* **Guard checking allowed dead-`let` overflow, constant-overflowing `ltb`, and duplicate `_fits_here` guards.**
+  A forged `specs/Lib.antt` could make `requires fits` identically `false` (and thus every Rust
+  return value vacuously provable) via an unused `let` overflow, a constant-overflowing `ltb` such
+  as `4294967296 * 4294967296 < 2^64`, or a decoy `f_fits_here` shadowing `f_fits = false`.
+  `checker/core/guards.bend`, `checker/core/guard_proofs.ts`, and `checker/guards.ts` now ignore
+  dead `let` bindings, require every `ltb` guard operand to be plausibly below `2^64` with numerals
+  below `2^64`, reject duplicate guards per function, and verify every open guard is proved
+  unreachable. This only affects forged or hand-edited `specs/Lib.antt` files; unmodified 0.1.0
+  crates are unaffected.
 
 ## 0.1.0 (2026-12-25)
 

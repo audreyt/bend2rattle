@@ -211,3 +211,45 @@ def main() -> IO(Unit):
     expect((await roundtrip(engine, kernel, crate)).unread.length).toBeGreaterThan(0);
   });
 }, 120_000);
+
+test("refuses dead-let overflow, constant-overflow ltb, and duplicate _fits_here guards", async () => {
+  await withCrate("def id(n: Nat) -> Nat:\n  n\n", async (crate, kernel, spec) => {
+    const header = spec.slice(0, spec.indexOf("unfoldable pub id"));
+    const headerMul = header.replace("from RattleGenerated.Prelude use ", "from RattleGenerated.Prelude use ◌*◌, ");
+    const guardedRt = `#[total]
+pub fn id(n: u64) -> u64
+    requires fits { specs.id_fits (n) ≡ true }
+    ensures def_eq { result ≡ specs.id (n) }
+{
+    42u64
+}
+`;
+    writeFileSync(join(crate, "src/kernel.rt"), guardedRt);
+
+    const cases: [string, string][] = [
+      // Finding 07 Case A: dead-let overflow makes id_fits identically false.
+      ["dead-let overflow", `${header}unfoldable pub id : ℕ → ℕ\nid n = (let dead = (${LIMIT} + 0) in n)\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = (ltb (${LIMIT} + 0) ${LIMIT})\n`],
+      // Relative: dead-let domain narrowing (not even overflowing for small n).
+      ["dead-let narrowing", `${header}unfoldable pub id : ℕ → ℕ\nid n = (let dead = (n + 1) in n)\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = (ltb (n + 1) ${LIMIT})\n`],
+      // Relative: transitive dead-let chain.
+      ["transitive dead-let", `${header}unfoldable pub id : ℕ → ℕ\nid n = (let a = (n + 1) in (let b = a in n))\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = (ltb (n + 1) ${LIMIT})\n`],
+      // Relative: constant-overflowing product without any let (0 * (2^32 * 2^32) + n == n by refl).
+      ["zero-times-overflow-product", `${headerMul}unfoldable pub id : ℕ → ℕ\nid n = (((0) * ((4294967296) * (4294967296))) + (n))\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = (ltb ((4294967296) * (4294967296)) ${LIMIT})\n`],
+      // Relative: symbolic + (2^64 - 1) + 1 always >= 2^64 without any let.
+      ["zero-times-overflow-sum", `${headerMul}unfoldable pub id : ℕ → ℕ\nid n = (((0) * (((n) + (18446744073709551615)) + (1))) + (n))\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = (ltb (((n) + (18446744073709551615)) + (1)) ${LIMIT})\n`],
+      // Finding 07 Case B: decoy id_fits_here shadows id_fits = false.
+      ["duplicate id_fits_here", `${header}unfoldable pub id : ℕ → ℕ\nid n = n\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = false\n\nabbrev pub id_fits_here : ℕ → Bool\nid_fits_here n = (elim (true) [ true ↦ true | false ↦ false ])\n`],
+      // Relative: 3x _here suffix.
+      ["duplicate id_fits_here_here_here", `${header}unfoldable pub id : ℕ → ℕ\nid n = n\n\nabbrev pub id_fits : ℕ → Bool\nid_fits n = false\n\nabbrev pub id_fits_here_here_here : ℕ → Bool\nid_fits_here_here_here n = (elim (true) [ true ↦ true | false ↦ false ])\n`],
+    ];
+
+    for (const [label, badSpec] of cases) {
+      writeFileSync(join(crate, "specs/Lib.antt"), badSpec);
+      await bendSays(kernel, badSpec, ["id"], ["id_fits"], false, label.startsWith("duplicate") ? ["id_fits", label.split(" ")[1]!] : []);
+      const coreRes = await checkSpecCore(engine, kernel, crate);
+      expect(coreRes.errors.length + coreRes.fallback.length, `${label} must not pass core`).toBeGreaterThan(0);
+      const rtRes = await roundtrip(engine, kernel, crate);
+      expect(rtRes.unread.length, `${label} must not pass roundtrip`).toBeGreaterThan(0);
+    }
+  });
+}, 120_000);

@@ -6,12 +6,41 @@ import { reject } from "./source.ts";
 import { NaNPayload } from "./tables.ts";
 
 const LIMIT = "18446744073709551616";
+const LIMIT_BIG = 18446744073709551616n;
 const MARK = "#false";
 type Row = { patterns: Expr[]; guard: Expr; body: Expr };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const targetOf = (guard: string) => /^(.+?)_fits(?:_here)*$/.exec(guard)?.[1];
 const conjuncts = (e: Expr): Expr[] => e.head === "&&" ? e.args.flatMap(conjuncts) : [e];
+
+function usesVar(v: string, e: Expr): boolean {
+  if (!e.args.length) return e.head === v;
+  if (e.head === "let") {
+    const w = e.args[0]!.head;
+    return (usesVar(w, e.args[2]!) && usesVar(v, e.args[1]!)) || (w !== v && usesVar(v, e.args[2]!));
+  }
+  if (e.head === "arm") {
+    const bound = new Set<string>();
+    const walk = (p: Expr) => { if (!p.args.length) bound.add(p.head); else p.args.forEach(walk); };
+    walk(e.args[0]!);
+    return !bound.has(v) && usesVar(v, e.args[1]!);
+  }
+  return e.args.some((a) => usesVar(v, a));
+}
+
+function minNat(e: Expr): bigint {
+  if (!e.args.length && /^\d+$/.test(e.head)) return BigInt(e.head);
+  if (e.head === "+" && e.args.length === 2) return minNat(e.args[0]!) + minNat(e.args[1]!);
+  if (e.head === "*" && e.args.length === 2) return minNat(e.args[0]!) * minNat(e.args[1]!);
+  if (e.head === "suc" && e.args.length === 1) return minNat(e.args[0]!) + 1n;
+  return 0n;
+}
+
+function numsBelowU64(e: Expr): boolean {
+  if (!e.args.length && /^\d+$/.test(e.head)) return BigInt(e.head) < LIMIT_BIG;
+  return e.args.every(numsBelowU64);
+}
 
 // Without a let, and without a split on a constructor.
 function plain(c: Catalog, e: Expr): Expr {
@@ -24,7 +53,10 @@ function plain(c: Catalog, e: Expr): Expr {
 function always(c: Catalog, e: Expr): Expr[] {
   const { head, args } = e;
   const all = (xs: Expr[]) => xs.flatMap((x) => always(c, x));
-  if (head === "let") return all([args[1]!, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor)]);
+  if (head === "let") {
+    if (!usesVar(args[0]!.head, args[2]!)) return always(c, args[2]!);
+    return all([args[1]!, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor)]);
+  }
   if (head === "cond") return [e, ...all(args.slice(0, 1))];
   if (head === "elim") {
     const x = plain(c, args[0]!);
@@ -43,7 +75,8 @@ function asks(c: Catalog, guard: Expr, bodies: Expr[]): void {
     const [first, second] = args;
     const target = c.specs.guards.has(head) && targetOf(head);
     if (target && computes(expr(target, ...args))) continue;
-    if (head === "ltb" && second!.head === LIMIT && ["+", "*"].includes(first!.head) && computes(first!)) continue;
+    if (head === "ltb" && second!.head === LIMIT && ["+", "*"].includes(first!.head) &&
+        numsBelowU64(first!) && minNat(first!) < LIMIT_BIG && computes(first!)) continue;
     const patterns = (xs: Expr[]) => head === "elim" ? xs.slice(1).map((arm) => arm.args[0]) : xs.length;
     const splits = ["cond", "elim"].includes(head) ? found.filter((e) => e.head === head && same(plain(c, e.args[0]!), first) && same(patterns(e.args), patterns(args))) : [];
     if (!splits.length) reject(`it asks for more than the function needs: ${head}`);
@@ -122,10 +155,15 @@ function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Row)
  * the host where a program starts.
  */
 export function checkGuards(c: Catalog, required: Iterable<string>, outside?: Problem[]): Problem[] {
+  const seenOwners = new Set<string>();
   return [...new Set([...c.specs.guards.keys(), ...required])].flatMap((name) => {
     try {
       const guard = c.specs.guards.get(name) ?? reject("it is a function, and no guard");
-      const def = c.specs.defs.get(targetOf(name)!) ?? reject("it belongs to no function");
+      const owner = targetOf(name);
+      if (!owner) reject("it belongs to no function");
+      if (seenOwners.has(owner)) reject(`duplicate guard for ${owner}`);
+      seenOwners.add(owner);
+      const def = c.specs.defs.get(owner) ?? reject("it belongs to no function");
       const types = def.types.slice(0, -1);
       if (!same(guard.types, [...types, "Bool"])) reject("it has other inputs than the function");
       cover(c.specs.data, types, guard.clauses.map((r) => r.patterns), name);

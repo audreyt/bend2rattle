@@ -1,4 +1,5 @@
 // Asks guards.bend about every `_fits` guard, and shows where a guard that says false is out of reach.
+import { reject } from "../source.ts";
 import { FallbackReason, collectDefs, peelPa, quote, renderTree, splitCommas, type DefAst, type SpecFileAst, type Tree } from "./spec_common.ts";
 
 const strings = (xs: Iterable<string>) => `[${[...xs].map(quote).join(", ")}]`;
@@ -29,6 +30,7 @@ export class Guards {
   /** The guards that say false for some input, by their functions. */
   private readonly open = new Map<string, string>();
   private readonly order: string[] = [];
+  private readonly proven = new Set<string>();
   /** Bend reads a file in order, and these need the `mean_*` of the guards. */
   private readonly last: string[] = [];
   private readonly defs: Map<string, DefAst>;
@@ -37,9 +39,12 @@ export class Guards {
     const defs = collectDefs(sf);
     this.defs = new Map(defs.map((d) => [d.name, d]));
     const names = new Set(defs.map((d) => d.name));
+    const seenOwners = new Set<string>();
     for (const d of defs) {
       const owner = /^(.+?)_fits(?:_here)*$/.exec(d.name)?.[1];
       if (!owner || !names.has(owner) || functions.includes(d.name)) continue;
+      if (seenOwners.has(owner)) reject(`duplicate guard for ${owner}`);
+      seenOwners.add(owner);
       if (!d.eqs.some((e) => saysFalse(e.r))) continue;
       this.open.set(owner, d.name);
       this.order.push(d.name);
@@ -55,6 +60,7 @@ export class Guards {
     const same = this.goal(name, args);
     const guard = this.open.get(name)!;
     this.open.delete(name);
+    this.proven.add(guard);
     const [without, value] = [this.run(guard, `no_false_eqs(d_${guard}())`, args), `Ok{Boo{}, fits_${guard}(${values(args).join(", ")})}`];
     const law = `law never_${guard}:\n${binders}  {${without} == ${value} : Val}\ndef never_${guard}(${params.join(", ")}):\n`;
     // An input that is not Data can be used once, so not for two lemmas.
@@ -68,6 +74,7 @@ export class Guards {
   showActions(name: string, code: string, actions: readonly { constructor: string; fields: readonly string[] }[]): string {
     const guard = this.open.get(name)!;
     this.open.delete(name);
+    this.proven.add(guard);
     return actions.map(({ constructor, fields }) => {
       const params = fields.map((_, i) => `a${i}`);
       const action = `${constructor}{${params.join(", ")}}`;
@@ -111,6 +118,8 @@ def never_${guard}_${constructor}(${params.join(", ")}):\n  {==}\n`;
   proofs(): string[] {
     const missing = [...this.open.keys()][0];
     if (missing) throw new FallbackReason(`the guard of ${missing} rules out an input`);
+    const unproven = this.order.find((g) => !this.proven.has(g));
+    if (unproven) reject(`guard ${unproven} was not proved unreachable`);
     const functions = strings(this.functions);
     return [
       ...this.last,
