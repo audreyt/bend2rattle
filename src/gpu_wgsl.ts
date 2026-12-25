@@ -1,0 +1,194 @@
+// The part of a kernel that is the same for every kernel: the buffers, the queue of
+// tasks, the join nodes and the errors.
+import { ARRAYS, HEAP } from "./gpu_arrays.ts";
+import type { Entry } from "./gpu_segments.ts";
+import { FLOATS, OPERATIONS } from "./gpu_prims.ts";
+
+/** The words of a join node before the stack that it keeps. */
+export const HDR = 10;
+/** The words of a task before its arguments. */
+export const TASK_HEAD = 6;
+/**
+ * The stack of a lane, in words. A frame beyond it is the error STACK. A GPU compiler clears it
+ * word by word in each lane: 4096 words took SwiftShader 2.6 s to compile, and these take 0.9 s.
+ */
+export const STACK = 1024;
+
+export interface Shader {
+  readonly fn: string;
+  readonly heap: boolean;
+  readonly task: number;
+  readonly node: number;
+  /** The widest answer of a function of segments. */
+  readonly ret: number;
+  readonly frames: ReadonlyMap<string, number>;
+  readonly entries: readonly Entry[];
+  readonly segments: ReadonlyMap<number, readonly string[]>;
+  readonly functions: readonly string[];
+}
+
+const BUFFERS = `struct Params { want: u32, taskCap: u32, nodeCap: u32, heapCap: u32, stepCap: u32, p5: u32, p6: u32, p7: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read_write> ctl: array<atomic<u32>, 16>;
+@group(0) @binding(2) var<storage, read> tin: array<u32>;
+@group(0) @binding(3) var<storage, read_write> tout: array<u32>;
+@group(0) @binding(4) var<storage, read> ain: array<u32, 4>;
+@group(0) @binding(5) var<storage, read_write> aout: array<atomic<u32>, 4>;
+@group(0) @binding(6) var<storage, read_write> nodes: array<atomic<u32>>;`;
+
+// A lane has the stack S of its task, the answer of the last call in ret, and the
+// task's own words: where its answer goes, and who it is for the race check.
+const STATE = `var<private> S: array<u32, STACK>;
+var<private> pc: u32;
+var<private> fp: u32;
+var<private> sp: u32;
+var<private> steps: u32;
+var<private> dead: bool;
+var<private> forking: bool;
+var<private> cur: u32;
+var<private> kid_gen: u32;
+var<private> t_parent: u32;
+var<private> t_slot: u32;
+var<private> t_id: u32;
+var<private> t_gen: u32;
+var<private> t_solo: u32;
+var<private> t_width: u32;
+
+// The first error stays. The weak exchange may fail for no reason, so ask again.
+fn fail(code: u32) {
+  dead = true;
+  loop {
+    let r = atomicCompareExchangeWeak(&ctl[0], 0u, code);
+    if (r.exchanged || r.old_value != 0u) { break; }
+  }
+}
+
+fn tick() -> bool {
+  steps += 1u;
+  if (steps > P.stepCap) { fail(8u); }
+  if ((steps & 1023u) == 0u && atomicLoad(&ctl[0]) != 0u) { dead = true; }
+  return dead;
+}
+
+fn push(fid: u32, parent: u32, slot: u32, id: u32, gen: u32, solo: u32) -> u32 {
+  let i = atomicAdd(&aout[3], 1u);
+  if (i >= P.taskCap) { fail(4u); return 0u; }
+  _ = atomicMax(&aout[0], i / 64u + 1u);
+  let at = i * TASK;
+  tout[at] = fid;
+  tout[at + 1u] = parent;
+  tout[at + 2u] = slot;
+  tout[at + 3u] = id;
+  tout[at + 4u] = gen;
+  tout[at + 5u] = solo;
+  return at;
+}
+
+fn leave() {
+  let frame = fp;
+  pc = S[frame];
+  fp = S[frame + 1u];
+  sp = frame;
+}
+
+// A task ends: its answer goes to its place in the node of its parent, and the last
+// of the tasks of a fork starts what comes after it. Node 0 has the answer of the call.
+fn finish() {
+  let at = t_parent * NODE + t_slot;
+  for (var k = 0u; k < t_width; k++) { atomicStore(&nodes[at + k], ret[k]); }
+  if (t_parent == 0u) {
+    atomicStore(&ctl[1], 1u);
+  } else if (atomicSub(&nodes[t_parent * NODE], 1u) == 1u) {
+    let task = push(CONT, 0u, 0u, 0u, 0u, 0u);
+    tout[task + 6u] = t_parent;
+  }
+  pc = HALT;
+}
+`;
+
+// A join node: [tasks still out, segment to go on with, parent, slot, gen, solo, id,
+// width of the answer, sp, fp], then the stack, then the answers of the tasks. It may
+// take the room of several nodes. A task that is alone starts a new generation: its
+// tasks get the next one, and what comes after them the one after that.
+const fork = (heap: boolean) => `fn fork(answers: u32, kids: u32, after: u32) -> u32 {
+  let count = (HDR + sp + answers + NODE - 1u) / NODE;
+  let first = atomicAdd(&ctl[2], count);
+  if (first >= P.nodeCap || count > P.nodeCap - first) { fail(3u); return 0u; }
+  let at = first * NODE;
+  var gen = t_gen;
+  kid_gen = t_gen;
+  if (t_solo == 1u) {
+    kid_gen = t_gen + 1u;
+    gen = t_gen + 2u;${heap ? "\n    atomicStore(&ctl[4], 1u);" : ""}
+  }
+  let head = array<u32, 10>(kids, after, t_parent, t_slot, gen, t_solo, t_id, t_width, sp, fp);
+  for (var k = 0u; k < HDR; k++) { atomicStore(&nodes[at + k], head[k]); }
+  for (var k = 0u; k < sp; k++) { atomicStore(&nodes[at + HDR + k], S[k]); }
+  return at;
+}
+
+fn spawn(fid: u32, node: u32, slot: u32) -> u32 {
+  ${heap ? "let id = atomicAdd(&ctl[4], 1u);\n  if (id >= MANY) { fail(6u); }" : "let id = 0u;"}
+  return push(fid, node / NODE, slot, id, kid_gen, 0u);
+}
+`;
+
+// A lane takes one task. A task that goes on after a fork takes its stack back from
+// the node; any other starts with its arguments in the first frame.
+const step = (entries: readonly Entry[]) => `@compute @workgroup_size(64)
+fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
+  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
+  forking = ain[3] < P.want;
+  let at = lane.x * TASK;
+  let fid = tin[at];
+  if (fid == CONT) {
+    cur = tin[at + 6u] * NODE;
+    pc = atomicLoad(&nodes[cur + 1u]);
+    t_parent = atomicLoad(&nodes[cur + 2u]);
+    t_slot = atomicLoad(&nodes[cur + 3u]);
+    t_gen = atomicLoad(&nodes[cur + 4u]);
+    t_solo = atomicLoad(&nodes[cur + 5u]);
+    t_id = atomicLoad(&nodes[cur + 6u]);
+    t_width = atomicLoad(&nodes[cur + 7u]);
+    sp = atomicLoad(&nodes[cur + 8u]);
+    fp = atomicLoad(&nodes[cur + 9u]);
+    for (var k = 0u; k < sp; k++) { S[k] = atomicLoad(&nodes[cur + HDR + k]); }
+  } else {
+    t_parent = tin[at + 1u];
+    t_slot = tin[at + 2u];
+    t_id = tin[at + 3u];
+    t_gen = tin[at + 4u];
+    t_solo = tin[at + 5u];
+    for (var k = 6u; k < TASK; k++) { S[k - 4u] = tin[at + k]; }
+    switch (fid) {
+${entries.map((e, fid) => `      case ${fid}u: { pc = ${e.seg}u; sp = ${e.frame}; t_width = ${e.answer}u; }`).join("\n")}
+      default: { fail(7u); }
+    }
+  }
+  loop {
+    if (pc == HALT || tick() || atomicLoad(&ctl[0]) != 0u) { break; }
+    run();
+  }
+}
+
+@compute @workgroup_size(1)
+fn reset() {
+  atomicStore(&aout[0], 0u);
+  atomicStore(&aout[1], 1u);
+  atomicStore(&aout[2], 1u);
+  atomicStore(&aout[3], 0u);
+}
+`;
+
+export function shader(s: Shader): string {
+  const consts = [`TASK = ${s.task}u`, `NODE = ${s.node}u`, `STACK = ${STACK}u`, `HDR = ${HDR}u`, "HALT = 0xffffffffu", "CONT = 0xffffffffu",
+    ...[...s.frames].map(([name, words]) => `${name} = ${words}u`)];
+  const segments = [...s.segments].map(([id, lines]) => `fn s${id}() {\n${lines.join("\n")}\n}`);
+  const run = `fn run() {\n  switch (pc) {\n${[...s.segments.keys()].map((id) => `    case ${id}u: { s${id}(); }`).join("\n")}\n    default: { fail(7u); }\n  }\n}\n`;
+  return [
+    `// The kernel of ${s.fn}!. Written by bend2rattle; do not edit.`,
+    BUFFERS, s.heap ? HEAP : "", ...consts.map((c) => `const ${c};`), `var<private> ret: array<u32, ${s.ret}>;`,
+    STATE, fork(s.heap), s.heap ? ARRAYS : "", OPERATIONS, FLOATS,
+    ...s.functions, ...segments, run, step(s.entries),
+  ].filter((part) => part !== "").join("\n");
+}

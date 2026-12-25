@@ -1,0 +1,88 @@
+// How a value lies in 32-bit words between wasm and the GPU. A kernel keeps every
+// value this way too: a name stands for as many words as its type is wide.
+import type { IrAdt, IrModule, IrType } from "./ir.ts";
+
+/** Why a function is no kernel. The message goes on from "it does not run on the GPU:". */
+export class Refused extends Error {}
+
+export function refuse(reason: string): never {
+  throw new Refused(reason);
+}
+
+export interface CtorLayout {
+  /** The first word of a type with several constructors. */
+  readonly tag: number | undefined;
+  /** All the words of the type, the padding too. */
+  readonly width: number;
+  /** Where each field starts, after the tag. */
+  readonly fields: readonly { readonly at: number; readonly width: number }[];
+}
+
+export class Layout {
+  /** A value with an array came by, so the kernel needs the heap. */
+  heap = false;
+  private readonly widths = new Map<string, number>();
+  private readonly open = new Set<string>();
+
+  constructor(readonly ir: IrModule) {}
+
+  adt(name: string): IrAdt {
+    return this.ir.adtByName.get(name) ?? refuse(`it has a value of the unknown type ${name}`);
+  }
+
+  isArray(name: string): boolean {
+    return this.adt(name).fullName === "Array";
+  }
+
+  width(type: IrType): number {
+    switch (type.kind) {
+      case "Bool": case "Nat": case "U32": case "Char": case "F32": return 1;
+      case "Adt": return this.adtWidth(type.name);
+      default: return refuse(`it has a ${type.kind}, which has no fixed size`);
+    }
+  }
+
+  private adtWidth(name: string): number {
+    const known = this.widths.get(name);
+    if (known !== undefined) return known;
+    if (this.open.has(name)) refuse(`it has a value of the recursive type ${name}`);
+    const adt = this.adt(name);
+    if (adt.given) refuse("it takes or returns a function");
+    if (adt.handle) refuse(`it has a ${adt.fullName}, which only a host can make`);
+    if (adt.union) refuse("it has a type that depends on a value");
+    if (adt.empty) refuse(`it has a value of ${adt.fullName}, and there is none`);
+    this.open.add(name);
+    const width = adt.fullName === "Array" ? this.handle(adt) : this.fields(adt);
+    this.open.delete(name);
+    this.widths.set(name, width);
+    return width;
+  }
+
+  /** An array is where its items start in the heap, and the logarithm of how many there are. */
+  private handle(adt: IrAdt): number {
+    const item = adt.ctors[0]?.fields[0]?.type;
+    if (!item || this.width(item) !== 1) refuse(`it has an ${adt.shortName}, whose items are wider than one word`);
+    this.heap = true;
+    return 2;
+  }
+
+  private fields(adt: IrAdt): number {
+    const widest = Math.max(0, ...adt.ctors.map((c) => c.fields.reduce((sum, f) => sum + this.width(f.type), 0)));
+    return adt.ctors.length > 1 ? 1 + widest : widest;
+  }
+
+  ctor(adtName: string, ctorName: string): CtorLayout {
+    const adt = this.adt(adtName);
+    const width = this.adtWidth(adtName);
+    const index = adt.ctors.findIndex((c) => c.shortName === ctorName);
+    const ctor = adt.ctors[index] ?? refuse(`it has the unknown constructor ${ctorName}`);
+    const tagged = adt.ctors.length > 1;
+    let at = tagged ? 1 : 0;
+    const fields = ctor.fields.map((f) => {
+      const field = { at, width: this.width(f.type) };
+      at += field.width;
+      return field;
+    });
+    return { tag: tagged ? index : undefined, width, fields };
+  }
+}
