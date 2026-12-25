@@ -58,7 +58,8 @@ interface Steps {
   readonly waiting: ReadonlySet<string>;
   readonly step: IrType;
   readonly typeOf: (expr: IrExpr) => IrType;
-  readonly call: (fn: string, args: IrExpr[], env: Scope, then: Then | undefined) => IrExpr;
+  /** `bang` if the source marks this call with `!`. */
+  readonly call: (fn: string, args: IrExpr[], env: Scope, then: Then | undefined, bang: true | undefined) => IrExpr;
   readonly finish: Then;
   readonly impossible: () => IrExpr;
 }
@@ -78,7 +79,7 @@ export function sequenceCalls(def: IrDef, steps: Steps): IrExpr {
     switch (expr.kind) {
       case "Call":
         return each(expr.args, (args) => steps.waiting.has(expr.fn)
-          ? steps.call(expr.fn, args, env, then) : done({ ...expr, args }));
+          ? steps.call(expr.fn, args, env, then, expr.bang) : done({ ...expr, args }));
       case "Ctor":
       case "Prim":
         return each(expr.args, (args) => done({ ...expr, args }));
@@ -101,6 +102,8 @@ export function sequenceCalls(def: IrDef, steps: Steps): IrExpr {
           }),
         }));
       case "Let": {
+        // The host answers one call before the next value starts, so these are no longer
+        // the values of one parallel let. Each gets a let of its own, without the mark.
         const bind = (n: number, scope: Scope): IrExpr => {
           const binding = expr.bindings[n];
           if (!binding) return visit(expr.body, scope, then);

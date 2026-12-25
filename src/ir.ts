@@ -135,10 +135,17 @@ export type IrExpr =
   | { kind: "ListCons"; elem: IrType; head: IrExpr; tail: IrExpr }
   | { kind: "Ctor"; adt: string; ctor: string; args: IrExpr[] }
   | { kind: "Prim"; op: IrPrimitiveOp; args: IrExpr[]; elem?: IrType }
-  /** For a lexicographic call, the original patterns through the first smaller argument. */
-  | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[] }
+  /**
+   * For a lexicographic call, the original patterns through the first smaller argument.
+   * `bang` for a source `f!(..)`. It asks for another place to run, and changes no answer.
+   */
+  | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[]; bang?: true }
   | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean }
-  | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr }
+  /**
+   * `parallel` for a source `a b = f(x) g(y)`: all that is left of it is in this one Let, and no
+   * value mentions the name of another. A value that needs no computation is not bound at all.
+   */
+  | { kind: "Let"; bindings: { name: string; value: IrExpr; type?: IrType }[]; body: IrExpr; parallel?: true }
   | {
       kind: "Match";
       scrutinee: IrExpr;
@@ -283,6 +290,10 @@ export interface IrProgram {
 }
 
 export interface IrModule {
+  /** Before arrays became cells, if they did. */
+  readonly shared?: IrModule;
+  /** Source `!` calls whose function was expanded in place, so no call is left to mark. */
+  readonly lostMarks?: readonly string[];
   readonly support?: ReturnType<StructuralNames["support"]>;
   readonly renamed?: ReadonlyMap<string, string>;
   readonly programs?: readonly IrProgram[];
@@ -809,6 +820,8 @@ function lowerModule(
   let usesNatShow = false;
   let usesListConstruction = false;
   const listGetElems = new Set<string>();
+  /** The names after `!` where lowering leaves something other than a call. */
+  const lostMarks = new Set<string>();
 
   // Keep lexical identities distinct after snake-case conversion. In particular,
   // shadowing a child must never give a different value its descent evidence.
@@ -1411,7 +1424,7 @@ function lowerModule(
         if (type) variableTypes.set(term.i[j]!, type);
       }
       const body = lowerExpr(term.f, nextEnv, ctx, mode, callsOut, expected);
-      return { kind: "Let", bindings, body };
+      return { kind: "Let", bindings, body, ...(term.p && { parallel: true }) };
     }
 
     if (term.$ === "Ref") {
@@ -1427,7 +1440,7 @@ function lowerModule(
           );
         }
         callsOut.add(sig.shortName);
-        return typed({ kind: "Call", fn: sig.shortName, args: [] }, sig.returnType);
+        return typed({ kind: "Call", fn: sig.shortName, args: [], ...(term.b && { bang: true }) }, sig.returnType);
       }
       throw new NeedsClosures(ctx, `unsupported bare reference '${term.k}'`);
     }
@@ -1475,7 +1488,7 @@ function lowerModule(
         const values = supplied.filter((_, n) => given.passed[n] === "value");
         const invoke = (f: IrExpr) => typed({ kind: "Call", fn, args: [f,
           ...values.map((x, n) => lowerExpr(x, env, ctx, mode, callsOut, given.params[n]))] }, branches.step);
-        const value = returned && head.$ === "Ref" ? lowerCall(head.k, args.slice(0, arity), env, ctx, mode, callsOut)
+        const value = returned && head.$ === "Ref" ? lowerCall(head.k, args.slice(0, arity), env, ctx, mode, callsOut, head.b)
           : lowerExpr(head, env, ctx, mode, callsOut);
         const call = union && choice ? openUnion(value, union, choice, branches.step, ctx, invoke) : invoke(value);
         if (!given.io || tail) return call;
@@ -1506,6 +1519,8 @@ function lowerModule(
 
       if (head.$ === "Ref") {
         const fnName = head.k;
+        // Only a definition of the kernel is still a call below.
+        if (head.b && !sigByFullName.has(fnName)) lostMarks.add(fnName);
         if (fnName === "Bool.pick" && args.length === 4) {
           const resultType = parseType(args[0]!, ctx);
           return {
@@ -1534,7 +1549,7 @@ function lowerModule(
             const [a, b] = args.map((x) => lowerExpr(x, env, ctx, mode, callsOut, { kind: fnName === "U32.cmp" ? "U32" : "Nat" })) as [IrExpr, IrExpr];
             return fnName === "Nat.divmod" ? lowerDivmod(a, b, ctx) : lowerCompare(fnName === "Nat.cmp" ? "Nat" : "U32", a, b, ctx);
           }
-          return lowerCall(fnName, args, env, ctx, mode, callsOut);
+          return lowerCall(fnName, args, env, ctx, mode, callsOut, head.b);
         }
         const unaryPrim: Record<string, IrPrimitiveOp> = {
           "Bool.not": "Bool.not",
@@ -1703,7 +1718,7 @@ function lowerModule(
           };
         }
 
-        return lowerCall(fnName, args, env, ctx, mode, callsOut);
+        return lowerCall(fnName, args, env, ctx, mode, callsOut, head.b);
       }
 
       if (type?.kind === "Adt" && structural?.unionOf(type)) {
@@ -1726,7 +1741,7 @@ function lowerModule(
 
   const lowerCall = (
     fnName: string, args: readonly LTerm[], env: Map<number, string>, ctx: string, mode: "runtime" | "law",
-    callsOut: Set<string>,
+    callsOut: Set<string>, bang?: boolean,
   ): IrExpr => {
     const sig = sigByFullName.get(fnName);
     if (!sig) {
@@ -1756,6 +1771,7 @@ function lowerModule(
       args: live.map((a, i) => i === position && child ? child : frame && i === live.length - 1 && a.$ === "Lam"
         ? lowerRest(frame, a, env, ctx, mode)
         : lowerExpr(a, env, ctx, mode, callsOut, sig.params[i]!.type)),
+      ...(bang && { bang: true }),
     }, sig.returnType);
     // Open a tagged child outside the recursive call. Both termination
     // checks can then see the subterm bound by the pattern.
@@ -2214,7 +2230,7 @@ function lowerModule(
           return { kind: "Impossible", value, resultType: step };
         },
         finish,
-        call: (fn, args, env, then) => {
+        call: (fn, args, env, then, bang) => {
           const save = (rest: Rest): IrExpr => {
             const bind = locals.claim(`b2r_reply${answers.size}`);
             answers.set(bind, rest.answer);
@@ -2228,12 +2244,15 @@ function lowerModule(
           };
           const host = hosts.get(fn);
           if (host?.given) {
+            if (bang) lostMarks.add(fn);
             return request(hostRequest(host), step, save, () => args);
           }
           // A dispatcher and a function it calls cannot recurse together.
           // The host already has the answer: the function to apply next.
           const enter = (target: string, values: IrExpr[]): IrExpr => {
-            if (!cycles.get(fn)?.includes(original.shortName) || original.shortName === fn) return { kind: "Call", fn: target, args: values };
+            if (!cycles.get(fn)?.includes(original.shortName) || original.shortName === fn) return { kind: "Call", fn: target, args: values, ...(bang && { bang }) };
+            // The host starts the function instead.
+            if (bang) lostMarks.add(fn);
             const [first, ...others] = defByName.get(target)!.params;
             if (first?.type.kind !== "Adt") throw new Bend2RattleUnsupportedError(name, "missing function to resume");
             const answerName = first.type.name;
@@ -2492,8 +2511,13 @@ function lowerModule(
   if (structural && defs.length === 0 && uncalled.length > 0) {
     throw new Bend2RattleUnsupportedError(uncalled.join(", "), "generic, and nothing uses it at a type");
   }
+  const lost = [...prepared.lostMarks(), ...lostMarks].map((name) => {
+    const source = prepared.source(name);
+    return structural?.names.sourceName(source) ?? stripPrefix(source, kernelNamespace);
+  });
   const ir: IrModule = {
     adts: layout.adts,
+    ...(lost.length > 0 && { lostMarks: [...new Set(lost)].sort() }),
     ...(structural && uncalled.length > 0 && { uncalled }),
     ...(layout.trees && { trees: layout.trees }),
     ...(structural && {

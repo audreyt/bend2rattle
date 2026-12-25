@@ -20,6 +20,11 @@ export function shareArrays(ir: IrModule, types: StructuralTypes, sources: Sourc
   if (!ir.defs.some((d) => ["Array.fork", "Array.join"].includes(origin(d)) ||
     copiedArray(ir, treeClones(ir, d.params, d.body)))) return ir;
   if (ir.laws.length) throw new Bend2RattleUnsupportedError("shared arrays", "laws do not carry the cells between calls");
+  // Below, the cells go from one value of a let to the next, so no let stays parallel.
+  // Keep the module as it is now. It gets its own definitions, because finish()
+  // counts the calls again in those that it takes over.
+  const defs = ir.defs.map((d) => ({ ...d }));
+  const shared: IrModule = { ...ir, defs, defByName: new Map(defs.map((d) => [d.shortName, d])) };
   const layout = new CellTypes(ir, types);
   const store = new Store(types, [...layout.trees.values()]);
   const boundary = new Boundary(layout, store);
@@ -59,7 +64,7 @@ export function shareArrays(ir: IrModule, types: StructuralTypes, sources: Sourc
     });
     if (sources.entries.has(d.fullName) || boundary.resuming(d)) boundary.entry(d, worker, reader);
   }
-  return store.finish(ir);
+  return { ...store.finish(ir), shared };
 }
 
 interface Worker {
