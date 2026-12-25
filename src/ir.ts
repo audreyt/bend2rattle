@@ -5,7 +5,7 @@ export { qualifyPrefix, stripPrefix, toAnttIdent, toSnakeIdent };
 import { components } from "./graph.ts";
 import { shareArrays } from "./cells.ts";
 import { sequenceCalls, waitingCalls } from "./applications.ts";
-import { mentions } from "./preconditions.ts";
+import { hoistGuardedOperands, mentions } from "./preconditions.ts";
 import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit, LiteralPool } from "./string-literals.ts";
@@ -2553,5 +2553,6 @@ function lowerModule(
       defs.some((d) => d.returnType.kind === "List"),
   };
   if (ir.trees && !structural) checkTreeRecursion(ir, ir.trees);
+  if (structural) hoistGuardedOperands(ir, structural);
   return structural ? shareArrays(ir, structural, prepared) : ir;
 }

@@ -541,4 +541,30 @@ def use(n: Nat) -> Nat:
     expect(kernel).toContain("StepNat::AskNat(FnNatToNat::FnNatToNat1, ");
     expect(kernel).toContain("FnNatToNat::FnNatToNat1 => step(b2r_arg0)");
   });
+
+  test("keeps public start and apply dispatchers alongside shared arrays", async () => {
+    const ioCase = await translate(
+      "def fork_fn(a: Array<U32>) -> Array<U32> & Array<U32>:\n  Array.fork(U32, a)\n" +
+      "def spawn_fn(+s: String) -> IO(Nat):\n  do IO<Nat>:\n    IO.spawn(Nat, IO.pure(Nat, String.length(s)))\n    IO.pure(Nat, 1n)");
+    const start = ioCase.ir.adtByName.get("IONat")!.given!.start!;
+    expect(ioCase.ir.defByName.has(start)).toBe(true);
+    expect(ioCase.kernel).toContain("pub fn start_ionat(");
+
+    const applyCase = await translate(
+      "def fork_fn(a: Array<U32>) -> Array<U32> & Array<U32>:\n  Array.fork(U32, a)\n" +
+      "def mk(k: U32) -> Maybe<&1, Array<U32> -> Array<U32>>:\n  Some{a => Array.set(U32, a, 0, k)}\n" +
+      "def call_it(f: Array<U32> -> Array<U32>, a: Array<U32>) -> Array<U32>:\n  f(a)");
+    const apply = applyCase.ir.adtByName.get("FnArrayU32ToArrayU32")!.given!.apply!;
+    expect(applyCase.ir.defByName.has(apply)).toBe(true);
+    expect(applyCase.kernel).toContain("pub fn apply_fn_array_u32_to_array_u32(");
+  });
+
+  test("strips the internal runtime suffix from specialized helpers in the manifest", async () => {
+    const { manifest } = await translate(
+      "type MTree is Data:\n  MTNode{val: U32, kids: MForest}\n" +
+      "type MForest is Data:\n  MFNil{}\n  MFCon{head: MTree, tail: MForest}\n" +
+      "@unsafe\ndef mtree(t: MTree, +acc: U32) -> U32:\n  match t:\n    case MTNode{+v, ks}:\n      mfor(ks, U32.max(v, acc))\n" +
+      "@unsafe\ndef mfor(f: MForest, +acc: U32) -> U32:\n  match f:\n    case MFNil{}: acc\n    case MFCon{h, ts}:\n      +a1 = mtree(h, acc)\n      mfor(ts, a1)");
+    expect(manifest.runtime_defs.some((d) => d.bend_name.includes(" runtime"))).toBe(false);
+  });
 });

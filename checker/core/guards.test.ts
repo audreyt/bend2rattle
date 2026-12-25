@@ -211,3 +211,60 @@ def main() -> IO(Unit):
     expect((await roundtrip(engine, kernel, crate)).unread.length).toBeGreaterThan(0);
   });
 }, 120_000);
+
+test("read-back accepts U32.max with mutual recursion and guarded operands of conditional primitives", async () => {
+  await withCrate(`type MTree is Data:
+  MTNode{val: U32, kids: MForest}
+type MForest is Data:
+  MFNil{}
+  MFCon{head: MTree, tail: MForest}
+
+@unsafe
+def mtree(t: MTree, +acc: U32) -> U32:
+  match t:
+    case MTNode{+v, ks}:
+      mfor(ks, U32.max(v, acc))
+
+@unsafe
+def mfor(f: MForest, +acc: U32) -> U32:
+  match f:
+    case MFNil{}: acc
+    case MFCon{h, ts}:
+      +a1 = mtree(h, acc)
+      mfor(ts, a1)
+`, async (crate, kernel) => {
+    const report = await roundtrip(engine, kernel, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.confirmed).toBe(report.equations);
+  });
+
+  await withCrate(`def div_max(a: U32, b: U32, c: U32) -> U32:
+  U32.div(U32.max(a, b), c)
+
+def mod_max(a: U32, b: U32, c: U32) -> U32:
+  U32.mod(U32.max(a, b), c)
+
+def shln_max(a: U32, b: U32, c: Nat) -> U32:
+  U32.shln(U32.max(a, b), c)
+
+def shrn_max(a: U32, b: U32, c: Nat) -> U32:
+  U32.shrn(U32.max(a, b), c)
+`, async (crate, kernel) => {
+    const report = await roundtrip(engine, kernel, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.confirmed).toBe(report.equations);
+    expect(Object.values(report.checkedBy ?? {})).toEqual(Array(report.functions).fill("core"));
+  });
+
+  await withCrate(`def atan2_add(x: F32, n: Nat) -> F32:
+  F32.atan2(x, F32.from_nat(Nat.add(n, 1n)))
+`, async (crate, kernel) => {
+    const report = await roundtrip(engine, kernel, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.confirmed).toBe(report.equations);
+    expect(Object.values(report.checkedBy ?? {})).toEqual(["core"]);
+  });
+}, 120_000);
