@@ -7,6 +7,8 @@
 // the same answer or none.
 
 const CTL = 16;
+/** Control buffer has 16 status words copied to the host plus 16 subgroup-stop bitmask words. */
+const CTL_WORDS = 32;
 const MAX_CHUNK = 256;
 const ZERO1 = new Uint32Array(1);
 /** Target ceiling for one dispatch in milliseconds; the adaptive step budget aims below it. */
@@ -395,7 +397,7 @@ function once(home, caps, seen, kernel, args, heap) {
       return { buffer, size };
     };
     const params = room("P", 12, U.UNIFORM | U.COPY_DST);
-    const ctl = room("ctl", CTL, U.STORAGE | U.COPY_SRC | U.COPY_DST);
+    const ctl = room("ctl", CTL_WORDS, U.STORAGE | U.COPY_SRC | U.COPY_DST);
     const tasks = [0, 1].map((i) => room(`tasks${i}`, taskWords, U.STORAGE | U.COPY_DST));
     const counts = [0, 1].map((i) => room(`counts${i}`, 4, U.STORAGE | U.INDIRECT | U.COPY_SRC | U.COPY_DST));
     const nodes = room("nodes", nodeWords, U.STORAGE | U.COPY_SRC | U.COPY_DST);
@@ -412,7 +414,7 @@ function once(home, caps, seen, kernel, args, heap) {
     }));
 
     // No error, not done, node 0 is the root's, the heap holds the items given, and the root task has id 0.
-    const start = new Uint32Array(CTL);
+    const start = new Uint32Array(CTL_WORDS);
     start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
     const fixedSlice = caps.slice !== undefined;
     const aimMs = dispatchMs * 0.75;

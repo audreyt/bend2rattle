@@ -383,6 +383,27 @@ def many_var_loop(+r: Nat, +d: Nat, +v0: U32, +v1: U32, +v2: U32, +v3: U32,
 def many_var_probe(+r: Nat, +d: Nat, a: Array<U32>) -> U32:
   many_var_loop!(r, d, 1, 2, 3, 4, 5, 6, 7, 8, a)
 
+def phase_spin(+n: Nat, +acc: U32) -> U32:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      phase_spin(p, U32.add(U32.mul(acc, 3), 1))
+
+def phase_pair(+a: Nat, +b: Nat, +x: U32) -> U32:
+  phase_spin(b, phase_spin(a, x))
+
+def phase_par(+d: Nat, +i: U32, +a: Nat) -> U32:
+  match d:
+    case 0n:
+      phase_pair(a, U32.to_nat(U32.add(16, U32.mul(U32.and(i, 3), 4))), i)
+    case 1n+p:
+      l h = phase_par(p, U32.mul(i, 2), a) phase_par(p, U32.add(U32.mul(i, 2), 1), a)
+      U32.add(l, h)
+
+def phase_probe(+d: Nat, +a: Nat) -> U32:
+  phase_par!(d, 0, a)
+
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
 type W32 is Data:
@@ -1132,6 +1153,63 @@ test("keeps tail calls in a loop with many variables around a deep recursion", a
   const { wasm, gpu, ran } = await call("many_var_probe", [60, 60, [0, 0, 0, 0]]);
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("finishes short loop segments before pausing and aligns subgroup pauses", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const phaseK = ks.find((x) => x.fn === "phase_par");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const treeK = ks.find((x) => x.fn === "tree");
+    const g400 = await openGpu({ target: 32, slice: 400 });
+    const g1 = await openGpu({ target: 32, slice: 1 });
+    try {
+      // Single lane running phase_spin(385) then tail phase_spin(24) (~415 steps):
+      // the trailing 24-iter loop finishes within the 1/8 grace (50 steps) instead of splitting mid-loop.
+      const short1 = await g400.run(phaseK, new Uint32Array([0, 0, 385]));
+      // Long single loop still pauses every ~slice steps.
+      const long1 = await g400.run(roundsK, new Uint32Array([1, 0, 4000, 0]));
+      // 32 lanes with 16 sequential pairs each (d = 9 -> 512 leaves / 32 lanes) across many pauses,
+      // and at slice = 1 (no livelock).
+      const par400 = await g400.run(phaseK, new Uint32Array([9, 0, 40]));
+      const par1 = await g1.run(phaseK, new Uint32Array([2, 0, 4]));
+      return {
+        shortOk: short1.answer[0] === K.phase_probe(0, 385),
+        shortDispatches: short1.dispatches,
+        longOk: long1.answer[0] === K.rounds_probe(1, 0, 4000),
+        longDispatches: long1.dispatches,
+        par400Ok: par400.answer[0] === K.phase_probe(9, 40),
+        par400Dispatches: par400.dispatches,
+        par1Ok: par1.answer[0] === K.phase_probe(2, 4),
+        hasWgStop: phaseK.wgsl.includes("atomicOr(&ctl["),
+        treeHasWgStop: treeK.wgsl.includes("atomicOr(&ctl["),
+      };
+    } finally {
+      g400.close();
+      g1.close();
+    }
+  })()`) as {
+    shortOk: boolean;
+    shortDispatches: number;
+    longOk: boolean;
+    longDispatches: number;
+    par400Ok: boolean;
+    par400Dispatches: number;
+    par1Ok: boolean;
+    hasWgStop: boolean;
+    treeHasWgStop: boolean;
+  };
+  expect(res.shortOk).toBe(true);
+  expect(res.shortDispatches).toBe(1);
+  expect(res.longOk).toBe(true);
+  expect(res.longDispatches).toBeGreaterThanOrEqual(9);
+  expect(res.par400Ok).toBe(true);
+  expect(res.par400Dispatches).toBeGreaterThan(11);
+  expect(res.par1Ok).toBe(true);
+  expect(res.hasWgStop).toBe(true);
+  expect(res.treeHasWgStop).toBe(false);
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

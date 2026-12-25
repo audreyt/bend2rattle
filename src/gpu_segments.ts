@@ -35,6 +35,8 @@ export class Segments extends Body {
   private peak = HEAD;
   private frame = "";
   private mark: string | undefined;
+  /** Whether any segment compiles a self-tail-recursive loop with `loop_tick()`. */
+  hasLoops = false;
 
   /** Write every function that an entry reaches. */
   finish(): void {
@@ -86,6 +88,7 @@ export class Segments extends Body {
 
   /** A self-tail-recursive function whose callees never pause: run in registers, spill on pause. */
   private writeLoop(seg: number, frame: string, callee: Planned): void {
+    this.hasLoops = true;
     const { layout } = this.plan;
     const params = callee.def.params.map((p) => [p.rustName, layout.width(p.type)] as const);
     const total = params.reduce((sum, [, w]) => sum + w, 0);
@@ -171,7 +174,13 @@ export class Segments extends Body {
       }
       this.out.push(...give(this.expr(e, scope)));
     };
-    this.out.push("loop {");
+    // Allow a short loop (<= 1/8 of limit, capped at 1024 steps) to finish and reconverge
+    // at a segment boundary before pausing, while any long loop still pauses at limit.
+    this.out.push(
+      "stop_at = min(cap_at, max(limit, steps + min(min(1024u, limit >> 3u), 0xffffffffu - steps)));",
+      "ran_loop = true;",
+      "loop {",
+    );
     last(callee.body, env);
     this.out.push("}");
   }

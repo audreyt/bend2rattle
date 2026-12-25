@@ -17,6 +17,7 @@ export const STACK = 1024;
 export interface Shader {
   readonly fn: string;
   readonly heap: boolean;
+  readonly loops: boolean;
   readonly task: number;
   readonly node: number;
   /** The widest answer of a function of segments. */
@@ -29,7 +30,7 @@ export interface Shader {
 
 const BUFFERS = `struct Params { want: u32, taskCap: u32, nodeCap: u32, heapCap: u32, stepCap: u32, slice: u32, stopYield: u32, work: u32, zero0: u32, zero1: u32, zero2: u32, zero3: u32 }
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read_write> ctl: array<atomic<u32>, 16>;
+@group(0) @binding(1) var<storage, read_write> ctl: array<atomic<u32>, 32>;
 @group(0) @binding(2) var<storage, read> tin: array<u32>;
 @group(0) @binding(3) var<storage, read_write> tout: array<u32>;
 @group(0) @binding(4) var<storage, read> ain: array<u32, 4>;
@@ -38,13 +39,13 @@ const BUFFERS = `struct Params { want: u32, taskCap: u32, nodeCap: u32, heapCap:
 
 // A lane has the stack S of its task, the answer of the last call in ret, and the
 // task's own words: where its answer goes, and who it is for the race check.
-const STATE = `var<private> S: array<u32, STACK>;
+const state = (loops: boolean) => `var<private> S: array<u32, STACK>;
 var<private> pc: u32;
 var<private> fp: u32;
 var<private> sp: u32;
 var<private> steps: u32;
 var<private> limit: u32;
-var<private> stop_at: u32;
+var<private> stop_at: u32;${loops ? "\nvar<private> cap_at: u32;\nvar<private> ran_loop: bool;" : ""}
 var<private> dead: bool;
 var<private> returning: bool;
 var<private> forking: bool;
@@ -77,7 +78,7 @@ fn tick() -> bool {
   if ((steps & 1023u) == 0u && atomicLoad(&ctl[0]) != 0u) { dead = true; }
   return dead;
 }
-
+${loops ? `
 fn loop_tick() -> bool {
   steps += 1u;
   if (steps >= stop_at) {
@@ -86,7 +87,7 @@ fn loop_tick() -> bool {
   }
   return false;
 }
-
+` : ""}
 fn push(fid: u32, parent: u32, slot: u32, id: u32, gen: u32, solo: u32) -> u32 {
   let i = atomicAdd(&aout[3], 1u);
   if (i >= P.taskCap) { fail(4u); return 0u; }
@@ -223,7 +224,7 @@ fn pause() {
 
 // A lane takes one task. A task that goes on after a fork takes its stack back from
 // the node; any other starts with its arguments in the first frame.
-const step = (entries: readonly Entry[], heap: boolean) => `@compute @workgroup_size(64)
+const step = (entries: readonly Entry[], heap: boolean, loops: boolean) => `@compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u || atomicLoad(&ctl[6]) != 0u) { return; }
   my_lane = lane.x;
@@ -240,7 +241,7 @@ fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   let by_lane = select(P.slice, 0xffffffffu, P.slice == 0u);
   let by_wg = select(max(1u, P.work / max(1u, (live + 15u) >> 4u)), 0xffffffffu, P.work == 0u);
   limit = min(by_lane, by_wg);
-  let cap_at = select(P.stepCap + 1u, 0xffffffffu, P.stepCap == 0xffffffffu);
+  ${loops ? "cap_at" : "let cap_at"} = select(P.stepCap + 1u, 0xffffffffu, P.stepCap == 0xffffffffu);
   stop_at = min(limit, cap_at);
   f_exact = f_fma_exact();
   if (fid == CONT || fid == YIELD) {
@@ -283,7 +284,13 @@ ${entries.map((e, fid) => `      case ${fid}u: { pc = ${e.seg}u; sp = ${e.frame}
     }
   }
   forking = !ip_disp && ain[3] < P.want && t_solo != 2u;
-  loop {
+  loop {${loops ? `
+    if (pc != HALT && !dead && !returning && ran_loop && steps >= limit - (limit >> 2u)) {
+      let sw = 16u + ((my_lane >> 10u) & 15u);
+      let sb = 1u << ((my_lane >> 5u) & 31u);
+      if (steps >= limit) { _ = atomicOr(&ctl[sw], sb); }
+      else if ((atomicLoad(&ctl[sw]) & sb) != 0u) { break; }
+    }` : ""}
     if (pc == HALT || dead || (!returning && steps >= limit) || tick()) { break; }
     returning = false;
     run();
@@ -297,7 +304,7 @@ fn reset() {
   if (atomicLoad(&ctl[5]) != P.stopYield) {
     if (atomicAdd(&ctl[6], 1u) == 0u) { atomicStore(&aout[0], 0u); }
     return;
-  }
+  }${loops ? "\n  for (var k = 16u; k < 32u; k++) { atomicStore(&ctl[k], 0u); }" : ""}
   let had_y = atomicExchange(&ctl[9], 0u);
   let had_p = atomicExchange(&ctl[8], 0u);
   atomicStore(&ctl[12], atomicExchange(&ctl[11], 0u));
@@ -317,7 +324,7 @@ export function shader(s: Shader): string {
   return [
     `// The kernel of ${s.fn}!. Written by bend2rattle; do not edit.`,
     BUFFERS, s.heap ? HEAP : "", ...consts.map((c) => `const ${c};`), `var<private> ret: array<u32, ${s.ret}>;`,
-    STATE, fork(s.heap), s.heap ? ARRAYS : "", OPERATIONS, FLOATS,
-    ...s.functions, ...segments, run, step(s.entries, s.heap),
+    state(s.loops), fork(s.heap), s.heap ? ARRAYS : "", OPERATIONS, FLOATS,
+    ...s.functions, ...segments, run, step(s.entries, s.heap, s.loops),
   ].filter((part) => part !== "").join("\n");
 }
