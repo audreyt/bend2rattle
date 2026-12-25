@@ -459,18 +459,21 @@ On 2026-12-24, at commit 4d16588, with Bend 2.0.41 on Linux ARM (20 cores, 8 wor
   application without spaces), and every mutation of `scripts/readback-mutation.ts`
   next to an honest passing version.
 
+The table is of 2026-12-26, at commit 74d40e7, on an Apple M5 Max (18 cores, 8 workers). On the same
+machine 0.1.0 confirms 732 and 1,035.
+
 | | [Probes](coverage.md) | [Programs in Bend's repository](official.md) |
 | --- | --- | --- |
 | Translated | 778 | 1,372 |
-| Read in full, and Bend proved every equation | 732 | 1,032 |
-| Checked in full by the Bend core | 667 (2,031 of 2,256 functions) | 374 |
-| Checked by the fallback TypeScript reader | 65 (225 functions, each named with reason) | 658 |
-| Outside the comparison | 29 | 37 |
-| Not read in full | 17 | 303 |
-| Equations proved | 9,794 of 9,808 | 22,559 of 24,514 |
-| Mutations rejected (`--mutate`) | 732 of 732 (667 of 667 in core) | — |
-| Time limit for each | 60 seconds | 20 seconds |
-| Whole survey | 159.2 seconds, with mutations | 386.6 seconds |
+| Read in full, and Bend proved every equation | 730 | 1,033 |
+| Checked in full by the Bend core | 665 (2,029 of 2,253 functions) | 374 |
+| Checked by the fallback TypeScript reader | 65 (224 functions, each named with reason) | 659 |
+| Outside the comparison | 31 | 41 |
+| Not read in full | 17 | 298 |
+| Equations proved | 9,792 of 9,806 | 22,531 of 24,554 |
+| Mutations rejected (`--mutate`) | 730 of 730 (665 of 665 in core) | — |
+| Time limit for each | 120 seconds | 20 seconds |
+| Whole survey | 254.5 seconds, with mutations | 338.3 seconds |
 
 Before the Bend core, the reader alone confirmed more of Bend's own programs. All
 six runs below had the same machine, limit and number of workers:

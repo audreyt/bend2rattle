@@ -447,5 +447,5 @@ A proof here says that the function ends, and that its result equals its
 definition in `specs/`, for every input that meets its precondition. The
 translator writes that definition too. A separate reader [turns it back into
 laws](roundtrip.md) about the functions in the Bend source. Bend proved all of
-them for 732 of these 778 libraries. For the others, that the definition means
+them for 730 of these 778 libraries. For the others, that the definition means
 the same as the source rests on the translator and on the differential tests.

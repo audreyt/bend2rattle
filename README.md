@@ -37,13 +37,13 @@ No proof says that their translator is right for every program. So two others ch
 translation:
 
 * **Bend proves that the translation says the same as your program.** With `--read-back`,
-  nothing is written if it cannot. It can for 1,032 of the 1,372 programs that we translate from
+  nothing is written if it cannot. It can for 1,033 of the 1,372 programs that we translate from
   Bend's own repository, but only for 81 of 199 from [BendHub](https://hub.bend-lang.com).
 * **Rattle proves that the machine code does what the translation says**, and that the laws hold.
 
 We try to get wrong translations past them. In three rounds we made
-[28,884 changes](docs/verification.md#changed-specifications) to the translations of these 1,032
-programs. Bend's check let 532 through, and 13 ran out of time. We went through all 532: none
+[28,884 changes](docs/verification.md#changed-specifications) to the translations of the 1,032
+programs that 0.1.0 confirmed then. Bend's check let 532 through, and 13 ran out of time. We went through all 532: none
 changes what the program does.
 
 You still trust [some code of ours](docs/roundtrip.md#what-is-trusted-now), and Bend and Rattle.
@@ -222,12 +222,12 @@ step on the way as a law of its own, or [write the proof](docs/structural.md#law
 | [Every form in Bend's syntax reference and every definition in its library](docs/coverage.md), 629 in all | None is refused. 618 give the same answers as Bend, 10 hold only proofs, and 1 is an unfinished program that Bend refuses to run too |
 | [Every program in Bend's own repository](docs/official.md) that has something to run, 1,388 in all | 1,372 are translated. The other 16 cannot be shown to terminate, or need endlessly many types |
 | The 1,089 of these that have a plain `main` | 1,036 gave the same answer as Bend, and none gave another. 53 could not be compared |
-| Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms |
-| Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic finds no proof, and 2 ran out of memory |
+| Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms. 0.2.0 writes 11 of them differently, and Rattle proved these again on 2026-12-26 |
+| Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic finds no proof, and 2 ran out of memory. 0.2.0 writes 34 of them differently. On 2026-12-26 Rattle proved 29 of these again, and the other 5 it had not proved before |
 | The 778 small libraries, each with one change in its specification, on 2026-12-24 | Rattle rejected 777. The other one still means the same |
 | 49 libraries with one false equation or law | Rattle rejected all of them |
-| [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-24 | It confirms 732, 667 of them with the Bend core alone, and refuses a changed copy of each |
-| `--read-back` on the 1,372 programs, on 2026-12-24 | It confirms 1,032, 374 of them with the Bend core alone. For 8 more, the core needs over 20 seconds |
+| [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-26 | It confirms 730, 665 of them with the Bend core alone, and refuses a changed copy of each |
+| `--read-back` on the 1,372 programs, with 20 seconds for each, on 2026-12-26 | It confirms 1,033, 374 of them with the Bend core alone |
 | [385 packages from BendHub](docs/verification.md#packages-from-bendhub), on 2026-12-24 | 199 are translated, and 45 more have nothing that runs. Bend 2.0.41 itself refuses 65, and we refuse 66. The other 10 miss a file, or are too large or slow for this test |
 | `--read-back` on these 199 | It confirms 81 |
 | Rattle on Linux, with these 199 | It proved 144, among them 27 of the 49 that have laws. For most of the others its tactic finds no proof |
@@ -257,11 +257,11 @@ law back_sum_1:
 ```
 
 The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
-`checkin`, and `press`: 103 functions and all 148 laws) and **667 of the 778**
-small libraries (`2,031` of `2,256` functions). With the fallback reader,
-`--read-back` confirms **732 of the 778** small libraries (and rejects a changed
-spec for all 732) and **1,032 of the 1,372** programs. A refusal does not have to mean an
-error: for 8 of the other programs the core needs more than 20 seconds. For
+`checkin`, and `press`: 103 functions and all 148 laws) and **665 of the 778**
+small libraries (`2,029` of `2,253` functions). With the fallback reader,
+`--read-back` confirms **730 of the 778** small libraries (and rejects a changed
+spec for all 730) and **1,033 of the 1,372** programs. A refusal does not have to mean an
+error: for some of the other programs the core needs more than 20 seconds. For
 [the others](docs/roundtrip.md#results), leave it out and rely on
 [the tests](docs/verification.md), which compare the answers with Bend's own runtime.
 [AnTT itself](docs/verification.md#antt-computes-the-specs) also computes 21,627
