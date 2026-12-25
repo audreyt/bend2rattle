@@ -137,6 +137,18 @@ def scale(x: F32) -> F32:
 def float(x: F32) -> F32:
   scale!(x)
 
+def f32_sqrt_bits(x: F32) -> U32:
+  F32.bits(F32.sqrt(x))
+
+def f32_div_bits(a: F32, b: F32) -> U32:
+  F32.bits((a / b : F32))
+
+def g_sqrt(x: F32) -> U32:
+  f32_sqrt_bits!(x)
+
+def g_div(a: F32, b: F32) -> U32:
+  f32_div_bits!(a, b)
+
 @unsafe
 def fill(+d: Nat, +i: U32, +a: Array<U32>) -> Array<U32>:
   match d:
@@ -395,6 +407,24 @@ test("runs F32 on the GPU if the caller allows it", async () => {
   const { wasm, gpu, ran } = await call("float", [2], { approximate: true });
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("rounds F32 division and square root as Bend does, and never turns 0 / subnormal into NaN", async () => {
+  const f32 = (bits: number) => new Float32Array(new Uint32Array([bits]).buffer)[0]!;
+  for (const x of [1.5, 2.0, 3.0, 0.137, 17.3, 1e-37, 1e-20, 1e20, 1e37, 0.0, -1.0]) {
+    const { wasm, gpu, ran } = await call("g_sqrt", [x], { approximate: true });
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+    expect(gpu).toBe(wasm);
+  }
+  const pairs: readonly (readonly [number, number])[] = [
+    [1.137, 3.565], [1.0, 3.0], [10.0, 7.0], [1e-37, 1e-36], [1e37, 1e36],
+    [0.0, f32(1)], [0.0, f32(0x80000001)], [f32(0x00ffffff), 2.0], [0.0, 0.0], [1.0, 0.0],
+  ];
+  for (const [a, b] of pairs) {
+    const { wasm, gpu, ran } = await call("g_div", [a, b], { approximate: true });
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+    expect(gpu).toBe(wasm);
+  }
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

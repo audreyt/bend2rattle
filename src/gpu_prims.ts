@@ -71,10 +71,94 @@ export const FLOATS = `
 fn f_nan(a: u32) -> bool { return (a & 0x7fffffffu) > 0x7f800000u; }
 fn f_fix(a: u32) -> u32 { if (f_nan(a)) { return ${NAN_BITS}u; } return a; }
 fn f_bits(x: f32) -> u32 { return f_fix(bitcast<u32>(x)); }
-${["add +", "sub -", "mul *", "div /"].map((op) => float(op.slice(0, 3), `bitcast<f32>(a) ${op.slice(4)} bitcast<f32>(b)`, true)).join("\n")}
+${["add +", "sub -", "mul *"].map((op) => float(op.slice(0, 3), `bitcast<f32>(a) ${op.slice(4)} bitcast<f32>(b)`, true)).join("\n")}
+// WGSL allows up to 2.5 ULP on division and FTZ on subnormals (which turns 0 / subnormal into NaN).
+// In the safe middle exponent range, Markstein's FMA refinement gives exact IEEE round-to-nearest-even;
+// extreme exponents and special values fall back to exact mod-2^32 integer remainder correction.
+fn f_div_exact(a: u32, b: u32) -> u32 {
+  let sign = (a ^ b) & 0x80000000u;
+  let aa = a & 0x7fffffffu;
+  let bb = b & 0x7fffffffu;
+  if (aa - 0x00800000u >= 0x7f000000u || bb - 0x00800000u >= 0x7f000000u) {
+    if (aa > 0x7f800000u || bb > 0x7f800000u) { return ${NAN_BITS}u; }
+    if (aa == 0x7f800000u) { return select(sign | 0x7f800000u, ${NAN_BITS}u, bb == 0x7f800000u); }
+    if (bb == 0x7f800000u) { return sign; }
+    if (aa == 0u) { return select(sign, ${NAN_BITS}u, bb == 0u); }
+    if (bb == 0u) { return sign | 0x7f800000u; }
+    if (aa < 0x00800000u) { return select(sign, ${NAN_BITS}u, bb < 0x00800000u); }
+    return sign | 0x7f800000u;
+  }
+  let ma = (aa & 0x7fffffu) | 0x800000u;
+  let mb = (bb & 0x7fffffu) | 0x800000u;
+  let lt = ma < mb;
+  let e_out = i32(aa >> 23u) - i32(bb >> 23u) + select(127, 126, lt);
+  if (e_out >= 255) { return sign | 0x7f800000u; }
+  if (e_out <= 0) { return select(sign, sign | 0x00800000u, e_out == 0 && ma == 0xffffffu && mb == 0x800000u); }
+  let raw = bitcast<u32>(bitcast<f32>(0x3f800000u | (ma & 0x7fffffu)) / bitcast<f32>(0x3f800000u | (mb & 0x7fffffu)));
+  let ye = i32(raw >> 23u);
+  let want = select(127, 126, lt);
+  var q = select(select((raw & 0x7fffffu) | 0x800000u, 0xffffffu, ye > want), 0x800000u, ye < want);
+  var rem = i32((ma << select(23u, 24u, lt)) - q * mb);
+  let mbi = i32(mb);
+  // 2 * N = (2q +/- 1) * mb is impossible for 2^23 <= mb < 2^24, so normal f32 division has no halfway ties.
+  for (var i = 0u; i < 3u; i++) {
+    let r2 = rem * 2;
+    let step = i32(r2 > mbi) - i32(r2 < -mbi);
+    q = u32(i32(q) + step);
+    rem -= step * mbi;
+  }
+  return sign | (u32(e_out) << 23u) | (q & 0x7fffffu);
+}
+fn f_div(a: u32, b: u32) -> u32 {
+  let aa = a & 0x7fffffffu;
+  let bb = b & 0x7fffffffu;
+  // Middle range [2^-57, 2^57): 1/fb, q*fb, and residual never overflow or become subnormal.
+  if (aa - 0x23000000u >= 0x39000000u || bb - 0x23000000u >= 0x39000000u) { return f_div_exact(a, b); }
+  let fa = bitcast<f32>(a);
+  let fb = bitcast<f32>(b);
+  let r0 = 1.0 / fb;
+  let r = fma(fma(-fb, r0, 1.0), r0, r0);
+  let q0 = fa * r;
+  let q1 = fma(fma(-q0, fb, fa), r, q0);
+  return bitcast<u32>(fma(fma(-q1, fb, fa), r, q1));
+}
 fn f_neg(a: u32) -> u32 { return f_fix(a ^ 0x80000000u); }
 fn f_abs(a: u32) -> u32 { return f_fix(a & 0x7fffffffu); }
-${["sqrt", "floor", "ceil", "trunc"].map((op) => float(op, `${op}(bitcast<f32>(a))`)).join("\n")}
+// WGSL allows up to 2.5 ULP on sqrt. Refine with Markstein FMA in the safe range, or integer mod-2^32 outside.
+fn f_sqrt_exact(a: u32) -> u32 {
+  if ((a & 0x7fffffffu) == 0u || a == 0x7f800000u) { return a; }
+  if (a >= 0x7f800000u) { return ${NAN_BITS}u; }
+  if (a < 0x00800000u) { return 0u; }
+  let exp = a >> 23u;
+  let m = (a & 0x7fffffu) | 0x800000u;
+  let e_out = (exp + 127u) >> 1u;
+  let odd = (exp & 1u) == 0u;
+  let raw = bitcast<u32>(sqrt(bitcast<f32>(a)));
+  let ye = raw >> 23u;
+  var q = select(select((raw & 0x7fffffu) | 0x800000u, 0xffffffu, ye > e_out), 0x800000u, ye < e_out);
+  var rem = i32((m << select(23u, 24u, odd)) - q * q);
+  // (q +/- 1/2)^2 is never an integer, so f32 square root has no halfway ties.
+  for (var i = 0u; i < 3u; i++) {
+    let qi = i32(q);
+    let step = i32(rem > qi) - i32(rem <= -qi);
+    q = u32(qi + step);
+    rem -= step * (2 * qi + step);
+  }
+  return (e_out << 23u) | (q & 0x7fffffu);
+}
+fn f_sqrt(a: u32) -> u32 {
+  // Middle range [2^-87, 2^87): s*s and residual never overflow or become subnormal.
+  if (a - 0x14000000u >= 0x57000000u) { return f_sqrt_exact(a); }
+  let fa = bitcast<f32>(a);
+  let y = inverseSqrt(fa);
+  let s0 = fa * y;
+  let h0 = 0.5 * y;
+  let d0 = fma(-s0, h0, 0.5);
+  let s1 = fma(fma(-s0, s0, fa), h0, s0);
+  let h1 = fma(d0, h0, h0);
+  return bitcast<u32>(fma(fma(-s1, s1, fa), h1, s1));
+}
+${["floor", "ceil", "trunc"].map((op) => float(op, `${op}(bitcast<f32>(a))`)).join("\n")}
 ${ordered("is_eq", "==")}
 fn f_is_ne(a: u32, b: u32) -> u32 { return 1u - f_is_eq(a, b); }
 ${ordered("is_lt", "<")}

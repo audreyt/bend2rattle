@@ -82,8 +82,9 @@ looks for what it cannot do, throws its answer away, and `report` says why. That
   beforehand, and prints `NOT ON THE GPU` with the reason;
 * a `Nat` goes above 2^32-1. WGSL has no larger numbers;
 * the recursion, the tasks or the arrays need more room than a kernel has;
-* it computes with `F32`. A GPU may round the last digit in another way. With `approximate: true` it runs
-  there all the same, and then the answer can differ;
+* it computes with `F32`. Without `approximate: true` those calls stay in WebAssembly and give Bend's
+  exact answer. With `approximate: true` they run on the GPU; see [Floating point](#floating-point-approximate-true)
+  for what matches Bend there and what may still differ;
 * two tasks use one item of an array, and one of them writes it. See below.
 
 Each `a b = f(x) g(y)` makes two tasks, until there are 16,384. From there on each task runs its calls one
@@ -99,6 +100,44 @@ knows which is first, so a kernel accepts only what does not depend on it: tasks
 items, tasks that only read, and `Array.atomic.add`, `min`, `max`, `and`, `or` and `xor` if nobody uses the
 old value that they return. It keeps a note for each item of who used it, and stops when two tasks
 collide. It can stop for a program that is right. It does not take one that is wrong.
+
+### Floating point (`approximate: true`)
+
+Without `approximate: true`, any kernel that computes with `F32` runs in WebAssembly and gives Bend's exact
+answer. Only `F32.bits` and `F32.of_bits` run on the GPU without it, because they move bits without rounding.
+
+With `approximate: true`, kernels that use `+`, `-`, `*`, `/`, `sqrt`, `neg`, `abs`, `floor`, `ceil`,
+`trunc`, comparisons, `F32.to_u32`, `U32.to_f32` and `F32.from_nat` run on the GPU. Elementary functions
+such as `F32.sin` still run in WebAssembly.
+
+What a caller can rely on with `approximate: true`:
+
+* **Normal numbers.** `+`, `-`, `*`, `/`, `sqrt`, `neg`, `abs`, `floor`, `ceil`, `trunc`, comparisons and
+  integer conversions round normal values (magnitudes from `2^-126` up) to nearest even, as Bend does.
+  WGSL permits up to 2.5 ULP on `/` and `sqrt`, so the kernel refines them with Markstein FMA steps in the
+  middle range and integer remainder correction at extreme exponents.
+* **No unintended contraction and one NaN.** Separate helpers for `*` and `+` keep `(a * b) + c` from
+  contracting to one FMA, every `NaN` becomes `0x7fc00000`, and `0.0 / subnormal` returns signed `0.0`
+  rather than `NaN`.
+
+What a caller cannot rely on with `approximate: true`:
+
+* **Subnormal numbers** (`0 < |x| < 2^-126`). WGSL permits a GPU to flush subnormal inputs and results to
+  zero (FTZ). On Apple M5 Max Metal (`apple` / `metal-3`), `+`, `-`, `*`, `ceil`, `sqrt` and comparisons
+  flush subnormals to `0.0` (so `ceil(2^-149)` becomes `0.0` instead of `1.0`, and `0.0 == 2^-149` is
+  `true`). Subnormal quotients from `/` flush to signed `0.0` as well.
+* **Other GPU drivers.** WGSL leaves float rounding looser than IEEE 754; if bit-exact answers on every
+  input including subnormals are required, omit `approximate: true`.
+
+Measured on Apple M5 Max Metal (`apple` / `metal-3`, `isFallbackAdapter: false`):
+
+* **Before refinement:** hardware `/` differed on 47/200 normal pairs (up to 1 ULP), `sqrt` differed on
+  57/200 normal inputs (up to 2 ULP), `0.0 / 2^-149` gave `NaN`, and `nbody` (`3607980630` vs Bend's
+  `2215450620`) and `raytrace` (`402979` vs `402971`) diverged.
+* **After refinement:** 0 differences across all 16,777,216 normal `f32` `sqrt` mantissas, all 8,388,608
+  normal `1 / x` reciprocals, 702,364 closest-to-midpoint normal `/` pairs, and `stress-f32.ts` normal
+  sweeps. `nbody` (`2215450620` small, `3516450380` big) and `raytrace` (`402971` small, `1924309504` big)
+  match Bend bit-for-bit, with `nbody` big at 49.4 ms vs 44.2 ms before (+11.8%).
 
 ## What is left out
 
