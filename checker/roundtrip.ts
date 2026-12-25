@@ -152,6 +152,7 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
     try {
       rhs = reader.read(row.body, goal.type, goal.scope);
     } catch (e) {
+      if (e instanceof NaNPayload) throw e;
       if (!n) failure = e;
       continue;
     } finally {
@@ -211,6 +212,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     const used = new Set<string>();
     const checked = new Set<string>();
     const incomplete = new Set<string>();
+    const outsideKeys = new Map<string, string>();
     lines.push(...source.imports, "");
     report.unread.push(...c.errors);
     if (c.outside.length) {
@@ -248,6 +250,10 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       } else if (coreSpec.outside.length) {
         report.functions = c.functions.size;
         report.outside.push(...coreSpec.outside);
+        for (const p of coreSpec.outside) {
+          const fn = c.functions.get(p.name);
+          if (fn) outsideKeys.set(fn.key, c.source.name(fn.key));
+        }
       } else if (coreSpec.wholeFileChecked && !coreSpec.fallback.length && coreSpec.checked.length) {
         const coreSet = new Set(coreSpec.checked);
         const allMappedInCore = [...c.functions.keys()].every((name) => coreSet.has(name));
@@ -279,6 +285,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         report.functions++;
         const before = report.confirmed;
         const failures = report.unread.length;
+        const outsideBefore = report.outside.length;
         let n = 0;
         for (const clause of fn.def.clauses) {
           let parts: Clause[];
@@ -300,17 +307,18 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
               if (e instanceof NaNPayload) {
                 report.equations--;
                 report.outside.push({ name: law, reason: e.message });
-                for (const [model, kind] of c.models) if (kind === "bits") used.add(model);
+                outsideKeys.set(fn.key, c.source.name(fn.key));
+                for (const model of c.models.keys()) used.add(model);
                 continue;
               }
               report.unread.push({ name: law, reason: source.explain(e) });
             }
           }
         }
-        if (report.confirmed === before && report.unread.length === failures && !report.outside.length) {
+        if (report.confirmed === before && report.unread.length === failures && report.outside.length === outsideBefore) {
           report.unread.push({ name, reason: "no reachable equation proved" });
         }
-        if (report.confirmed > before && report.unread.length === failures) {
+        if (report.confirmed > before && report.unread.length === failures && report.outside.length === outsideBefore) {
           checked.add(fn.key);
           report.checkedBy![name] = "reader";
         } else {
@@ -318,6 +326,28 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         }
       }
     }
+    const outsideDeps = new Map(outsideKeys);
+    for (const [key, root] of outsideDeps) {
+      for (const caller of c.callers.get(key) ?? []) {
+        if (!outsideDeps.has(caller)) outsideDeps.set(caller, root);
+      }
+    }
+    const lawOutsideDep = (name: string): string | undefined => {
+      if (!outsideDeps.size) return;
+      const decl = source.book.tlds[`L:${name}`];
+      if (decl?.$ !== "Def") return;
+      const seen = (node: unknown): string | undefined => {
+        if (!node || typeof node !== "object") return;
+        if ("$" in node && node.$ === "Ref" && "k" in node && typeof node.k === "string") {
+          return outsideDeps.get(node.k);
+        }
+        for (const v of Object.values(node)) {
+          const hit = seen(v);
+          if (hit) return hit;
+        }
+      };
+      return seen(JSON.parse(source.bend.term_key(source.bend.term_lower(decl.T))));
+    };
     const statements = lawStatements(manifest, spec, read);
     const bendLaws = Object.entries(source.book.tlds)
       .filter(([key, d]) => key.startsWith("L:") && d.$ === "Def" && d.l)
@@ -335,6 +365,11 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       });
       for (const helper of coreLaws.used ?? []) used.add(helper);
       for (const name of coreLaws.checked) {
+        const dep = lawOutsideDep(name);
+        if (dep) {
+          report.outside.push({ name: `law ${name}`, reason: `depends on ${dep}, which is outside what read-back confirms` });
+          continue;
+        }
         report.laws!++;
         report.lawsCheckedBy[name] = "core";
       }
@@ -355,7 +390,9 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
           const law = readLaw(c, fb.name, statement);
           lines.push(law.text);
           for (const helper of law.used) used.add(helper);
+          const dep = lawOutsideDep(fb.name);
           if (law.less && !proved) report.outside.push({ name: `law ${fb.name}`, reason: law.less });
+          else if (dep) report.outside.push({ name: `law ${fb.name}`, reason: `depends on ${dep}, which is outside what read-back confirms` });
           else {
             report.laws!++;
             report.lawsCheckedBy[fb.name] = "reader";
@@ -398,7 +435,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);
-    if (!coreConfirmedAll) report.unread.push(...checkGuards(c, rows.guarded.values()));
+    if (!coreConfirmedAll) report.unread.push(...checkGuards(c, rows.guarded.values(), report.outside));
     // Unfolding one continuation is not evidence for its siblings.
     for (const [name, origin] of c.generated) {
       if (!/^(resume|apply|start)\./.test(origin) || !used.has(name)) continue;

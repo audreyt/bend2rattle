@@ -3,6 +3,7 @@ import { message, type Catalog, type Problem } from "./catalog.ts";
 import { arms, instance, obligation, possible, reduce, replace } from "./clauses.ts";
 import { Reader } from "./reader.ts";
 import { reject } from "./source.ts";
+import { NaNPayload } from "./tables.ts";
 
 const LIMIT = "18446744073709551616";
 const MARK = "#false";
@@ -108,7 +109,10 @@ function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Row)
   const goal = fn.result === "Empty" ? undefined : possible(() => obligation(c, fn, { patterns, body }));
   if (!goal || [...goal.scope.values()].some((v) => v.empty)) return;
   try { new Reader(c, 0).read(term, "Bool", goal.scope); }
-  catch (e) { reject(`it rules out a case that can happen (${message(e)})`); }
+  catch (e) {
+    if (e instanceof NaNPayload) throw e;
+    reject(`it rules out a case that can happen (${message(e)})`);
+  }
 }
 
 /**
@@ -117,7 +121,7 @@ function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Row)
  * of its own function. It may rule out a case that the types make impossible, and a handle of
  * the host where a program starts.
  */
-export function checkGuards(c: Catalog, required: Iterable<string>): Problem[] {
+export function checkGuards(c: Catalog, required: Iterable<string>, outside?: Problem[]): Problem[] {
   return [...new Set([...c.specs.guards.keys(), ...required])].flatMap((name) => {
     try {
       const guard = c.specs.guards.get(name) ?? reject("it is a function, and no guard");
@@ -130,6 +134,12 @@ export function checkGuards(c: Catalog, required: Iterable<string>): Problem[] {
         checkFalse(c, def, row);
       }
       return [];
-    } catch (e) { return [{ name, reason: message(e) }]; }
+    } catch (e) {
+      if (e instanceof NaNPayload && outside) {
+        outside.push({ name, reason: e.message });
+        return [];
+      }
+      return [{ name, reason: message(e) }];
+    }
   });
 }

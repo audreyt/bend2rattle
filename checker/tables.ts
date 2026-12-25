@@ -5,6 +5,7 @@ import { literal, partition, sequence } from "./literals.ts";
 import { Reader } from "./reader.ts";
 import { reject } from "./source.ts";
 
+export const NAN_PAYLOAD_REASON = "Bend distinguishes NaN payloads; the target gives every NaN the same bits";
 export class NaNPayload extends Error {}
 
 function row(c: Catalog, e: Expr, used: Set<string>) {
@@ -37,7 +38,7 @@ export function table(c: Catalog, goal: ReturnType<typeof obligation>, body: Exp
         !key || key.args.length || !/^\d+$/.test(key.head)) continue;
     const bits = Number(key.head);
     if (bits <= 0xffffffff && (bits & 0x7fffffff) > 0x7f800000) {
-      throw new NaNPayload("Bend distinguishes NaN payloads; the target gives every NaN the same bits");
+      throw new NaNPayload(NAN_PAYLOAD_REASON);
     }
   }
   const used = new Set<string>();

@@ -77,6 +77,13 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   laws directly from Bend's own parsed book and rejects any missing or unchecked law, and also
   checks single-quoted `BUILD.bazel` names and unlisted laws in `src/laws.rt`. If a 0.1.0 run
   reported fewer `laws=` than `LAWS.bend` declared, re-check the crate with 0.2.0.
+* **`F32` bit packing/unpacking (`F32{w}` / `case F32{w}:`) lost NaN payloads while `--read-back` confirmed them.**
+  Because Rattle canonicalizes every NaN to `0x7fc00000` while Bend distinguishes NaN payloads,
+  translating `F32{w}` from arbitrary bits or extracting `w` from `F32{w}` made a false `Bool` law
+  provable in Rattle/AnTT and confirmed by `--read-back`. `--read-back` now reports `outside` for
+  any `F32` bit-level pack/unpack that can construct or observe a NaN payload (and for any law that
+  depends on it), while keeping pure `F32` re-wraps such as `F32.min` and `F32.round` confirmed.
+  Check whether your 0.1.0 kernel matches on `F32{w}` or builds `F32{w}` from a `Word(32n)`.
 
 ## 0.1.0 (2026-12-25)
 

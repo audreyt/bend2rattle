@@ -325,3 +325,84 @@ test("the manifest cannot hide or redirect a contract", async () => {
     expect(r.unread.length).not.toBe(0);
   }
 });
+
+test("reports outside when F32 bits cross to/from Word, while keeping pure F32 re-wraps", async () => {
+  const { emitRattleCrate } = await import("../src/emit_rattle.ts");
+  const { extractIrModule } = await import("../src/ir.ts");
+  const { loadVerifiedBendBundle } = await import("../src/loader.ts");
+  const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
+
+  const runEndToEnd = async (kernelText: string, lawsText?: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "b2r-nan-01-"));
+    try {
+      const kernelPath = join(dir, "kernel.bend");
+      writeFileSync(kernelPath, kernelText);
+      const lawsPath = lawsText ? join(dir, "LAWS.bend") : undefined;
+      if (lawsPath && lawsText) writeFileSync(lawsPath, lawsText);
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: lock,
+        kernelPath,
+        lawsPath,
+        allowUnprovedLaws: Boolean(lawsPath),
+        structural: true,
+      });
+      const ir = extractIrModule(bundle, { structural: true });
+      const out = join(dir, "crate");
+      const emitted = emitRattleCrate(bundle, ir, { crateName: "nan_test", lawsSource: lawsText });
+      for (const f of emitted.files) {
+        const target = join(out, f.relPath);
+        mkdirSync(join(target, ".."), { recursive: true });
+        writeFileSync(target, f.content);
+      }
+      return await roundtrip(engine, kernelPath, out, { laws: lawsPath, proved: false });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // Finding 01: of_bits + to_bits + false law over Bool.
+  const f01 = await runEndToEnd(
+    `import Base
+
+def of_bits(x: U32) -> F32:
+  match x:
+    case U32{w}:
+      F32{w}
+
+def to_bits(f: F32) -> U32:
+  match f:
+    case F32{w}:
+      U32{w}
+
+def is_wrong() -> Bool:
+  U32.is_eq(to_bits(of_bits(2143289345)), 2143289344)
+`,
+    `import Base
+import ./kernel.bend as K
+
+law false_in_bend_true_in_rattle:
+  {K.is_wrong() == True{} : Bool}
+`,
+  );
+  expect(f01.unread).toEqual([]);
+  expect(f01.laws).toBe(0);
+  expect(f01.outside.map((p) => p.name)).toContain("back_of_bits_1");
+  expect(f01.outside.map((p) => p.name)).toContain("back_to_bits_1");
+  expect(f01.outside.map((p) => p.name)).toContain("law false_in_bend_true_in_rattle");
+
+  // Relative: unpacking F32 bits directly to inspect a bit, or packing U32 bits into F32 alone.
+  const onlyOf = await runEndToEnd("import Base\n\ndef of_bits(x: U32) -> F32:\n  match x:\n    case U32{w}:\n      F32{w}\n");
+  expect(onlyOf.unread).toEqual([]);
+  expect(onlyOf.outside.map((p) => p.name)).toContain("back_of_bits_1");
+
+  const bitMatch = await runEndToEnd("import Base\n\ndef low_bit(f: F32) -> Bool:\n  match f:\n    case F32{WCon{b, _}}:\n      b\n");
+  expect(bitMatch.unread).toEqual([]);
+  expect(bitMatch.outside.length).toBeGreaterThan(0);
+
+  // Positive control: pure F32 re-wraps (Base's F32.min / F32.square / F32.round) never look at NaN bits.
+  const pure = await runEndToEnd("import Base\n\ndef keep(a: F32, b: F32) -> F32:\n  F32.round(F32.min(F32.square(a), b))\n");
+  expect(pure.unread).toEqual([]);
+  expect(pure.outside).toEqual([]);
+  expect(pure.confirmed).toBe(pure.equations);
+  expect(pure.confirmed).toBeGreaterThan(0);
+}, 60_000);

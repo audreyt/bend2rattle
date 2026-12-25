@@ -8,6 +8,7 @@ import { displayLiteral, literal, sequence } from "./literals.ts";
 import { action, applyHandle } from "./effects.ts";
 import { args, arrow, io, live, root } from "./types.ts";
 import { reject } from "./source.ts";
+import { NAN_PAYLOAD_REASON, NaNPayload } from "./tables.ts";
 
 export class Reader {
   choices = 0;
@@ -75,28 +76,44 @@ export class Reader {
       return known.text;
     }
     if (h === "elim") return elim(this, e, type, scope);
+    if (h === "b2r_float.canonicalize" && xs.length === 1 && xs[0]?.head === "b2r_bits.of_bits" && xs[0].args.length === 2) {
+      const [size, rawPacked] = xs[0].args;
+      if (size?.head === "b2r_float.binary32" && !size.args.length && rawPacked) {
+        const packed = reduce(c, rawPacked);
+        if (packed.args.length || !/^\d+$/.test(packed.head)) {
+          if (c.models.get(packed.head) === "pack" && packed.args.length === 2 &&
+              packed.args[0]?.head === "32" && !packed.args[0].args.length) {
+            const inner = reduce(c, packed.args[1]!);
+            if (c.models.get(inner.head) === "unpack" && inner.args.length === 2 &&
+                inner.args[0]?.head === "32" && !inner.args[0].args.length) {
+              const bitsArg = reduce(c, inner.args[1]!);
+              if (c.models.get(bitsArg.head) === "bits" && bitsArg.args.length === 1) {
+                this.used.add(packed.head);
+                this.used.add(inner.head);
+                this.used.add(bitsArg.head);
+                return this.read(bitsArg.args[0]!, "F32", scope);
+              }
+            }
+          }
+          throw new NaNPayload(NAN_PAYLOAD_REASON);
+        }
+      }
+    }
     const model = c.models.get(h);
     if (model) {
       this.used.add(h);
       if (model === "bits" && xs.length === 1) return app("F32.bits", [this.read(xs[0]!, "F32", scope)]);
-      const [width, x] = xs;
-      if (xs.length !== 2 || !x || width?.head !== "32" || width.args.length) reject(`non-native width for ${h}`);
-      if (model === "pack") return ctor("U32", [this.read(x, "Word(32n)", scope)]);
-      const bits = c.models.get(x.head) === "bits" && x.args.length === 1;
-      if (bits) this.used.add(x.head);
-      const value = bits ? x.args[0]! : x;
-      const known = scope.get(value.head);
-      if (!value.args.length && known?.wrapped === (bits ? "F32" : "U32")) return known.text;
-      const from = bits ? "F32" : "U32";
-      return `({\\{${from}: w => w; \\{}} : ${from} -> Word(32n)})(${this.read(value, from, scope)})`;
-    }
-    if (h === "b2r_float.canonicalize" && xs.length === 1 && xs[0]?.head === "b2r_bits.of_bits" && xs[0].args.length === 2) {
-      const [size, packed] = xs[0].args;
-      if (size?.head === "b2r_float.binary32" && !size.args.length && packed && c.models.get(packed.head) === "pack" &&
-          packed.args.length === 2 && packed.args[0]?.head === "32" && !packed.args[0].args.length) {
-        this.used.add(packed.head);
-        return ctor("F32", [this.read(packed.args[1]!, "Word(32n)", scope)]);
+      const [width, rawX] = xs;
+      if (xs.length !== 2 || !rawX || width?.head !== "32" || width.args.length) reject(`non-native width for ${h}`);
+      if (model === "pack") return ctor("U32", [this.read(rawX, "Word(32n)", scope)]);
+      const x = reduce(c, rawX);
+      if (c.models.get(x.head) === "bits" && x.args.length === 1) {
+        this.used.add(x.head);
+        throw new NaNPayload(NAN_PAYLOAD_REASON);
       }
+      const known = scope.get(x.head);
+      if (!x.args.length && known?.wrapped === "U32") return known.text;
+      return `({\\{U32: w => w; \\{}} : U32 -> Word(32n)})(${this.read(x, "U32", scope)})`;
     }
     const fn = c.functions.get(h);
     if (fn?.frame) {
