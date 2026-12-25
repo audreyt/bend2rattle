@@ -482,7 +482,7 @@ function once(home, caps, seen, kernel, args, heap) {
         stopYield = words[5];
         paramsData[6] = stopYield;
         if (!fixedSlice && !jumped) {
-          const lastTasks = words[CTL + executed - 1] || 1;
+          const lastTasks = (words[10] ? words[12] : words[CTL + executed - 1]) || 1;
           const scale = Math.max(1, (lastTasks + 15) >>> 4);
           const usedLimit = Math.min(curSlice, curWork > 0 ? Math.max(1, Math.floor(curWork / scale)) : curSlice);
           if (dt < floorMs) floorMs = dt * 0.5;

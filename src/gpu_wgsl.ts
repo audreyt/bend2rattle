@@ -48,6 +48,9 @@ var<private> stop_at: u32;
 var<private> dead: bool;
 var<private> returning: bool;
 var<private> forking: bool;
+var<private> ip_disp: bool;
+var<private> in_place: bool;
+var<private> my_lane: u32;
 var<private> cur: u32;
 var<private> y_node: u32;
 var<private> y_cap: u32;
@@ -98,6 +101,23 @@ fn push(fid: u32, parent: u32, slot: u32, id: u32, gen: u32, solo: u32) -> u32 {
   return at;
 }
 
+fn push_node(fid: u32, node: u32) {
+  var i: u32;
+  if (ip_disp) {
+    i = P.want + atomicAdd(&ctl[8], 1u);
+    if (i >= P.taskCap) { fail(4u); return; }
+    _ = atomicMax(&aout[3], i + 1u);
+    _ = atomicAdd(&ctl[11], 1u);
+  } else {
+    i = atomicAdd(&aout[3], 1u);
+    if (i >= P.taskCap) { fail(4u); return; }
+  }
+  _ = atomicMax(&aout[0], i / 64u + 1u);
+  let at = i * TASK;
+  tout[at] = fid;
+  tout[at + 6u] = node;
+}
+
 fn leave() {
   let frame = fp;
   pc = S[frame];
@@ -114,8 +134,7 @@ fn finish() {
   if (t_parent == 0u) {
     atomicStore(&ctl[1], 1u);
   } else if (atomicSub(&nodes[t_parent * NODE], 1u) == 1u) {
-    let task = push(CONT, 0u, 0u, 0u, 0u, 0u);
-    tout[task + 6u] = t_parent;
+    push_node(CONT, t_parent);
   }
   pc = HALT;
 }
@@ -185,10 +204,18 @@ fn pause() {
     atomicStore(&nodes[at + HDR + sp + 1u + k], loc_at[k]);
     atomicStore(&nodes[at + HDR + sp + 1u + loc_have + k], loc_sz[k]);
   }` : ""}
-  let task = push(YIELD, 0u, 0u, 0u, 0u, 0u);
-  if (!dead) {
-    tout[task + 6u] = first;
+  if (in_place) {
+    let at_t = my_lane * TASK;
+    tout[at_t] = YIELD;
+    tout[at_t + 6u] = first;
+    atomicStore(&ctl[9], 1u);
+    _ = atomicAdd(&ctl[11], 1u);
+    _ = atomicMax(&aout[3], P.want);
+    _ = atomicMax(&aout[0], (P.want - 1u) / 64u + 1u);
     if (atomicLoad(&ctl[5]) == P.stopYield) { atomicStore(&ctl[5], P.stopYield + 1u); }
+  } else {
+    push_node(YIELD, first);
+    if (!dead && atomicLoad(&ctl[5]) == P.stopYield) { atomicStore(&ctl[5], P.stopYield + 1u); }
   }
   pc = HALT;
 }
@@ -199,14 +226,23 @@ fn pause() {
 const step = (entries: readonly Entry[], heap: boolean) => `@compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u || atomicLoad(&ctl[6]) != 0u) { return; }
+  my_lane = lane.x;
+  let mode = atomicLoad(&ctl[10]);
+  ip_disp = mode == 1u || (mode == 0u && ain[3] == P.want && P.want > 1u && P.want * 2u <= P.taskCap);
+  in_place = ip_disp && my_lane < P.want;
+  let at = my_lane * TASK;
+  let fid = tin[at];
+  if (fid == EMPTY) {
+    if (in_place) { tout[at] = EMPTY; }
+    return;
+  }
+  let live = select(ain[3], max(1u, atomicLoad(&ctl[12])), mode != 0u);
   let by_lane = select(P.slice, 0xffffffffu, P.slice == 0u);
-  let by_wg = select(max(1u, P.work / max(1u, (ain[3] + 15u) >> 4u)), 0xffffffffu, P.work == 0u);
+  let by_wg = select(max(1u, P.work / max(1u, (live + 15u) >> 4u)), 0xffffffffu, P.work == 0u);
   limit = min(by_lane, by_wg);
   let cap_at = select(P.stepCap + 1u, 0xffffffffu, P.stepCap == 0xffffffffu);
   stop_at = min(limit, cap_at);
   f_exact = f_fma_exact();
-  let at = lane.x * TASK;
-  let fid = tin[at];
   if (fid == CONT || fid == YIELD) {
     let idx = tin[at + 6u];
     cur = idx * NODE;
@@ -246,13 +282,14 @@ ${entries.map((e, fid) => `      case ${fid}u: { pc = ${e.seg}u; sp = ${e.frame}
       default: { fail(7u); }
     }
   }
-  forking = ain[3] < P.want && t_solo != 2u;
+  forking = !ip_disp && ain[3] < P.want && t_solo != 2u;
   loop {
     if (pc == HALT || dead || (!returning && steps >= limit) || tick()) { break; }
     returning = false;
     run();
   }
   if (pc != HALT && !dead) { pause(); }
+  else if (in_place) { tout[my_lane * TASK] = EMPTY; }
 }
 
 @compute @workgroup_size(1)
@@ -261,6 +298,10 @@ fn reset() {
     if (atomicAdd(&ctl[6], 1u) == 0u) { atomicStore(&aout[0], 0u); }
     return;
   }
+  let had_y = atomicExchange(&ctl[9], 0u);
+  let had_p = atomicExchange(&ctl[8], 0u);
+  atomicStore(&ctl[12], atomicExchange(&ctl[11], 0u));
+  atomicStore(&ctl[10], select(select(0u, 2u, had_p != 0u), 1u, had_y != 0u));
   atomicStore(&aout[0], 0u);
   atomicStore(&aout[1], 1u);
   atomicStore(&aout[2], 1u);
@@ -269,7 +310,7 @@ fn reset() {
 `;
 
 export function shader(s: Shader): string {
-  const consts = [`TASK = ${s.task}u`, `NODE = ${s.node}u`, `STACK = ${STACK}u`, `HDR = ${HDR}u`, "HALT = 0xffffffffu", "CONT = 0xffffffffu", "YIELD = 0xfffffffeu",
+  const consts = [`TASK = ${s.task}u`, `NODE = ${s.node}u`, `STACK = ${STACK}u`, `HDR = ${HDR}u`, "HALT = 0xffffffffu", "CONT = 0xffffffffu", "YIELD = 0xfffffffeu", "EMPTY = 0xfffffffdu",
     ...[...s.frames].map(([name, words]) => `${name} = ${words}u`)];
   const segments = [...s.segments].map(([id, lines]) => `fn s${id}() {\n${lines.join("\n")}\n}`);
   const run = `fn run() {\n  switch (pc) {\n${[...s.segments.keys()].map((id) => `    case ${id}u: { s${id}(); }`).join("\n")}\n    default: { fail(7u); }\n  }\n}\n`;

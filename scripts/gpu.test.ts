@@ -941,6 +941,110 @@ test("calibrates the remembered budget at peak lane count rather than tail strag
   expect(res.run2.work).toBe(res.run2.slice * 16);
 });
 
+test("keeps peak-width yielded tasks in place and tracks live task count across drains", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const skewK = ks.find((x) => x.fn === "skew_par");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const initWrites = [];
+    const modes = [];
+    const lives = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array && off === 0 && data.length === 12) {
+        initWrites.push({ slice: data[5], work: data[7] });
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origRange = GPUBuffer.prototype.getMappedRange;
+    let recording = false;
+    GPUBuffer.prototype.getMappedRange = function(offset, size) {
+      const buf = origRange.call(this, offset, size);
+      if (recording && offset === 0 && size >= 68) {
+        const w = new Uint32Array(buf);
+        modes.push(w[10]);
+        if (w[10] !== 0) lives.push(w[12]);
+      }
+      return buf;
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let mapCalls = 0;
+    let activeDelay = false;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      mapCalls++;
+      if (activeDelay && (mapCalls === 2 || mapCalls === 3)) await new Promise((r) => setTimeout(r, 140));
+      return origMap.apply(this, a);
+    };
+    const gFixed = await openGpu({ target: 64, slice: 40 });
+    const gAdapt = await openGpu({ target: 256, dispatchMs: 100 });
+    try {
+      // Multi-round fork/yield/join/drain cycle: enters in-place mode, drains CONTs back to compact mode, and repeats.
+      recording = true;
+      const rRounds = await gFixed.run(roundsK, new Uint32Array([3, 7, 40, 0]));
+      const expRounds = K.rounds_probe(3, 7, 40);
+      const inPlaceRounds = modes.filter((m, i) => m === 1 && modes[i - 1] !== 1).length;
+      const returnedCompact = modes.includes(1) && modes.lastIndexOf(0) > modes.indexOf(1);
+
+      // Fixed-slice skewed workload at peak width: lane 0 stays in place while live count drops all the way to 1.
+      modes.length = 0;
+      lives.length = 0;
+      const rFixedSkew = await gFixed.run(skewK, new Uint32Array([6, 0, 50, 1200]));
+      const expFixedSkew = K.skew_probe(6, 50, 1200);
+      const skewInPlace = modes.includes(1);
+      const minLive = lives.length ? Math.min(...lives) : 0;
+
+      // Adaptive peak-width skewed workload: calibration remembers peak 256-lane scale (16), not the sparse tail.
+      initWrites.length = 0;
+      mapCalls = 0;
+      activeDelay = true;
+      const args = new Uint32Array([8, 0, 20000, 200000]);
+      const r1 = await gAdapt.run(skewK, args);
+      activeDelay = false;
+      const r2 = await gAdapt.run(skewK, args);
+      const expSkew = K.skew_probe(8, 20000, 200000);
+      return {
+        roundsOk: rRounds.answer[0] === expRounds,
+        inPlaceRounds,
+        returnedCompact,
+        fixedSkewOk: rFixedSkew.answer[0] === expFixedSkew,
+        skewOk1: r1.answer[0] === expSkew,
+        skewOk2: r2.answer[0] === expSkew,
+        skewInPlace,
+        minLive,
+        run2: initWrites[1],
+      };
+    } finally {
+      recording = false;
+      gFixed.close();
+      gAdapt.close();
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.getMappedRange = origRange;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as {
+    roundsOk: boolean;
+    inPlaceRounds: number;
+    returnedCompact: boolean;
+    fixedSkewOk: boolean;
+    skewOk1: boolean;
+    skewOk2: boolean;
+    skewInPlace: boolean;
+    minLive: number;
+    run2: { slice: number; work: number };
+  };
+  expect(res.roundsOk).toBe(true);
+  expect(res.inPlaceRounds).toBeGreaterThanOrEqual(2);
+  expect(res.returnedCompact).toBe(true);
+  expect(res.fixedSkewOk).toBe(true);
+  expect(res.skewOk1).toBe(true);
+  expect(res.skewOk2).toBe(true);
+  expect(res.skewInPlace).toBe(true);
+  expect(res.minLive).toBe(1);
+  expect(res.run2.work).toBe(res.run2.slice * 16);
+});
+
 test("falls back to WebAssembly when the GPU never answers, then uses the GPU again", async () => {
   const res = await evalPage(`(async () => {
     const { default: K, onGpu } = await import("/out/wasm/index.js");
