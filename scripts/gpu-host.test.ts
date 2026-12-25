@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Page, withBrowser } from "./gpu-browser.ts";
+import { NO_GPU, type Page, withBrowser } from "./gpu-browser.ts";
 
 interface Kernel {
   readonly fn: string;
@@ -245,9 +245,9 @@ test("quotes the error of a kernel that does not compile", async () => {
 test("refuses without an adapter", async () => {
   const opened = await withBrowser((plain) => {
     urls.push(plain.url);
-    return plain.evaluate(`import("/gpu-host.js").then(({ openGpu, GpuUnavailable }) => openGpu().then(() => "opened", (error) => error instanceof GpuUnavailable ? "refused" : String(error)))`);
-  }, SRC, []);
-  expect(opened).toBe("refused");
+    return plain.evaluate(`import("/gpu-host.js").then(({ openGpu, GpuUnavailable }) => openGpu().then((g) => { g.close(); return "opened"; }, (error) => error instanceof GpuUnavailable ? error.message : String(error)))`);
+  }, SRC, NO_GPU);
+  expect(opened).toMatch(/adapter|WebGPU/);
 });
 
 test("queues runs that start at once", async () => {

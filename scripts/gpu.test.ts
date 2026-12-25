@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Ran } from "./differential.ts";
-import { withBrowser } from "./gpu-browser.ts";
+import { NO_GPU, withBrowser } from "./gpu-browser.ts";
 
 // The 30 is not 31: with 31 + 1 = 2^5, swapped halves of a tree of 2^8 leaves or more give the same U32.
 const SOURCE = `import Base
@@ -313,7 +313,7 @@ test("runs F32 on the GPU if the caller allows it", async () => {
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {
-  const page = await open([]);
+  const page = await open(NO_GPU);
   try {
     const { wasm, gpu, ran } = await page.call("twice", [4]);
     expect(gpu).toBe(wasm);

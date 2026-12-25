@@ -13,6 +13,8 @@ export interface Page {
 
 /** WebGPU on the CPU. */
 export const SWIFTSHADER: readonly string[] = ["--enable-unsafe-webgpu", "--enable-unsafe-swiftshader", "--use-webgpu-adapter=swiftshader", "--enable-features=Vulkan"];
+/** Headless Chrome without a WebGPU adapter, on macOS as well as Linux. */
+export const NO_GPU: readonly string[] = ["--disable-gpu"];
 
 /** Chrome flags from `$CHROME_FLAGS` when set, else SwiftShader. */
 export function defaultFlags(): readonly string[] {
