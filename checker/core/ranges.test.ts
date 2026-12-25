@@ -173,3 +173,39 @@ def one() -> Nat:
     ]) + `def other_case() -> {f_k_use([Ok{Boo{}, True{}}, Ok{T_Pick{}, M_PickBool{True{}}}]) == Bad{} : Val}:\n  {==}\n`);
   });
 }, 60_000);
+
+test("ranges.bend never swaps sentinel widths (?, '', *) or widens * across branches", async () => {
+  const kernel = `def make(n: Nat) -> Word(n):
+  match n:
+    case 0n: WNil{}
+    case 1n+p: WCon{True{}, make(p)}
+
+def is_nonempty(w: Word(0n)) -> Bool:
+  match w:
+    case WNil{}: False{}
+
+def caller() -> Bool:
+  is_nonempty(make(0n))
+
+def use_zero(m: Maybe<&2, Word(0n)>) -> Bool:
+  match m:
+    case None{}: False{}
+    case Some{w}: is_nonempty(w)
+`;
+  await withProof(kernel, checkSpecCore, async (proof, ask) => {
+    // Finding 08: elim (0 * 0) must not swap sentinel "?" to 0n and retype make(1 * 1) as Word(0n).
+    await ask(proof + answers([
+      [false, "caller", "let w = (make (1 * 1)) in (elim (0 * 0) [ zero ↦ (is_nonempty (w)) | suc p ↦ false ])"],
+      // Relative: elim 0 [ zero ↦ ... | suc p ↦ ... ] must not swap concrete "" to Wd{p, 1n}.
+      [false, "caller", "let w = (make (1)) in (elim (zero) [ zero ↦ false | suc p ↦ (is_nonempty (w)) ])"],
+      // Relative: cond between NoneWord ("*") and SomeWord (WCon true WNil) (width 1) must have width 1, never "*" fitting Word(0n)!
+      [false, "caller", "(use_zero ((cond (false) (NoneWord) ((SomeWord ((WCon (true) (WNil))))))))"],
+      // Relative: cond between NoneWord ("*") and SomeWord (make (1 * 1)) (unknown "?") must NOT fit Word(0n)!
+      [false, "caller", "(use_zero ((cond (false) (NoneWord) ((SomeWord ((make (1 * 1))))))))"],
+      // Positive control: cond between NoneWord ("*") and NoneWord ("*") still fits Word(0n).
+      [true, "caller", "(use_zero ((cond (false) (NoneWord) (NoneWord))) )"],
+      // Positive control: cond between NoneWord ("*") and SomeWord (WNil) (width 0) still fits Word(0n).
+      [true, "caller", "(use_zero ((cond (false) (NoneWord) ((SomeWord (WNil))))))"],
+    ]));
+  });
+}, 60_000);

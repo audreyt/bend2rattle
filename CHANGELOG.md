@@ -107,6 +107,14 @@ the same bytes, so everything that Rattle proved for 0.1.0 still counts.
   below `2^64`, reject duplicate guards per function, and verify every open guard is proved
   unreachable. This only affects forged or hand-edited `specs/Lib.antt` files; unmodified 0.1.0
   crates are unaffected.
+* **Word-width checking in `checker/core/ranges.bend` could unify sentinel widths (`?`, `""`, `*`).**
+  `rg_chosen` did not exclude sentinel width bases when rewriting an `elim` scrutinee to `0` or
+  `p + 1`, so an unknown width `"?"` (such as `0 * 0`) could retype a `Word(1n)` value as
+  `Word(0n)` inside Bend's proof core; similarly, `rg_wide_both` widened `None` (`*`) with a
+  concrete or unknown width back to `*`. `wd_swap` and `rg_chosen` now rewrite only real variable
+  names, `wd_add`/`wd_tail` reject sentinel bases, `wd_fits` enforces asymmetric width subtyping,
+  and `rg_wide_both` computes the proper join. This only affects forged proof/spec files;
+  unmodified 0.1.0 crates are unaffected.
 
 ## 0.1.0 (2026-12-25)
 

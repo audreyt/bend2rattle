@@ -26,19 +26,25 @@ type Rd is Data:
 
 # --- Widths: a name and a number to add. "?" is unknown, "*" is any width. ---
 
-def wd_eq(a: Width, b: Width) -> Bool:
+def wd_var(+s: String) -> Bool:
+  Bool.and(Bool.not(String.eq(s, "")), Bool.and(Bool.not(String.eq(s, "?")),
+    Bool.and(Bool.not(String.eq(s, "*")), Bool.not(String.eq(s, "_")))))
+def wd_fits(a: Width, b: Width) -> Bool:
   match a b:
-    case Wd{+x, n} Wd{+y, m}:
-      Bool.or(String.eq(x, "*"), Bool.or(String.eq(y, "*"),
-        Bool.and(Bool.not(String.eq(x, "?")), Bool.and(String.eq(x, y), Nat.is_eq(n, m)))))
+    case Wd{+x, +n} Wd{+y, +m}:
+      Bool.and(Bool.not(String.eq(y, "?")),
+        Bool.or(Bool.and(String.eq(x, "*"), Nat.is_eq(n, 0n)),
+          Bool.and(Bool.not(String.eq(x, "?")), Bool.and(String.eq(x, y), Nat.is_eq(n, m)))))
 def wd_add(a: Width, b: Width) -> Width:
   match a b:
     case Wd{+x, +n} Wd{+y, +m}:
-      Bool.pick(Width, String.eq(y, ""), Wd{x, Nat.add(n, m)}, Bool.pick(Width, String.eq(x, ""), Wd{y, Nat.add(n, m)}, Wd{"?", 0n}))
+      Bool.pick(Width, Bool.or(str_in(x, ["?", "*"]), str_in(y, ["?", "*"])), Wd{"?", 0n},
+        Bool.pick(Width, String.eq(y, ""), Wd{x, Nat.add(n, m)},
+          Bool.pick(Width, String.eq(x, ""), Wd{y, Nat.add(n, m)}, Wd{"?", 0n})))
 def wd_tail(a: Width) -> Width:
   match a:
-    case Wd{x, 1n+p}: Wd{x, p}
-    case Wd{+x, 0n}: Bool.pick(Width, String.eq(x, "*"), Wd{x, 0n}, Wd{"?", 0n})
+    case Wd{+x, 1n+p}: Bool.pick(Width, str_in(x, ["?", "*"]), Wd{"?", 0n}, Wd{x, p})
+    case Wd{_, 0n}: Wd{"?", 0n}
 def wd_number(+s: String) -> Width:
   Bool.pick(Width, Nat.is_le(String.length(s), 4n), Wd{"", B.bin_to_nat(B.dec_to_bin(s))}, Wd{"?", 0n})
 def wd_of(t: T) -> Width:
@@ -51,7 +57,7 @@ def wd_of(t: T) -> Width:
     case _: Wd{"?", 0n}
 def wd_swap(w: Width, +v: String, by: Width) -> Width:
   match w:
-    case Wd{+s, +n}: Bool.pick(Width, String.eq(s, v), wd_add(by, Wd{"", n}), Wd{s, n})
+    case Wd{+s, +n}: Bool.pick(Width, Bool.and(wd_var(v), String.eq(s, v)), wd_add(by, Wd{"", n}), Wd{s, n})
 def rg_width(r: Rg) -> Width:
   match r:
     case Wide{w}: w
@@ -84,7 +90,11 @@ def rg_small(r: Rg) -> Bool:
     case _: False{}
 def rg_wide_both(a: Rg, b: Rg) -> Rg:
   match a b:
-    case Wide{+v} Wide{+w}: Bool.pick(Rg, wd_eq(v, w), Wide{v}, Free{})
+    case Wide{Wd{+x, +n}} Wide{Wd{+y, +m}}:
+      Bool.pick(Rg, Bool.or(String.eq(x, "?"), String.eq(y, "?")), Free{},
+        Bool.pick(Rg, Bool.and(String.eq(x, "*"), Nat.is_eq(n, 0n)), Wide{Wd{y, m}},
+          Bool.pick(Rg, Bool.and(String.eq(y, "*"), Nat.is_eq(m, 0n)), Wide{Wd{x, n}},
+            Bool.pick(Rg, Bool.and(String.eq(x, y), Nat.is_eq(n, m)), Wide{Wd{x, n}}, Free{}))))
     case _ _: Free{}
 def rg_both(+a: Rg, +b: Rg) -> Rg:
   Bool.pick(Rg, Bool.and(rg_small(a), rg_small(b)), Low{}, rg_wide_both(a, b))
@@ -97,7 +107,7 @@ def rg_fits(r: Rg, need: Rg) -> Bool:
     case r Low{}: rg_small(r)
     case r Code{}: rg_small(r)
     case Wide{_} Own{}: True{}
-    case Wide{v} Wide{w}: wd_eq(v, w)
+    case Wide{v} Wide{w}: wd_fits(v, w)
     case _ _: False{}
 def rg_below(+s: String) -> Bool:
   Bool.and(is_number(s), B.bin_is_lt(B.dec_to_bin(s), B.bin_pow2(32n)))
@@ -159,8 +169,10 @@ def rg_bind(vs: List<&2, String>, fields: List<&2, Rg>, +whole: Width, env: List
 # Where `elim (n) [ zero ↦ .. | suc p ↦ .. ]` has chosen, n is 0 or p + 1.
 def rg_chosen(+c: String, vs: List<&2, String>, n: Width, +env: List<&2, Bd>) -> List<&2, Bd>:
   match vs n:
-    case Nil{} Wd{v, 0n}: Bool.pick(List<&2, Bd>, String.eq(c, "zero"), rg_swap_all(env, v, Wd{"", 0n}), env)
-    case Con{p, Nil{}} Wd{v, 0n}: Bool.pick(List<&2, Bd>, String.eq(c, "suc"), rg_swap_all(env, v, Wd{p, 1n}), env)
+    case Nil{} Wd{+v, 0n}:
+      Bool.pick(List<&2, Bd>, Bool.and(String.eq(c, "zero"), wd_var(v)), rg_swap_all(env, v, Wd{"", 0n}), env)
+    case Con{+p, Nil{}} Wd{+v, 0n}:
+      Bool.pick(List<&2, Bd>, Bool.and(String.eq(c, "suc"), Bool.and(wd_var(v), wd_var(p))), rg_swap_all(env, v, Wd{p, 1n}), env)
     case _ _: env
 def rg_fields(+c: String) -> List<&2, Rg>:
   Maybe.default(&2, List<&2, Rg>, Maybe.map(&2, Rgs, List<&2, Rg>, \{Rgs: _ => fs => _ => fs}, rg_of(c)), Nil{})
