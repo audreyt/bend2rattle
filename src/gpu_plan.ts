@@ -197,6 +197,7 @@ function sort(defs: ReadonlyMap<string, Planned>, op: Plan["op"], ir: IrModule, 
       own.pauses = !own.flat || outerLoop || [...inner.keys()].some((callee) => callee !== member && defs.get(callee)!.pauses);
       own.loopSeg = outerLoop && tailOnly(own.body, (callee) => callee !== member && defs.get(callee)?.pauses === true);
     }
+    if (!group.every((member) => defs.get(member)!.flat)) continue;
     let allocs = false;
     for (const member of group) {
       walk(defs.get(member)!.body, (e) => {

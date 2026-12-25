@@ -35,6 +35,8 @@ export class Segments extends Body {
   private peak = HEAD;
   private frame = "";
   private mark: string | undefined;
+  /** Whether any segment compiles a self-tail-recursive loop with `loop_tick()`. */
+  hasLoops = false;
 
   /** Write every function that an entry reaches. */
   finish(): void {
@@ -86,11 +88,19 @@ export class Segments extends Body {
 
   /** A self-tail-recursive function whose callees never pause: run in registers, spill on pause. */
   private writeLoop(seg: number, frame: string, callee: Planned): void {
+    this.hasLoops = true;
     const { layout } = this.plan;
     const params = callee.def.params.map((p) => [p.rustName, layout.width(p.type)] as const);
     const total = params.reduce((sum, [, w]) => sum + w, 0);
-    this.frames.set(frame, HEAD + total);
-    this.out = this.segs.get(seg)!;
+    const mark = callee.flat && layout.heap && callee.allocs && !layout.hasArray(callee.def.returnType) ? `S[fp + ${HEAD + total}u]` : undefined;
+    this.frames.set(frame, HEAD + total + (mark !== undefined ? 1 : 0));
+    if (mark !== undefined) {
+      const bodySeg = this.seg();
+      this.segs.get(seg)!.push(`${mark} = loc_live;`, "loc_in += 1u;", `pc = ${bodySeg}u;`);
+      this.out = this.segs.get(bodySeg)!;
+    } else {
+      this.out = this.segs.get(seg)!;
+    }
     const pack = total > MAX_PARAMS;
     const vars: string[] = [];
     let env: Env = new Map();
@@ -116,8 +126,6 @@ export class Segments extends Body {
         env = bound(env, name, ws);
       }
     }
-    const mark = layout.heap && callee.allocs && !layout.hasArray(callee.def.returnType) ? this.names.next("m") : undefined;
-    if (mark !== undefined) this.out.push(`let ${mark} = loc_live;`, "loc_in += 1u;");
     const spill = pack
       ? [`for (var i = 0u; i < ${total}u; i++) { S[fp + ${HEAD}u + i] = ${vars[0]}[i]; }`]
       : vars.map((v, i) => `S[fp + ${HEAD + i}u] = ${v};`);
@@ -167,7 +175,13 @@ export class Segments extends Body {
       }
       this.out.push(...give(this.expr(e, scope)));
     };
-    this.out.push("loop {");
+    // Allow a short loop (<= 1/8 of limit, capped at 1024 steps) to finish and reconverge
+    // at a segment boundary before pausing, while any long loop still pauses at limit.
+    this.out.push(
+      "stop_at = min(cap_at, max(limit, steps + min(min(1024u, limit >> 3u), 0xffffffffu - steps)));",
+      "ran_loop = true;",
+      "loop {",
+    );
     last(callee.body, env);
     this.out.push("}");
   }
@@ -182,7 +196,7 @@ export class Segments extends Body {
         this.waiting.push(() => this.writeLoop(first, frame, callee));
       } else {
         const params = callee.def.params.map((p) => [p.rustName, this.plan.layout.width(p.type)] as const);
-        const scratch = this.plan.layout.heap && callee.allocs && !this.plan.layout.hasArray(callee.def.returnType);
+        const scratch = callee.flat && this.plan.layout.heap && callee.allocs && !this.plan.layout.hasArray(callee.def.returnType);
         this.waiting.push(() => this.write(first, frame, params, callee.body, scratch));
       }
     }

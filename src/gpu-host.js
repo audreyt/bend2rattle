@@ -7,6 +7,8 @@
 // the same answer or none.
 
 const CTL = 16;
+/** Control buffer has 16 status words copied to the host plus 16 subgroup-stop bitmask words. */
+const CTL_WORDS = 32;
 const MAX_CHUNK = 256;
 const ZERO1 = new Uint32Array(1);
 /** Target ceiling for one dispatch in milliseconds; the adaptive step budget aims below it. */
@@ -395,7 +397,7 @@ function once(home, caps, seen, kernel, args, heap) {
       return { buffer, size };
     };
     const params = room("P", 12, U.UNIFORM | U.COPY_DST);
-    const ctl = room("ctl", CTL, U.STORAGE | U.COPY_SRC | U.COPY_DST);
+    const ctl = room("ctl", CTL_WORDS, U.STORAGE | U.COPY_SRC | U.COPY_DST);
     const tasks = [0, 1].map((i) => room(`tasks${i}`, taskWords, U.STORAGE | U.COPY_DST));
     const counts = [0, 1].map((i) => room(`counts${i}`, 4, U.STORAGE | U.INDIRECT | U.COPY_SRC | U.COPY_DST));
     const nodes = room("nodes", nodeWords, U.STORAGE | U.COPY_SRC | U.COPY_DST);
@@ -412,7 +414,7 @@ function once(home, caps, seen, kernel, args, heap) {
     }));
 
     // No error, not done, node 0 is the root's, the heap holds the items given, and the root task has id 0.
-    const start = new Uint32Array(CTL);
+    const start = new Uint32Array(CTL_WORDS);
     start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
     const fixedSlice = caps.slice !== undefined;
     const aimMs = dispatchMs * 0.75;
@@ -482,7 +484,7 @@ function once(home, caps, seen, kernel, args, heap) {
         stopYield = words[5];
         paramsData[6] = stopYield;
         if (!fixedSlice && !jumped) {
-          const lastTasks = words[CTL + executed - 1] || 1;
+          const lastTasks = (words[10] ? words[12] : words[CTL + executed - 1]) || 1;
           const scale = Math.max(1, (lastTasks + 15) >>> 4);
           const usedLimit = Math.min(curSlice, curWork > 0 ? Math.max(1, Math.floor(curWork / scale)) : curSlice);
           if (dt < floorMs) floorMs = dt * 0.5;
@@ -495,18 +497,22 @@ function once(home, caps, seen, kernel, args, heap) {
           const ideal = usedLimit * (aimMs / computeDt);
           prevSlow = computeDt > aimMs ? { limit: usedLimit, dt } : null;
           curSlice = computeDt <= aimMs
-            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 8))))
+            ? Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(Math.min(ideal, usedLimit * 4))))
             : Math.min(MAX_SLICE, Math.max(MIN_SLICE, Math.round(ideal)));
           curWork = Math.min(MAX_SLICE, Math.max(MIN_SLICE, curSlice * scale));
           estMs = floorMs + (curSlice / usedLimit) * computeDt;
           paramsData[5] = curSlice;
           paramsData[7] = curWork;
-          // Only remember the budget calibrated at peak lane count so sparse tail stragglers do not inflate the next run.
+          // Only remember the budget calibrated at peak lane count so sparse tail stragglers do not inflate the next run,
+          // and remember at most half the target time from a short dispatch so a harder next run stays under dispatchMs.
           if (lastTasks >= peakTasks) {
             peakTasks = lastTasks;
+            const seenSlice = computeDt < aimMs * 0.5
+              ? Math.min(curSlice, Math.max(usedLimit, Math.round(usedLimit * (aimMs * 0.5 / computeDt))))
+              : curSlice;
             seen.dispatchMs = dispatchMs;
-            seen.slice = curSlice;
-            seen.work = curWork;
+            seen.slice = seenSlice;
+            seen.work = Math.min(MAX_SLICE, Math.max(MIN_SLICE, seenSlice * scale));
           }
         }
         queue.writeBuffer(params.buffer, 20, paramsData.subarray(5, 8));

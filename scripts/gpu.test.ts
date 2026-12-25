@@ -239,6 +239,29 @@ def scratch_many(+n: Nat, +k: U32, +acc: U32) -> U32:
 def scratch(+n: Nat) -> U32:
   scratch_many!(n, 1, 0)
 
+def scratch_work(+m: Nat, +k: U32, a: Array<U32>) -> Array<U32>:
+  match m:
+    case 0n:
+      a
+    case 1n+p:
+      scratch_work(p, k, Array.set(U32, a, U32.and(U32.from_nat(p), 1023), U32.add(k, U32.from_nat(p))))
+
+def scratch_step(+m: Nat, +k: U32) -> U32:
+  a = Array.new(U32, 10n, k)
+  b = scratch_work(m, k, a)
+  scratch_snd(Array.get(U32, b, 0))
+
+def scratch_par(+d: Nat, +i: U32, +m: Nat) -> U32:
+  match d:
+    case 0n:
+      scratch_step(m, i)
+    case 1n+p:
+      a b = scratch_par(p, U32.mul(i, 2), m) scratch_par(p, U32.add(U32.mul(i, 2), 1), m)
+      U32.add(a, b)
+
+def scratch_pause(+d: Nat, +m: Nat) -> U32:
+  scratch_par!(d, 0, m)
+
 def tail_fill(+n: Nat, +i: U32, a: Array<U32>) -> Array<U32>:
   match n:
     case 0n:
@@ -360,6 +383,55 @@ def staged_round(+r: Nat, +d: Nat, p: Array<U32> & Array<U32>) -> U32:
 
 def staged_probe(+r: Nat, +d: Nat, a: Array<U32>, tot: Array<U32>) -> U32:
   staged_round!(r, d, (a, tot))
+
+def deep_alloc_pick(ok: Bool, a: Array<U32>) -> Array<U32>:
+  match ok:
+    case True{}:
+      a
+    case False{}:
+      Array.new(U32, 2n, 0)
+
+def deep_rec_arr(d: Nat, +x: U32, a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      deep_alloc_pick(U32.is_lt(x, 1000000), Array.set(U32, a, U32.and(x, 3), x))
+    case 1n+p:
+      Array.set(U32, deep_rec_arr(p, U32.add(x, 1), a), 0, x)
+
+def many_var_loop(+r: Nat, +d: Nat, +v0: U32, +v1: U32, +v2: U32, +v3: U32,
+                  +v4: U32, +v5: U32, +v6: U32, +v7: U32, a: Array<U32>) -> U32:
+  match r:
+    case 0n:
+      U32.add(U32.add(U32.add(v0, v1), U32.add(v2, v3)),
+        U32.add(U32.add(v4, v5), U32.add(v6, U32.add(v7, scratch_snd(Array.get(U32, a, 0))))))
+    case 1n+q:
+      a1 = deep_rec_arr(d, v0, a)
+      many_var_loop(q, d, U32.add(v0, 1), U32.xor(v1, v0), U32.add(v2, v1), U32.xor(v3, v2),
+        U32.add(v4, v3), U32.xor(v5, v4), U32.add(v6, v5), U32.xor(v7, v6), a1)
+
+def many_var_probe(+r: Nat, +d: Nat, a: Array<U32>) -> U32:
+  many_var_loop!(r, d, 1, 2, 3, 4, 5, 6, 7, 8, a)
+
+def phase_spin(+n: Nat, +acc: U32) -> U32:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      phase_spin(p, U32.add(U32.mul(acc, 3), 1))
+
+def phase_pair(+a: Nat, +b: Nat, +x: U32) -> U32:
+  phase_spin(b, phase_spin(a, x))
+
+def phase_par(+d: Nat, +i: U32, +a: Nat) -> U32:
+  match d:
+    case 0n:
+      phase_pair(a, U32.to_nat(U32.add(16, U32.mul(U32.and(i, 3), 4))), i)
+    case 1n+p:
+      l h = phase_par(p, U32.mul(i, 2), a) phase_par(p, U32.add(U32.mul(i, 2), 1), a)
+      U32.add(l, h)
+
+def phase_probe(+d: Nat, +a: Nat) -> U32:
+  phase_par!(d, 0, a)
 
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
@@ -820,6 +892,44 @@ test("reuses scratch arrays in flat functions and respects maxBuffer", async () 
   expect(tight.ran[0]!.reason).toContain("heap");
 });
 
+test("reuses scratch arrays across many GPU pauses within a small heapCap", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const flatK = ks.find((x) => x.fn === "scratch_many");
+    const segK = ks.find((x) => x.fn === "scratch_par");
+    const g = await openGpu({ target: 1, slice: 4 });
+    const tryRun = async (k, args) => {
+      try {
+        const r = await g.run(k, new Uint32Array(args), new Uint32Array(0), 2048);
+        return { got: r.answer[0], dispatches: r.dispatches };
+      } catch (e) {
+        if (!(e instanceof GpuUnavailable)) throw e;
+        return { refused: e.message };
+      }
+    };
+    try {
+      const flat = await tryRun(flatK, [32, 1, 0]);
+      const seg = await tryRun(segK, [4, 0, 32]);
+      return { flat, flatExp: K.scratch(32), seg, segExp: K.scratch_pause(4, 32) };
+    } finally {
+      g.close();
+    }
+  })()`) as {
+    flat: { got?: number; dispatches?: number; refused?: string };
+    flatExp: number;
+    seg: { got?: number; dispatches?: number; refused?: string };
+    segExp: number;
+  };
+  expect(res.flat.refused).toBeUndefined();
+  expect(res.flat.got).toBe(res.flatExp);
+  expect(res.flat.dispatches).toBeGreaterThanOrEqual(8);
+  expect(res.seg.refused).toBeUndefined();
+  expect(res.seg.got).toBe(res.segExp);
+  expect(res.seg.dispatches).toBeGreaterThanOrEqual(40);
+});
+
 test("reuses join nodes across sequential rounds on the GPU", async () => {
   const res = await evalPage(`(async () => {
     const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
@@ -1041,6 +1151,150 @@ test("calibrates the remembered budget at peak lane count rather than tail strag
   expect(res.run2.work).toBe(res.run2.slice * 16);
 });
 
+test("keeps peak-width yielded tasks in place and tracks live task count across drains", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const skewK = ks.find((x) => x.fn === "skew_par");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const initWrites = [];
+    const modes = [];
+    const lives = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array && off === 0 && data.length === 12) {
+        initWrites.push({ slice: data[5], work: data[7] });
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origRange = GPUBuffer.prototype.getMappedRange;
+    let recording = false;
+    GPUBuffer.prototype.getMappedRange = function(offset, size) {
+      const buf = origRange.call(this, offset, size);
+      if (recording && offset === 0 && size >= 68) {
+        const w = new Uint32Array(buf);
+        modes.push(w[10]);
+        if (w[10] !== 0) lives.push(w[12]);
+      }
+      return buf;
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let mapCalls = 0;
+    let activeDelay = false;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      mapCalls++;
+      if (activeDelay && (mapCalls === 2 || mapCalls === 3)) await new Promise((r) => setTimeout(r, 140));
+      return origMap.apply(this, a);
+    };
+    const gFixed = await openGpu({ target: 64, slice: 40 });
+    const gAdapt = await openGpu({ target: 256, dispatchMs: 100 });
+    try {
+      // Multi-round fork/yield/join/drain cycle: enters in-place mode, drains CONTs back to compact mode, and repeats.
+      recording = true;
+      const rRounds = await gFixed.run(roundsK, new Uint32Array([3, 7, 40, 0]));
+      const expRounds = K.rounds_probe(3, 7, 40);
+      const inPlaceRounds = modes.filter((m, i) => m === 1 && modes[i - 1] !== 1).length;
+      const returnedCompact = modes.includes(1) && modes.lastIndexOf(0) > modes.indexOf(1);
+
+      // Fixed-slice skewed workload at peak width: lane 0 stays in place while live count drops all the way to 1.
+      modes.length = 0;
+      lives.length = 0;
+      const rFixedSkew = await gFixed.run(skewK, new Uint32Array([6, 0, 50, 1200]));
+      const expFixedSkew = K.skew_probe(6, 50, 1200);
+      const skewInPlace = modes.includes(1);
+      const minLive = lives.length ? Math.min(...lives) : 0;
+
+      // Adaptive peak-width skewed workload: calibration remembers peak 256-lane scale (16), not the sparse tail.
+      initWrites.length = 0;
+      mapCalls = 0;
+      activeDelay = true;
+      const args = new Uint32Array([8, 0, 20000, 200000]);
+      const r1 = await gAdapt.run(skewK, args);
+      activeDelay = false;
+      const r2 = await gAdapt.run(skewK, args);
+      const expSkew = K.skew_probe(8, 20000, 200000);
+      return {
+        roundsOk: rRounds.answer[0] === expRounds,
+        inPlaceRounds,
+        returnedCompact,
+        fixedSkewOk: rFixedSkew.answer[0] === expFixedSkew,
+        skewOk1: r1.answer[0] === expSkew,
+        skewOk2: r2.answer[0] === expSkew,
+        skewInPlace,
+        minLive,
+        run2: initWrites[1],
+      };
+    } finally {
+      recording = false;
+      gFixed.close();
+      gAdapt.close();
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.getMappedRange = origRange;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as {
+    roundsOk: boolean;
+    inPlaceRounds: number;
+    returnedCompact: boolean;
+    fixedSkewOk: boolean;
+    skewOk1: boolean;
+    skewOk2: boolean;
+    skewInPlace: boolean;
+    minLive: number;
+    run2: { slice: number; work: number };
+  };
+  expect(res.roundsOk).toBe(true);
+  expect(res.inPlaceRounds).toBeGreaterThanOrEqual(2);
+  expect(res.returnedCompact).toBe(true);
+  expect(res.fixedSkewOk).toBe(true);
+  expect(res.skewOk1).toBe(true);
+  expect(res.skewOk2).toBe(true);
+  expect(res.skewInPlace).toBe(true);
+  expect(res.minLive).toBe(1);
+  expect(res.run2.work).toBe(res.run2.slice * 16);
+});
+
+test("does not carry an untested upward slice extrapolation from a short run to the next run", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const skewK = ks.find((x) => x.fn === "skew_par");
+    const fresh = { ...skewK, wgsl: skewK.wgsl + "\\n// short-extrap" };
+    const initWrites = [];
+    const origWrite = GPUQueue.prototype.writeBuffer;
+    GPUQueue.prototype.writeBuffer = function(buf, off, data, ...rest) {
+      if (data instanceof Uint32Array && off === 0 && data.length === 12) {
+        initWrites.push({ slice: data[5], work: data[7] });
+      }
+      return origWrite.call(this, buf, off, data, ...rest);
+    };
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let mapCalls = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      mapCalls++;
+      if (mapCalls === 2) await new Promise((r) => setTimeout(r, 80));
+      return origMap.apply(this, a);
+    };
+    const g = await openGpu({ target: 256, dispatchMs: 400 });
+    try {
+      // 256 lanes -> initial usedLimit = 262144 / 16 = 16384. Run 1 yields once at ~85 ms (< aimMs * 0.5 = 150 ms)
+      // and finishes on the next dispatch; seen should target at most half aimMs (~29000), not full aimMs (~58000).
+      const r1 = await g.run(fresh, new Uint32Array([8, 0, 200, 20000]));
+      const r2 = await g.run(fresh, new Uint32Array([8, 0, 200, 20000]));
+      const exp = K.skew_probe(8, 200, 20000);
+      return { ok: r1.answer[0] === exp && r2.answer[0] === exp, run2: initWrites[1] };
+    } finally {
+      g.close();
+      GPUQueue.prototype.writeBuffer = origWrite;
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  })()`) as { ok: boolean; run2: { slice: number; work: number } };
+  expect(res.ok).toBe(true);
+  expect(res.run2.slice).toBeLessThanOrEqual(36000);
+});
+
 test("falls back to WebAssembly when the GPU never answers, then uses the GPU again", async () => {
   const res = await evalPage(`(async () => {
     const { default: K, onGpu } = await import("/out/wasm/index.js");
@@ -1122,6 +1376,69 @@ test("cancels an onGpu call via AbortSignal without falling back to WebAssembly"
   expect(res.submits).toBeLessThanOrEqual(2);
   expect(res.ansAfter).toBe(res.expected);
   expect(res.ranAfter.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("keeps tail calls in a loop with many variables around a deep recursion", async () => {
+  const { wasm, gpu, ran } = await call("many_var_probe", [60, 60, [0, 0, 0, 0]]);
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("finishes short loop segments before pausing and aligns subgroup pauses", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const phaseK = ks.find((x) => x.fn === "phase_par");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const treeK = ks.find((x) => x.fn === "tree");
+    const g400 = await openGpu({ target: 32, slice: 400 });
+    const g1 = await openGpu({ target: 32, slice: 1 });
+    try {
+      // Single lane running phase_spin(385) then tail phase_spin(24) (~415 steps):
+      // the trailing 24-iter loop finishes within the 1/8 grace (50 steps) instead of splitting mid-loop.
+      const short1 = await g400.run(phaseK, new Uint32Array([0, 0, 385]));
+      // Long single loop still pauses every ~slice steps.
+      const long1 = await g400.run(roundsK, new Uint32Array([1, 0, 4000, 0]));
+      // 32 lanes with 16 sequential pairs each (d = 9 -> 512 leaves / 32 lanes) across many pauses,
+      // and at slice = 1 (no livelock).
+      const par400 = await g400.run(phaseK, new Uint32Array([9, 0, 40]));
+      const par1 = await g1.run(phaseK, new Uint32Array([2, 0, 4]));
+      return {
+        shortOk: short1.answer[0] === K.phase_probe(0, 385),
+        shortDispatches: short1.dispatches,
+        longOk: long1.answer[0] === K.rounds_probe(1, 0, 4000),
+        longDispatches: long1.dispatches,
+        par400Ok: par400.answer[0] === K.phase_probe(9, 40),
+        par400Dispatches: par400.dispatches,
+        par1Ok: par1.answer[0] === K.phase_probe(2, 4),
+        hasWgStop: phaseK.wgsl.includes("atomicOr(&ctl["),
+        treeHasWgStop: treeK.wgsl.includes("atomicOr(&ctl["),
+      };
+    } finally {
+      g400.close();
+      g1.close();
+    }
+  })()`) as {
+    shortOk: boolean;
+    shortDispatches: number;
+    longOk: boolean;
+    longDispatches: number;
+    par400Ok: boolean;
+    par400Dispatches: number;
+    par1Ok: boolean;
+    hasWgStop: boolean;
+    treeHasWgStop: boolean;
+  };
+  expect(res.shortOk).toBe(true);
+  expect(res.shortDispatches).toBe(1);
+  expect(res.longOk).toBe(true);
+  expect(res.longDispatches).toBeGreaterThanOrEqual(9);
+  expect(res.par400Ok).toBe(true);
+  expect(res.par400Dispatches).toBeGreaterThan(11);
+  expect(res.par1Ok).toBe(true);
+  expect(res.hasWgStop).toBe(true);
+  expect(res.treeHasWgStop).toBe(false);
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

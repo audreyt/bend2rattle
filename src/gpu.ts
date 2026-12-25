@@ -52,7 +52,7 @@ function kernel(ir: IrModule, fn: string): GpuKernel {
   const heapOut = heap && (def.params.some((p) => plan.layout.hasArray(p.type)) || plan.layout.hasArray(def.returnType));
   return {
     fn,
-    wgsl: shader({ fn, heap, task, node, ret, frames, entries, segments: segments.segs, functions }),
+    wgsl: shader({ fn, heap, loops: segments.hasLoops, task, node, ret, frames, entries, segments: segments.segs, functions }),
     layout: { args: root.args, answer: root.answer, task, node, heap, heapOut },
     approximate: plan.approximate,
   };
