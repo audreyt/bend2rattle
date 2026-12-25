@@ -2,7 +2,7 @@
 // wasm32-unknown-unknown target. differential.ts --wasm compares answers with Bend;
 // here is what those inputs do not reach.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,8 +27,43 @@ def echo(s: String) -> String:
 def lopsided(a: Array<Nat>) -> Array<Nat>:
   ANode{ALeaf{1n}, a}
 
+def second(r: Array<Nat> & Nat) -> Nat:
+  (a, x) = r
+  x
+
+def beside(a: Array<Nat>, +i: U32) -> Nat:
+  second(Array.get(Nat, ANode{ALeaf{1n}, a}, i))
+
+def put(a: Array<Nat>, +i: U32, v: Nat) -> Array<Nat>:
+  Array.set(Nat, a, i, v)
+
 def add3(a: U32, b: U32, c: U32) -> U32:
   (a + b + c : U32)
+`;
+
+// Two names for one array, so that it lives in the store of blocks: n writes through one, then n reads.
+const SHARED = `import Base
+
+def bump(+n: Nat, +i: U32, p: Array<U32> & Array<U32>) -> Array<U32>:
+  match n:
+    case 0n:
+      (x, y) = p
+      Array.join(U32, x, y)
+    case 1n+q:
+      (x, y) = p
+      bump(q, U32.inc(i), (Array.set(U32, x, i, U32.mul(i, 3)), y))
+
+def total(+n: Nat, +i: U32, acc: U32, w: Array<U32> & U32) -> U32:
+  match n:
+    case 0n:
+      (b, v) = w
+      U32.add(acc, v)
+    case 1n+p:
+      (b, v) = w
+      total(p, U32.inc(i), U32.add(acc, v), Array.get(U32, b, i))
+
+def run(+d: Nat, +n: Nat) -> U32:
+  total(n, 0, 0, (bump(n, 0, Array.fork(U32, Array.new(U32, d, 0))), 0))
 `;
 
 type List = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: number; readonly tail: List };
@@ -38,6 +73,8 @@ interface Module {
   readonly join: (xs: List, ys: List) => List;
   readonly echo: (s: string) => string;
   readonly lopsided: (a: readonly number[]) => readonly number[];
+  readonly beside: (a: readonly number[], i: number) => number;
+  readonly put: (a: readonly number[], i: number, v: number) => readonly number[];
   readonly add3: (a: number, b: number, c?: number) => unknown;
 }
 
@@ -48,9 +85,9 @@ const numbers = (length: number): List => {
 };
 
 const dir = mkdtempSync(join(tmpdir(), "b2r-wasm-"));
-const translate = async (out: string, env: Record<string, string> = {}, ...more: string[]) => {
+const translate = async (out: string, env: Record<string, string> = {}, more: readonly string[] = [], kernel = "kernel.bend") => {
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "--structural", "--wasm",
-    "--kernel", join(dir, "kernel.bend"), "--out", join(dir, out), ...more],
+    "--kernel", join(dir, kernel), "--out", join(dir, out), ...more],
   { env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [errors, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
   return { code, errors };
@@ -105,6 +142,34 @@ test("refuses an array that is no longer divided in halves", () => {
   expect(() => K.lopsided([2, 3, 4])).toThrow(TypeError);
 });
 
+test("reads an array of unequal halves as the tree that it is", () => {
+  // Over [2, 3] the size is that of the left side, 2. So index 1 goes right, and right again.
+  expect([0, 1, 2, 3].map((i) => K.beside([2, 3], i))).toEqual([1, 3, 1, 3]);
+  expect([0, 1].map((i) => K.beside([2], i))).toEqual([1, 2]);
+});
+
+test("writes into a large array, at an index past its end as well", () => {
+  const items = Array.from({ length: 4096 }, (_, i) => i);
+  expect(K.put(items, 5, 7)).toEqual(items.with(5, 7));
+  expect(K.put(items, 4097, 7)).toEqual(items.with(1, 7));
+  expect(K.put([9], 12, 7)).toEqual([7]);
+});
+
+test("changes a shared array where it is, without a copy", async () => {
+  writeFileSync(join(dir, "shared.bend"), SHARED);
+  expect(await translate("shared", {}, [], "shared.bend")).toEqual({ code: 0, errors: "" });
+  const call = /"name":"run","call":(\d+)/.exec(readFileSync(join(dir, "shared/wasm/index.js"), "utf8"))?.[1];
+  const { instance } = await WebAssembly.instantiate(readFileSync(join(dir, "shared/wasm/index.wasm")));
+  const wasm = instance.exports as Record<string, (n?: number) => number> & { readonly memory: WebAssembly.Memory };
+  // index.js does not show the memory, so pass the two Nats as it would: 2^20 items, 1000 writes and reads.
+  const at = wasm.b2r_room!(4) >>> 0;
+  new Uint32Array(wasm.memory.buffer, at, 4).set([20, 0, 1000, 0]);
+  expect(wasm[`b2r_call${call}`]!()).toBe(1);
+  expect(new Uint32Array(wasm.memory.buffer, wasm.b2r_answer!() >>> 0, 1)[0]).toBe(3 * (999 * 1000) / 2);
+  // The block is 4 MiB, and memory never shrinks. A second block at any time would show.
+  expect(wasm.memory.buffer.byteLength).toBeLessThan(8 * 2 ** 20);
+}, 60_000);
+
 test("refuses a value of another type", () => {
   expect(() => K.same({ $: "Cons", head: 1, tail: { $: "Nil" } })).toThrow("expected ListNat (Nil, Con)");
   expect(() => K.same({ $: "Con", head: -1, tail: { $: "Nil" } })).toThrow("expected a Nat");
@@ -124,7 +189,7 @@ test("writes nothing without a Rust compiler", async () => {
 });
 
 test("--check compares the sources without compiling them", async () => {
-  expect(await translate("built", { RUSTC: join(dir, "no-rustc") }, "--check")).toEqual({ code: 0, errors: "" });
+  expect(await translate("built", { RUSTC: join(dir, "no-rustc") }, ["--check"])).toEqual({ code: 0, errors: "" });
   writeFileSync(join(dir, "built/wasm/index.js"), "");
-  expect((await translate("built", {}, "--check")).errors).toContain("wasm/index.js");
+  expect((await translate("built", {}, ["--check"])).errors).toContain("wasm/index.js");
 });
