@@ -3,6 +3,7 @@
 // frame of its stack, so a task can stop at a fork and another lane can go on later.
 import type { IrExpr } from "./ir.ts";
 import { Body, bound, type Case, type Env, type Words } from "./gpu_expr.ts";
+import { MAX_PARAMS } from "./gpu_layout.ts";
 import { works, type Planned } from "./gpu_plan.ts";
 import { free, type Call, type Let } from "./gpu_terms.ts";
 
@@ -33,6 +34,7 @@ export class Segments extends Body {
   private top = HEAD;
   private peak = HEAD;
   private frame = "";
+  private mark: string | undefined;
 
   /** Write every function that an entry reaches. */
   finish(): void {
@@ -65,14 +67,108 @@ export class Segments extends Body {
     this.top = mark;
   }
 
-  private write(seg: number, frame: string, params: readonly (readonly [string, number])[], body: IrExpr): void {
+  private release(): string[] {
+    return this.mark === undefined ? [] : [`if (loc_in > 0u) { loc_in -= 1u; loc_live = ${this.mark}; }`];
+  }
+
+  private write(seg: number, frame: string, params: readonly (readonly [string, number])[], body: IrExpr, scratch = false): void {
     this.top = this.peak = HEAD;
     this.frame = frame;
     let env: Env = new Map();
     for (const [name, width] of params) env = bound(env, name, this.alloc(width));
     this.out = this.segs.get(seg)!;
+    this.mark = scratch ? this.alloc(1)[0] : undefined;
+    if (this.mark !== undefined) this.out.push(`${this.mark} = loc_live;`, "loc_in += 1u;");
     this.into(body, env, undefined);
+    this.mark = undefined;
     this.frames.set(frame, this.peak);
+  }
+
+  /** A self-tail-recursive function whose callees never pause: run in registers, spill on pause. */
+  private writeLoop(seg: number, frame: string, callee: Planned): void {
+    const { layout } = this.plan;
+    const params = callee.def.params.map((p) => [p.rustName, layout.width(p.type)] as const);
+    const total = params.reduce((sum, [, w]) => sum + w, 0);
+    this.frames.set(frame, HEAD + total);
+    this.out = this.segs.get(seg)!;
+    const pack = total > MAX_PARAMS;
+    const vars: string[] = [];
+    let env: Env = new Map();
+    if (pack) {
+      const arr = this.names.next("v");
+      this.out.push(`var ${arr}: array<u32, ${total}>;`, `for (var i = 0u; i < ${total}u; i++) { ${arr}[i] = S[fp + ${HEAD}u + i]; }`);
+      let at = 0;
+      for (const [name, w] of params) {
+        env = bound(env, name, Array.from({ length: w }, (_, i) => `${arr}[${at + i}]`));
+        at += w;
+      }
+      vars.push(arr);
+    } else {
+      let at = HEAD;
+      for (const [name, w] of params) {
+        const ws = Array.from({ length: w }, (_, i) => {
+          const v = this.names.next("v");
+          this.out.push(`var ${v} = S[fp + ${at + i}u];`);
+          return v;
+        });
+        at += w;
+        vars.push(...ws);
+        env = bound(env, name, ws);
+      }
+    }
+    const mark = layout.heap && callee.allocs && !layout.hasArray(callee.def.returnType) ? this.names.next("m") : undefined;
+    if (mark !== undefined) this.out.push(`let ${mark} = loc_live;`, "loc_in += 1u;");
+    const spill = pack
+      ? [`for (var i = 0u; i < ${total}u; i++) { S[fp + ${HEAD}u + i] = ${vars[0]}[i]; }`]
+      : vars.map((v, i) => `S[fp + ${HEAD + i}u] = ${v};`);
+    const release = mark === undefined ? [] : [`if (loc_in > 0u) { loc_in -= 1u; loc_live = ${mark}; }`];
+    const give = (words: Words) => [...release, ...words.map((w, i) => `ret[${i}] = ${w};`), "leave();", "return;"];
+    const last = (e: IrExpr, scope: Env): void => {
+      switch (e.kind) {
+        case "Let": {
+          let next = scope;
+          for (const b of e.bindings) next = bound(next, b.name, this.expr(b.value, e.parallel ? scope : next));
+          return last(e.body, next);
+        }
+        case "If":
+          return this.chain([{ test: this.test(e.cond, scope), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }],
+            (c) => last(c.body, scope));
+        case "Match":
+          return this.chain(this.cases(e.arms, this.expr(e.scrutinee, scope)), (c) => last(c.body, this.enter(c, scope)),
+            () => this.out.push(...give([])));
+        case "Call":
+          if (e.fn === callee.def.shortName) {
+            const words = e.args.flatMap((a) => this.expr(a, scope));
+            if (pack) {
+              const next = this.temp(`array<u32, ${words.length}>(${words.join(", ")})`);
+              this.out.push(`${vars[0]} = ${next};`);
+            } else {
+              const next = words.map((w) => this.temp(w));
+              this.out.push(...vars.map((v, i) => `${v} = ${next[i]};`));
+            }
+            this.out.push("if (loop_tick()) {", ...spill, "return;", "}", "continue;");
+            return;
+          }
+          if (this.plan.defs.get(e.fn)?.pauses) {
+            const target = this.start(this.plan.defs.get(e.fn)!);
+            const args = e.args.flatMap((a) => this.expr(a, scope)).map((w) => this.temp(w));
+            if (mark !== undefined) {
+              const back = this.seg();
+              this.out.push(`if (sp + ${target.frame} > STACK) { fail(2u); } else {`, `S[sp] = ${back}u;`, "S[sp + 1u] = fp;",
+                ...args.map((w, i) => `S[sp + ${HEAD + i}u] = ${w};`), "fp = sp;", `sp = fp + ${target.frame};`, `pc = ${target.seg}u;`, "}", "return;");
+              this.segs.get(back)!.push(...release, "leave();");
+            } else {
+              this.out.push(`sp = fp + ${target.frame};`, "if (sp > STACK) { fail(2u); } else {",
+                ...args.map((w, i) => `S[fp + ${HEAD + i}u] = ${w};`), `pc = ${target.seg}u;`, "}", "return;");
+            }
+            return;
+          }
+      }
+      this.out.push(...give(this.expr(e, scope)));
+    };
+    this.out.push("loop {");
+    last(callee.body, env);
+    this.out.push("}");
   }
 
   private start(callee: Planned): { seg: number; frame: string } {
@@ -81,8 +177,13 @@ export class Segments extends Body {
     if (seg === undefined) {
       const first = seg = this.seg();
       this.starts.set(callee.def.shortName, seg);
-      const params = callee.def.params.map((p) => [p.rustName, this.plan.layout.width(p.type)] as const);
-      this.waiting.push(() => this.write(first, frame, params, callee.body));
+      if (callee.loopSeg) {
+        this.waiting.push(() => this.writeLoop(first, frame, callee));
+      } else {
+        const params = callee.def.params.map((p) => [p.rustName, this.plan.layout.width(p.type)] as const);
+        const scratch = this.plan.layout.heap && callee.allocs && !this.plan.layout.hasArray(callee.def.returnType);
+        this.waiting.push(() => this.write(first, frame, params, callee.body, scratch));
+      }
     }
     return { seg, frame };
   }
@@ -122,7 +223,7 @@ export class Segments extends Body {
 
   private deliver(words: Words, dest: Dest): void {
     if (dest) this.out.push(...words.map((w, i) => `${dest.slots[i]} = ${w};`), `pc = ${dest.next}u;`);
-    else this.out.push(...words.map((w, i) => `ret[${i}] = ${w};`), "leave();");
+    else this.out.push(...this.release(), ...words.map((w, i) => `ret[${i}] = ${w};`), "leave();");
   }
 
   /** A call of a definition of segments: a new frame, or this one again if nothing comes after. */
@@ -130,7 +231,7 @@ export class Segments extends Body {
     const { seg, frame } = this.start(this.plan.defs.get(e.fn)!);
     // In temporaries first: an argument may be a name of the frame that the call writes over.
     const args = e.args.flatMap((a) => this.expr(a, env)).map((w) => this.temp(w));
-    if (!dest) {
+    if (!dest && this.mark === undefined) {
       this.out.push(`sp = fp + ${frame};`, "if (sp > STACK) { fail(2u); } else {",
         ...args.map((w, i) => `S[fp + ${HEAD + i}u] = ${w};`), `pc = ${seg}u;`, "}");
       return;
@@ -138,7 +239,8 @@ export class Segments extends Body {
     const back = this.seg();
     this.out.push(`if (sp + ${frame} > STACK) { fail(2u); } else {`, `S[sp] = ${back}u;`, "S[sp + 1u] = fp;",
       ...args.map((w, i) => `S[sp + ${HEAD + i}u] = ${w};`), "fp = sp;", `sp = fp + ${frame};`, `pc = ${seg}u;`, "}");
-    this.segs.get(back)!.push(...dest.slots.map((slot, i) => `${slot} = ret[${i}];`), `pc = ${dest.next}u;`);
+    if (dest) this.segs.get(back)!.push(...dest.slots.map((slot, i) => `${slot} = ret[${i}];`), `pc = ${dest.next}u;`);
+    else this.segs.get(back)!.push(...this.release(), "leave();");
   }
 
   private lets(e: Let, env: Env, dest: Dest): void {

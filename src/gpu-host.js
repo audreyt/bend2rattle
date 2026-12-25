@@ -8,6 +8,7 @@
 
 const CTL = 16;
 const MAX_CHUNK = 256;
+const ZERO1 = new Uint32Array(1);
 /** What ctl[0] says, by its code. */
 const ERRORS = [
   "",
@@ -75,7 +76,7 @@ function connect(adapterOptions) {
  * WebGPU or an adapter.
  */
 export async function openGpu(options = {}) {
-  const { target = 16384, taskCap, nodeCap, stepCap = 1 << 22, maxBuffer = DEFAULT_MAX_BUFFER, adapterOptions } = options;
+  const { target = 16384, taskCap, nodeCap, stepCap = 0xffffffff, slice = 0, maxBuffer = DEFAULT_MAX_BUFFER, adapterOptions } = options;
   const home = await (shared ??= connect(adapterOptions));
   home.users++;
   let open = true;
@@ -93,7 +94,7 @@ export async function openGpu(options = {}) {
       const turn = home.tail.then(async () => {
         if (!open) throw new GpuUnavailable("this GPU was closed");
         if (home.lost) throw new GpuUnavailable(home.lost);
-        const work = grow(home, { target, stepCap, maxBuffer: limit }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
+        const work = grow(home, { target, stepCap, slice, maxBuffer: limit }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
         // A lost device may leave a promise of WebGPU unsettled for good.
         work.catch(() => {});
         try {
@@ -171,7 +172,7 @@ async function read({ buffer }, words) {
 }
 
 /** Run the kernel. Each time that it runs out of a room that the caller did not limit, start again with more. */
-async function grow(home, { target, stepCap, maxBuffer }, given, kernel, args, heap) {
+async function grow(home, { target, stepCap, slice, maxBuffer }, given, kernel, args, heap) {
   const { limits } = home.device;
   const adapterWords = Math.floor(Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4);
   const ceilingWords = Math.min(adapterWords, Math.max(0, Math.floor((maxBuffer ?? DEFAULT_MAX_BUFFER) / 4)));
@@ -194,7 +195,7 @@ async function grow(home, { target, stepCap, maxBuffer }, given, kernel, args, h
   for (const cap of Object.keys(base)) caps[cap] = given[cap] ?? Math.min(base[cap], max[cap]);
   for (;;) {
     try {
-      const answer = await once(home, { target, stepCap, ...caps }, kernel, args, heap);
+      const answer = await once(home, { target, stepCap, slice, ...caps }, kernel, args, heap);
       for (const cap of Object.keys(caps)) {
         if (given[cap] === undefined) seen[cap] = Math.max(seen[cap] ?? 0, caps[cap]);
       }
@@ -251,7 +252,8 @@ function once(home, caps, kernel, args, heap) {
     // No error, not done, node 0 is the root's, the heap holds the items given, and the root task has id 0.
     const start = new Uint32Array(CTL);
     start.set([0, 0, 1, layout.heap ? heap.length : 0, 1]);
-    queue.writeBuffer(params.buffer, 0, new Uint32Array([caps.target, taskCap, nodeCap, heapCap, caps.stepCap, 0, 0, 0]));
+    const paramsData = new Uint32Array([caps.target, taskCap, nodeCap, heapCap, caps.stepCap, caps.slice ?? 0, 0, 0]);
+    queue.writeBuffer(params.buffer, 0, paramsData);
     queue.writeBuffer(ctl.buffer, 0, start);
     queue.writeBuffer(tasks[0].buffer, 0, new Uint32Array([0, 0, 0, 0, 0, 1, ...args]));
     queue.writeBuffer(counts[0].buffer, 0, new Uint32Array([1, 1, 1, 1]));
@@ -265,7 +267,9 @@ function once(home, caps, kernel, args, heap) {
 
     let dispatches = 0;
     let used = 0;
-    for (let chunk = 4, pair = 0; ; chunk = Math.min(2 * chunk, MAX_CHUNK)) {
+    let stopYield = 0;
+    for (let chunk = 4, pair = 0; ; ) {
+      const pair0 = pair;
       const words = await checked(device, () => {
         for (let i = 0; i < chunk; i++, pair ^= 1) {
           const pass = encoder.beginComputePass();
@@ -283,8 +287,11 @@ function once(home, caps, kernel, args, heap) {
         encoder = device.createCommandEncoder();
         return read(status, CTL + chunk);
       });
-      const ran = words.subarray(CTL).filter((count) => count > 0).length;
+      const skipped = words[6];
+      const executed = chunk - skipped;
+      const ran = words.subarray(CTL, CTL + executed).filter((count) => count > 0).length;
       dispatches += ran;
+      pair = (pair0 + executed) & 1;
       if (words[0] !== 0) {
         throw new GpuUnavailable(`${fn}: ${ERRORS[words[0]] ?? `the kernel reported the unknown error ${words[0]}`}`, words[0]);
       }
@@ -292,7 +299,16 @@ function once(home, caps, kernel, args, heap) {
         used = words[3];
         break;
       }
-      if (ran < chunk) throw new GpuUnavailable(`${fn}: the kernel ran out of tasks without an answer`);
+      if (ran < executed) throw new GpuUnavailable(`${fn}: the kernel ran out of tasks without an answer`);
+      if (words[5] !== stopYield) {
+        stopYield = words[5];
+        paramsData[6] = stopYield;
+        queue.writeBuffer(params.buffer, 24, paramsData.subarray(6, 7));
+        if (skipped > 0) queue.writeBuffer(ctl.buffer, 24, ZERO1);
+        chunk = 1;
+      } else {
+        chunk = Math.min(2 * chunk, MAX_CHUNK);
+      }
     }
 
     if (used > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`, 5);

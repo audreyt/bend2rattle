@@ -242,6 +242,71 @@ def rounds_run(+r: Nat, +d: Nat, +work: Nat, +acc: U32) -> U32:
 def rounds_probe(+r: Nat, +d: Nat, +work: Nat) -> U32:
   rounds_run!(r, d, work, 0)
 
+def staged_rec(n: Nat, +x: U32) -> U32:
+  match n:
+    case 0n:
+      x
+    case 1n+p:
+      U32.add(U32.mul(staged_rec(p, x), 3), 1)
+
+def staged_fill(+k: Nat, +base: U32, +salt: U32, a: Array<U32>) -> Array<U32>:
+  match k:
+    case 0n:
+      a
+    case 1n+p:
+      +idx = U32.add(base, U32.from_nat(p))
+      staged_fill(p, base, salt, Array.set(U32, a, idx, U32.add(staged_rec(4n, idx), salt)))
+
+@unsafe
+def staged_par(+d: Nat, +i: U32, +salt: U32, +a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      staged_fill(4n, U32.mul(i, 4), salt, a)
+    case 1n+p:
+      l r = staged_par(p, U32.mul(i, 2), salt, a) staged_par(p, U32.add(U32.mul(i, 2), 1), salt, a)
+      Array.join(U32, l, r)
+
+def staged_read(+k: Nat, +base: U32, +acc: U32, r: Array<U32> & U32) -> Array<U32> & U32:
+  match k:
+    case 0n:
+      (a, v) = r
+      (a, U32.add(acc, v))
+    case 1n+p:
+      (a, v) = r
+      staged_read(p, base, U32.add(acc, v), Array.get(U32, a, U32.add(base, U32.from_nat(p))))
+
+def staged_add(+base: U32, p: Array<U32> & U32, tot: Array<U32>) -> Array<U32> & Array<U32>:
+  (a, v) = p
+  (a, Array.set.fin(U32, Array.atomic.add(tot, 0, U32.add(v, base))))
+
+def staged_join2(l: Array<U32> & Array<U32>, r: Array<U32> & Array<U32>) -> Array<U32> & Array<U32>:
+  (la, lt) = l
+  (ra, rt) = r
+  (Array.join(U32, la, ra), Array.join(U32, lt, rt))
+
+@unsafe
+def staged_sum(+d: Nat, +i: U32, +a: Array<U32>, +tot: Array<U32>) -> Array<U32> & Array<U32>:
+  match d:
+    case 0n:
+      +base = U32.mul(i, 4)
+      staged_add(base, staged_read(3n, base, 0, Array.get(U32, a, U32.add(base, 3))), tot)
+    case 1n+p:
+      l r = staged_sum(p, U32.mul(i, 2), a, tot) staged_sum(p, U32.add(U32.mul(i, 2), 1), a, tot)
+      staged_join2(l, r)
+
+def staged_round(+r: Nat, +d: Nat, p: Array<U32> & Array<U32>) -> U32:
+  match r:
+    case 0n:
+      (a, tot) = p
+      scratch_snd(Array.get(U32, tot, 0))
+    case 1n+q:
+      (a, tot) = p
+      a1 = staged_par(d, 0, U32.from_nat(r), a)
+      staged_round(q, d, staged_sum(d, 0, a1, tot))
+
+def staged_probe(+r: Nat, +d: Nat, a: Array<U32>, tot: Array<U32>) -> U32:
+  staged_round!(r, d, (a, tot))
+
 type W8 is Data:
   W8{a0: U32, a1: U32, a2: U32, a3: U32, a4: U32, a5: U32, a6: U32, a7: U32}
 type W32 is Data:
@@ -516,6 +581,62 @@ test("turns tail self-calls into loops in WebAssembly in Chrome too", async () =
   const { wasm, gpu, ran } = await call("rounds_probe", [1, 0, 20000]);
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("pauses and resumes across many dispatches with forks, joins, loops, and shared arrays", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const stagedK = ks.find((x) => x.fn === "staged_round");
+    const roundsK = ks.find((x) => x.fn === "rounds_run");
+    const clashK = ks.find((x) => x.fn === "clash");
+    const g1 = await openGpu({ target: 8, slice: 12 });
+    const g2 = await openGpu({ target: 8, nodeCap: 256, slice: 8 });
+    const g3 = await openGpu({ target: 16, slice: 2 });
+    try {
+      const a = new Uint32Array(64);
+      const tot = new Uint32Array(1);
+      const heap = new Uint32Array(65);
+      // staged_round(3, 4, Array(0, log2=6), Array(64, log2=0))
+      const r1 = await g1.run(stagedK, new Uint32Array([3, 4, 0, 6, 64, 0]), heap);
+      const exp1 = K.staged_probe(3, 4, Array(64).fill(0), [0]);
+      // Single long tail loop pausing across >= 20 dispatches.
+      const r2 = await g1.run(roundsK, new Uint32Array([1, 0, 500, 0]));
+      const exp2 = K.rounds_probe(1, 0, 500);
+      // Many yields with a tight fixed nodeCap (reuses yield nodes).
+      const r3 = await g2.run(roundsK, new Uint32Array([6, 3, 24, 0]));
+      const exp3 = K.rounds_probe(6, 3, 24);
+      // Shared-array race is still caught across yields.
+      let raceReason = "";
+      try {
+        await g3.run(clashK, new Uint32Array([3, 0, 0, 2]), new Uint32Array(4));
+      } catch (e) {
+        if (!(e instanceof GpuUnavailable)) throw e;
+        raceReason = e.message;
+      }
+      return {
+        staged: { got: r1.answer[0], exp: exp1, dispatches: r1.dispatches },
+        loop: { got: r2.answer[0], exp: exp2, dispatches: r2.dispatches },
+        reuse: { got: r3.answer[0], exp: exp3, dispatches: r3.dispatches },
+        raceReason,
+      };
+    } finally {
+      g1.close(); g2.close(); g3.close();
+    }
+  })()`) as {
+    staged: { got: number; exp: number; dispatches: number };
+    loop: { got: number; exp: number; dispatches: number };
+    reuse: { got: number; exp: number; dispatches: number };
+    raceReason: string;
+  };
+  expect(res.staged.got).toBe(res.staged.exp);
+  expect(res.staged.dispatches).toBeGreaterThanOrEqual(40);
+  expect(res.loop.got).toBe(res.loop.exp);
+  expect(res.loop.dispatches).toBeGreaterThanOrEqual(20);
+  expect(res.reuse.got).toBe(res.reuse.exp);
+  expect(res.reuse.dispatches).toBeGreaterThanOrEqual(30);
+  expect(res.raceReason).toContain("same array item");
 });
 
 test("computes everything in WebAssembly where there is no GPU", async () => {

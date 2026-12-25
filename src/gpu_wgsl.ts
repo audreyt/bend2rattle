@@ -27,7 +27,7 @@ export interface Shader {
   readonly functions: readonly string[];
 }
 
-const BUFFERS = `struct Params { want: u32, taskCap: u32, nodeCap: u32, heapCap: u32, stepCap: u32, p5: u32, p6: u32, p7: u32 }
+const BUFFERS = `struct Params { want: u32, taskCap: u32, nodeCap: u32, heapCap: u32, stepCap: u32, slice: u32, stopYield: u32, work: u32 }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> ctl: array<atomic<u32>, 16>;
 @group(0) @binding(2) var<storage, read> tin: array<u32>;
@@ -43,9 +43,14 @@ var<private> pc: u32;
 var<private> fp: u32;
 var<private> sp: u32;
 var<private> steps: u32;
+var<private> limit: u32;
+var<private> stop_at: u32;
 var<private> dead: bool;
+var<private> returning: bool;
 var<private> forking: bool;
 var<private> cur: u32;
+var<private> y_node: u32;
+var<private> y_cap: u32;
 var<private> kid_gen: u32;
 var<private> t_parent: u32;
 var<private> t_slot: u32;
@@ -70,6 +75,16 @@ fn tick() -> bool {
   return dead;
 }
 
+fn loop_tick() -> bool {
+  steps += 1u;
+  if (steps >= stop_at) {
+    if (steps > P.stepCap) { fail(8u); }
+    return true;
+  }
+  if ((steps & 1023u) == 0u && atomicLoad(&ctl[0]) != 0u) { dead = true; }
+  return dead;
+}
+
 fn push(fid: u32, parent: u32, slot: u32, id: u32, gen: u32, solo: u32) -> u32 {
   let i = atomicAdd(&aout[3], 1u);
   if (i >= P.taskCap) { fail(4u); return 0u; }
@@ -89,6 +104,7 @@ fn leave() {
   pc = S[frame];
   fp = S[frame + 1u];
   sp = frame;
+  returning = true;
 }
 
 // A task ends: its answer goes to its place in the node of its parent, and the last
@@ -141,18 +157,58 @@ fn spawn(fid: u32, node: u32, slot: u32) -> u32 {
   ${heap ? "let id = atomicAdd(&ctl[4], 1u);\n  if (id >= MANY) { fail(6u); }" : "let id = 0u;"}
   return push(fid, node / NODE, slot, id, kid_gen, 0u);
 }
+
+// Put the lane's stack aside into a node so the next dispatch can pick up at the same segment.
+// A task that already owns a yield node reuses it, growing its capacity by 2x when the stack deepens.
+fn pause() {
+  if (dead || atomicLoad(&ctl[0]) != 0u) { pc = HALT; return; }
+  let need = (HDR + sp + NODE - 1u) / NODE;
+  var first = y_node;
+  var cap = y_cap;
+  if (t_solo == 1u) {
+    first = 1u;
+    cap = need;
+    if (1u >= P.nodeCap || need > P.nodeCap - 1u) { fail(3u); return; }
+    atomicStore(&ctl[2], 1u + need);
+  } else if (first == 0u || cap < need) {
+    let max_need = (HDR + STACK + NODE - 1u) / NODE;
+    cap = min(max_need, select(need, max(need, cap * 2u), cap > 0u));
+    first = atomicAdd(&ctl[2], cap);
+    if (first >= P.nodeCap || cap > P.nodeCap - first) { fail(3u); return; }
+  }
+  let solo = select(t_solo, 2u, t_solo == 0u && !forking);
+  let at = first * NODE;
+  let head = array<u32, 10>(cap, pc, t_parent, t_slot, t_gen, solo, t_id, t_width, sp, fp);
+  for (var k = 0u; k < HDR; k++) { atomicStore(&nodes[at + k], head[k]); }
+  for (var k = 0u; k < sp; k++) { atomicStore(&nodes[at + HDR + k], S[k]); }
+  let task = push(YIELD, 0u, 0u, 0u, 0u, 0u);
+  if (!dead) {
+    tout[task + 6u] = first;
+    if (atomicLoad(&ctl[5]) == P.stopYield) { atomicStore(&ctl[5], P.stopYield + 1u); }
+  }
+  pc = HALT;
+}
 `;
 
 // A lane takes one task. A task that goes on after a fork takes its stack back from
 // the node; any other starts with its arguments in the first frame.
 const step = (entries: readonly Entry[]) => `@compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
-  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
-  forking = ain[3] < P.want;
+  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u || atomicLoad(&ctl[6]) != 0u) { return; }
+  let by_lane = select(P.slice, 0xffffffffu, P.slice == 0u);
+  let by_wg = select(max(1u, P.work / max(1u, (ain[3] + 15u) >> 4u)), 0xffffffffu, P.work == 0u);
+  limit = min(by_lane, by_wg);
+  let cap_at = select(P.stepCap + 1u, 0xffffffffu, P.stepCap == 0xffffffffu);
+  stop_at = min(limit, cap_at);
   let at = lane.x * TASK;
   let fid = tin[at];
-  if (fid == CONT) {
-    cur = tin[at + 6u] * NODE;
+  if (fid == CONT || fid == YIELD) {
+    let idx = tin[at + 6u];
+    cur = idx * NODE;
+    if (fid == YIELD) {
+      y_node = idx;
+      y_cap = atomicLoad(&nodes[cur]);
+    }
     pc = atomicLoad(&nodes[cur + 1u]);
     t_parent = atomicLoad(&nodes[cur + 2u]);
     t_slot = atomicLoad(&nodes[cur + 3u]);
@@ -175,14 +231,25 @@ ${entries.map((e, fid) => `      case ${fid}u: { pc = ${e.seg}u; sp = ${e.frame}
       default: { fail(7u); }
     }
   }
+  forking = ain[3] < P.want && t_solo != 2u;
   loop {
-    if (pc == HALT || tick() || atomicLoad(&ctl[0]) != 0u) { break; }
+    if (pc == HALT || dead) { break; }
+    if (!returning && steps >= limit) { break; }
+    steps += 1u;
+    if (steps > P.stepCap) { fail(8u); break; }
+    if ((steps & 1023u) == 0u && atomicLoad(&ctl[0]) != 0u) { dead = true; break; }
+    returning = false;
     run();
   }
+  if (pc != HALT && !dead) { pause(); }
 }
 
 @compute @workgroup_size(1)
 fn reset() {
+  if (atomicLoad(&ctl[5]) != P.stopYield) {
+    if (atomicAdd(&ctl[6], 1u) == 0u) { atomicStore(&aout[0], 0u); }
+    return;
+  }
   atomicStore(&aout[0], 0u);
   atomicStore(&aout[1], 1u);
   atomicStore(&aout[2], 1u);
@@ -191,7 +258,7 @@ fn reset() {
 `;
 
 export function shader(s: Shader): string {
-  const consts = [`TASK = ${s.task}u`, `NODE = ${s.node}u`, `STACK = ${STACK}u`, `HDR = ${HDR}u`, "HALT = 0xffffffffu", "CONT = 0xffffffffu",
+  const consts = [`TASK = ${s.task}u`, `NODE = ${s.node}u`, `STACK = ${STACK}u`, `HDR = ${HDR}u`, "HALT = 0xffffffffu", "CONT = 0xffffffffu", "YIELD = 0xfffffffeu",
     ...[...s.frames].map(([name, words]) => `${name} = ${words}u`)];
   const segments = [...s.segments].map(([id, lines]) => `fn s${id}() {\n${lines.join("\n")}\n}`);
   const run = `fn run() {\n  switch (pc) {\n${[...s.segments.keys()].map((id) => `    case ${id}u: { s${id}(); }`).join("\n")}\n    default: { fail(7u); }\n  }\n}\n`;
