@@ -7,6 +7,7 @@ import { extractIrModule } from "./ir.ts";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
+import { compileWasm, wasmModule } from "./wasm.ts";
 import manifest from "../package.json" with { type: "json" };
 
 const usage = `usage: bend2rattle setup
@@ -21,6 +22,7 @@ setup downloads the Bend compiler that this version is made for, and checks it. 
   --proof FILE.bend       check the proofs of the laws first
   --allow-unproved-laws   accept laws without a proof; Rattle has to find one
   --crate-name NAME       lower case, digits and _
+  --wasm                  also write a WebAssembly module for JavaScript; needs rustc
   --check                 write nothing; compare DIR with what would be written
   --version, --help
 
@@ -45,9 +47,10 @@ interface CliArgs {
   lawsModule?: boolean;
   structural?: boolean;
   readBack?: boolean;
+  wasm?: boolean;
 }
 
-const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back"]);
+const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back", "--wasm"]);
 const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
 function parseArgs(argv: string[]): CliArgs {
@@ -90,6 +93,7 @@ function parseArgs(argv: string[]): CliArgs {
     lawsModule: flags.has("--laws-module"),
     structural: flags.has("--structural"),
     readBack: flags.has("--read-back"),
+    wasm: flags.has("--wasm"),
   };
 }
 
@@ -101,7 +105,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     const emitted = args.closures
       ? await (await import("./closures.ts")).emitClosures(bundle, args.crateName, wireSource)
       : await (await import("./dependent.ts")).emitDependent(bundle, args.crateName, wireSource, args.implementation);
-    return { files: emitted.files, counts: null };
+    return { files: emitted.files, counts: null, wasm: undefined };
   }
   const ir = extractIrModule(bundle, { recursive: args.recursive ?? false, structural: args.structural ?? false });
   const emitted = emitRattleCrate(bundle, ir, {
@@ -119,7 +123,8 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     console.log(`VALIDATED scalar=${validated.checked.length} ${validated.checked.join(",")}`);
   }
 
-  return { files: emitted.files, counts: {
+  const kernel = emitted.files.find((f) => f.relPath === "src/kernel.rt")!.content;
+  return { files: emitted.files, wasm: args.wasm ? wasmModule(bundle, ir, kernel) : undefined, counts: {
     lawCount: emitted.manifest.laws.length,
     defCount: emitted.manifest.runtime_defs.length,
     adtCount: emitted.manifest.adts.length,
@@ -127,7 +132,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
   } };
 }
 
-interface OutputFile { readonly relPath: string; readonly content: string }
+interface OutputFile { readonly relPath: string; readonly content: string | Uint8Array }
 
 function write(files: readonly OutputFile[], dir: string): void {
   for (const file of files) {
@@ -162,6 +167,7 @@ async function readBack(files: readonly OutputFile[], kernel: string, laws: stri
 
 export async function runBend2Rattle(args: CliArgs) {
   if (args.readBack && !args.structural) throw new TypeError("--read-back requires --structural");
+  if (args.wasm && !args.structural) throw new TypeError("--wasm requires --structural");
   if (args.implementation !== undefined && !args.dependent) {
     throw new TypeError("--implementation requires --dependent");
   }
@@ -183,7 +189,15 @@ export async function runBend2Rattle(args: CliArgs) {
   });
   const wire = args.wire ? readFileSync(resolve(args.wire), "utf8") : undefined;
   const emitted = await lower(args, bundle, wire);
-  const files = args.readBack ? [...emitted.files, ...await readBack(emitted.files, args.kernel, args.laws, bundle.lawsProved)] : emitted.files;
+  const { wasm } = emitted;
+  if (wasm && !wasm.exported.length) {
+    throw new Error(["--wasm wrote nothing. JavaScript can call no function of this file:", ...wasm.leftOut.map((d) => `  ${d.name}: ${d.reason}`)].join("\n"));
+  }
+  const files: OutputFile[] = [
+    ...emitted.files,
+    ...(args.readBack ? await readBack(emitted.files, args.kernel, args.laws, bundle.lawsProved) : []),
+    ...(wasm?.files ?? []),
+  ];
   const outDir = resolve(args.out);
   if (args.check) {
     for (const file of files) {
@@ -197,10 +211,12 @@ export async function runBend2Rattle(args: CliArgs) {
       }
     }
   } else {
+    // Another rustc gives other bytes, so --check leaves these out.
+    if (wasm) files.push({ relPath: "wasm/index.wasm", content: await compileWasm(wasm) });
     write(files, outDir);
   }
 
-  return { fileCount: files.length, ...emitted.counts };
+  return { fileCount: files.length, wasm, ...emitted.counts };
 }
 
 if (import.meta.main) {
@@ -217,6 +233,10 @@ if (import.meta.main) {
     const counts = summary.defCount === undefined ? "" :
       ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;
     console.log(`Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount}${counts}`);
+    if (summary.wasm) {
+      console.log(`WASM wasm/index.js functions=${summary.wasm.exported.length}`);
+      for (const { name, reason } of summary.wasm.leftOut) console.log(`NOT IN WASM ${name}: ${reason}`);
+    }
     if (summary.uncalled) console.log(`LEFT OUT ${summary.uncalled.join(", ")}: generic, and nothing uses it at a type`);
   })().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));

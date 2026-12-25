@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+* **WebAssembly.** `--wasm` also writes a module that a web page, Node or Bun can import, with types for
+  TypeScript. Values look as in the module that Bend itself writes. It needs `rustc`. No proof covers this
+  code. We compare 24,571 answers with Bend. See
+  [WebAssembly](https://github.com/audreyt/bend2rattle/blob/main/docs/wasm.md).
+
 ## 0.1.0 (2026-12-25)
 
 The first release. bend2rattle takes a program in [Bend 2](https://github.com/bendlang/bend)

@@ -15,7 +15,7 @@ import { StructuralNames } from "../src/names.ts";
 import { StructuralTypes, telescope, type StructuralCtor } from "../src/structural.ts";
 import { compilerDir, lock } from "./coverage-probes.ts";
 import { backName, plainBend } from "./plain-bend.ts";
-import { plainRust } from "./plain-rust.ts";
+import { plainRust } from "../src/plain-rust.ts";
 
 /** How deep a generated tree or list can get. */
 const FUEL = 5;

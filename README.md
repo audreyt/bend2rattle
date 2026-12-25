@@ -288,6 +288,7 @@ cached AnTT), within the 25-minute CI limit.
 
 * [Structural mode](docs/structural.md): how types, functions, closures, IO and
   arrays look in Rattle.
+* [WebAssembly](docs/wasm.md): call your functions from a web page. No proof covers that code.
 * [Verification](docs/verification.md): every test, what it covers and what not.
 * [The round trip](docs/roundtrip.md): from a definition back to a law in Bend.
 * [Other modes](docs/modes.md): smaller translators for special cases, from before

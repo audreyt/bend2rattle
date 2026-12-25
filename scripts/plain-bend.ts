@@ -1,7 +1,7 @@
 // Turn a generated kernel back into Bend, to run it next to the program it came
 // from. This reads the text of the kernel and nothing else. So a mistake of the
 // translator is still there afterwards, and the two programs disagree.
-import { plainRust } from "./plain-rust.ts";
+import { plainRust } from "../src/plain-rust.ts";
 
 /** A type by its Rust name, without the box around it. */
 type Type = string;

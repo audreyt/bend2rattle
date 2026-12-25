@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { plainRust } from "./plain-rust.ts";
+import { plainRust } from "../src/plain-rust.ts";
 
 const [stage, out] = process.argv.slice(2);
 if (!stage || !out) throw new TypeError("usage: bun scripts/rust-view.ts STAGE OUT");

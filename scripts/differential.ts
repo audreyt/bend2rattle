@@ -2,7 +2,11 @@
 // Run every probe that structural mode accepts, in Bend's own runtime and in
 // the translated Rust, on the same generated inputs. Compare every answer.
 //
-//   bun scripts/differential.ts [NAME...]   test all probes, or only these
+//   bun scripts/differential.ts [NAME...]          test all probes, or only these
+//   bun scripts/differential.ts --wasm [NAME...]   the same, as WebAssembly
+//
+// With --wasm, a probe that JavaScript can call goes through the interface that
+// the option of that name writes. The others print their answers in the module.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -10,10 +14,10 @@ import { emitRattleCrate } from "../src/emit_rattle.ts";
 import { extractIrModule, qualifyPrefix, type IrAdt, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { childField } from "../src/recursive.ts";
-import { StructuralNames } from "../src/names.ts";
-import { StructuralTypes, telescope, unapply } from "../src/structural.ts";
+import { unapply } from "../src/structural.ts";
+import { buildWasm, hostCall, isProof, runtimeTag as tag, wasmModule, type WasmModule } from "../src/wasm.ts";
 import { allProbes, compilerDir, lock, programProbes, writeProbe, type Probe } from "./coverage-probes.ts";
-import { plainRust } from "./plain-rust.ts";
+import { plainRust } from "../src/plain-rust.ts";
 
 const CASES = 48;
 /** Enough for every pair of samples, if a function takes at most two plain numbers. */
@@ -24,9 +28,6 @@ const STEPS = 12;
 // These take a depth: their work doubles, or quadruples, with every step.
 const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow", "parallel let of recursive calls",
   "double a closure", "double a callback"]);
-
-/** How Bend's runtime marks a constructor: without the name of its module. */
-const tag = (name: string) => name.slice(name.indexOf(":") + 1);
 
 /** One value, written for both runtimes, and for Bend's checker if it may have to evaluate a probe with it. */
 interface Value {
@@ -61,9 +62,6 @@ function wordWidth(term: unknown): number | undefined {
     if (found !== undefined) return found;
   }
 }
-
-/** A proof, or a type that is held as a value. Bend's runtime has null for both. */
-const isProof = (adt: IrAdt) => adt.ctors[0]?.fullName === "EqProof.Shown";
 
 // Small values first, then the edges of each representation.
 function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[], width = 3): Value[] {
@@ -436,6 +434,8 @@ export interface Outcome {
   readonly why?: string;
   /** Bend cannot run it by itself, so its checker confirmed the answers. */
   readonly checker?: true;
+  /** It went through the JavaScript interface of the WebAssembly module. */
+  readonly host?: true;
   readonly problem?: string;
 }
 
@@ -476,12 +476,34 @@ async function run(cmd: string[], cwd: string, timeout = 20_000): Promise<{ read
   return (await p.exited) === 0 ? { ok: true, out } : { ok: false, out: err };
 }
 
+// WebAssembly has no standard output, so what the program prints goes to a buffer.
+const WASM_PRINT = `thread_local! { static OUT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+macro_rules! println { ("{}", $x:expr) => { { let line = $x; OUT.with_borrow_mut(|out| { out.push_str(&line); out.push('\\n'); }) } } }
+#[no_mangle] pub extern "C" fn b2r_run() -> usize { answers(); OUT.with_borrow(|out| out.len()) }
+#[no_mangle] pub extern "C" fn b2r_text() -> *const u8 { OUT.with_borrow(|out| out.as_ptr()) }
+`;
+const WASM_RUN = `const { instance: { exports: wasm } } = await WebAssembly.instantiate(await Bun.file("index.wasm").arrayBuffer());
+const length = wasm.b2r_run();
+process.stdout.write(new Uint8Array(wasm.memory.buffer, wasm.b2r_text(), length));
+`;
+
+/** Build and run one probe as WebAssembly, by its JavaScript interface if it has one. */
+async function runWasm(at: string, host: boolean): Promise<{ readonly built: boolean; readonly ok: boolean; readonly out: string }> {
+  try {
+    await buildWasm(host ? join(at, "wasm") : at, host ? "lib.rs" : "main.rs");
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return { built: false, ok: false, out: `error: ${error.message}` };
+  }
+  return { built: true, ...await run(["bun", host ? "host.mjs" : "run.mjs"], at) };
+}
+
 /** The probes with these names, or all of them, or the programs that are given. */
-export async function differential(only: readonly string[] = [], given?: readonly Probe[]): Promise<Outcome[]> {
+export async function differential(only: readonly string[] = [], given?: readonly Probe[], wasm = false): Promise<Outcome[]> {
   const probes = given ?? [...await allProbes(), ...programProbes].filter((p) => p.source !== null && (only.length === 0 || only.includes(p.name)));
   const dir = mkdtempSync(join(tmpdir(), "b2r-differential-"));
   try {
-    const jobs: { item: Probe; id: string; rows: Value[][]; read: (answer: string) => string }[] = [];
+    const jobs: { item: Probe; id: string; rows: Value[][]; host: boolean; read: (answer: string) => string }[] = [];
     const outcomes: Outcome[] = [];
     const prepare = async (n: number, item: Probe): Promise<void> => {
       const { name, source, entry = "probe", path } = item;
@@ -500,24 +522,22 @@ export async function differential(only: readonly string[] = [], given?: readonl
       let isProgram = false;
       let answerType = "";
       let isStep = false;
+      let module: WasmModule | undefined;
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
         ir = extractIrModule(bundle, { structural: true });
         const source = bundle.book.tlds[`${qualifyPrefix(bundle.kernelNamespace)}${entry}`];
         if (source?.$ !== "Def") throw new TypeError(`${entry} is not a definition`);
-        arity = source.n;
-        const types = new StructuralTypes(bundle, new StructuralNames(bundle, () => true, false));
-        const { binders, result } = telescope(types.normalize(bundle.bend.term_lower(source.T, 0), true));
-        const { head, args } = unapply(types.normalize(result, true));
+        const call = hostCall(bundle, source);
+        const { live, result } = call;
+        ({ arity, proofs } = call);
+        const { head, args } = unapply(result);
         isProgram = head.$ === "Ref" && head.k === "IO";
         if (isProgram) answerType = bundle.bend.term_show(args[0]!);
         isStep = result.$ === "ADT" && result.k === "IO.OP";
-        // Bend passes no argument for an erased parameter, and a filler for a proof.
-        const live = binders.filter((b) => b.q.$ !== "None");
-        arity -= binders.slice(0, arity).filter((b) => b.q.$ === "None").length;
-        proofs = live.map((b) => b.A.$ === "Eql");
         widths = live.filter((_, i) => !proofs[i]).map((b) => wordWidth(b.A));
         kernel = emitRattleCrate(bundle, ir, { crateName: "probe" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
+        if (wasm) module = wasmModule(bundle, ir, kernel);
       } catch (error) {
         // coverage.ts reports what the inventory refuses. The longer programs must all pass.
         if (given || programProbes.some((p) => p.name === name)) {
@@ -586,7 +606,7 @@ export async function differential(only: readonly string[] = [], given?: readonl
       }
       const printJs = !step ? jsPrinter(probe.returnType, ir) : isProgram ? `(p) => drive(p, "${step.shortName}")`
         : `(v) => "Emit(" + ${jsPrinter(step.ctors[0]!.fields[0]!.type, ir)}(v) + ",)"`;
-      writeFileSync(join(dir, id, "oracle.mjs"), `import K from ${JSON.stringify(oracle)};\n${JS_SHOW}${JS_DRIVE}${jsGiven(ir)}${jsSteps(ir)}const print = ${printJs};
+      const script = (kernel: string) => `import K from ${JSON.stringify(kernel)};\n${JS_SHOW}${JS_DRIVE}${jsGiven(ir)}${jsSteps(ir)}const print = ${printJs};
 // Bend stops at a Nat above 2^48-1.
 function run(call) {
   let line;
@@ -597,15 +617,23 @@ function run(call) {
   console.log(line);
 }
 ${calls.join("\n")}
-`);
+`;
+      writeFileSync(join(dir, id, "oracle.mjs"), script(oracle));
+      const host = module?.exported.includes(entry) === true;
+      if (module && host) {
+        mkdirSync(join(dir, id, "wasm"));
+        for (const { relPath, content } of module.files) writeFileSync(join(dir, id, relPath), content);
+        writeFileSync(join(dir, id, "host.mjs"), script("./wasm/index.js"));
+      }
       const show = step ? (x: string) => `drive_${step.shortName}(${x})` : returned ? (x: string) => `show_${returned.shortName}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : probe.returnType.kind === "Char" ? (x: string) => `show_char(${x})` : (x: string) => `(${x}).to_string()`;
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
       writeFileSync(join(dir, id, "kernel.rt"), kernel);
+      if (wasm) writeFileSync(join(dir, id, "run.mjs"), WASM_RUN);
       writeFileSync(join(dir, id, "main.rs"), `#![allow(warnings)]\npub mod kernel;\n${uses}${rustPrinters(ir)}\n${rustDrivers(ir)}` +
-        "fn main() { std::thread::Builder::new().stack_size(1 << 30).spawn(answers).unwrap().join().unwrap() }\nfn answers() {\n" +
+        (wasm ? WASM_PRINT : "fn main() { std::thread::Builder::new().stack_size(1 << 30).spawn(answers).unwrap().join().unwrap() }\n") + "fn answers() {\n" +
         rows.map((row) => `    println!("{}", ${show(`kernel::${probe.rustName}(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + "\n}\n");
       writeFileSync(join(dir, id, "kernel.rs"), plainRust(kernel));
-      jobs.push({ item, id, rows, read: (answer) => asTerm(answer, probe.returnType, ir) });
+      jobs.push({ item, id, rows, host, read: (answer) => asTerm(answer, probe.returnType, ir) });
     };
     for (const [n, item] of probes.entries()) {
       await prepare(n, item).catch((error) => outcomes.push({ name: item.name, cases: 0, stopped: 0, problem: `cannot compare: ${error}` }));
@@ -616,12 +644,14 @@ ${calls.join("\n")}
     const queue = [...jobs];
     await Promise.all(Array.from({ length: Math.max(2, cpus().length - 2) }, async () => {
       for (let job = queue.shift(); job; job = queue.shift()) {
-        const { item, id, rows, read } = job;
+        const { item, id, rows, host, read } = job;
         const { name } = item;
         const cases = rows.length;
         const at = join(dir, id);
         const bend = await run(["bun", "--preload", join(compilerDir, "bend2/main.ts"), "oracle.mjs"], at, limit);
         const part = !item.path && bend.out.includes("an open Array element type");
+        // These can give an array with unequal halves, which is no value in JavaScript.
+        const throughHost = host && !part;
         if (!bend.ok && !part) {
           const why = bend.out.split("\n").find((l) => l.startsWith("error:")) ?? "timeout";
           outcomes.push({ name, cases: 0, stopped: 0, problem: `Bend cannot run it: ${why}` });
@@ -629,7 +659,10 @@ ${calls.join("\n")}
         }
         let built = { ok: false, out: "" };
         let ran = built;
-        for (const level of levels) {
+        if (wasm) {
+          const { built: compiled, ...result } = await runWasm(at, throughHost);
+          [built, ran] = [{ ...result, ok: compiled }, result];
+        } else for (const level of levels) {
           built = await run(["rustc", "--edition=2021", ...level, "main.rs", "-o", "run"], at, limit);
           if (built.ok) ran = await run(["./run"], at, limit);
           if (ran.ok) break;
@@ -649,7 +682,7 @@ ${calls.join("\n")}
         const stops = wanted.filter((line) => line.startsWith("STOPPED"));
         const stopped = stops.length;
         const bad = wanted.findIndex((line, i) => !line.startsWith("STOPPED") && line !== actual[i]);
-        const agreed = { name, cases: cases - stopped, stopped, ...(stopped > 0 && { why: stops[0]!.slice("STOPPED ".length) }) };
+        const agreed: Outcome = { name, cases: cases - stopped, stopped, ...(throughHost && { host: true as const }), ...(stopped > 0 && { why: stops[0]!.slice("STOPPED ".length) }) };
         outcomes.push(agreed.cases === 0 ? { ...agreed, problem: `Bend stopped on every input: ${wanted[0]!.slice(0, 160)}` }
           : !ran.ok ? { ...agreed, problem: `run: ${ran.out.slice(0, 200)}` }
           : wanted.length !== cases || actual.length !== cases ? { ...agreed, problem: `${wanted.length} and ${actual.length} answers for ${cases} inputs` }
@@ -665,10 +698,12 @@ ${calls.join("\n")}
 }
 
 if (import.meta.main) {
-  const outcomes = await differential(process.argv.slice(2));
+  const names = process.argv.slice(2);
+  const wasm = names[0] === "--wasm";
+  const outcomes = await differential(wasm ? names.slice(1) : names, undefined, wasm);
   const bad = outcomes.filter((o) => o.problem);
   for (const { name, stopped, why } of outcomes) if (why) console.log(`STOPPED ${name}: ${stopped} inputs, ${why}`);
   for (const { name, problem } of bad) console.log(`DIFFERENT ${name}: ${problem}`);
-  console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}`);
+  console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}${wasm ? ` through_javascript=${outcomes.filter((o) => o.host).length}` : ""}`);
   if (bad.length > 0) process.exitCode = 1;
 }
