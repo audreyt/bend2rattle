@@ -148,26 +148,58 @@ const collect = (n, f) => (...xs) => xs.length < n ? collect(n - xs.length, (...
 /** Take `n` more, one at a time: Bend returns a function past the arity of a definition. */
 const curry = (n, f) => n === 0 ? f() : (x) => curry(n - 1, (...ys) => f(x, ...ys));
 
-/** Make JavaScript functions of the module's exports. */
+/** Who answers the calls that Bend marks with `!`: nobody, so they run in WebAssembly. */
+const nobody = { wants: () => 0, unfit: () => {}, bang: () => -1 };
+
+/**
+ * Make JavaScript functions of the module's exports. `wait`, if there is one, gets a function that
+ * tries the call with a host for those marked calls, and gives a promise of the answer.
+ */
 export function connect(module, types) {
   let wasm;
-  const run = ({ name, call, params, answer }, args) => {
-    const out = [];
-    // A proof says nothing at run time.
-    params.forEach((type, i) => { if (type !== null) put(types, type, args[i], out); });
-    let words;
+  let host = nobody;
+  const words = (at, length) => new Uint32Array(wasm.memory.buffer, at >>> 0, length);
+  const write = (values) => {
+    const at = wasm.b2r_room(values.length);
+    words(at, values.length).set(values);
+    return values.length;
+  };
+  const imports = { b2r: {
+    wants: (kernel) => host.wants(kernel),
+    unfit: (kernel) => host.unfit(kernel),
+    bang: (kernel, args, length, heap, items) => host.bang(kernel, words(args, length).slice(), words(heap, items).slice(), write),
+  } };
+  const attempt = ({ name, call, answer }, args, answering) => {
+    let result;
+    host = answering;
     try {
-      wasm ??= new WebAssembly.Instance(module).exports;
-      const at = wasm.b2r_room(out.length) >>> 0;
-      new Uint32Array(wasm.memory.buffer, at, out.length).set(out);
+      wasm ??= new WebAssembly.Instance(module, imports).exports;
+      write(args);
       const length = wasm[`b2r_call${call}`]() >>> 0;
-      words = new Uint32Array(wasm.memory.buffer, wasm.b2r_answer() >>> 0, length).values();
+      result = words(wasm.b2r_answer(), length).values();
     } catch (cause) {
       // What stops halfway leaves its stack and memory as they were. Start afresh next time.
       wasm = undefined;
+      if (!(cause instanceof WebAssembly.RuntimeError || cause instanceof RangeError)) throw cause;
       throw new Error(`${name} stopped: a number was too large, the recursion too deep, or a precondition not met`, { cause });
+    } finally {
+      host = nobody;
     }
-    return get(types, answer, words);
+    return get(types, answer, result);
   };
-  return (f) => collect(f.arity, (...first) => curry(f.params.length - f.arity, (...rest) => run(f, [...first.slice(0, f.arity), ...rest])));
+  return (f, wait) => collect(f.arity, (...first) => curry(f.params.length - f.arity, (...rest) => {
+    const args = [...first.slice(0, f.arity), ...rest];
+    const encode = () => {
+      const out = [];
+      // A proof says nothing at run time.
+      f.params.forEach((type, i) => { if (type !== null) put(types, type, args[i], out); });
+      return out;
+    };
+    if (!wait) return attempt(f, encode(), nobody);
+    // Within the promise, so that a wrong value rejects it like any other failure.
+    return (async () => {
+      const out = encode();
+      return wait((answering) => attempt(f, out, answering));
+    })();
+  }));
 }

@@ -236,6 +236,7 @@ if (import.meta.main) {
     if (summary.wasm) {
       console.log(`WASM wasm/index.js functions=${summary.wasm.exported.length}`);
       for (const { name, reason } of summary.wasm.leftOut) console.log(`NOT IN WASM ${name}: ${reason}`);
+      for (const { fn, reason } of summary.wasm.kernels) console.log(reason ? `NOT ON THE GPU ${fn}: ${reason}` : `ON THE GPU ${fn}`);
     }
     if (summary.uncalled) console.log(`LEFT OUT ${summary.uncalled.join(", ")}: generic, and nothing uses it at a type`);
   })().catch((error: unknown) => {

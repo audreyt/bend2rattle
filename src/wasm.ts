@@ -8,8 +8,11 @@ import { stripPrefix, type IrAdt, type IrDef, type IrModule, type IrType } from 
 import type { BendDef, LoadedBendBundle } from "./loader.ts";
 import { qualifyPrefix, StructuralNames } from "./names.ts";
 import { plainRust } from "./plain-rust.ts";
+import { mentions } from "./preconditions.ts";
+import { gpuKernels, type GpuKernel } from "./gpu.ts";
 import { StructuralTypes, telescope } from "./structural.ts";
 import { flatArrays } from "./wasm_arrays.ts";
+import { bangRust, type BangTarget } from "./wasm_bang.ts";
 import { isLink, wireRust } from "./wasm_codec.ts";
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
@@ -62,6 +65,31 @@ export interface WasmModule {
   readonly files: readonly { readonly relPath: string; readonly content: string }[];
   readonly exported: readonly string[];
   readonly leftOut: readonly { readonly name: string; readonly reason: string }[];
+  /** The functions that Bend calls with `!`, and the reason for each that no GPU can run. */
+  readonly kernels: readonly { readonly fn: string; readonly reason?: string }[];
+}
+
+type Kernel = GpuKernel | { readonly fn: string; readonly reason: string };
+
+/** The functions after `!`, each with its kernel, in the order of the numbers that the Rust and the JavaScript use. */
+function marked(ir: IrModule): (BangTarget & { readonly kernel: Kernel })[] {
+  const names = new Set<string>();
+  for (const def of ir.defs) mentions(def.body, (e) => {
+    if (e.kind === "Call" && e.bang) names.add(e.fn);
+    return false;
+  });
+  if (!names.size) return [];
+  const { kernels, refused } = gpuKernels(ir);
+  const known = new Map<string, Kernel>([...kernels, ...refused].map((k) => [k.fn, k]));
+  return [...names].map((name) => {
+    const called = ir.defByName.get(name);
+    if (!called) throw new Error(`unknown function ${name}`);
+    // Where arrays are shared, the call goes to a worker, and the kernel is that of Bend's function.
+    const def = ir.shared && !ir.shared.defByName.has(name) ? ir.shared.defByName.get(name.replace(/\.with_cells(?=\d*$)/, "")) : called;
+    if (!def) throw new Error(`no function behind ${name}`);
+    const kernel = known.get(def.shortName) ?? { fn: def.shortName, reason: "there is no kernel for it" };
+    return { def, worker: def === called ? undefined : called, able: "wgsl" in kernel, kernel };
+  });
 }
 
 /** The definitions of the kernel's own file that JavaScript can call, and the reason for each that it cannot. */
@@ -112,7 +140,7 @@ function declared(type: IrType | null, ir: IrModule): string {
   }
 }
 
-function declarations(functions: readonly HostFunction[], adts: readonly IrAdt[], ir: IrModule): string {
+function declarations(functions: readonly HostFunction[], adts: readonly IrAdt[], ir: IrModule, bangs: boolean): string {
   const types = adts.filter((adt) => !view(adt)).map((adt) => `export type ${adt.shortName} =${adt.ctors.map((c) =>
     `\n  | { ${[`readonly $: ${JSON.stringify(runtimeTag(c.fullName))}`, ...c.fields.map((f) => `readonly ${JSON.stringify(f.name)}: ${declared(f.type, ir)}`)].join("; ")} }`).join("")};\n`);
   const signatures = functions.map(({ name, params, arity, def }) => {
@@ -120,8 +148,22 @@ function declarations(functions: readonly HostFunction[], adts: readonly IrAdt[]
     const heads = [args.slice(0, arity).join(", "), ...args.slice(arity)];
     return `  readonly ${JSON.stringify(name)}: ${heads.map((h) => `(${h}) => `).join("")}${declared(def.returnType, ir)};\n`;
   });
-  return `// Written by bend2rattle; do not edit.\n${types.join("")}declare const module: {\n${signatures.join("")}};\nexport default module;\n`;
+  return `// Written by bend2rattle; do not edit.\n${types.join("")}declare const module: {\n${signatures.join("")}};\nexport default module;\n${bangs ? GPU_TYPES : ""}`;
 }
+
+const GPU_TYPES = `
+type Later<F> = F extends (...args: infer A) => infer R ? (...args: A) => R extends (...args: never) => unknown ? Later<R> : Promise<R> : never;
+type Async = { readonly [K in keyof typeof module]: Later<(typeof module)[K]> };
+export interface GpuOptions {
+  /** Let kernels with F32 run. Their last digits can differ from those of WebAssembly. */
+  readonly approximate?: boolean;
+  /** Called for each \`!\` of a call, with where it ran. */
+  readonly report?: (ran: { readonly call: string; readonly where: "gpu" | "wasm"; readonly reason?: string; readonly dispatches?: number }) => void;
+}
+/** The same functions. What Bend marks with \`!\` runs on the GPU if it can, and in WebAssembly if not. */
+export declare const onGpu: (options?: GpuOptions) => Async;
+export declare const gpu: Async;
+`;
 
 /** The sources of the module. `buildWasm` compiles them. */
 export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, kernel: string): WasmModule {
@@ -139,29 +181,45 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, kernel: strin
   }));
   const functions = found.map(({ name, def, params, arity }, call) =>
     // As a computed key, __proto__ is a name like any other.
-    `  [${JSON.stringify(name)}]: define(${JSON.stringify({ name, call, arity, params: params.map(ref), answer: ref(def.returnType) })}),\n`);
+    `  [${JSON.stringify(name)}]: ${JSON.stringify({ name, call, arity, params: params.map(ref), answer: ref(def.returnType) })},\n`);
   // JavaScript sees the same values either way. Only the Rust differs, where an Array can be one block.
   const flat = flatArrays(bundle, ir);
   const wire = wireRust(ir, found.map((f) => f.def), adts.filter((adt) => !flat?.has(adt.shortName))) + (flat?.wire(adts) ?? "");
+  const targets = marked(ir);
+  const bangs = targets.length > 0;
+  const copy = (name: string) => readFileSync(join(import.meta.dir, name), "utf8");
   const js = `// Written by bend2rattle; do not edit.
 import { connect, load } from "./host.js";
-
+${bangs ? 'import { withGpu } from "./gpu.js";\nimport kernels from "./kernels.js";\n' : ""}
 const define = connect(await load(new URL("./index.wasm", import.meta.url)), [
 ${types.map((t) => `  ${JSON.stringify(t)},\n`).join("")}]);
 
-export default {
+const functions = {
 ${functions.join("")}};
-`;
+const all = (wait) => Object.fromEntries(Object.entries(functions).map(([name, f]) => [name, define(f, wait)]));
+
+export default all();
+${bangs ? `
+/** The same functions, each with a promise. What Bend marks with \`!\` runs on the GPU if it can, and here if not. */
+export const onGpu = (options) => all((attempt) => withGpu(attempt, kernels, options));
+export const gpu = onGpu();
+` : ""}`;
   return {
     files: [
-      { relPath: "wasm/kernel.rs", content: plainRust(flat ? emitWasmKernel(ir, flat) : kernel) },
-      { relPath: "wasm/lib.rs", content: wire },
-      { relPath: "wasm/host.js", content: readFileSync(join(import.meta.dir, "wasm-host.js"), "utf8") },
+      { relPath: "wasm/kernel.rs", content: plainRust(flat || bangs ? emitWasmKernel(ir, { flat, bangs }) : kernel) },
+      { relPath: "wasm/lib.rs", content: wire + bangRust(ir, targets) },
+      { relPath: "wasm/host.js", content: copy("wasm-host.js") },
       { relPath: "wasm/index.js", content: js },
-      { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir) },
+      { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir, bangs) },
+      ...(bangs ? [
+        { relPath: "wasm/kernels.js", content: `// Written by bend2rattle; do not edit.\nexport default [\n${targets.map((t) => `  ${JSON.stringify(t.kernel)},\n`).join("")}];\n` },
+        { relPath: "wasm/gpu.js", content: copy("wasm-gpu.js") },
+        { relPath: "wasm/gpu-host.js", content: copy("gpu-host.js") },
+      ] : []),
     ],
     exported: found.map((f) => f.name),
     leftOut,
+    kernels: targets.map(({ kernel }) => ("reason" in kernel ? { fn: kernel.fn, reason: kernel.reason } : { fn: kernel.fn })),
   };
 }
 

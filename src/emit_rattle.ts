@@ -1225,6 +1225,8 @@ interface RustCtx {
   readonly clones?: ReturnType<typeof treeClones>;
   /** Only in the WebAssembly crate: the Array types that can be one block of memory. */
   readonly flat?: FlatArrays | undefined;
+  /** Only there: a call that Bend marks with `!` goes through `crate::bang`, which asks the host first. */
+  readonly bangs?: boolean | undefined;
   /** Variables whose String value is borrowed (&str); all other String vars are owned. */
   borrowed: Set<string>;
 }
@@ -1488,7 +1490,7 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           return bare(emitRustExpr(arg, ctx, indent), ir);
         })
         .join(", ");
-      return `${def.rustName}(${args})`;
+      return `${ctx.bangs && expr.bang ? "crate::bang::" : ""}${def.rustName}(${args})`;
     }
     case "If": {
       if (expr.literal) {
@@ -2005,7 +2007,10 @@ function emitListGetHelpers(ir: IrModule): string[] {
   return lines;
 }
 
-function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, flat?: FlatArrays): string {
+/** What the kernel of the WebAssembly crate has and the one for Rattle does not. */
+export interface WasmKernel { readonly flat?: FlatArrays | undefined; readonly bangs?: boolean }
+
+function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, { flat, bangs }: WasmKernel = {}): string {
   const lines: string[] = [];
   if (ir.adts.some((a) => a.empty)) lines.push("use core::convert::Infallible;");
   if (ir.adts.length > 0) lines.push("use core::marker::Model;");
@@ -2097,6 +2102,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
       ir,
       clones,
       flat,
+      bangs,
       textSlices: new Set(def.params.filter(p => owned && p.type.kind === "List" && p.type.inner.kind === "String")
         .map(p => p.rustName)),
       borrowed: new Set(
@@ -2173,11 +2179,11 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
 }
 
 /**
- * The kernel as the WebAssembly crate has it, before plainRust drops its contracts. `flat` writes its
- * Array types, so this is not for Rattle. No law is in it: JavaScript cannot call one.
+ * The kernel as the WebAssembly crate has it, before plainRust drops its contracts. It is not for
+ * Rattle. No law is in it: JavaScript cannot call one.
  */
-export function emitWasmKernel(ir: IrModule, flat: FlatArrays): string {
-  return emitKernelRt(ir, { directByDef: new Map(), witnesses: [], allPlans: [] }, { conditions: new Map() }, flat);
+export function emitWasmKernel(ir: IrModule, options: WasmKernel): string {
+  return emitKernelRt(ir, { directByDef: new Map(), witnesses: [], allPlans: [] }, { conditions: new Map() }, options);
 }
 
 export function emitRattleCrate(

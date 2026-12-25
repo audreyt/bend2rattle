@@ -1,0 +1,326 @@
+// Calls after `!` from JavaScript, in Chrome, on a GPU that SwiftShader plays. Every
+// answer has to be that of WebAssembly, and where the GPU cannot give it, the report
+// says why. This needs rustc with wasm32-unknown-unknown, and Chrome.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Ran } from "./differential.ts";
+import { withBrowser } from "./gpu-browser.ts";
+
+// The 30 is not 31: with 31 + 1 = 2^5, swapped halves of a tree of 2^8 leaves or more give the same U32.
+const SOURCE = `import Base
+
+def tree(+d: Nat, +i: U32) -> U32:
+  match d:
+    case 0n:
+      U32.add(U32.mul(i, 7), 1)
+    case 1n+p:
+      a b = tree(p, U32.mul(i, 2)) tree(p, U32.add(U32.mul(i, 2), 1))
+      U32.add(U32.mul(a, 30), b)
+
+def hash(+d: Nat) -> U32:
+  tree!(d, 0)
+
+def twice(+d: Nat) -> U32:
+  U32.add(hash(d), tree!(d, 5))
+
+def product(+n: Nat) -> Nat:
+  Nat.div(Nat.mul(n, n), n)
+
+def large(+n: Nat) -> Nat:
+  product!(n)
+
+def seed() -> U32:
+  5
+
+def named(+d: Nat, +seed: U32) -> U32:
+  match d:
+    case 0n:
+      U32.add(seed, 1)
+    case 1n+p:
+      a b = named(p, U32.mul(seed, 2)) named(p, U32.add(seed, 3))
+      U32.add(U32.mul(a, 30), U32.add(b, seed))
+
+def renamed(+d: Nat) -> U32:
+  named!(d, seed())
+
+type Shape is Data:
+  Dot{}
+  Box{w: U32, h: U32}
+  Mark{c: Char, on: Bool, n: Nat}
+
+def next(s: Shape) -> Shape:
+  match s:
+    case Dot{}:
+      Box{3, 9}
+    case Box{+w, h}:
+      Mark{'z', U32.is_lt(w, h), U32.to_nat(w)}
+    case Mark{c, on, n}:
+      Mark{c, Bool.not(on), Nat.add(n, 1n)}
+
+def outer(a: Shape & Shape, b: Shape & Shape) -> Shape & Shape:
+  (x, u) = a
+  (v, y) = b
+  (x, y)
+
+def turn(+d: Nat, +s: Shape) -> Shape & Shape:
+  match d:
+    case 0n:
+      (next(s), s)
+    case 1n+p:
+      a b = turn(p, next(s)) turn(p, s)
+      outer(a, b)
+
+def turned(+d: Nat, +s: Shape) -> Shape & Shape:
+  turn!(d, s)
+
+@unsafe
+def floats(+d: Nat, +i: U32, +x: F32, +a: Array<F32>) -> Array<F32>:
+  match d:
+    case 0n:
+      Array.set(F32, a, i, x)
+    case 1n+p:
+      l r = floats(p, U32.mul(i, 2), x, a) floats(p, U32.add(U32.mul(i, 2), 1), x, a)
+      Array.join(F32, l, r)
+
+@unsafe
+def flags(+d: Nat, +i: U32, +a: Array<Bool>) -> Array<Bool>:
+  match d:
+    case 0n:
+      Array.set(Bool, a, i, U32.is_eq(U32.mod(i, 3), 0))
+    case 1n+p:
+      l r = flags(p, U32.mul(i, 2), a) flags(p, U32.add(U32.mul(i, 2), 1), a)
+      Array.join(Bool, l, r)
+
+def floated(+d: Nat, +x: F32, a: Array<F32>) -> Array<F32>:
+  floats!(d, 0, x, a)
+
+def flagged(+d: Nat, a: Array<Bool>) -> Array<Bool>:
+  flags!(d, 0, a)
+
+def total(+n: Nat) -> Nat:
+  Nat.sub(Nat.add(n, n), n)
+
+def added(+n: Nat) -> Nat:
+  total!(n)
+
+def half(n: Nat) -> Nat:
+  Nat.div(n, 2n)
+
+def halved(n: Nat) -> Nat:
+  half!(n)
+
+def steps(n: Nat) -> U32:
+  match n:
+    case 0n:
+      0
+    case 1n+p:
+      U32.add(U32.mul(steps(p), 3), 1)
+
+def deep(n: Nat) -> U32:
+  steps!(n)
+
+def count(xs: List<&2, U32>) -> U32:
+  match xs:
+    case Nil{}:
+      0
+    case x <> rest:
+      U32.add(x, count(rest))
+
+def list(xs: List<&2, U32>) -> U32:
+  count!(xs)
+
+def scale(x: F32) -> F32:
+  (x * 1.5 + 0.25 : F32)
+
+def float(x: F32) -> F32:
+  scale!(x)
+
+@unsafe
+def fill(+d: Nat, +i: U32, +a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      Array.set(U32, a, i, U32.mul(U32.add(i, 1), 3))
+    case 1n+p:
+      l r = fill(p, U32.mul(i, 2), a) fill(p, U32.add(U32.mul(i, 2), 1), a)
+      Array.join(U32, l, r)
+
+@unsafe
+def clash(+d: Nat, +i: U32, +a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      Array.set(U32, a, 0, i)
+    case 1n+p:
+      l r = clash(p, U32.mul(i, 2), a) clash(p, U32.add(U32.mul(i, 2), 1), a)
+      Array.join(U32, l, r)
+
+@unsafe
+def tally(+d: Nat, +i: U32, +a: Array<U32>) -> Array<U32>:
+  match d:
+    case 0n:
+      Array.set.fin(U32, Array.atomic.add(a, 0, U32.add(i, 1)))
+    case 1n+p:
+      l r = tally(p, U32.mul(i, 2), a) tally(p, U32.add(U32.mul(i, 2), 1), a)
+      Array.join(U32, l, r)
+
+def filled(+d: Nat, a: Array<U32>) -> Array<U32>:
+  fill!(d, 0, a)
+
+def clashed(+d: Nat, a: Array<U32>) -> Array<U32>:
+  clash!(d, 0, a)
+
+def tallied(+d: Nat, a: Array<U32>) -> Array<U32>:
+  tally!(d, 0, a)
+
+def seen(+d: Nat, p: Array<U32> & Array<U32>) -> Array<U32> & (Array<U32> & U32):
+  (x, y) = p
+  (Array.set(U32, fill!(d, 0, x), 1, 99), Array.get(U32, y, 1))
+
+def alias(+d: Nat, a: Array<U32>) -> Array<U32> & (Array<U32> & U32):
+  seen(d, Array.fork(U32, a))
+`;
+
+// WGSL has types named f16 and f32, so the name of the 33rd function of a kernel needs care.
+const MANY = 40;
+const CHAIN = Array.from({ length: MANY }, (_, i) =>
+  `\ndef link${i}(+x: U32) -> U32:\n  U32.xor(${i ? `link${i - 1}(U32.add(x, ${i}))` : "x"}, U32.mul(x, ${2 * i + 3}))\n`).join("") +
+  `\ndef chained(+x: U32) -> U32:\n  link${MANY - 1}!(x)\n`;
+
+interface Answer { readonly wasm: unknown; readonly gpu: unknown; readonly ran: readonly Ran[] }
+type Call = (name: string, args: readonly unknown[], options?: { readonly approximate?: boolean }) => Promise<Answer>;
+
+const dir = mkdtempSync(join(tmpdir(), "b2r-gpu-"));
+let call: Call;
+let close = () => {};
+let closed: Promise<void> | undefined;
+
+/** A page that has the module, until `done`. */
+async function open(flags?: readonly string[]): Promise<{ readonly call: Call; readonly close: () => void; readonly closed: Promise<void> }> {
+  const { promise: done, resolve: finish } = Promise.withResolvers<void>();
+  const { promise: ready, resolve: start, reject } = Promise.withResolvers<Call>();
+  const running = withBrowser(async (page) => {
+    start(async (name, args, options = {}) => {
+      const said = await page.evaluate(`(async () => {
+        const { default: K, onGpu } = await import("/out/wasm/index.js");
+        const ran = [];
+        const [name, args, options] = ${JSON.stringify([name, args, options])};
+        const wasm = K[name](...structuredClone(args));
+        const gpu = await onGpu({ ...options, report: (r) => ran.push(r) })[name](...structuredClone(args));
+        return JSON.stringify({ wasm, gpu, ran });
+      })()`);
+      return JSON.parse(String(said));
+    });
+    await done;
+  }, dir, flags);
+  running.catch(reject);
+  return { call: await ready, close: finish, closed: running };
+}
+
+beforeAll(async () => {
+  writeFileSync(join(dir, "kernel.bend"), SOURCE + CHAIN);
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "--structural", "--wasm",
+    "--kernel", join(dir, "kernel.bend"), "--out", join(dir, "out")], { env: process.env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const [errors, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+  if (code !== 0) throw new Error(errors);
+  ({ call, close, closed } = await open());
+}, 90_000);
+afterAll(async () => {
+  close();
+  await closed;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const array = (length: number) => Array.from({ length }, (_, i) => i * 10);
+
+test.each([0, 1, 5, 12, 15])("runs a tree of 2^%i leaves, whose joins have an order, on the GPU", async (depth) => {
+  const { wasm, gpu, ran } = await call("hash", [depth]);
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("runs a function whose parameter has the name of another function", async () => {
+  const { wasm, gpu, ran } = await call("renamed", [6]);
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("runs a kernel of many functions", async () => {
+  const { wasm, gpu, ran } = await call("chained", [123_456_789]);
+  expect(gpu).toBe(wasm);
+  expect(ran).toEqual([expect.objectContaining({ where: "gpu" })]);
+});
+
+test("answers two calls after ! of one function, each once", async () => {
+  const { wasm, gpu, ran } = await call("twice", [6]);
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => [r.call, r.where])).toEqual([["tree", "gpu"], ["tree", "gpu"]]);
+});
+
+test("fills an array from tasks that write to different items", async () => {
+  const { wasm, gpu, ran } = await call("filled", [6, array(64)]);
+  expect(gpu).toEqual(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("adds into one item from all tasks", async () => {
+  const { wasm, gpu, ran } = await call("tallied", [7, array(4)]);
+  expect(gpu).toEqual(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("keeps an array with two names one array", async () => {
+  const { wasm, gpu, ran } = await call("alias", [3, array(8)]);
+  expect(gpu).toEqual(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+/** Each kind of value, there and back: constructors of different widths, and arrays of each kind of item. */
+const VALUES: readonly (readonly [string, readonly unknown[]])[] = [
+  ["turned", [4, { $: "Dot" }]],
+  ["turned", [3, { $: "Box", w: 4_000_000_000, h: 2 }]],
+  ["turned", [0, { $: "Mark", c: "\u{1F600}", on: true, n: 41 }]],
+  ["floated", [2, 0.1, [1.5, -2.25, 1e-40, 3e38, 5, 6, 7, 8]]],
+  ["flagged", [2, [true, true, true, true, true, false, true, false]]],
+];
+test.each(VALUES)("carries the values of %s%j", async (name, args) => {
+  const { wasm, gpu, ran } = await call(name, args);
+  expect(gpu).toEqual(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+/** What the GPU cannot do, and what the report says about it. */
+const REFUSED: readonly (readonly [string, readonly unknown[], RegExp])[] = [
+  ["clashed", [3, array(4)], /same array item/],
+  ["large", [100_000], /Nat/],
+  ["added", [3_000_000_000], /Nat/],
+  ["halved", [2 ** 33], /argument has a Nat/],
+  ["deep", [6_000], /too deep/],
+  ["list", [{ $: "Con", head: 4, tail: { $: "Con", head: 5, tail: { $: "Nil" } } }], /recursive/],
+  ["float", [0.1], /F32/],
+];
+test.each(REFUSED)("computes %s%j in WebAssembly, and says why", async (name, args, why) => {
+  const { wasm, gpu, ran } = await call(name, args);
+  expect(gpu).toEqual(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["wasm"]);
+  expect(ran[0]!.reason).toMatch(why);
+});
+
+test("runs F32 on the GPU if the caller allows it", async () => {
+  const { wasm, gpu, ran } = await call("float", [2], { approximate: true });
+  expect(gpu).toBe(wasm);
+  expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("computes everything in WebAssembly where there is no GPU", async () => {
+  const page = await open([]);
+  try {
+    const { wasm, gpu, ran } = await page.call("twice", [4]);
+    expect(gpu).toBe(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["wasm", "wasm"]);
+    expect(ran[0]!.reason).toMatch(/adapter|WebGPU/);
+  } finally {
+    page.close();
+    await page.closed;
+  }
+});
