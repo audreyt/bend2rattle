@@ -115,6 +115,24 @@ const TWICE: Kernel = {
 }`,
 };
 
+/** take(n): takes n more words of the heap, and answers where they start. */
+const TAKE: Kernel = {
+  fn: "take",
+  layout: { args: 1, answer: 1, task: 7, node: 1, heap: true },
+  approximate: false,
+  wgsl: `${COMMON}
+@group(0) @binding(7) var<storage, read_write> items: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> shadow: array<atomic<u32>>;
+@compute @workgroup_size(64) fn step(@builtin(global_invocation_id) lane: vec3u) {
+  if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u) { return; }
+  let to = atomicAdd(&ctl[3], tin[6]);
+  if (to + tin[6] > P.heapCap) { fail(5u); return; }
+  atomicStore(&items[to + tin[6] - 1u], atomicLoad(&shadow[0]) + 5u);
+  atomicStore(&nodes[0], to);
+  atomicStore(&ctl[1], 1u);
+}`,
+};
+
 /** stop(code): answers 7 for 0, ends without an answer for 100, and else reports the code. */
 const STOP: Kernel = {
   fn: "stop",
@@ -206,6 +224,16 @@ test("gives each error of a kernel its own reason", async () => {
   expect(await why(run(TWICE, [0, 3, 1], ITEMS))).toBe(reasons[5]!);
   expect(await why(runWith({ target: 1, stepCap: 10 }, SUM, [7, 0]))).toBe(reasons[7]!);
   expect(await run(STOP, [0])).toEqual({ answer: [7], heap: [], dispatches: 1 });
+});
+
+test("starts again with more room, unless the caller set a limit", async () => {
+  const { answer, heap } = await run(TAKE, [1 << 20], [3, 4]);
+  expect(answer).toEqual([2]);
+  expect([heap!.length, heap![0], heap![1], heap!.at(-1)]).toEqual([2 + (1 << 20), 3, 4, 5]);
+  expect(await why(run(TAKE, [1 << 20], [3, 4], 1 << 16))).toContain("heap");
+  // More than any buffer that it would make by itself. What failed must not spoil the next run.
+  expect(await why(run(TAKE, [1 << 27], [3, 4]))).toContain("heap");
+  expect((await run(STOP, [0])).answer).toEqual([7]);
 });
 
 test("quotes the error of a kernel that does not compile", async () => {

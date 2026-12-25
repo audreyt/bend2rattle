@@ -20,13 +20,19 @@ const ERRORS = [
   "it reached a branch that the types rule out, or an array with unequal halves",
   "one lane ran for too many steps",
 ];
+/** The caps that were too small, by the error that says so. */
+const ROOM = { 3: "nodeCap", 4: "taskCap", 5: "heapCap" };
+/** A cap that nobody set grows by itself, up to buffers of this many words. */
+const MOST = 1 << 26;
 const SCOPES = ["validation", "out-of-memory", "internal"];
 
 /** What went wrong, for the caller to fall back on. `reason` is a short sentence. */
 export class GpuUnavailable extends Error {
-  constructor(reason) {
+  constructor(reason, code = 0) {
     super(reason);
     this.name = "GpuUnavailable";
+    /** The error of the kernel, if it was one. */
+    this.code = code;
   }
 }
 
@@ -68,27 +74,35 @@ function connect(adapterOptions) {
  * WebGPU or an adapter.
  */
 export async function openGpu(options = {}) {
-  const { target = 16384, taskCap = 8 * target, nodeCap = 8 * target, stepCap = 1 << 22, adapterOptions } = options;
+  const { target = 16384, taskCap, nodeCap, stepCap = 1 << 22, adapterOptions } = options;
   const home = await (shared ??= connect(adapterOptions));
   home.users++;
   let open = true;
   return {
     device: home.device,
+    /** Whether the device is gone. A new openGpu makes another. */
+    get lost() { return home.lost !== null; },
     /**
      * `args`: a Uint32Array in the flat layout. `heap`: the items that the arrays of
-     * `args` point into. `heapCap`: the words that the heap may grow to. Runs wait for
-     * each other: they share the buffers.
+     * `args` point into. `heapCap`: the words that the heap may grow to. Without it, and
+     * without `taskCap` and `nodeCap`, a run that needs more starts again with more. Runs
+     * wait for each other: they share the buffers.
      */
-    run(kernel, args, heap = new Uint32Array(0), heapCap = Math.max(4 * heap.length, 1 << 16)) {
+    run(kernel, args, heap = new Uint32Array(0), heapCap = undefined) {
       const turn = home.tail.then(async () => {
         if (!open) throw new GpuUnavailable("this GPU was closed");
         if (home.lost) throw new GpuUnavailable(home.lost);
-        const work = once(home, { target, taskCap, nodeCap, stepCap, heapCap }, kernel, args, heap);
+        const work = grow(home, { target, stepCap }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
         // A lost device may leave a promise of WebGPU unsettled for good.
         work.catch(() => {});
         try {
           return await Promise.race([work, home.gone]);
         } catch (cause) {
+          // A buffer that the device could not make would fail every run after this one.
+          if (!cause?.code) {
+            for (const buffer of home.buffers.values()) buffer.destroy();
+            home.buffers.clear();
+          }
           throw cause instanceof GpuUnavailable ? cause : new GpuUnavailable(`the GPU failed: ${cause?.message ?? cause}`);
         }
       });
@@ -152,6 +166,23 @@ async function read({ buffer }, words) {
   const copy = new Uint32Array(buffer.getMappedRange(0, 4 * words).slice(0));
   buffer.unmap();
   return copy;
+}
+
+/** Run the kernel. Each time that it runs out of a room that the caller did not limit, start again with more. */
+async function grow(home, { target, stepCap }, given, kernel, args, heap) {
+  const { task, node } = kernel.layout;
+  const words = { taskCap: Math.max(task, 1), nodeCap: Math.max(node, 1), heapCap: 1 };
+  const caps = { taskCap: 8 * target, nodeCap: 8 * target, heapCap: Math.max(4 * heap.length, 1 << 16) };
+  for (const cap of Object.keys(caps)) caps[cap] = given[cap] ?? caps[cap];
+  for (;;) {
+    try {
+      return await once(home, { target, stepCap, ...caps }, kernel, args, heap);
+    } catch (cause) {
+      const cap = ROOM[cause?.code];
+      if (!cap || given[cap] !== undefined || 8 * caps[cap] * words[cap] > MOST) throw cause;
+      caps[cap] *= 8;
+    }
+  }
 }
 
 /** One run, alone on the device. */
@@ -232,7 +263,9 @@ function once(home, caps, kernel, args, heap) {
       });
       const ran = words.subarray(CTL).filter((count) => count > 0).length;
       dispatches += ran;
-      if (words[0] !== 0) throw new GpuUnavailable(`${fn}: ${ERRORS[words[0]] ?? `the kernel reported the unknown error ${words[0]}`}`);
+      if (words[0] !== 0) {
+        throw new GpuUnavailable(`${fn}: ${ERRORS[words[0]] ?? `the kernel reported the unknown error ${words[0]}`}`, words[0]);
+      }
       if (words[1] !== 0) {
         used = words[3];
         break;
