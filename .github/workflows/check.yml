@@ -12,7 +12,7 @@ jobs:
   bootstrap:
     name: Bend proofs, Rust projection and fixed point
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,4 +32,7 @@ jobs:
       - run: bun run verify:local
       - run: rustup target add wasm32-unknown-unknown
       - run: bun run verify:wasm
+      # Ubuntu lets Google Chrome have its sandbox, but not the build that the runner calls chromium.
       - run: bun run verify:gpu
+        env:
+          CHROME: google-chrome
