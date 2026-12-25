@@ -757,6 +757,60 @@ test("falls back to WebAssembly when the GPU never answers, then uses the GPU ag
   expect(res.ran2.map((r) => r.where)).toEqual(["gpu"]);
 });
 
+test("cancels an onGpu call via AbortSignal without falling back to WebAssembly", async () => {
+  const res = await evalPage(`(async () => {
+    const { default: K, onGpu } = await import("/out/wasm/index.js");
+    await onGpu().hash(4);
+    await onGpu().rounds_probe(1, 0, 10);
+    const ranPre = [];
+    const acPre = new AbortController();
+    acPre.abort();
+    let preName = "";
+    try {
+      await onGpu({ signal: acPre.signal, report: (r) => ranPre.push(r) }).hash(6);
+    } catch (e) { preName = e.name; }
+
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let submits = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      submits++;
+      await new Promise((r) => setTimeout(r, 60));
+      return origMap.apply(this, a);
+    };
+    const ranMid = [];
+    const acMid = new AbortController();
+    let midName = "";
+    try {
+      const p = onGpu({ signal: acMid.signal, report: (r) => ranMid.push(r) }).rounds_probe(1, 0, 800000);
+      setTimeout(() => acMid.abort(), 20);
+      await p;
+    } catch (e) {
+      midName = e.name;
+    } finally {
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+    const ranAfter = [];
+    const ansAfter = await onGpu({ report: (r) => ranAfter.push(r) }).hash(6);
+    return { preName, ranPre, midName, ranMid, submits, ansAfter, expected: K.hash(6), ranAfter };
+  })()`) as {
+    preName: string;
+    ranPre: Ran[];
+    midName: string;
+    ranMid: Ran[];
+    submits: number;
+    ansAfter: number;
+    expected: number;
+    ranAfter: Ran[];
+  };
+  expect(res.preName).toBe("AbortError");
+  expect(res.ranPre).toEqual([]);
+  expect(res.midName).toBe("AbortError");
+  expect(res.ranMid).toEqual([]);
+  expect(res.submits).toBeLessThanOrEqual(2);
+  expect(res.ansAfter).toBe(res.expected);
+  expect(res.ranAfter.map((r) => r.where)).toEqual(["gpu"]);
+});
+
 test("computes everything in WebAssembly where there is no GPU", async () => {
   const page = await open(NO_GPU);
   try {

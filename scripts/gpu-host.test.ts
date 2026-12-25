@@ -418,6 +418,57 @@ test("gives a slow GPU headroom and survives sleep or a background tab", async (
   expect(res.hidden).toEqual(sum(7, 13));
 });
 
+test("cancels a queued or running call via AbortSignal without losing the device", async () => {
+  const res = await inPage<{ pre: string; mid: string; queued: string; first: Ran; lost: boolean; same: boolean; next: Ran }>(`
+    const [sumK] = $;
+    const origMap = GPUBuffer.prototype.mapAsync;
+    let delay = 0;
+    GPUBuffer.prototype.mapAsync = async function(...a) {
+      if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+      return origMap.apply(this, a);
+    };
+    const before = gpu.device;
+    try {
+      // 1. Pre-aborted signal rejects immediately.
+      const preAc = new AbortController();
+      preAc.abort(new Error("already stopped"));
+      let pre = "";
+      try {
+        await gpu.run(sumK, new Uint32Array([7, 0]), new Uint32Array(0), undefined, undefined, preAc.signal);
+      } catch (e) { pre = e.message; }
+
+      // 2. Abort mid-run: rejects promptly and keeps the device healthy.
+      delay = 80;
+      const midAc = new AbortController();
+      const midP = gpu.run(sumK, new Uint32Array([16, 0]), new Uint32Array(0), undefined, undefined, midAc.signal);
+      setTimeout(() => midAc.abort(new Error("mid stop")), 15);
+      let mid = "";
+      try { await midP; } catch (e) { mid = e.message; }
+
+      // 3. Abort while queued behind an active run.
+      const qAc = new AbortController();
+      const firstP = go(gpu, sumK, [7, 0]);
+      const queuedP = gpu.run(sumK, new Uint32Array([7, 0]), new Uint32Array(0), undefined, undefined, qAc.signal);
+      setTimeout(() => qAc.abort(new Error("queued stop")), 10);
+      let queued = "";
+      try { await queuedP; } catch (e) { queued = e.message; }
+      delay = 0;
+      const first = await firstP;
+      const next = await go(gpu, sumK, [7, 0]);
+      return { pre, mid, queued, first, lost: gpu.lost, same: gpu.device === before, next };
+    } finally {
+      GPUBuffer.prototype.mapAsync = origMap;
+    }
+  `, SUM);
+  expect(res.pre).toBe("already stopped");
+  expect(res.mid).toBe("mid stop");
+  expect(res.queued).toBe("queued stop");
+  expect(res.first).toEqual(sum(7, 13));
+  expect(res.lost).toBe(false);
+  expect(res.same).toBe(true);
+  expect(res.next).toEqual(sum(7, 13));
+});
+
 test("leaves no Chrome, port or profile directory behind", async () => {
   leave();
   await closed;

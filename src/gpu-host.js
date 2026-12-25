@@ -46,6 +46,13 @@ export class GpuUnavailable extends Error {
   }
 }
 
+function abortReason(signal) {
+  if (signal.reason !== undefined) return signal.reason;
+  const err = new Error("the GPU call was cancelled");
+  err.name = "AbortError";
+  return err;
+}
+
 /**
  * Track active (awake, non-frozen) elapsed time using periodic ticks, calling `onTimeout` once
  * `ms` of active time passes. Sleep or tab-freeze clock jumps count as at most one tick and mark
@@ -183,16 +190,19 @@ export async function openGpu(options = {}) {
      * without `taskCap` and `nodeCap`, a run that needs more starts again with more, up to
      * `limit` bytes per buffer (clamped to the adapter). Runs wait for each other: they share the buffers.
      */
-    run(kernel, args, heap = new Uint32Array(0), heapCap = undefined, limit = maxBuffer) {
+    run(kernel, args, heap = new Uint32Array(0), heapCap = undefined, limit = maxBuffer, signal = undefined) {
+      if (signal?.aborted) return Promise.reject(abortReason(signal));
       const turn = home.tail.then(async () => {
+        if (signal?.aborted) throw abortReason(signal);
         if (!open) throw new GpuUnavailable("this GPU was closed");
         if (home.lost) throw new GpuUnavailable(home.lost);
-        const work = grow(home, { target, stepCap, slice, dispatchMs, maxBuffer: limit }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
+        const work = grow(home, { target, stepCap, slice, dispatchMs, maxBuffer: limit, signal }, { taskCap, nodeCap, heapCap }, kernel, args, heap);
         // A lost device may leave a promise of WebGPU unsettled for good.
         work.catch(() => {});
         try {
           return await Promise.race([work, home.gone]);
         } catch (cause) {
+          if (signal?.aborted && cause === abortReason(signal)) throw cause;
           // A buffer that the device could not make would fail every run after this one.
           if (!cause?.code) {
             for (const buffer of home.buffers.values()) buffer.destroy();
@@ -203,7 +213,16 @@ export async function openGpu(options = {}) {
         }
       });
       home.tail = turn.catch(() => {});
-      return turn;
+      if (!signal) return turn;
+      return new Promise((resolve, reject) => {
+        const onAbort = () => reject(abortReason(signal));
+        if (signal.aborted) return onAbort();
+        signal.addEventListener("abort", onAbort, { once: true });
+        turn.then(
+          (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+          (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+        );
+      });
     },
     /** The device ends with its last user. */
     close() {
@@ -272,7 +291,7 @@ async function read(home, watchMs, { buffer }, words) {
 }
 
 /** Run the kernel. Each time that it runs out of a room that the caller did not limit, start again with more. */
-async function grow(home, { target, stepCap, slice, dispatchMs, maxBuffer }, given, kernel, args, heap) {
+async function grow(home, { target, stepCap, slice, dispatchMs, maxBuffer, signal }, given, kernel, args, heap) {
   const { limits } = home.device;
   const adapterWords = Math.floor(Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4);
   const ceilingWords = Math.min(adapterWords, Math.max(0, Math.floor((maxBuffer ?? DEFAULT_MAX_BUFFER) / 4)));
@@ -294,8 +313,9 @@ async function grow(home, { target, stepCap, slice, dispatchMs, maxBuffer }, giv
   const caps = {};
   for (const cap of Object.keys(base)) caps[cap] = given[cap] ?? Math.min(base[cap], max[cap]);
   for (;;) {
+    if (signal?.aborted) throw abortReason(signal);
     try {
-      const answer = await once(home, { target, stepCap, slice, dispatchMs, ...caps }, seen, kernel, args, heap);
+      const answer = await once(home, { target, stepCap, slice, dispatchMs, signal, ...caps }, seen, kernel, args, heap);
       for (const cap of Object.keys(caps)) {
         if (given[cap] === undefined) seen[cap] = Math.max(seen[cap] ?? 0, caps[cap]);
       }
@@ -317,6 +337,7 @@ function once(home, caps, seen, kernel, args, heap) {
   return checked(home, baseWatchMs, async () => {
     if (args.length !== layout.args) throw new GpuUnavailable(`${fn} takes ${layout.args} words of arguments, not ${args.length}`);
     const { shape, step, reset } = await pipelines(home, kernel);
+    if (caps.signal?.aborted) throw abortReason(caps.signal);
     const { limits, queue } = device;
     const most = Math.floor(Math.min(limits.maxBufferSize, limits.maxStorageBufferBindingSize) / 4);
     // One dispatch has at most 64 lanes for each of its workgroups.
@@ -380,6 +401,7 @@ function once(home, caps, seen, kernel, args, heap) {
     let lastMs = 0;
     let estMs = 0;
     for (let chunk = 4, pair = 0; ; ) {
+      if (caps.signal?.aborted) throw abortReason(caps.signal);
       const pair0 = pair;
       // Derived from dispatchMs and observed slowness: a machine that is merely slow gets headroom.
       const watchMs = Math.max(baseWatchMs, Math.round(8 * Math.max(lastMs, estMs)));
@@ -400,6 +422,7 @@ function once(home, caps, seen, kernel, args, heap) {
         encoder = device.createCommandEncoder();
         return read(home, watchMs, status, CTL + chunk);
       });
+      if (caps.signal?.aborted) throw abortReason(caps.signal);
       const skipped = words[6];
       const executed = chunk - skipped;
       const ran = words.subarray(CTL, CTL + executed).filter((count) => count > 0).length;

@@ -20,17 +20,27 @@ async function shared() {
   return opened ??= openGpu();
 }
 
+function checkAbort(signal) {
+  if (!signal?.aborted) return;
+  if (signal.reason !== undefined) throw signal.reason;
+  const err = new Error("the GPU call was cancelled");
+  err.name = "AbortError";
+  throw err;
+}
+
 /**
  * Run `attempt(host)` until it needs nothing more from the GPU.
  *
  * @param kernels for each number that WebAssembly uses, `{fn, wgsl, layout, approximate}` or `{fn, reason}`
  * @param options `approximate` lets kernels with F32 run, whose last digits can differ from those here.
+ *   `signal` cancels pending GPU work and rejects instead of falling back to WebAssembly.
  *   `report` is told where each `!` ran: `{call, where: "gpu" | "wasm", reason, dispatches}`.
  */
-export async function withGpu(attempt, kernels, { approximate = false, maxBuffer = undefined, report = () => {} } = {}) {
+export async function withGpu(attempt, kernels, { approximate = false, maxBuffer = undefined, signal = undefined, report = () => {} } = {}) {
   // An answer of null means that the call runs in WebAssembly.
   const answers = [];
   for (;;) {
+    checkAbort(signal);
     let current = -1;
     const here = (kernel, reason) => {
       answers[current] = null;
@@ -56,7 +66,10 @@ export async function withGpu(attempt, kernels, { approximate = false, maxBuffer
       if (!(error instanceof Asked)) throw error;
       const { fn } = kernels[error.kernel];
       try {
-        const { answer, heap, dispatches } = await (await shared()).run(kernels[error.kernel], error.args, error.heap, undefined, maxBuffer);
+        checkAbort(signal);
+        const gpu = await shared();
+        checkAbort(signal);
+        const { answer, heap, dispatches } = await gpu.run(kernels[error.kernel], error.args, error.heap, undefined, maxBuffer, signal);
         const words = new Uint32Array(answer.length + heap.length);
         words.set(answer);
         words.set(heap, answer.length);
