@@ -37,7 +37,7 @@ export function containerTypes(catalog: Catalog, types: Iterable<string>) {
     !catalog.source.tryLaw(`law same_type:\n  for x: ${a}\n  {x == x : ${b}}\ndef same_type(x):\n  {==}\n`);
   const note = (ty: string) => {
     if (!/^(List|Maybe)</.test(ty)) return;
-    const target = label(ty);
+    const target = catalog.label(ty);
     const old = found.get(target);
     if (old && !same(old, ty)) throw new FallbackReason(`different Bend types for ${target}: ${old} and ${ty}`);
     if (!old) found.set(target, ty);

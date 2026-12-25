@@ -844,18 +844,18 @@ function resolveStepConstructor(
   for (const t of typeByAnTT.values()) collectSub(t.bend);
   const knownTypes = [...new Set(knownSubTypes)];
   for (const p of sig.params.filter((p) => p.erased)) {
-    const choices = [...knownTypes, ...catalog.byName.keys()].filter((t) => t && !t.startsWith("@") && suffix.startsWith(label(t)));
+    const choices = [...knownTypes, ...catalog.byName.keys()].filter((t) => t && !t.startsWith("@") && suffix.startsWith(catalog.label(t)));
     for (const a of ["Nat", "U32", "Bool", "String", "Unit", ...knownTypes]) {
       if (!a || a.startsWith("@")) continue;
       for (const t of [`Result<&1, &1, ${a}, Unit>`, `Maybe<&1, ${a}>`, `Maybe<&2, ${a}>`]) {
-        if (suffix.startsWith(label(t))) choices.unshift(t);
+        if (suffix.startsWith(catalog.label(t))) choices.unshift(t);
       }
     }
-    const chosen = choices.sort((a, b) => label(b).length - label(a).length)[0];
+    const chosen = choices.sort((a, b) => catalog.label(b).length - catalog.label(a).length)[0];
     if (!chosen) throw new FallbackReason(`unknown type argument in IO action ${ctorAnTT}`);
-    const exactKnown = knownTypes.find((t) => label(t) === label(chosen));
+    const exactKnown = knownTypes.find((t) => catalog.label(t) === catalog.label(chosen));
     fixed.set(p.name, normBendType(exactKnown ?? chosen));
-    suffix = suffix.slice(label(chosen).length);
+    suffix = suffix.slice(catalog.label(chosen).length);
   }
   if (!new RegExp(`^${resSuffix}\\d*$`).test(suffix)) {
     throw new FallbackReason(`unrecognized IO action suffix in ${ctorAnTT}`);
@@ -908,8 +908,8 @@ function analyzeFamilyDef(
   const casesOut: FamilyCase[] = [];
   for (const idxPat of ["True{}", "False{}"]) {
     const norm = normBendType(catalog.normalize(`${fnName}(${idxPat})`, []));
-    // Find matching constructor in schema: either `<anttType><label(norm)>` or matching field type
-    const wantTag = `${anttType}${label(norm)}`;
+    // Find matching constructor in schema: either `<anttType><catalog.label(norm)>` or matching field type
+    const wantTag = `${anttType}${catalog.label(norm)}`;
     let hitTag: string | null = null;
     let hitField: string | null = null;
     if (schema.has(wantTag) && schema.get(wantTag)!.length === 1) {
@@ -2017,7 +2017,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       if (bend.startsWith("IO(")) {
         const inner = io(bend);
         if (inner) {
-          const innerAnTT = label(inner);
+          const innerAnTT = catalog.label(inner);
           if (innerAnTT !== "ℕ" && innerAnTT !== "Bool" && !catalog.byTarget.has(innerAnTT) && catalog.specs.data.has(innerAnTT)) {
             catalog.byTarget.set(innerAnTT, normBendType(inner));
             discovered = true;
@@ -2032,7 +2032,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
           if (tn.startsWith("{") || tn.startsWith("@")) continue;
           const innerIO = io(tn);
           for (const cand of innerIO ? [tn, normBendType(innerIO)] : [tn]) {
-            const tAnTT = label(cand);
+            const tAnTT = catalog.label(cand);
             if (tAnTT !== "ℕ" && tAnTT !== "Bool" && !catalog.byTarget.has(tAnTT) && catalog.specs.data.has(tAnTT)) {
               catalog.byTarget.set(tAnTT, cand);
               discovered = true;
@@ -2138,17 +2138,17 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
         const known = [...catalog.byTarget.values()];
         let ok = true;
         for (const p of sig.params.filter((p) => p.erased)) {
-          const choices = [...known, ...catalog.byName.keys()].filter((t) => t && !t.startsWith("@") && suffix.startsWith(label(t)));
+          const choices = [...known, ...catalog.byName.keys()].filter((t) => t && !t.startsWith("@") && suffix.startsWith(catalog.label(t)));
           for (const a of ["Nat", "U32", "Bool", "String", "Unit", ...known]) {
             if (!a || a.startsWith("@")) continue;
             for (const t of [`Result<&1, &1, ${a}, Unit>`, `Maybe<&1, ${a}>`, `Maybe<&2, ${a}>`]) {
-              if (suffix.startsWith(label(t))) choices.unshift(t);
+              if (suffix.startsWith(catalog.label(t))) choices.unshift(t);
             }
           }
-          const ch = choices.sort((a, b) => label(b).length - label(a).length)[0];
+          const ch = choices.sort((a, b) => catalog.label(b).length - catalog.label(a).length)[0];
           if (!ch) { ok = false; break; }
           fixed.set(p.name, normBendType(ch));
-          suffix = suffix.slice(label(ch).length);
+          suffix = suffix.slice(catalog.label(ch).length);
         }
         if (!ok || !new RegExp(`^${resSuffix}\\d*$`).test(suffix)) continue;
         const specialized = specialize(sig, fixed);

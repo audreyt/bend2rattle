@@ -274,7 +274,7 @@ For crates checked by `core`, you trust the **2,621-line Bend core**
 lines, `ranges.bend` 322 lines, `guards.bend` 427 lines, `f32.bend` 207 lines —
 1,851 lines for specs — and `laws_core.bend` 770 lines for laws), the per-crate table
 of names, the contract and loader checks (`checker/contracts.ts` and `checker/book.ts`,
-1,069 lines of TypeScript with all that they import, and 1,109 more for laws), Bend's checker, and
+1,115 lines of TypeScript with all that they import, and 1,228 more for laws), Bend's checker, and
 [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 Bend cannot compute `F32`, so `f32.bend` is
 [a table that you trust](docs/roundtrip.md#f32). The core does not cover an `F32` taken

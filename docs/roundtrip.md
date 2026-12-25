@@ -148,13 +148,13 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/laws_core.bend` | 770 | One-tree law ASTs, exact printers, readability, parametric equivalence |
 | **Total trusted Bend core** | **2,621** | **All seven trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
-| `checker/contracts.ts` | 338 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json`, and checks Rust types |
+| `checker/contracts.ts` | 384 | Reads `src/kernel.rt`, `src/laws.rt`, `src/lib.rt`, `BUILD.bazel`, `bend2rattle.manifest.json`, and checks Rust types |
 | `checker/book.ts` | 339 | Runs the pinned Bend compiler and loads the original module |
 
-These two TypeScript files import others. Together that is 5 files with 1,069 lines. Most of
+These two TypeScript files import others. Together that is 5 files with 1,115 lines. Most of
 them parse the text of `src/kernel.rt` and `src/laws.rt`, or run the pinned Bend.
 
-For laws, add 1,109 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
+For laws, add 1,228 lines. Before Bend sees a law, `checkLawAgainstBook` in `checker/core/laws.ts`
 compares its types with the original module, and it uses `checker/catalog.ts` for that, which
 belongs to the reader. So for a function that is `core`, nothing of the reader is trusted, but
 for a law this part still is.
@@ -170,7 +170,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas:
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (923 lines), `spec.ts` (5,657 lines), `effects_core.ts` (6,687 lines),
-`laws.ts` (2,536 lines), `spec_common.ts` (730 lines), `f32.ts` (162 lines),
+`laws.ts` (2,544 lines), `spec_common.ts` (730 lines), `f32.ts` (162 lines),
 `ranges.ts` (52 lines) and `guard_proofs.ts` (141 lines). Bend rejects any bad proof from them.
 
 ### Numbers that fit
@@ -227,7 +227,7 @@ either row. That both are right is assumed, too.
 The target has one NaN, with the bits `0x7fc00000`. A literal with the bits of another
 NaN has no value in the table, so Bend refuses it.
 
-The fallback TypeScript reader (`checker/*.ts`, 4,383 lines across all checker
+The fallback TypeScript reader (`checker/*.ts`, 5,127 lines across all checker
 support, certificate replay, and fallback modules) is trusted only when output
 reports `reader`.
 
@@ -383,7 +383,7 @@ bun scripts/readback.ts --mutate
 bun scripts/readback.ts --official LIST.json --verdict BEND_DIR
 ```
 
-CI runs the 148 checker tests and the 18-library sample. The full surveys measure
+CI runs the 153 checker tests and the 18-library sample. The full surveys measure
 coverage; expect a nonzero exit if a generated crate is unread, a mutation
 survives, or a requested kernel verdict is missing. `LIST.json` is an array of
 paths to local `.bend` files. The driver writes under the printed `Artifacts:`
@@ -569,7 +569,7 @@ The comparison applies where the target preconditions hold.
 For crates checked by the Bend core (`core`), trust the 2,621-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `laws_core.bend`), the per-crate table of names, `checker/contracts.ts`,
-and `checker/book.ts` (1,069 lines with their imports), plus 1,109 for laws. For crates that fall
+and `checker/book.ts` (1,115 lines with their imports), plus 1,228 for laws. For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text

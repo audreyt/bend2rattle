@@ -200,7 +200,7 @@ export class Catalog extends Types {
   private readonly arguments = new Map<string, string>();
   readonly effects = new Map<string, string>();
   constructor(source: Source, specs: Specs, targets: ReturnType<typeof links>) {
-    super(source, specs);
+    super(source, specs, targets.adts);
     for (const [tag, action] of targets.effects) {
       const key = source.book.tlds[`K:${action}`] ? `K:${action}` : action;
       const d = source.book.tlds[key];
@@ -215,7 +215,7 @@ export class Catalog extends Types {
     }
     const collect = (t: string) => {
       if (!t || t.startsWith("@") || t.startsWith("{") || t.startsWith("&")) return;
-      this.arguments.set(label(t), t);
+      this.arguments.set(this.label(t), t);
       args(t).forEach(collect);
     };
     // Type arguments nested inside other specializations need not occur
@@ -223,6 +223,11 @@ export class Catalog extends Types {
     this.arguments.set("Text", "String");
     this.arguments.set("Bool", "Bool");
     this.arguments.set("Unit", "Unit");
+    for (const [name, bendName] of this.adtBend) {
+      if (this.byName.has(`K.${bendName}`)) this.arguments.set(name, `K.${bendName}`);
+      else if (this.byName.has(`L.${bendName}`)) this.arguments.set(name, `L.${bendName}`);
+      else if (this.byName.has(bendName)) this.arguments.set(name, bendName);
+    }
     for (const [name, cs] of this.data) {
       const field = (k: string, suffix: string) => k === "ℕ" && ["Nat", "Char", "U32"].includes(suffix) ? suffix : this.arguments.get(k);
       const some = [...cs].find(([c]) => c.startsWith("Some"))?.[1];
@@ -230,10 +235,15 @@ export class Catalog extends Types {
         const t = field(some[0]!, name.slice(5));
         if (t) this.arguments.set(name, `Maybe<&2, ${t}>`);
       }
+      const cons = [...cs].find(([c]) => c.startsWith("Con"))?.[1];
+      if (name.startsWith("List") && cons?.length === 2 && cons[1] === name) {
+        const t = field(cons[0]!, name.slice(4));
+        if (t) this.arguments.set(name, `List<&1, ${t}>`);
+      }
       const pair = [...cs].find(([c]) => c.startsWith("Tuple"))?.[1];
       if (name.startsWith("Pair") && pair?.length === 2) {
         const left = field(pair[0]!, name.slice(4, -pair[1]!.length));
-        const right = left && field(pair[1]!, name.slice(4 + label(left).length));
+        const right = left && field(pair[1]!, name.slice(4 + this.label(left).length));
         if (left && right) this.arguments.set(name, `Pair(${left}, ${right})`);
       }
     }
@@ -276,7 +286,7 @@ export class Catalog extends Types {
       const f = [...this.functions.values()].find((fn) => simple(fn.key) === m[1]);
       const def = specs.defs.get(name)!;
       const answer = f && (io(f.result) ?? f.result);
-      const result = [...this.functions.values()].map((g) => io(g.result) ?? g.result).find((t) => t && label(t) === m[2]);
+      const result = [...this.functions.values()].map((g) => io(g.result) ?? g.result).find((t) => t && this.label(t) === m[2]);
       const target = def.types.at(-2);
       if (!f || !answer || !result || !target?.startsWith("Frames") || def.types.length !== f.def.types.length + 1) continue;
       this.functions.set(name, { ...f, def, frame: { answer, result, target } });
@@ -448,9 +458,10 @@ export class Catalog extends Types {
           const want = suffix[i]!;
           const args = this.calls.get(k)?.find((xs) => types.every((t, j) => {
             const x = xs[sig.params.indexOf(t)];
-            return x && (label(this.source.show(x)) === suffix[j] ||
+            return x && (this.label(this.source.show(x)) === suffix[j] ||
               (suffix[j] === "Fn0" && x.$ === "All" && x.B.$ === "Eql"));
           }));
+          const renamed = this.adtBend.get(want);
           if (want === "Hidden" && this.data.get("Hidden")?.has("HiddenHandle")) {
             const q = sig.params.find((v) => v.type === "Quant");
             if (q) fixed.set(q.name, "&1");
@@ -459,6 +470,9 @@ export class Catalog extends Types {
           } else if (this.byName.has(want)) fixed.set(p.name, want);
           else if (this.byName.has(`K.${want}`)) fixed.set(p.name, `K.${want}`);
           else if (this.byName.has(`L.${want}`)) fixed.set(p.name, `L.${want}`);
+          else if (renamed && this.byName.has(renamed)) fixed.set(p.name, renamed);
+          else if (renamed && this.byName.has(`K.${renamed}`)) fixed.set(p.name, `K.${renamed}`);
+          else if (renamed && this.byName.has(`L.${renamed}`)) fixed.set(p.name, `L.${renamed}`);
           else fixed.set(p.name, this.arguments.get(want) ?? reject(`unknown instance argument ${want}`));
         }
         for (const p of sig.params) if (p.type === "Quant" && !fixed.has(p.name)) fixed.set(p.name, "&2");

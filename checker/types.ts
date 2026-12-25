@@ -1,5 +1,6 @@
 import type { Data, Specs } from "./antt.ts";
 import { subst, type Source, type Signature, type Param } from "./book.ts";
+import type { ManifestAdt } from "./contracts.ts";
 import { reject } from "./source.ts";
 
 // Bend prints types with explicit quantities and fully applied parameters.
@@ -46,15 +47,97 @@ export function label(type: string): string {
 export type Field = { name: string; type: string; erased?: boolean; proof?: boolean };
 export type Variant = { key: string; tag: string; fields: Field[] };
 
+const SYNTH_PREFIX = /^(?:Pair|List|Maybe|Either|Result|Array|Map|Step|After|Frames|Fn|IO|Cells|Text|Word|Hidden|Chan|Poll)/;
+
+function validRename(target: string, bend: string, prefixes: string): boolean {
+  const alias = bend === "String" ? "Text" : bend === "IO.OP" ? "Step" : bend === "Sigma" ? "Pair" : undefined;
+  const full = bend.replaceAll(/[^\w]/g, "_");
+  const stem = bend.split(/[:/]/).at(-1)!.replaceAll(/[^\w]/g, "_");
+  const tail = bend.split(/[.:/]/).at(-1)!.replaceAll(/[^\w]/g, "_");
+  const pats = [...new Set([alias, full, stem, tail].filter(Boolean) as string[])]
+    .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return pats.length > 0 && new RegExp(`^(?:${prefixes})?(?:${pats.join("|")})`).test(target);
+}
+
 export class Types {
   readonly byName = new Map<string, string>();
   readonly byTarget = new Map<string, string>();
   readonly byCtor = new Map<string, string>();
+  readonly manifestAdts: ReadonlyMap<string, ManifestAdt>;
+  readonly adtBend = new Map<string, string>();
+  readonly bendToAdt = new Map<string, string>();
+  readonly ctorBend = new Map<string, string>();
   readonly data: Data;
-  constructor(readonly source: Source, readonly specs: Specs) {
+  constructor(readonly source: Source, readonly specs: Specs, manifestAdts: ReadonlyMap<string, ManifestAdt> = new Map()) {
     this.data = specs.data;
+    this.manifestAdts = manifestAdts;
     for (const k of Object.keys(source.book.tlds)) this.byName.set(source.name(k), k);
     for (const [t, ctors] of this.data) for (const tag of ctors.keys()) this.byCtor.set(tag, t);
+    for (const [name, entry] of manifestAdts) {
+      if (entry.bendName) {
+        const b = entry.bendName;
+        const key = this.byName.get(b) ?? this.byName.get(`K.${b}`) ?? this.byName.get(`L.${b}`) ?? (b in source.book.tlds ? b : undefined);
+        if (!key && !SYNTH_PREFIX.test(b)) reject(`manifest names unknown Bend type ${b} for ${name}`);
+        if (!validRename(name, b, "Own")) reject(`manifest bend_name ${b} does not match ${name}`);
+        this.adtBend.set(name, b);
+        const tld = key ? source.book.tlds[key] : undefined;
+        if (!(tld?.$ === "ADT" && tld.n > 0) && !this.bendToAdt.has(b)) this.bendToAdt.set(b, name);
+      }
+      if (entry.bendConstructors) {
+        for (const [specCtor, bendCtor] of entry.bendConstructors) {
+          if (!validRename(specCtor, bendCtor, "Mk|Own")) reject(`manifest bend_constructor ${bendCtor} does not match ${specCtor}`);
+          this.ctorBend.set(specCtor, bendCtor);
+        }
+      }
+    }
+    for (const name of this.data.keys()) {
+      if (!name.startsWith("Own") || this.adtBend.has(name)) continue;
+      const base = name.slice(3);
+      if (!base || this.byName.has(name) || this.byName.has(`K.${name}`) || this.byName.has(`L.${name}`)) continue;
+      if (this.byName.has(`K.${base}`) || this.byName.has(`L.${base}`)) {
+        this.adtBend.set(name, base);
+        if (!this.bendToAdt.has(base)) this.bendToAdt.set(base, name);
+      }
+    }
+  }
+
+  ctorBendName(target: string, tag: string): string | undefined {
+    return this.manifestAdts.get(target)?.bendConstructors?.get(tag) ?? this.ctorBend.get(tag);
+  }
+
+  private matchesBendName(claimed: string, bendType: string): boolean {
+    const base = root(bendType);
+    const local = base.replace(/^[KL]\./, "");
+    const key = this.byName.get(base);
+    if (claimed === "Sigma" && local === "Pair") return true;
+    if (claimed === "Either" && local === "Or") return true;
+    if (claimed === "Map" && local === "Set") return true;
+    return claimed === base || claimed === local || (key !== undefined && claimed === key) || label(bendType) === claimed;
+  }
+
+  label(type: string): string {
+    if (type.startsWith("@")) {
+      const { inputs, result } = arrow(type);
+      return `Fn${inputs.map((x) => this.label(x)).join("")}To${this.label(result)}`;
+    }
+    const base = root(type).replace(/^[KL]\./, "");
+    if (base === "Sigma") {
+      const built = "Pair" + args(type).slice(-2).map((x) => this.label(x.replace(/^_ => /, ""))).join("");
+      return this.bendToAdt.get(built) ?? built;
+    }
+    if (/^[KL]\./.test(type) && type.includes("(")) {
+      return this.bendToAdt.get(base) ?? base;
+    }
+    const params = args(type).filter((x) => !x.startsWith("&") && !/^\d/.test(x) && !/^(?:True|False)\{\}$/.test(x));
+    if (!params.length) {
+      const mapped = this.bendToAdt.get(base);
+      if (mapped && (/^[KL]\./.test(type) || !["Nat", "U32", "Char", "Bool", "F32", "String", "Unit", "Empty"].includes(base))) {
+        return mapped;
+      }
+    }
+    const name = base === "String" ? "Text" : base === "IO.OP" ? "Step" : base.replaceAll(".", "_");
+    const built = name + (base === "Word" ? "" : params.map((x) => this.label(x)).join(""));
+    return this.bendToAdt.get(built) ?? built;
   }
 
   normalize(t: string, bound: string[]): string {
@@ -69,15 +152,17 @@ export class Types {
     const normalized = this.normalize(t, bound);
     if (normalized === t || tag === "true" || tag === "false" || tag === "suc" || tag === "zero") return;
     const target = this.byCtor.get(tag);
-    if (!target || (target.replace(/\d+$/, "") !== root(t).replace(/^[KL]\./, "") && root(this.byTarget.get(target) ?? "") !== root(t))) return;
+    const targetBend = target ? (this.adtBend.get(target) ?? target) : undefined;
+    const localBase = root(t).replace(/^[KL]\./, "");
+    if (!target || (targetBend !== localBase && target.replace(/\d+$/, "") !== localBase && root(this.byTarget.get(target) ?? "") !== root(t))) return;
     const fields = this.data.get(target)!;
-    const choice = target + label(normalized);
+    const choice = target + this.label(normalized);
     if (fields.get(choice)?.length === 1) return { choice, normalized };
     const d = this.source.book.tlds[this.byName.get(normalized) ?? ""];
     if (d?.$ === "ADT" && !d.n && d.c.length === 1) {
       const decl = d.c[0]!;
       const local = decl.k.split(/[.:]/).at(-1)!;
-      const direct = [...fields.keys()].find((k) => k === local || k === `Mk${local}`);
+      const direct = [...fields.keys()].find((k) => k === local || k === `Mk${local}` || this.ctorBendName(target, k) === local);
       if (direct && fields.get(direct)?.length === decl.n) return { choice: direct, normalized, direct: true };
     }
     if (!normalized.startsWith("Sigma<")) reject(`indeterminate choice ${t} as ${normalized}`);
@@ -90,6 +175,8 @@ export class Types {
       return;
     }
     if (!this.data.has(target)) reject(`unknown target type ${target} for ${t}`);
+    const claimed = this.manifestAdts.get(target)?.bendName;
+    if (claimed && !this.matchesBendName(claimed, t)) reject(`manifest names ${claimed} for ${target}, not ${t}`);
     const old = this.byTarget.get(target);
     if (old && root(old) !== root(t) && ![old, t].includes("Set")) reject(`conflicting types for ${target}: ${old} and ${t}`);
     this.byTarget.set(target, t);
@@ -99,7 +186,7 @@ export class Types {
     if (["Nat", "U32", "Char"].includes(t)) return "ℕ";
     if (t === "F32") return "b2r_float.Float";
     for (const [name, ty] of this.byTarget) if (ty === t) return name;
-    return label(t);
+    return this.label(t);
   }
 
   // Constructor order and field types come from Bend, not the manifest.
@@ -136,12 +223,26 @@ export class Types {
     const adt = this.source.book.tlds[key];
     if (adt?.$ !== "ADT") reject(`type family ${t}`);
     if (adt.c.length !== schema.size || xs.length !== adt.n) reject(`datatype shape ${t}`);
+    const manifestEntry = this.manifestAdts.get(target);
+    if (manifestEntry?.bendName && !this.matchesBendName(manifestEntry.bendName, t)) {
+      reject(`manifest names ${manifestEntry.bendName} for ${target}, not ${t}`);
+    }
     const tags = [...schema.keys()];
-    // What follows the name is the same for all of them, such as Nat in NilNat and ConNat. With
-    // Foo and FooBar in Bend, FooBar and FooBar2 would otherwise pass for them.
-    const endings = adt.c.map((c, i) => ["", "Mk", "Own"].map((s) => s + c.k.split(/[.:]/).at(-1)!)
-      .filter((s) => tags[i]!.startsWith(s)).map((s) => tags[i]!.slice(s.length)));
-    if (endings.length && !endings[0]!.some((e) => endings.every((xs) => xs.includes(e)))) reject(`wrong constructors ${tags.join(", ")} for ${t}`);
+    if (manifestEntry?.bendConstructors) {
+      for (let i = 0; i < adt.c.length; i++) {
+        const local = adt.c[i]!.k.split(/[.:]/).at(-1)!;
+        const claimed = manifestEntry.bendConstructors.get(tags[i]!);
+        if (claimed !== local && claimed !== adt.c[i]!.k && claimed !== this.source.name(adt.c[i]!.k)) {
+          reject(`manifest names wrong constructor ${claimed ?? "(missing)"} for ${tags[i]} in ${t} (expected ${local})`);
+        }
+      }
+    } else {
+      // What follows the name is the same for all of them, such as Nat in NilNat and ConNat. With
+      // Foo and FooBar in Bend, FooBar and FooBar2 would otherwise pass for them.
+      const endings = adt.c.map((c, i) => ["", "Mk", "Own"].map((s) => s + c.k.split(/[.:]/).at(-1)!)
+        .filter((s) => tags[i]!.startsWith(s)).map((s) => tags[i]!.slice(s.length)));
+      if (endings.length && !endings[0]!.some((e) => endings.every((xs) => xs.includes(e)))) reject(`wrong constructors ${tags.join(", ")} for ${t}`);
+    }
     return adt.c.map((c, i) => {
       const tag = tags[i]!;
       const tel = this.source.signature(c.T);
@@ -179,12 +280,16 @@ export class Types {
     const target = this.byCtor.get(tag) ?? reject(`unknown constructor ${tag}`);
     const actual = this.byTarget.get(target);
     if (actual && root(actual) !== root(t)) {
-      if (t.startsWith("Sigma<") && this.normalize(actual, []) === t) {
-        return this.variants(t, target).find((v) => v.tag === tag) ?? reject(`not a ${t}: ${tag}`);
+      if (t.startsWith("Sigma<")) {
+        const free = [...actual.matchAll(/\b([a-z]\w*)\b/g)].map((m) => m[1]!);
+        if (this.normalize(actual, free).startsWith("Sigma<")) {
+          return this.variants(t, target).find((v) => v.tag === tag) ?? reject(`not a ${t}: ${tag}`);
+        }
       }
       const d = this.source.book.tlds[this.byName.get(t) ?? ""];
       const single = d?.$ === "ADT" && !d.n && d.c.length === 1 && d.c[0];
-      if (single && [label(t), `Mk${label(t)}`].includes(tag)) {
+      const local = single ? single.k.split(/[.:]/).at(-1)! : undefined;
+      if (single && ([this.label(t), `Mk${this.label(t)}`].includes(tag) || this.ctorBendName(target, tag) === local)) {
         return { key: this.source.name(single.k), tag, fields: this.source.signature(single.T).params };
       }
     }

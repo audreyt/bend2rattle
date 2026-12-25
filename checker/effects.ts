@@ -45,13 +45,13 @@ export function action(reader: Reader, h: string, xs: Expr[], scope: Scope): [st
   let suffix = h.slice(prefix.length);
   for (const p of sig.params.filter((p) => p.erased)) {
     const known = [...reader.c.byTarget.values(), ...[...scope.values()].flatMap((v) => args(v.type))];
-    const choices = [...known, ...reader.c.byName.keys()].filter((t) => suffix.startsWith(label(t)));
+    const choices = [...known, ...reader.c.byName.keys()].filter((t) => suffix.startsWith(reader.c.label(t)));
     for (const a of ["Nat", "U32", "Bool", "String", "Unit", ...known]) {
-      for (const t of [`Result<&1, &1, ${a}, Unit>`, `Maybe<&1, ${a}>`]) if (suffix.startsWith(label(t))) choices.unshift(t);
+      for (const t of [`Result<&1, &1, ${a}, Unit>`, `Maybe<&1, ${a}>`]) if (suffix.startsWith(reader.c.label(t))) choices.unshift(t);
     }
-    const t = choices.sort((a, b) => label(b).length - label(a).length)[0] ?? reject(`unknown type argument of ${h}`);
+    const t = choices.sort((a, b) => reader.c.label(b).length - reader.c.label(a).length)[0] ?? reject(`unknown type argument of ${h}`);
     fixed.set(p.name, t);
-    suffix = suffix.slice(label(t).length);
+    suffix = suffix.slice(reader.c.label(t).length);
   }
   // What is left is the answer of the program, as in StepNat, and a number if the name was taken.
   const [emit] = reader.c.data.get(reader.c.byCtor.get(h) ?? "")?.keys() ?? [];

@@ -3,6 +3,12 @@ import { reject } from "./source.ts";
 
 export type Link = { bend_name: string; antt_name: string; rust_name: string };
 export type RustSignature = { params: string[]; ret: string };
+export type ManifestAdt = {
+  name: string;
+  constructors: string[];
+  bendName?: string;
+  bendConstructors?: ReadonlyMap<string, string>;
+};
 
 // Rust code as Rattle reads it: without comments, and with nothing in its texts. The
 // translator writes no block comment and no raw text.
@@ -245,7 +251,47 @@ export function contracts(kernel: string) {
 export function links(text: string, kernel: string) {
   const manifest: unknown = JSON.parse(text);
   if (!manifest || typeof manifest !== "object" || !("runtime_defs" in manifest) || !Array.isArray(manifest.runtime_defs)) reject("missing runtime_defs");
-  const { found, guarded, signatures, models, adtFields, letOps, check } = contracts(kernel);
+  const { found, guarded, signatures, models, adtFields, letOps, check: checkContracts } = contracts(kernel);
+  const adts = new Map<string, ManifestAdt>();
+  if ("adts" in manifest) {
+    if (!Array.isArray(manifest.adts)) reject("invalid manifest adts");
+    for (const row of manifest.adts) {
+      if (!row || typeof row !== "object") reject("invalid manifest adt");
+      const { name, constructors, bend_name, bend_constructors } = row as Record<string, unknown>;
+      if (typeof name !== "string" || !name || adts.has(name) || !Array.isArray(constructors) || !constructors.every((c) => typeof c === "string")) {
+        reject(`invalid manifest adt ${String(name)}`);
+      }
+      if (bend_name !== undefined && (typeof bend_name !== "string" || !bend_name)) reject(`invalid bend_name for ${name}`);
+      let bendConstructors: Map<string, string> | undefined;
+      if (bend_constructors !== undefined) {
+        if (!Array.isArray(bend_constructors) || bend_constructors.length !== constructors.length || !bend_constructors.every((c) => typeof c === "string" && c)) {
+          reject(`invalid bend_constructors for ${name}`);
+        }
+        bendConstructors = new Map(constructors.map((c, i) => [c as string, bend_constructors[i] as string]));
+      }
+      adts.set(name, {
+        name,
+        constructors: constructors as string[],
+        ...(bend_name !== undefined ? { bendName: bend_name } : {}),
+        ...(bendConstructors ? { bendConstructors } : {}),
+      });
+    }
+  }
+  const check = (data: Data, defs?: ReadonlyMap<string, Definition>) => {
+    checkContracts(data, defs);
+    for (const [name, entry] of adts) {
+      const schema = data.get(name);
+      if (!schema) reject(`manifest ADT ${name} is not in specs`);
+      const tags = [...schema.keys()];
+      if (entry.constructors.length === 0) {
+        if (tags.length !== 0 && !(tags.length === 1 && new RegExp(`^${name}Never\\d*$`).test(tags[0]!))) {
+          reject(`manifest constructors for ${name} do not match specs`);
+        }
+      } else if (entry.constructors.length !== tags.length || !entry.constructors.every((c, i) => tags[i] === c)) {
+        reject(`manifest constructors for ${name} do not match specs`);
+      }
+    }
+  };
   const seen = new Set<string>();
   const sources = new Set<string>();
   const rows: Link[] = [];
@@ -268,7 +314,7 @@ export function links(text: string, kernel: string) {
       effects.set(tag, action);
     }
   }
-  return { rows, effects, guarded, signatures, models, adtFields, letOps, check };
+  return { rows, effects, guarded, signatures, models, adtFields, letOps, adts, check };
 }
 
 /**

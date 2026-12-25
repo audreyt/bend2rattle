@@ -1173,7 +1173,11 @@ function buildLawsCoreSource(
     const called = new Set([...bendFull.matchAll(/([A-Za-z][\w.]*)\(/g)].map((m) => m[1]!.replace(/^K\./, "")));
     for (const [antt, bend] of manifestDefs) if (called.has(bend)) usedNames.add(antt);
     for (const [, name] of bendFull.matchAll(/\bK\.(\w+)\{/g)) {
-      for (const ctors of spec.data.values()) for (const c of [name!, `Mk${name}`]) if (ctors.has(c)) usedNames.add(c);
+      for (const [tname, ctors] of spec.data) {
+        for (const c of ctors.keys()) {
+          if (c === name || c === `Mk${name}` || catalog.ctorBendName(tname, c) === name) usedNames.add(c);
+        }
+      }
     }
   }
   const { tplCalls, annotations } = collectBendUses(lawPairs.map((p) => p.bend));
@@ -1217,7 +1221,8 @@ function buildLawsCoreSource(
   const batchTypes = [...signatureTypes(catalog, usedNames), ...[...annotations].map((t) => spellings.get(t) ?? t)];
   for (const [ns, adts] of [["K", kernelAdts], ["L", lawsAdts]] as const) {
     for (const tname of neededTypes) {
-      const decl = adts.has(tname) ? source.book.tlds[`${ns}:${tname}`] : undefined;
+      const bendAdt = catalog.adtBend.get(tname) ?? tname;
+      const decl = adts.has(bendAdt) ? source.book.tlds[`${ns}:${bendAdt}`] : undefined;
       if (decl?.$ !== "ADT" || decl.n) continue;
       for (const c of decl.c) for (const p of source.signature(c.T).params) if (live(p)) batchTypes.push(p.type);
     }
@@ -1250,16 +1255,17 @@ function buildLawsCoreSource(
     const ctors = spec.data.get(tname);
     if (!ctors) fallback(`unknown AnTT type ${tname}`);
     const ctorNames = [...ctors.keys()];
+    const bendAdt = catalog.adtBend.get(tname) ?? tname;
     if (tname === "Text" && ctorNames.length === 2 && ctors.has("SNil") && ctors.has("SCon")) {
       const code = "Txt";
       usedCodes.add(code);
       tyByAntt.set(tname, code);
       types.set(code, { code, antt: tname, bend: "String", el: "String", realEl: "String", kind: "string" });
       textCode = code;
-    } else if (kernelAdts.has(tname)) {
+    } else if (kernelAdts.has(bendAdt)) {
       const code = makeCode(tname);
       tyByAntt.set(tname, code);
-      types.set(code, { code, antt: tname, bend: `K.${tname}`, el: `K.${tname}`, realEl: `K.${tname}`, kind: "kernel" });
+      types.set(code, { code, antt: tname, bend: `K.${bendAdt}`, el: `K.${bendAdt}`, realEl: `K.${bendAdt}`, kind: "kernel" });
     } else if (proofRecords.has(tname)) {
       const code = makeCode(tname);
       tyByAntt.set(tname, code);
@@ -1267,10 +1273,10 @@ function buildLawsCoreSource(
         code, antt: tname, bend: tname, el: `Ops_${tname}(ops)`, realEl: `L.${tname}`,
         kind: "proof_record", rec: proofRecords.get(tname)!,
       });
-    } else if (lawsAdts.has(tname)) {
+    } else if (lawsAdts.has(bendAdt)) {
       const code = makeCode(tname);
       tyByAntt.set(tname, code);
-      types.set(code, { code, antt: tname, bend: tname, el: `L.${tname}`, realEl: `L.${tname}`, kind: "laws_adt" });
+      types.set(code, { code, antt: tname, bend: bendAdt, el: `L.${bendAdt}`, realEl: `L.${bendAdt}`, kind: "laws_adt" });
     }
   }
 
@@ -1365,18 +1371,20 @@ function buildLawsCoreSource(
         ctrs.set(cname, { bname, args: fcodes, ret: code, kind: "plain" });
         bendCtrs.set(bname, { bname, args: fcodes, ret: code });
       } else if (info.kind === "kernel") {
-        const kadts = kernelAdts.get(tname)!;
-        const bname = cname === `Mk${tname}` && kadts.includes(tname) ? tname : cname;
-        const decl = source.book.tlds[`K:${tname}`];
+        const bendAdt = catalog.adtBend.get(tname) ?? tname;
+        const kadts = kernelAdts.get(bendAdt)!;
+        const bname = catalog.ctorBendName(tname, cname) ?? (cname === `Mk${bendAdt}` && kadts.includes(bendAdt) ? bendAdt : cname);
+        const decl = source.book.tlds[`K:${bendAdt}`];
         const ctor = decl?.$ === "ADT" ? decl.c.find((c) => c.k === `K:${bname}`) : undefined;
         // Skip constructors with erased Bend fields not present in AnTT.
         if (ctor && ctor.n !== fcodes.length) continue;
         ctrs.set(cname, { bname: `K.${bname}`, args: fcodes, ret: code, kind: "plain" });
         bendCtrs.set(`K.${bname}`, { bname: `K.${bname}`, args: fcodes, ret: code });
       } else if (info.kind === "laws_adt") {
-        const ladts = lawsAdts.get(tname)!;
-        const bname = cname === `Mk${tname}` && ladts.includes(tname) ? tname : cname;
-        const decl = source.book.tlds[`L:${tname}`];
+        const bendAdt = catalog.adtBend.get(tname) ?? tname;
+        const ladts = lawsAdts.get(bendAdt)!;
+        const bname = catalog.ctorBendName(tname, cname) ?? (cname === `Mk${bendAdt}` && ladts.includes(bendAdt) ? bendAdt : cname);
+        const decl = source.book.tlds[`L:${bendAdt}`];
         const ctor = decl?.$ === "ADT" ? decl.c.find((c) => c.k === `L:${bname}`) : undefined;
         if (ctor && ctor.n !== fcodes.length) continue;
         ctrs.set(cname, { bname: `L.${bname}`, args: fcodes, ret: code, kind: "plain" });

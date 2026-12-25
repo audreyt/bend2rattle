@@ -479,3 +479,385 @@ test("rejects narrowed or mismatched Rust parameter, return, and ADT field types
   );
   expect(badEnumField.unread.length).toBeGreaterThan(0);
 }, 60_000);
+
+test("reads back renamed types, constructors, and type-returning functions across pairs, lists, generics, IO, and laws", async () => {
+  const { emitRattleCrate } = await import("../src/emit_rattle.ts");
+  const { extractIrModule } = await import("../src/ir.ts");
+  const { loadVerifiedBendBundle } = await import("../src/loader.ts");
+  const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
+
+  const checkProgram = async (kernelText: string, lawsText?: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "b2r-renamed-"));
+    try {
+      const kernelPath = join(dir, "kernel.bend");
+      writeFileSync(kernelPath, kernelText);
+      const lawsPath = lawsText ? join(dir, "LAWS.bend") : undefined;
+      if (lawsPath && lawsText) writeFileSync(lawsPath, lawsText);
+      const bundle = await loadVerifiedBendBundle({
+        compilerLockPath: lock,
+        kernelPath,
+        ...(lawsPath ? { lawsPath, allowUnprovedLaws: true } : {}),
+        structural: true,
+      });
+      const ir = extractIrModule(bundle, { structural: true });
+      const out = join(dir, "crate");
+      const emitted = emitRattleCrate(bundle, ir, {
+        crateName: "renamed_test",
+        ...(lawsText ? { lawsSource: lawsText, lawsModule: true } : {}),
+      });
+      for (const f of emitted.files) {
+        const target = join(out, f.relPath);
+        mkdirSync(join(target, ".."), { recursive: true });
+        writeFileSync(target, f.content);
+      }
+      return await roundtrip(engine, kernelPath, out, lawsPath ? { laws: lawsPath } : undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // 1. Type-returning functions Vec, Option, Box, usize (vec_safe_lookup shape).
+  const vecSafe = await checkProgram(`import Base
+
+type N is Data:
+  Z{}
+  S{p: N}
+
+def LT(n: N, i: N) -> Type:
+  match n:
+    case Z{}: Empty
+    case S{p}:
+      match i:
+        case Z{}: Unit
+        case S{j}: LT(p, j)
+
+def Vec(n: N) -> Type:
+  match n:
+    case Z{}: Unit
+    case S{p}: (Nat & Vec(p))
+
+def Option(n: N) -> Type:
+  match n:
+    case Z{}: Unit
+    case S{p}: (Nat & Option(p))
+
+def Box(n: N) -> Type:
+  match n:
+    case Z{}: Unit
+    case S{p}: (Nat & Box(p))
+
+def usize(n: N) -> Type:
+  match n:
+    case Z{}: Unit
+    case S{p}: (Nat & usize(p))
+
+def vget(n: N, xs: Vec(n), i: N, e: LT(n, i)) -> Nat:
+  match n:
+    case Z{}:
+      match e:
+    case S{p}:
+      (h, t) = xs
+      match i:
+        case Z{}: h
+        case S{j}: vget(p, t, j, e)
+
+def ohead(n: N, xs: Option(S{n})) -> Nat:
+  (h, _) = xs
+  h
+
+def bhead(n: N, xs: Box(S{n})) -> Nat:
+  (h, _) = xs
+  h
+
+def uhead(n: N, xs: usize(S{n})) -> Nat:
+  (h, _) = xs
+  h
+
+def main() -> Nat:
+  Nat.add(vget(S{S{Z{}}}, (10n, (20n, Unit{})), S{Z{}}, Unit{}),
+    Nat.add(ohead(Z{}, (1n, Unit{})), Nat.add(bhead(Z{}, (2n, Unit{})), uhead(Z{}, (3n, Unit{})))))
+`);
+  expect(vecSafe.unread).toEqual([]);
+  expect(vecSafe.outside).toEqual([]);
+  expect(vecSafe.confirmed).toBe(vecSafe.equations);
+
+  // 2a. Generic specializations on renamed types (Vec, Option, Vec & Option, List<Vec>) in core.
+  const genericRenamed = await checkProgram(`import Base
+
+type Vec is Data:
+  Vec{x: Nat}
+
+type Option is Data:
+  OptNone{}
+  OptSome{x: Nat}
+
+def id(A: Type, x: A) -> A:
+  x
+
+def unvec(v: Vec) -> Nat:
+  match v:
+    case Vec{x}: x
+
+def unopt(o: Option) -> Nat:
+  match o:
+    case OptNone{}: 0n
+    case OptSome{x}: x
+
+def unpair(p: Vec & Option) -> Nat:
+  (Vec{c}, _) = p
+  c
+
+def unlist(xs: List<Vec>) -> Nat:
+  match xs:
+    case []: 0n
+    case Vec{d} <> _: d
+
+def use_all(v: Vec, o: Option, xs: List<Vec>, p: Vec & Option) -> Nat:
+  a = unvec(id(Vec, v))
+  b1 = unopt(id(Option, o))
+  c = unpair(id(Vec & Option, p))
+  d = unlist(id(List<&1, Vec>, xs))
+  Nat.add(Nat.add(a, b1), Nat.add(c, d))
+`);
+  expect(genericRenamed.unread).toEqual([]);
+  expect(genericRenamed.outside).toEqual([]);
+  expect(genericRenamed.confirmed).toBe(genericRenamed.equations);
+  expect(Object.values(genericRenamed.checkedBy ?? {})).toEqual(Array(genericRenamed.functions).fill("core"));
+
+  // 2b. Parameterized renamed ADTs (Box<Vec>) + dependent Bool->Type family (Bag) + Flat + u32 in core.
+  const nestedRenamed = await checkProgram(`import Base
+
+type Vec is Data:
+  Vec{x: Nat}
+
+type Box<A: Data> is Data:
+  Box{val: A}
+
+type Option is Data:
+  OptNone{}
+  OptSome{x: Nat}
+
+type Flat is Data:
+  Flat{x: Nat}
+
+type u32 is Data:
+  U32Val{x: Nat}
+
+def Bag(b: Bool) -> Type:
+  match b:
+    case True{}: Nat & Vec
+    case False{}: List<&1, Option>
+
+def use_bag(b: Bool, x: Bag(b)) -> Nat:
+  match b:
+    case True{}:
+      (n, v) = x
+      match v:
+        case Vec{m}: Nat.add(n, m)
+    case False{}:
+      match x:
+        case []: 0n
+        case OptNone{} <> _: 1n
+        case OptSome{n} <> _: n
+
+def use_all(o: Option, v: Vec, b: Box<Vec>, f: Flat, u: u32) -> Nat:
+  match o:
+    case OptNone{}:
+      Vec{a} = v
+      Box{Vec{c}} = b
+      Flat{e} = f
+      U32Val{g} = u
+      Nat.add(Nat.add(a, c), Nat.add(e, g))
+    case OptSome{k}:
+      Vec{a} = v
+      Box{Vec{c}} = b
+      Flat{e} = f
+      U32Val{g} = u
+      Nat.add(k, Nat.add(c, e))
+
+def main() -> Nat:
+  Nat.add(use_bag(True{}, (1n, Vec{2n})), use_all(OptSome{4n}, Vec{3n}, Box{Vec{5n}}, Flat{8n}, U32Val{9n}))
+`);
+  expect(nestedRenamed.unread).toEqual([]);
+  expect(nestedRenamed.outside).toEqual([]);
+  expect(nestedRenamed.confirmed).toBe(nestedRenamed.equations);
+  expect(Object.values(nestedRenamed.checkedBy ?? {})).toEqual(Array(nestedRenamed.functions).fill("core"));
+
+  // 3. Renamed constructor collision + laws mentioning renamed types (both in core).
+  const ctorCollisionAndLaws = await checkProgram(
+    `import Base
+
+type Vec is Data:
+  MkVec{x: Nat}
+  Vec{y: Nat}
+
+type Option is Data:
+  OptNone{}
+  OptSome{x: Nat}
+
+def f(v: Vec) -> Nat:
+  match v:
+    case MkVec{x}: x
+    case Vec{y}: Nat.add(y, 1n)
+
+def unopt(o: Option) -> Nat:
+  match o:
+    case OptNone{}: 0n
+    case OptSome{x}: x
+`,
+    `import Base
+import ./kernel.bend as K
+
+law vec_mk:
+  for x: Nat
+  {K.f(K.MkVec{x}) == x : Nat}
+
+law vec_c:
+  for x: Nat
+  {K.f(K.Vec{x}) == Nat.add(x, 1n) : Nat}
+
+law opt_some:
+  for x: Nat
+  {K.unopt(K.OptSome{x}) == x : Nat}
+`,
+  );
+  expect(ctorCollisionAndLaws.unread).toEqual([]);
+  expect(ctorCollisionAndLaws.outside).toEqual([]);
+  expect(ctorCollisionAndLaws.laws).toBe(3);
+  expect(Object.values(ctorCollisionAndLaws.checkedBy ?? {})).toEqual(["core", "core"]);
+  expect(Object.values(ctorCollisionAndLaws.lawsCheckedBy ?? {})).toEqual(["core", "core", "core"]);
+
+  // 4. IO.spawn with a renamed type (Vec -> Vec2) passes in core.
+  const ioVec = await checkProgram(`import Base
+
+type Vec is Data:
+  Vec{x: Nat}
+
+def make_vec() -> IO(Vec):
+  IO.pure(Vec, Vec{42n})
+
+def spawn_vec() -> IO(Unit):
+  do IO<Unit>:
+    IO.spawn(Vec, make_vec())
+    IO.print("done")
+`);
+  expect(ioVec.unread).toEqual([]);
+  expect(ioVec.outside).toEqual([]);
+  expect(Object.values(ioVec.checkedBy ?? {})).toEqual(["core", "core"]);
+
+  // 5. Standalone (no Base) String, List, Option{None, Some}, Result{Ok, Err}.
+  const noBase = await checkProgram(`type N is Data:
+  Z{}
+  S{p: N}
+
+type String is Data:
+  MkS{x: N}
+
+type List is Data:
+  NilL{}
+  ConL{x: N}
+
+type Option is Data:
+  None{}
+  Some{x: N}
+
+type Result is Data:
+  Ok{x: N}
+  Err{y: N}
+
+def f(s: String, l: List, o: Option, r: Result) -> N:
+  match s:
+    case MkS{a}:
+      match l:
+        case NilL{}:
+          match o:
+            case None{}:
+              match r:
+                case Ok{x}: x
+                case Err{y}: y
+            case Some{z}: z
+        case ConL{b}: b
+`);
+  expect(noBase.unread).toEqual([]);
+  expect(noBase.outside).toEqual([]);
+  expect(noBase.confirmed).toBe(noBase.equations);
+}, 120_000);
+
+test("refuses a manifest whose adts name the wrong Bend type or constructor", async () => {
+  const { emitRattleCrate } = await import("../src/emit_rattle.ts");
+  const { extractIrModule } = await import("../src/ir.ts");
+  const { loadVerifiedBendBundle } = await import("../src/loader.ts");
+  const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
+
+  const withCrate = async (kernelText: string, fn: (dir: string, kernelPath: string, out: string, honestManifest: string) => Promise<void>) => {
+    const dir = mkdtempSync(join(tmpdir(), "b2r-manifest-forge-"));
+    try {
+      const kernelPath = join(dir, "kernel.bend");
+      writeFileSync(kernelPath, kernelText);
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
+      const ir = extractIrModule(bundle, { structural: true });
+      const out = join(dir, "crate");
+      const emitted = emitRattleCrate(bundle, ir, { crateName: "mforge" });
+      for (const f of emitted.files) {
+        const target = join(out, f.relPath);
+        mkdirSync(join(target, ".."), { recursive: true });
+        writeFileSync(target, f.content);
+      }
+      const honestManifest = readFileSync(join(out, "bend2rattle.manifest.json"), "utf8");
+      // Always verify the unchanged crate passes first before asserting any refusal.
+      const honest = await roundtrip(engine, kernelPath, out);
+      expect(honest.unread).toEqual([]);
+      expect(honest.confirmed).toBe(honest.equations);
+      await fn(dir, kernelPath, out, honestManifest);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  await withCrate(`import Base
+
+type Vec is Data:
+  MkVec{x: Nat}
+  Vec{y: Nat}
+
+type VecA is Data:
+  VecA{x: Nat}
+
+def f(a: VecA, v: Vec) -> Nat:
+  match a:
+    case VecA{n}:
+      match v:
+        case MkVec{x}: Nat.add(n, x)
+        case Vec{y}: Nat.add(n, y)
+`, async (_dir, kernelPath, out, honestManifest) => {
+    const mPath = join(out, "bend2rattle.manifest.json");
+    const checkMut = async (mutate: (m: any) => void, expectedReason: string) => {
+      const parsed = JSON.parse(honestManifest);
+      mutate(parsed);
+      writeFileSync(mPath, JSON.stringify(parsed, null, 2));
+      const res = await roundtrip(engine, kernelPath, out);
+      expect(res.unread.length).toBeGreaterThan(0);
+      expect(res.unread.map((p) => p.reason).join("\n")).toContain(expectedReason);
+      writeFileSync(mPath, honestManifest);
+    };
+
+    // 1. Unknown Bend type in bend_name.
+    await checkMut((m) => { m.adts.find((a: any) => a.name === "Vec2").bend_name = "VecBogus"; }, "manifest names unknown Bend type VecBogus for Vec2");
+    // 2. Wrong real Bend type whose name does not match target name.
+    await checkMut((m) => { m.adts.find((a: any) => a.name === "Vec2").bend_name = "VecA"; }, "manifest bend_name VecA does not match Vec2");
+    // 3. Wrong real Bend type whose name shares prefix (VecA claiming to be Vec).
+    await checkMut((m) => { m.adts.find((a: any) => a.name === "VecA").bend_name = "Vec"; }, "manifest names Vec for VecA, not K.VecA");
+    // 4. Swapped bend_constructors (wrong constructor order for Vec2).
+    await checkMut((m) => { m.adts.find((a: any) => a.name === "Vec2").bend_constructors = ["Vec", "MkVec"]; }, "manifest names wrong constructor Vec for MkVec in K.Vec");
+    // 5. Bogus ADT in manifest.adts not present in specs/Lib.antt.
+    await checkMut((m) => { m.adts.push({ name: "Ghost", kind: "enum", constructors: ["Ghost"] }); }, "manifest ADT Ghost is not in specs");
+    // 6. Mismatched bend_constructors length vs constructors.
+    await checkMut((m) => { m.adts.find((a: any) => a.name === "Vec2").constructors = ["MkVec"]; }, "invalid bend_constructors for Vec2");
+    // 7. Mismatched constructors in manifest.adts vs specs/Lib.antt.
+    await checkMut((m) => {
+      const v = m.adts.find((a: any) => a.name === "Vec2");
+      v.constructors = ["MkVec"];
+      delete v.bend_constructors;
+    }, "manifest constructors for Vec2 do not match specs");
+  });
+}, 120_000);
