@@ -60,136 +60,9 @@ function calls(source: Source, callers: Map<string, Set<string>>) {
   return found;
 }
 
-// Ops/calls inside unused (or erased-only) bindings of a Bend function body.
-function bendDeadOps(
-  source: Source,
-  key: string,
-  keyToSpecs: ReadonlyMap<string, Set<string>>,
-): Set<string> {
-  const out = new Set<string>();
-  const visitedDefs = new Set<string>();
-  const sigCache = new Map<string, boolean[]>();
-  const erasedMask = (k: string): boolean[] => {
-    let m = sigCache.get(k);
-    if (!m) {
-      const d = source.book.tlds[k];
-      m = d?.$ === "Def" ? source.signature(d.T).params.map((p) => p.erased || p.proof) : [];
-      sigCache.set(k, m);
-    }
-    return m;
-  };
-  function liveVars(node: unknown, outVars: Set<number>): void {
-    if (!node || typeof node !== "object") return;
-    const n = node as Record<string, unknown>;
-    switch (n.$) {
-      case "Var":
-        if (typeof n.i === "number") outVars.add(n.i);
-        return;
-      case "Lam": {
-        const inner = new Set<number>();
-        liveVars(n.f, inner);
-        if (typeof n.i === "number") inner.delete(n.i);
-        for (const v of inner) outVars.add(v);
-        return;
-      }
-      case "Let": {
-        const ids = n.i as number[];
-        const vals = n.v as unknown[];
-        const inner = new Set<number>();
-        liveVars(n.f, inner);
-        for (let j = ids.length - 1; j >= 0; j--) {
-          if (inner.has(ids[j]!)) {
-            inner.delete(ids[j]!);
-            liveVars(vals[j], inner);
-          }
-        }
-        for (const v of inner) outVars.add(v);
-        return;
-      }
-      case "App": {
-        const xs: unknown[] = [];
-        let h: Record<string, unknown> = n;
-        while (h.$ === "App") { xs.unshift(h.x); h = h.f as Record<string, unknown>; }
-        if (h.$ === "Ref" && typeof h.k === "string") {
-          const mask = erasedMask(h.k);
-          xs.forEach((x, idx) => { if (!mask[idx]) liveVars(x, outVars); });
-        } else {
-          liveVars(h, outVars);
-          xs.forEach((x) => liveVars(x, outVars));
-        }
-        return;
-      }
-      default:
-        for (const [k, v] of Object.entries(n)) if (k !== "$" && k !== "T") liveVars(v, outVars);
-    }
-  }
-  function ignoresAllBinders(node: unknown): boolean {
-    if (!node || typeof node !== "object") return false;
-    const n = node as Record<string, unknown>;
-    if (n.$ === "Lam") {
-      const inner = new Set<number>();
-      liveVars(n.f, inner);
-      return !inner.has(n.i as number) && (n.f as Record<string, unknown>)?.$ !== "Lam" ? true
-        : !inner.has(n.i as number) && ignoresAllBinders(n.f);
-    }
-    if (n.$ === "Mat") return ignoresAllBinders(n.h) && ((n.m as Record<string, unknown>)?.$ === "Efq" || ignoresAllBinders(n.m));
-    if (n.$ === "Use") return ignoresAllBinders(n.f);
-    return false;
-  }
-  function walk(node: unknown, inDead: boolean): void {
-    if (!node || typeof node !== "object") return;
-    const n = node as Record<string, unknown>;
-    if (inDead) {
-      if (n.$ === "Ref" && typeof n.k === "string") {
-        const k = n.k;
-        if (k === "Nat.add" || k === "Nat.double" || k === "Nat.Succ") out.add("+");
-        else if (k === "Nat.mul" || k === "Nat.square") out.add("*");
-        const specs = keyToSpecs.get(k);
-        if (specs) for (const s of specs) out.add(s);
-        else if (!visitedDefs.has(k)) {
-          visitedDefs.add(k);
-          const d = source.book.tlds[k];
-          if (d?.$ === "Def" && d.v) walk(JSON.parse(source.bend.term_key(source.bend.term_lower(d.v))), true);
-        }
-        return;
-      }
-      if (n.$ === "Ctr" && (n.k === "Succ" || n.k === "Nat.Succ")) out.add("+");
-    }
-    if (n.$ === "Let") {
-      const ids = n.i as number[];
-      const vals = n.v as unknown[];
-      const used = new Set<number>();
-      liveVars(n.f, used);
-      const deadFlags = new Array<boolean>(ids.length).fill(false);
-      for (let j = ids.length - 1; j >= 0; j--) {
-        if (inDead || !used.has(ids[j]!)) deadFlags[j] = true;
-        else { used.delete(ids[j]!); liveVars(vals[j], used); }
-      }
-      for (let j = 0; j < ids.length; j++) walk(vals[j], deadFlags[j]!);
-      walk(n.f, inDead);
-      return;
-    }
-    if (n.$ === "App") {
-      const f = n.f as Record<string, unknown>;
-      const deadArg = inDead || ignoresAllBinders(f);
-      walk(f, inDead);
-      walk(n.x, deadArg);
-      return;
-    }
-    for (const [k, v] of Object.entries(n)) if (k !== "$" && k !== "T") walk(v, inDead);
-  }
-  const d = source.book.tlds[key];
-  if (d?.$ === "Def" && d.v) {
-    visitedDefs.add(key);
-    walk(JSON.parse(source.bend.term_key(source.bend.term_lower(d.v))), false);
-  }
-  return out;
-}
-
 export class Catalog extends Types {
   readonly models = new Map<string, Model>();
   readonly functions = new Map<string, Function>();
-  readonly deadOps = new Map<string, Set<string>>();
   readonly errors: Problem[] = [];
   readonly outside: Problem[] = [];
   readonly callers = new Map<string, Set<string>>();
@@ -301,27 +174,6 @@ export class Catalog extends Types {
       } catch (e) { this.errors.push({ name, reason: message(e) }); }
     }
     this.checkAdtRustFields(targets.models, targets.adtFields);
-    const keyToSpecs = new Map<string, Set<string>>();
-    for (const [specName, fn] of this.functions) {
-      const set = keyToSpecs.get(fn.key) ?? new Set<string>();
-      set.add(specName);
-      keyToSpecs.set(fn.key, set);
-    }
-    const crateBendDead = new Set<string>();
-    const perKeyDead = new Map<string, Set<string>>();
-    for (const fn of this.functions.values()) {
-      if (perKeyDead.has(fn.key)) continue;
-      const ops = bendDeadOps(source, fn.key, keyToSpecs);
-      perKeyDead.set(fn.key, ops);
-      for (const op of ops) crateBendDead.add(op);
-    }
-    for (const [specName, rustOps] of targets.letOps) {
-      const fn = this.functions.get(specName);
-      const bendOps = fn ? perKeyDead.get(fn.key) : crateBendDead;
-      if (!bendOps?.size) continue;
-      const both = new Set([...rustOps].filter((op) => bendOps.has(op)));
-      if (both.size) this.deadOps.set(specName, both);
-    }
     for (const key of required) {
       const sig = source.signature(source.book.tlds[key]!.T);
       const generic = sig.params.some((p) => typeLevel(p.type) || p.type === "Quant");

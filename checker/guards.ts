@@ -1,6 +1,7 @@
 import { cover, expr, type Definition, type Expr } from "./antt.ts";
 import { message, type Catalog, type Problem } from "./catalog.ts";
 import { arms, instance, obligation, possible, reduce, replace } from "./clauses.ts";
+import { verifyDeadObligations, type BranchStep, type DeadObligation, type GuardRow } from "./dead_guards.ts";
 import { Reader } from "./reader.ts";
 import { reject } from "./source.ts";
 import { NaNPayload } from "./tables.ts";
@@ -8,26 +9,11 @@ import { NaNPayload } from "./tables.ts";
 const LIMIT = "18446744073709551616";
 const LIMIT_BIG = 18446744073709551616n;
 const MARK = "#false";
-type Row = { patterns: Expr[]; guard: Expr; body: Expr };
+type AlwaysItem = { expr: Expr; inDead: boolean };
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const targetOf = (guard: string) => /^(.+?)_fits(?:_here)*$/.exec(guard)?.[1];
 const conjuncts = (e: Expr): Expr[] => e.head === "&&" ? e.args.flatMap(conjuncts) : [e];
-
-function usesVar(v: string, e: Expr): boolean {
-  if (!e.args.length) return e.head === v;
-  if (e.head === "let") {
-    const w = e.args[0]!.head;
-    return (usesVar(w, e.args[2]!) && usesVar(v, e.args[1]!)) || (w !== v && usesVar(v, e.args[2]!));
-  }
-  if (e.head === "arm") {
-    const bound = new Set<string>();
-    const walk = (p: Expr) => { if (!p.args.length) bound.add(p.head); else p.args.forEach(walk); };
-    walk(e.args[0]!);
-    return !bound.has(v) && usesVar(v, e.args[1]!);
-  }
-  return e.args.some((a) => usesVar(v, a));
-}
 
 function minNat(e: Expr): bigint {
   if (!e.args.length && /^\d+$/.test(e.head)) return BigInt(e.head);
@@ -48,22 +34,16 @@ function plain(c: Catalog, e: Expr): Expr {
   return expr(head, ...args.map((x) => plain(c, x)));
 }
 
-type AlwaysItem = { expr: Expr; inDead: boolean };
-
-// What a body computes in any case, so not what is in a branch. The value of a let comes
-// before the rest, and `suc n` is a sum in Rattle.
-function always(c: Catalog, e: Expr, dead: ReadonlySet<string>, inDead: boolean): AlwaysItem[] {
+// What a body computes in any case, separating live computations from those
+// only reached through a `let` whose binding is not unconditionally live.
+function always(c: Catalog, e: Expr, inDead: boolean): AlwaysItem[] {
   const { head, args } = e;
-  const all = (xs: Expr[], d = inDead) => xs.flatMap((x) => always(c, x, dead, d));
-  const keep = (x: Expr): AlwaysItem[] => (!inDead || dead.has(x.head)) ? [{ expr: x, inDead }] : [];
+  const all = (xs: Expr[], d = inDead) => xs.flatMap((x) => always(c, x, d));
   if (head === "let") {
-    if (usesVar(args[0]!.head, args[2]!)) {
-      return [...always(c, args[1]!, dead, inDead), ...always(c, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor), dead, inDead)];
-    }
-    if (dead.size > 0) {
-      return [...always(c, args[1]!, dead, true), ...always(c, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor), dead, inDead)];
-    }
-    return always(c, args[2]!, dead, inDead);
+    return [
+      ...always(c, args[1]!, true),
+      ...always(c, replace(args[2]!, new Map([[args[0]!.head, args[1]!]]), c.byCtor), inDead),
+    ];
   }
   if (head === "cond") return [{ expr: e, inDead }, ...all(args.slice(0, 1))];
   if (head === "elim") {
@@ -71,33 +51,53 @@ function always(c: Catalog, e: Expr, dead: ReadonlySet<string>, inDead: boolean)
     const clauses = arms(c.specs, e).rows.map((r) => ({ patterns: [r.pattern], body: r.body }));
     return [...(c.byCtor.has(x.head) ? all([instance(c, { name: head, clauses }, [x])]) : [{ expr: e, inDead }]), ...all(args.slice(0, 1))];
   }
-  return [...keep(e), ...(head === "suc" ? keep(expr("+", args[0]!, expr("1"))) : []), ...all(args)];
+  return [{ expr: e, inDead }, ...(head === "suc" ? [{ expr: expr("+", args[0]!, expr("1")), inDead }] : []), ...all(args)];
 }
 
-function asks(c: Catalog, guard: Expr, bodies: AlwaysItem[], dead: ReadonlySet<string>): void {
-  const found = bodies.flatMap((b) => always(c, b.expr, dead, b.inDead));
-  const texts = new Set(found.map((item) => JSON.stringify(plain(c, item.expr))));
-  const computes = (e: Expr) => texts.has(JSON.stringify(e));
+function asks(c: Catalog, guard: Expr, bodies: AlwaysItem[], branches: BranchStep[], deadObs: DeadObligation[]): void {
+  const found = bodies.flatMap((b) => always(c, b.expr, b.inDead));
+  const liveTexts = new Set(found.filter((x) => !x.inDead).map((x) => JSON.stringify(plain(c, x.expr))));
+  const deadTexts = new Set(found.filter((x) => x.inDead).map((x) => JSON.stringify(plain(c, x.expr))));
   for (const { head, args } of conjuncts(guard)) {
     if (head === "true" || head === "false") continue;
     const [first, second] = args;
     const target = c.specs.guards.has(head) && targetOf(head);
-    if (target && computes(expr(target, ...args))) continue;
-    if (head === "ltb" && second!.head === LIMIT && ["+", "*"].includes(first!.head) &&
-        numsBelowU64(first!) && minNat(first!) < LIMIT_BIG && computes(first!)) continue;
+    if (target) {
+      const callKey = JSON.stringify(expr(target, ...args));
+      if (liveTexts.has(callKey)) continue;
+      if (deadTexts.has(callKey)) {
+        deadObs.push({ kind: "call", guardHead: head, callee: target, args, branches });
+        continue;
+      }
+      reject(`it asks for more than the function needs: ${head}`);
+    }
+    if (head === "ltb" && second!.head === LIMIT && (first!.head === "+" || first!.head === "*") &&
+        numsBelowU64(first!) && minNat(first!) < LIMIT_BIG) {
+      const opKey = JSON.stringify(first!);
+      if (liveTexts.has(opKey)) continue;
+      if (deadTexts.has(opKey)) {
+        deadObs.push({ kind: "op", guardHead: "ltb", op: first!.head, args: first!.args, branches });
+        continue;
+      }
+      reject("it asks for more than the function needs: ltb");
+    }
     const patterns = (xs: Expr[]) => head === "elim" ? xs.slice(1).map((arm) => arm.args[0]) : xs.length;
     const splits = ["cond", "elim"].includes(head)
       ? found.filter((item) => item.expr.head === head && same(plain(c, item.expr.args[0]!), first) && same(patterns(item.expr.args), patterns(args)))
       : [];
     if (!splits.length) reject(`it asks for more than the function needs: ${head}`);
     const arm = (xs: Expr[], i: number) => head === "elim" ? xs[i]!.args[1]! : xs[i]!;
+    const elimType = head === "elim" ? arms(c.specs, expr(head, ...args)).type : "";
     for (let i = 1; i < args.length; i++) {
-      asks(c, arm(args, i), splits.map((item) => ({ expr: arm(item.expr.args, i), inDead: item.inDead })), dead);
+      const step: BranchStep = head === "cond"
+        ? { kind: "cond", scrut: first!, want: i === 1 }
+        : { kind: "elim", scrut: first!, pattern: args[i]!.args[0]!, type: elimType };
+      asks(c, arm(args, i), splits.map((item) => ({ expr: arm(item.expr.args, i), inDead: item.inDead })), [...branches, step], deadObs);
     }
   }
 }
 
-function pairs(c: Catalog, guard: Definition, def: Definition): Row[] {
+function pairs(c: Catalog, guard: Definition, def: Definition): GuardRow[] {
   const variable = (e: Expr) => !e.args.length && !c.byCtor.has(e.head);
   const variables = (e: Expr): string[] => variable(e) ? [e.head] : e.args.flatMap(variables);
   const at = (patterns: Expr[]) => plain(c, instance(c, guard, patterns));
@@ -139,7 +139,7 @@ function marked(g: Expr): Expr {
 
 // The reader leaves out an arm that the types make impossible. So if it finds the mark that
 // stands for `false`, there is an input that the guard rules out.
-function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Row): void {
+function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: GuardRow): void {
   const term = marked(guard);
   if (!JSON.stringify(term).includes(MARK)) return;
   const fn = c.functions.get(def.name);
@@ -163,11 +163,14 @@ function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Row)
 /**
  * A contract says nothing about an input that its guard rules out. So a guard may ask only that
  * a sum or a product that the function computes fits in a u64, and that a call meets the guard
- * of its own function. It may rule out a case that the types make impossible, and a handle of
- * the host where a program starts.
+ * of its own function. An unused `let` may justify a part of a guard only when Bend proves by
+ * `{==}` that the Bend program computes that exact operation on those exact operands in that
+ * branch. It may rule out a case only where the types leave no input, or a handle of the host
+ * where a program starts.
  */
-export function checkGuards(c: Catalog, required: Iterable<string>, outside?: Problem[]): Problem[] {
+export function checkGuards(c: Catalog, required: Iterable<string>, outside?: Problem[], lines?: string[]): Problem[] {
   const seenOwners = new Set<string>();
+  const deadCounter = { n: 0 };
   return [...new Set([...c.specs.guards.keys(), ...required])].flatMap((name) => {
     try {
       const guard = c.specs.guards.get(name) ?? reject("it is a function, and no guard");
@@ -179,9 +182,10 @@ export function checkGuards(c: Catalog, required: Iterable<string>, outside?: Pr
       const types = def.types.slice(0, -1);
       if (!same(guard.types, [...types, "Bool"])) reject("it has other inputs than the function");
       cover(c.specs.data, types, guard.clauses.map((r) => r.patterns), name);
-      const dead = c.deadOps.get(owner) ?? new Set<string>();
       for (const row of pairs(c, guard, def)) {
-        asks(c, row.guard, [{ expr: row.body, inDead: false }], dead);
+        const deadObs: DeadObligation[] = [];
+        asks(c, row.guard, [{ expr: row.body, inDead: false }], [], deadObs);
+        verifyDeadObligations(c, name, def, row, deadObs, lines, deadCounter);
         checkFalse(c, def, row);
       }
       return [];

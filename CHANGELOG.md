@@ -186,12 +186,13 @@ proved for 0.1.0 still counts. Outside those crates, this release fixes edge cas
   A forged `specs/Lib.antt` could make `requires fits` identically `false` (and thus every Rust
   return value vacuously provable) via an unused `let` overflow, a constant-overflowing `ltb` such
   as `4294967296 * 4294967296 < 2^64`, or a decoy `f_fits_here` shadowing `f_fits = false`.
-  `checker/core/guards.bend`, `checker/core/guard_proofs.ts`, and `checker/guards.ts` now allow a
-  dead `let` binding to justify only operations and calls that both the Bend program and
-  `src/kernel.rt` actually execute, require every `ltb` guard operand to be plausibly below `2^64` with numerals
-  below `2^64`, reject duplicate guards per function, and verify every open guard is proved
-  unreachable. This only affects forged or hand-edited `specs/Lib.antt` files; unmodified 0.1.0
-  crates are unaffected.
+  `checker/core/guards.bend` ignores dead `let` bindings and hands guarded functions with dead
+  `let` bindings to the fallback reader, where `checker/guards.ts` and `checker/dead_guards.ts`
+  allow an unused `let` to justify a guard only when Bend proves by `{==}` that the Bend program
+  computes that exact operation on those exact operands in that branch; guards also require every
+  `ltb` operand to be plausibly below `2^64` with numerals below `2^64`, reject duplicate guards
+  per function, and verify every open guard is proved unreachable. This only affects forged or
+  hand-edited `specs/Lib.antt` files; unmodified 0.1.0 crates are unaffected.
 * **Word-width checking in `checker/core/ranges.bend` could unify sentinel widths (`?`, `""`, `*`).**
   `rg_chosen` did not exclude sentinel width bases when rewriting an `elim` scrutinee to `0` or
   `p + 1`, so an unknown width `"?"` (such as `0 * 0`) could retype a `Word(1n)` value as

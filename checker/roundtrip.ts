@@ -442,7 +442,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     }
     for (const key of incomplete) checked.delete(key);
     account(c, report, checked);
-    if (!coreConfirmedAll) report.unread.push(...checkGuards(c, rows.guarded.values(), report.outside));
+    if (!coreConfirmedAll) report.unread.push(...checkGuards(c, rows.guarded.values(), report.outside, lines));
     // Unfolding one continuation is not evidence for its siblings.
     for (const [name, origin] of c.generated) {
       if (!/^(resume|apply|start)\./.test(origin) || !used.has(name)) continue;

@@ -26,6 +26,31 @@ function saysFalse(t: Tree): boolean {
   }
 }
 
+function treeUsesVar(t: Tree, v: string): boolean {
+  switch (t.k) {
+    case "Nm": return t.s === v;
+    case "Pa": return treeUsesVar(t.t, v);
+    case "Ap":
+    case "ApNl": return treeUsesVar(t.f, v) || treeUsesVar(t.x, v);
+    case "Op": return treeUsesVar(t.x, v) || treeUsesVar(t.y, v);
+    case "Le": return (treeUsesVar(t.t, t.v) && treeUsesVar(t.x, v)) || (t.v !== v && treeUsesVar(t.t, v));
+    case "El": return treeUsesVar(t.x, v) || t.arms.some((a) => !a.vs.includes(v) && treeUsesVar(a.body, v));
+    default: return false;
+  }
+}
+
+function hasDeadLet(t: Tree): boolean {
+  switch (t.k) {
+    case "Pa": return hasDeadLet(t.t);
+    case "Ap":
+    case "ApNl": return hasDeadLet(t.f) || hasDeadLet(t.x);
+    case "Op": return hasDeadLet(t.x) || hasDeadLet(t.y);
+    case "Le": return !treeUsesVar(t.t, t.v) || hasDeadLet(t.x) || hasDeadLet(t.t);
+    case "El": return hasDeadLet(t.x) || t.arms.some((a) => hasDeadLet(a.body));
+    default: return false;
+  }
+}
+
 export class Guards {
   /** The guards that say false for some input, by their functions. */
   private readonly open = new Map<string, string>();
@@ -34,13 +59,9 @@ export class Guards {
   /** Bend reads a file in order, and these need the `mean_*` of the guards. */
   private readonly last: string[] = [];
   private readonly defs: Map<string, DefAst>;
+  private readonly deadOwner?: string;
 
-  constructor(
-    sf: SpecFileAst,
-    private readonly functions: string[],
-    private readonly required: string[],
-    private readonly deadOps: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
-  ) {
+  constructor(sf: SpecFileAst, private readonly functions: string[], private readonly required: string[]) {
     const defs = collectDefs(sf);
     this.defs = new Map(defs.map((d) => [d.name, d]));
     const names = new Set(defs.map((d) => d.name));
@@ -50,6 +71,8 @@ export class Guards {
       if (!owner || !names.has(owner) || functions.includes(d.name)) continue;
       if (seenOwners.has(owner)) reject(`duplicate guard for ${owner}`);
       seenOwners.add(owner);
+      const ownerDef = this.defs.get(owner);
+      if (!this.deadOwner && ownerDef?.eqs.some((e) => hasDeadLet(e.r))) this.deadOwner = owner;
       if (!d.eqs.some((e) => saysFalse(e.r))) continue;
       this.open.set(owner, d.name);
       this.order.push(d.name);
@@ -121,20 +144,15 @@ def never_${guard}_${constructor}(${params.join(", ")}):\n  {==}\n`;
   }
 
   proofs(): string[] {
+    if (this.deadOwner) throw new FallbackReason(`unused let binding in guarded function ${this.deadOwner}`);
     const missing = [...this.open.keys()][0];
     if (missing) throw new FallbackReason(`the guard of ${missing} rules out an input`);
     const unproven = this.order.find((g) => !this.proven.has(g));
     if (unproven) reject(`guard ${unproven} was not proved unreachable`);
     const functions = strings(this.functions);
-    const deadEntries = [...this.deadOps.entries()]
-      .filter(([, ops]) => ops.size > 0)
-      .map(([fn, ops]) => `DeadAllow{${quote(fn)}, ${strings([...ops].sort())}}`);
-    const guardsCheck = deadEntries.length
-      ? `guards_ok_dead(spec(), ${functions}, ${strings(new Set(this.required))}, [${deadEntries.join(", ")}])`
-      : `guards_ok(spec(), ${functions}, ${strings(new Set(this.required))})`;
     return [
       ...this.last,
-      `def file_guards_ok() -> {${guardsCheck} == True{} : Bool}:\n  {==}\n`,
+      `def file_guards_ok() -> {guards_ok(spec(), ${functions}, ${strings(new Set(this.required))}) == True{} : Bool}:\n  {==}\n`,
       `def file_rules_out() -> {rules_out(spec(), ${functions}) == ${strings(this.order)} : List<&2, String>}:\n  {==}\n`,
     ];
   }
