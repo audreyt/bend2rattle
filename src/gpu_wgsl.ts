@@ -161,7 +161,7 @@ fn spawn(fid: u32, node: u32, slot: u32) -> u32 {
 // A task that already owns a yield node reuses it, growing its capacity by 2x when the stack deepens.
 fn pause() {
   if (dead || atomicLoad(&ctl[0]) != 0u) { pc = HALT; return; }
-  let need = (HDR + sp + NODE - 1u) / NODE;
+  ${heap ? "let extra = 1u + loc_have * 2u;\n  let need = (HDR + sp + extra + NODE - 1u) / NODE;" : "let need = (HDR + sp + NODE - 1u) / NODE;"}
   var first = y_node;
   var cap = y_cap;
   if (t_solo == 1u) {
@@ -170,7 +170,7 @@ fn pause() {
     if (1u >= P.nodeCap || need > P.nodeCap - 1u) { fail(3u); return; }
     atomicStore(&ctl[2], 1u + need);
   } else if (first == 0u || cap < need) {
-    let max_need = (HDR + STACK + NODE - 1u) / NODE;
+    let max_need = (HDR + STACK + ${heap ? "17u + " : ""}NODE - 1u) / NODE;
     cap = min(max_need, select(need, max(need, cap * 2u), cap > 0u));
     first = atomicAdd(&ctl[2], cap);
     if (first >= P.nodeCap || cap > P.nodeCap - first) { fail(3u); return; }
@@ -179,7 +179,12 @@ fn pause() {
   let at = first * NODE;
   let head = array<u32, 10>(cap, pc, t_parent, t_slot, t_gen, solo, t_id, t_width, sp, fp);
   for (var k = 0u; k < HDR; k++) { atomicStore(&nodes[at + k], head[k]); }
-  for (var k = 0u; k < sp; k++) { atomicStore(&nodes[at + HDR + k], S[k]); }
+  for (var k = 0u; k < sp; k++) { atomicStore(&nodes[at + HDR + k], S[k]); }${heap ? `
+  atomicStore(&nodes[at + HDR + sp], loc_live | (loc_have << 8u) | (loc_in << 16u));
+  for (var k = 0u; k < loc_have; k++) {
+    atomicStore(&nodes[at + HDR + sp + 1u + k], loc_at[k]);
+    atomicStore(&nodes[at + HDR + sp + 1u + loc_have + k], loc_sz[k]);
+  }` : ""}
   let task = push(YIELD, 0u, 0u, 0u, 0u, 0u);
   if (!dead) {
     tout[task + 6u] = first;
@@ -191,7 +196,7 @@ fn pause() {
 
 // A lane takes one task. A task that goes on after a fork takes its stack back from
 // the node; any other starts with its arguments in the first frame.
-const step = (entries: readonly Entry[]) => `@compute @workgroup_size(64)
+const step = (entries: readonly Entry[], heap: boolean) => `@compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u || atomicLoad(&ctl[6]) != 0u) { return; }
   let by_lane = select(P.slice, 0xffffffffu, P.slice == 0u);
@@ -218,7 +223,17 @@ fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
     t_width = atomicLoad(&nodes[cur + 7u]);
     sp = atomicLoad(&nodes[cur + 8u]);
     fp = atomicLoad(&nodes[cur + 9u]);
-    for (var k = 0u; k < sp; k++) { S[k] = atomicLoad(&nodes[cur + HDR + k]); }
+    for (var k = 0u; k < sp; k++) { S[k] = atomicLoad(&nodes[cur + HDR + k]); }${heap ? `
+    if (fid == YIELD) {
+      let loc = atomicLoad(&nodes[cur + HDR + sp]);
+      loc_live = loc & 0xffu;
+      loc_have = (loc >> 8u) & 0xffu;
+      loc_in = loc >> 16u;
+      for (var k = 0u; k < loc_have; k++) {
+        loc_at[k] = atomicLoad(&nodes[cur + HDR + sp + 1u + k]);
+        loc_sz[k] = atomicLoad(&nodes[cur + HDR + sp + 1u + loc_have + k]);
+      }
+    }` : ""}
   } else {
     t_parent = tin[at + 1u];
     t_slot = tin[at + 2u];
@@ -262,6 +277,6 @@ export function shader(s: Shader): string {
     `// The kernel of ${s.fn}!. Written by bend2rattle; do not edit.`,
     BUFFERS, s.heap ? HEAP : "", ...consts.map((c) => `const ${c};`), `var<private> ret: array<u32, ${s.ret}>;`,
     STATE, fork(s.heap), s.heap ? ARRAYS : "", OPERATIONS, FLOATS,
-    ...s.functions, ...segments, run, step(s.entries),
+    ...s.functions, ...segments, run, step(s.entries, s.heap),
   ].filter((part) => part !== "").join("\n");
 }

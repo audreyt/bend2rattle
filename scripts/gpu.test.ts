@@ -210,6 +210,29 @@ def scratch_many(+n: Nat, +k: U32, +acc: U32) -> U32:
 def scratch(+n: Nat) -> U32:
   scratch_many!(n, 1, 0)
 
+def scratch_work(+m: Nat, +k: U32, a: Array<U32>) -> Array<U32>:
+  match m:
+    case 0n:
+      a
+    case 1n+p:
+      scratch_work(p, k, Array.set(U32, a, U32.and(U32.from_nat(p), 1023), U32.add(k, U32.from_nat(p))))
+
+def scratch_step(+m: Nat, +k: U32) -> U32:
+  a = Array.new(U32, 10n, k)
+  b = scratch_work(m, k, a)
+  scratch_snd(Array.get(U32, b, 0))
+
+def scratch_par(+d: Nat, +i: U32, +m: Nat) -> U32:
+  match d:
+    case 0n:
+      scratch_step(m, i)
+    case 1n+p:
+      a b = scratch_par(p, U32.mul(i, 2), m) scratch_par(p, U32.add(U32.mul(i, 2), 1), m)
+      U32.add(a, b)
+
+def scratch_pause(+d: Nat, +m: Nat) -> U32:
+  scratch_par!(d, 0, m)
+
 def tail_fill(+n: Nat, +i: U32, a: Array<U32>) -> Array<U32>:
   match n:
     case 0n:
@@ -657,6 +680,44 @@ test("reuses scratch arrays in flat functions and respects maxBuffer", async () 
   expect(tight.gpu).toBe(tight.wasm);
   expect(tight.ran.map((r) => r.where)).toEqual(["wasm"]);
   expect(tight.ran[0]!.reason).toContain("heap");
+});
+
+test("reuses scratch arrays across many GPU pauses within a small heapCap", async () => {
+  const res = await evalPage(`(async () => {
+    const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const { default: K } = await import("/out/wasm/index.js");
+    const flatK = ks.find((x) => x.fn === "scratch_many");
+    const segK = ks.find((x) => x.fn === "scratch_par");
+    const g = await openGpu({ target: 1, slice: 4 });
+    const tryRun = async (k, args) => {
+      try {
+        const r = await g.run(k, new Uint32Array(args), new Uint32Array(0), 2048);
+        return { got: r.answer[0], dispatches: r.dispatches };
+      } catch (e) {
+        if (!(e instanceof GpuUnavailable)) throw e;
+        return { refused: e.message };
+      }
+    };
+    try {
+      const flat = await tryRun(flatK, [32, 1, 0]);
+      const seg = await tryRun(segK, [4, 0, 32]);
+      return { flat, flatExp: K.scratch(32), seg, segExp: K.scratch_pause(4, 32) };
+    } finally {
+      g.close();
+    }
+  })()`) as {
+    flat: { got?: number; dispatches?: number; refused?: string };
+    flatExp: number;
+    seg: { got?: number; dispatches?: number; refused?: string };
+    segExp: number;
+  };
+  expect(res.flat.refused).toBeUndefined();
+  expect(res.flat.got).toBe(res.flatExp);
+  expect(res.flat.dispatches).toBeGreaterThanOrEqual(8);
+  expect(res.seg.refused).toBeUndefined();
+  expect(res.seg.got).toBe(res.segExp);
+  expect(res.seg.dispatches).toBeGreaterThanOrEqual(40);
 });
 
 test("reuses join nodes across sequential rounds on the GPU", async () => {

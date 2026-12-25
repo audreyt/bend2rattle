@@ -52,10 +52,10 @@ fn arr_or(start: u32, log: u32, i: u32, v: u32) { _ = atomicOr(&heap[arr_at(star
 fn arr_xor(start: u32, log: u32, i: u32, v: u32) { _ = atomicXor(&heap[arr_at(start, log, i, 8u)], v); }
 
 // Scratch arrays of a flat function whose return type holds no array die when it
-// returns. Keeping up to 8 freed blocks in private memory lets a lane reuse them across
-// calls in the same dispatch without bumping ctl[3]. No other task can ever see them
-// (arrays hold one-word items, flat functions never fork, and var<private> ends with
-// the dispatch), and shadow marks belong to this same t_id.
+// returns. Keeping up to 8 freed blocks in private memory (and saving them in the
+// task's yield node across pauses) lets a task reuse them across calls without bumping
+// ctl[3]. No other task can ever see them (arrays hold one-word items, flat functions
+// never share them across a fork, and a yielded task resumes with the same t_id).
 var<private> loc_at: array<u32, 8>;
 var<private> loc_sz: array<u32, 8>;
 var<private> loc_live: u32;
