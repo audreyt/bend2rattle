@@ -97,6 +97,8 @@ class Specializer {
   private readonly groups = new Map<string, readonly string[]>();
   /** The functions that have others folded into them. */
   readonly folds = new Set<string>();
+  /** The names after `!` in calls that were expanded where they stood. */
+  readonly lostMarks = new Set<string>();
   private header = "";
   /** How many steps are left to expand the definition being entered. */
   private remaining = LIMIT;
@@ -121,6 +123,11 @@ class Specializer {
     const result = freshBinder(this.reserved, this.next);
     this.next = result.next;
     return result;
+  }
+
+  // The body takes the place of the call, so nothing is left to carry its `!`.
+  private expanded(ref: Extract<LTerm, { $: "Ref" }>): void {
+    if (ref.b) this.lostMarks.add(ref.k);
   }
 
   // A call can be folded back into its caller only inside one cycle.
@@ -259,8 +266,9 @@ class Specializer {
           return this.request(term, args, depth);
         }
         const generic = this.structural && this.callable(term.k);
-        if (generic) return this.open(generic, args, depth);
+        if (generic) return this.open(generic, args, depth, term.b ? term.k : undefined);
         if (!this.structural && isTemplateHelper(term.k)) {
+          this.expanded(term);
           return { node: suspend(templateHelper(this.bundle, term.k)), args };
         }
         // Curried roots already have an entry with all their arguments.
@@ -273,6 +281,7 @@ class Specializer {
             if (args.length === binders.length && this.structural.arrows(result).$ === "All") return proceed(term);
           }
           this.used.add(term.k);
+          this.expanded(term);
           return { node: suspend(helper.body), args };
         }
         const [domain, cond, yes, no, ...tail] = args;
@@ -281,6 +290,7 @@ class Specializer {
           const answer = this.structural?.program(result);
           const [outer, next] = tail;
           if (answer && outer && next) {
+            this.expanded(term);
             return this.goOn(answer, this.rest(next, depth), depth, (rest) => app(
               match([["True", this.reduce(yes, [outer, rest], depth + 1)], ["False", this.reduce(no, [outer, rest], depth + 1)]]),
               this.reduce(cond, [], depth + 1)));
@@ -575,9 +585,10 @@ class Specializer {
           this.pending.add({ ...def, name: worker, frame });
         }
         const inputs = args.slice(0, -2).map((a) => this.reduce(a, [], depth + 1));
-        return apply({ $: "Ref", k: worker }, [...inputs, tail ? head : rest]);
+        return apply({ ...ref, k: worker }, [...inputs, tail ? head : rest]);
       }
       if (!instance) this.used.add(name);
+      this.expanded(ref);
       return this.inline(def, binders, args, depth, next);
     }
     return call(args.slice(0, -2));
@@ -612,11 +623,13 @@ class Specializer {
 
   // Fix the erased arguments. A function that still takes or returns another
   // function is inlined; any other becomes one ordinary definition per type.
-  private open(def: Definition, args: readonly Suspension[], depth: number): LTerm {
+  // `bang` is the name after `!`, if the call has one.
+  private open(def: Definition, args: readonly Suspension[], depth: number, bang?: string): LTerm {
     const types = this.structural!;
     const { binders, result } = telescope(def.type);
+    const mark = bang !== undefined && { b: true };
     if (this.closures && result.$ === "Var" && this.reaches(def.name, def.name)) {
-      const product = this.product(def, binders, result.i, args, depth);
+      const product = this.product(def, binders, result.i, args, depth, bang);
       if (product) return product;
     }
     // An alias can expose a callback before the IO result. It needs the
@@ -626,7 +639,7 @@ class Specializer {
       this.used.add(def.name);
       this.programs.set(def.name, def);
       this.pending.add(def);
-      const call = this.tailCall({ $: "Ref", k: def.name }, args, depth);
+      const call = this.tailCall({ $: "Ref", k: def.name, ...mark }, args, depth);
       if (call) return call;
     }
     const inline = (): LTerm => {
@@ -634,6 +647,7 @@ class Specializer {
         throw new NeedsClosures(def.name, "recursive function that takes or returns a function");
       }
       this.used.add(def.name);
+      if (bang !== undefined) this.lostMarks.add(bang);
       return this.inline(def, binders, args, depth);
     };
     // Some recursion is written as a function and helpers that call it back.
@@ -686,6 +700,7 @@ class Specializer {
     // next application of twice descends into its captured function.
     if (args.length < binders.length && !this.reaches(def.name, def.name)) {
       this.used.add(def.name);
+      if (bang !== undefined) this.lostMarks.add(bang);
       return this.expand(def, binders, args, depth, true);
     }
     this.used.add(def.name);
@@ -709,7 +724,7 @@ class Specializer {
       this.pending.add(opened);
     }
     const live = args.filter((_, n) => n >= binders.length || !fixed[n]);
-    return live.reduce<LTerm>((f, x) => app(f, this.reduce(x, [], depth + 1)), { $: "Ref", k: label });
+    return live.reduce<LTerm>((f, x) => app(f, this.reduce(x, [], depth + 1)), { $: "Ref", k: label, ...mark });
   }
 
   // A result of the form forall R. (A -> B -> ... -> R) -> R is a
@@ -717,7 +732,7 @@ class Specializer {
   // continuation of each consumer. Only the indices may depend on a field.
   private product(
     def: Definition, binders: readonly Extract<LTerm, { $: "All" }>[], result: number,
-    args: readonly Suspension[], depth: number,
+    args: readonly Suspension[], depth: number, bang?: string,
   ): LTerm | undefined {
     const r = binders.at(-2);
     const k = binders.at(-1);
@@ -741,7 +756,7 @@ class Specializer {
     // its own name so it cannot be mistaken for the original helper.
     const name = this.structural!.names.generated(`product ${def.name}`, `${spelling(def.name)}.product`);
     this.used.add(def.name);
-    const value = this.open({ name, type, body: packed }, args.slice(0, prefix.length), depth + 1);
+    const value = this.open({ name, type, body: packed }, args.slice(0, prefix.length), depth + 1, bang);
     const consumer = this.fresh();
     const unpack = (x: LTerm, n: number): LTerm => {
       const last = n === params.length - 2;
@@ -879,7 +894,9 @@ class Specializer {
     }
     const f = this.reduce({ term: term.f, scope: inner }, args, depth + 1);
     if (kept.length === 0) return f;
-    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map((b) => b.q), v: kept.map((b) => b.v), f };
+    // The values were reduced where the let stands, so they still do not see each other.
+    return { $: "Let", k: kept.map((b) => b.k), i: kept.map((b) => b.i), q: kept.map((b) => b.q), v: kept.map((b) => b.v), f,
+      ...(term.p && { p: true }) };
   }
 
   private isProofValue(term: LTerm): boolean {
@@ -1129,5 +1146,6 @@ export function prepareDefinitions(
     /** The Base or kernel definition behind a generated name. */
     source: (name: string) => pass.source(name),
     folds: (source: string) => pass.folds.has(source),
+    lostMarks: (): ReadonlySet<string> => pass.lostMarks,
   };
 }

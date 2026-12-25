@@ -32,9 +32,11 @@ export type ListLiteral = { $: "Values"; element: "U32" | "Nat" | "F32" | "Char"
 
 export type LTerm =
   | { $: "Var"; k: string; i: number }
+  /** `b` when the source calls it as `f!(..)`. */
   | { $: "Ref"; k: string; b?: boolean }
   | { $: "Sub"; i: number; v: unknown; f: LTerm }
-  | { $: "Let"; k: string[]; i: number[]; q: Quant[]; v: LTerm[]; f: LTerm }
+  /** `p` for a source `a b = f(x) g(y)`. No value sees the name of another. */
+  | { $: "Let"; k: string[]; i: number[]; q: Quant[]; v: LTerm[]; f: LTerm; p?: boolean }
   | { $: "Typ"; g: LTerm }
   | { $: "Qnt" }
   | { $: "Qua"; q: Quant }
@@ -221,18 +223,23 @@ export async function importBend(compilerDir: string, structural = false): Promi
       const args: LTerm[] = [];
       let head: LTerm = t;
       for (; head.$ === "App"; head = head.f) args.unshift(head.x);
-      const template = head.$ === "Ref" ? origin.templates.get(head.k) : undefined;
+      const ref = head.$ === "Ref" ? head : undefined;
+      const template = ref && origin.templates.get(ref.k);
       const instance = template?.instances.get(args.slice(0, template.parameters).map((x) => closedKey(x, scope)).join("\n"));
       if (template && instance) {
-        return args.slice(template.parameters).reduce<LTerm>((f, x) => ({ $: "App", f, x: plain(x, scope, origin) as LTerm }), { $: "Ref", k: origin.rename(instance) });
+        return args.slice(template.parameters).reduce<LTerm>((f, x) => ({ $: "App", f, x: plain(x, scope, origin) as LTerm }),
+          { $: "Ref", k: origin.rename(instance), ...(ref?.b && { b: true }) });
       }
     }
     const inner = scope + (t.$ === "Lam" || t.$ === "All" ? 1 : t.$ === "Let" ? t.k.length : 0);
-    return Object.fromEntries(Object.entries(t).filter(([k]) => k !== "s").map(([k, v]) =>
+    const fields = Object.entries(t).filter(([k]) => k !== "s").map(([k, v]) =>
       [k, t.$ === "Let" && k === "v" ? t.v.map((x) => named(x, scope, origin))
         : k === "k" && GLOBAL.has(t.$) ? origin.rename(v as string)
         : k === "r" ? (v as string[]).map(origin.rename)
-        : plain(v, k === "f" || k === "B" ? inner : scope, origin)]));
+        : plain(v, k === "f" || k === "B" ? inner : scope, origin)]);
+    // Here a let with two names is still the source's. Later the translator makes such lets too.
+    if (t.$ === "Let" && t.k.length > 1) fields.push(["p", true]);
+    return Object.fromEntries(fields);
   };
   // How Bend writes a closed argument down, for which no binder counts.
   const closedKey = (term: LTerm, scope: number): string => JSON.stringify(term, (k, v: unknown) =>
