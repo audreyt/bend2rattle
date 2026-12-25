@@ -12,10 +12,14 @@ bun src/cli.ts --compiler-lock bend-compiler.lock.json \
   --kernel examples/probe.bend --crate-name probe --out out/probe
 ```
 
-Start with a fresh output directory. Repeat with `--check` to compare each
-expected file with the bytes on disk. That check does not remove or detect
-unrelated files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt`
-and `out/probe/bend2rattle.manifest.json` together.
+Writing to `--out` replaces previously generated subdirectories and files
+(`src/`, `specs/`, `proofs/`, `roundtrip/`, `wasm/`, `validation/`,
+`BUILD.bazel`, `bend2rattle.manifest.json`) while leaving unrelated files in
+place. If `--crate-name` is omitted, it is derived from the `--kernel`
+filename. Repeat with `--check` to compare each expected file with the bytes on
+disk; `--check` writes nothing and does not detect unrelated files. Read
+`out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt` and
+`out/probe/bend2rattle.manifest.json` together.
 
 For `String.starts_with(s, p)`, either `String` operand can be a parameter
 or a literal. Run `bash scripts/prefix.sh --rust` to check the
@@ -95,6 +99,8 @@ reference evaluation and does not establish purity or termination.
   polymorphism.
 * `--allow-unproved-laws` permits open law headers for exploration. A manifest with
   `bend_proof_verified: true` records a Bend check, not a Rattle verdict.
+* `--closures` and `--dependent` do not translate `--laws`; use
+  `--structural --laws LAWS.bend` to translate laws.
 * `--wire` adds handwritten target code. The example wire accepts natural numbers up
   to `2^53 - 1`. That input bound alone does not establish that intermediate
-  arithmetic fits or that subtraction is safe.
+  addition or multiplication fits in `u64` (`Nat.sub` saturates at `0`).
