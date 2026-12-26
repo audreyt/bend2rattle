@@ -9,6 +9,65 @@ It is a reconstruction from public Hub metadata, **not an authenticated
 copy of the original December 24 job list**. The separate module/control
 measurement below is not a package survey.
 
+### Paired package results (2026-12-26)
+
+With the same inputs, five more packages passed complete read-back and
+four more passed without the TypeScript reader. No package that passed
+a stage in the first run lost that pass in the second.
+
+| Stage | 0.3.0 (`1a7fcc7`) | Development (`e79c160`) |
+| --- | ---: | ---: |
+| Translation with at least one runtime definition | 166 / 270 | 166 / 270 |
+| Complete read-back | 98 / 166 | 103 / 166 |
+| Core only, among complete read-backs | 51 / 98 | 55 / 103 |
+| All declared source laws checked by Bend | 50 / 56 | 50 / 56 |
+| All emitted laws proved by AnTT with both source checks | 27 / 29 | 27 / 29 |
+| Rattle machine-code verdict | Not run | Not run |
+
+Each denominator is the number of **attempts** at that stage, not the
+number of packages that declared a law. Across all 385 origins, complete
+read-back went from 25.5% to 26.8%, core only from 13.2% to 14.3%.
+Preflight excluded the same 115 inputs from compilation: 65 missing
+dependencies or files, 45 unsafe inputs, three over a limit and two without
+an entry point. Of the other 270, 46 emitted no runtime definitions, 54
+failed translation, two timed out and two hit the memory limit.
+
+Among the 166 translations, the read-back failures broke down as follows:
+51 → 43 rejections, 14 → 16 memory limits and three → four timeouts.
+These counts depend on the host and budgets. A failure is not a refutation.
+The passing source rows account for 933 of 1,037 inventoried laws in each
+run; the passing AnTT rows account for 591 of 612 emitted laws with a
+separate law file. This gives credit for whole passing rows only.
+
+### Reproduce the comparison
+
+The snapshot takes the 1,979 entries at or before `1798090784735` ms UTC
+from BendHub's public index, newest first. Keep the first occurrence of
+each project name (or hash for unnamed objects). Of 618 projects, 389 had
+neither `native` nor `native_via`; four of those listed over 150 files.
+For each of the 385 remaining hashes, stage the original manifest as
+`$STORE/<hash>/.manifest` and each published file below the same directory.
+The only extra dependency objects in this run were
+`0x040b6c79c72da50288552227f006b061` and
+`0x6c784a08486e2e02415e89c5249e9e8a`. We supplied no additional alias file.
+The independent byte audit verified all 387 manifests and all 2,556 files,
+including 2,285 Bend files. A match authenticates bytes, not their safety.
+
+Use a fresh checkout at each measured revision. Bring in just the survey
+files from `3104a33` with `git restore --source=3104a33 --worktree -- 'scripts/bendhub*.ts' 'docs/bendhub*.json'`.
+Run the last command below with that revision's SHA and a fresh output
+directory. Both runs used one worker, Bun 1.4.4 on macOS arm64, the pinned
+Bend compiler and the same AnTT binary. `meta.json` records all tool digests.
+Compare revisions, not `--version`: the development checkout still reported
+0.3.0. The later `--hashes` command is a separate preflight.
+
+| SHA-256 of the measured output | `1a7fcc7` | `e79c160` |
+| --- | --- | --- |
+| `rows.jsonl` | `c15bb1ba86bb263f3891084ee30fefdb3f2c9d23cb828d2fb3810232f0c525e1` | `58adde84368ffa0d5cbce5ea69b273755dc186e7615d884ca778b07234866688` |
+| `summary.json` | `299ae13dd4dc1affe397854c975745e8aca7dc17de20ae422f0e1b59189ac604` | `a50d4845f5274576ffb2e5714a9c762462409ad0f939f45877bd146a3680dea6` |
+
+### Commands and input rules
+
 ```sh
 bun scripts/bendhub.ts --cohort docs/bendhub-packages.json --store "$STORE" --hashes "$FRESH_HASH_LEDGER"
 bun scripts/bendhub.ts --cohort docs/bendhub-packages.json --store "$STORE" --verify-inputs
@@ -27,7 +86,7 @@ matched case-sensitively, even on a case-insensitive volume. Missing
 assets, wrong hashes, unsafe file types and audit bounds do not get a
 green status. The hash audit permits files up to 16 MiB (1 GiB total),
 so it can authenticate inputs too large for the 1 MiB translation gate.
-Re-audit at source-ready; data present in staging may change before then.
+Audit the final snapshot, not an incomplete download.
 
 Use the identical cohort, runner, store and optional alias map for candidate
 comparisons. One origin is one denominator unit even if unavailable, unsafe,

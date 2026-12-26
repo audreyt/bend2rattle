@@ -456,6 +456,8 @@ for the cost of the additional checks.
   the decision.
 * [Read a receipt](docs/receipt.md): check one translation against the
   original files and see which checks ran.
+* [BendHub comparison](docs/bendhub.md): see what translated, read back
+  and was proved on the same 385 package origins, including skipped inputs.
 * [Structural mode](docs/structural.md): how types, functions, closures, IO and
   arrays look in Rattle.
 * [WebAssembly and WebGPU](docs/wasm.md): call your functions from a web page, and run what Bend

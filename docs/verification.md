@@ -186,6 +186,12 @@ tokenizer or numerical inference. Neither comparison runs Rattle.
 
 ## Packages from BendHub
 
+For the [paired 385-origin survey](bendhub.md#paired-package-results-2026-12-26),
+we reran 0.3.0 and the development code on a single reconstructed list with
+fixed resource limits. Its entry selection and preflight rules differ from
+the historical run below. Compare the two arms of that survey, not their
+raw counts with the December 24 results.
+
 How does it do with programs that we did not pick? On 2026-12-24 we took the newest version of each
 project on [BendHub](https://hub.bend-lang.com) without C or JavaScript, 389 of 618. We left out 4
 for their size, and tried `--structural` on the other 385. If a package has a `LAWS.bend` about its own

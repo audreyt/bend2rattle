@@ -15,6 +15,9 @@
 * `b2r lean` now emits concrete lists and proves all 13 laws of the list
   and tree example with Lean 4.37.1 and `Std`. Removing the sorted-input
   premise from insertion makes verification fail.
+* The offline BendHub survey records failures and unattempted stages as
+  well as passes. In a paired run on 385 package origins, complete
+  read-backs rose from 98 to 103 and core-only read-backs from 51 to 55.
 
 ## 0.3.0 (2026-12-26)
 
