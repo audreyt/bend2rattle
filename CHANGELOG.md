@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+* `b2r verify` checks a fresh translation and its AnTT proofs. Bind an
+  external theorem to a source law by file and declaration. The generated
+  signature must accept the proof. Count the law once, even if the client
+  also proves it separately. Success and refusal records have v1 formats.
+* Test a rule change against a named law or a client proof. A rejected
+  proof term is not a refutation: a `TypeMismatch` mutation also needs
+  a concrete changed answer on all three execution paths.
+* Compare mixed `Nat`, `Bool`, `U32` and `F32` cases across native Bend,
+  the Rust projection and Wasm. Compare non-NaNs bit for bit, including
+  the sign of zero. These tests do not establish binary equivalence.
+* Wasm modules expose the original word codec as `stock`, use direct
+  scalar exports where possible and offer `batch` for typed columns.
+  `bun run bench:abi` measures all three paths on the same inputs.
+* Read back nested list patterns with carried counters and keep independent
+  functions in the core when large constants require the reader. Inline
+  laws now accept the pinned IEEE ghost imports. An `F32` quantifier still
+  needs a checked type correspondence before the core can claim it.
+
 ## 0.4.0 (2026-12-26)
 
 This release separates three questions: did the translation

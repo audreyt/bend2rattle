@@ -34,6 +34,9 @@ It refuses to replace an existing file. A failed check exits nonzero,
 writes a diagnostic to stderr and issues no success report. Always check
 the exit status: an older file at that path is not a result for this run.
 
+For machine-readable output, see the [v1 success and refusal contracts](assurance-v1.md).
+Read `stage` and `kind` on failure, not the English text of `reason`.
+
 ## Read the evidence
 
 In [`finance.bend`](../examples/reserve/finance.bend), each bill is paid
@@ -75,10 +78,13 @@ The cases file is a nonempty JSON array, for example:
 [{"fn":"after_two_months","args":[120,80,40,1],"expected":80}]
 ```
 
-The first comparison interface takes self-contained kernels importing
-only Base, with scalar `Nat` inputs and output. Supply unsigned integer
-literals from 0 through `2^48 - 1`, without fractions or exponents, and
-stay inside the arithmetic bounds throughout.
+The comparison interface takes self-contained kernels importing only
+Base. Arguments and results can mix `Nat`, `U32`, `Bool` and `F32`.
+For `Nat` supply unsigned integer literals from 0 through `2^48 - 1`,
+without fractions or exponents, and stay inside the arithmetic bounds
+throughout. Write binary32 as `{"f32":"0x80000000"}` for negative zero,
+for example. NaNs compare as a class; signed zeros differ. See
+[typed comparisons](typed-comparison.md) for exact encoding and limits.
 Wrong arity, unsupported types, missing targets or any mismatch fail
 the comparison. The [broader Wasm interface](wasm.md) supports more types
 than this test driver.

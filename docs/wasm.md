@@ -19,12 +19,56 @@ lists.sort(list([3, 1, 2])); // {$: "Con", head: 1, tail: {$: "Con", head: 2, ..
 | --- | --- |
 | `index.js`, `index.d.ts` | The functions of your file, and their types for TypeScript |
 | `index.wasm` | The compiled module. It imports nothing, unless your program has a `!` |
-| `host.js` | Turns JavaScript values into words for the module, and back |
+| `host.js` | Checks JavaScript arguments and calls scalar exports or the word codec |
+| `batch.js` | Packs typed columns for a single dispatch when batch exports are available |
 | `kernel.rs`, `lib.rs` | The Rust that `index.wasm` is made of |
 | `gpu.js`, `gpu-host.js`, `kernels.js` | Only if your program has a `!`: [what runs on a GPU](#on-a-gpu) |
 
 Serve the `.js` files and `index.wasm` together. `--check` compares all but `index.wasm`, because
 another version of `rustc` gives other bytes. Set `RUSTC` to use a compiler that is not on your path.
+
+## Scalar calls and batches
+
+Use the default export as before. In a module without GPU callbacks,
+eligible scalar signatures (`Bool`, `Nat`, `U32`, `F32`, no proof slots)
+go straight into Wasm registers. `stock` always uses the original word
+codec. Use it to compare results or diagnose a performance change.
+
+For a sequence of independent calls, import `batch`. Each argument is
+one column, and the result is a new typed array. This example uses
+the [library rule](../examples/reserve/finance.bend) built by
+[these commands](verify.md#use-the-same-rule-in-a-browser):
+
+```js
+import library, { batch, stock } from "./out/reserve/wasm/index.js";
+
+library.after_two_months(120, 80, 40, 1); // 80
+stock.after_two_months(120, 80, 40, 1);   // 80
+const balances = batch.after_two_months(
+  Float64Array.of(120, 120), Float64Array.of(80, 80),
+  Float64Array.of(40, 25), Float64Array.of(1, 16),
+); // Float64Array [80, 95]
+```
+
+| Scalar | Column type | Values |
+| --- | --- | --- |
+| `Bool` | `Uint8Array` | 0 or 1 |
+| `U32` | `Uint32Array` | Unsigned 32-bit integers |
+| `Nat` | `Float64Array` | Integers from 0 to `2^53 - 1` |
+| `F32` | `Float32Array` | IEEE binary32, with the same NaN input policy as the scalar host |
+
+Only nonempty first-order parameter lists of eligible scalars with a
+scalar answer have a batch method. Check the generated `index.d.ts`;
+omitted functions don't silently loop over JS calls. Columns must have
+equal lengths. An empty batch returns an empty column. For nonempty input
+the host copies the columns into a reusable workspace, calls the Wasm
+batch kernel **once**, and copies the result out. The workspace does not
+alias your returned array. A failed call returns no partial answers.
+Typed array constructors convert values before the API sees them; check
+raw input before constructing a column if wrapping would be a mistake.
+
+For timings, see the [ABI benchmark](abi-benchmark.md). These paths
+share generated code and are not independent correctness proofs.
 
 ## Values
 
