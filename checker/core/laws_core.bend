@@ -656,28 +656,54 @@ def tpl_key(ts: List<&2, String>) -> String:
   match ts:
     case Nil{}: ""
     case t <> r: cat(["~", t, tpl_key(r)])
-# A term gives one value, and a list of arguments gives the value of each.
-def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>) -> List<&2, Val<Ty, El(ops)>>:
+def expected(ts: List<&2, Ty>) -> Ty:
+  match ts:
+    case Nil{}: Bad{}
+    case t <> _: t
+def item_types(items: BT, +elem: Ty) -> List<&2, Ty>:
+  match items:
+    case BTOne{_, _}: [elem]
+    case BTMore{_, _, r}: elem <> item_types(r, elem)
+    case _: Nil{}
+def bend_list(+ops: Ops, +ty: Ty, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:
+  match xs:
+    case Nil{}: bend_ctr(ops, ty, "Nil", [])
+    case x <> r: bend_ctr(ops, ty, "Con", [x, bend_list(ops, ty, r)])
+# Propagate the context into each constructor, including [] and None{}.
+# The enclosing call or equality still checks the resulting Val tags.
+def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>, +ts: List<&2, Ty>) -> List<&2, Val<Ty, El(ops)>>:
   match t:
     case BVar{+s}: [Maybe.default(&2, Val<Ty, El(ops)>, look_env(Ty, El(ops), env, s), bad(ops))]
     case BNat{s}: [mk_num(ops, digits(s, 0n))]
     case BStr{s}: [bend_str(ops, s)]
-    case BSucc{x}: [bend_succ(ops, one_val(ops, eval_bt(ops, x, env)))]
-    case BCons{h, _, _, tl}: [bend_cons(ops, one_val(ops, eval_bt(ops, h, env)), one_val(ops, eval_bt(ops, tl, env)))]
-    case BCon{name, args}: [bend_ctr(ops, name, eval_bt(ops, args, env))]
-    case BCall{name, tpls, args}: [bend_call(ops, String.append(name, tpl_key(tpls)), eval_bt(ops, args, env))]
-    case BList{items}: [bend_list(ops, eval_bt(ops, items, env))]
+    case BSucc{x}: [bend_succ(ops, one_val(ops, eval_bt(ops, x, env, [Num{}])))]
+    case BCons{h, _, _, tl}:
+      +ty = expected(ts)
+      [bend_ctr(ops, ty, "Con", [one_val(ops, eval_bt(ops, h, env, bend_fields(ty, "Con"))), one_val(ops, eval_bt(ops, tl, env, [ty]))])]
+    case BCon{+name, args}:
+      +ty = expected(ts)
+      [bend_ctr(ops, ty, name, eval_bt(ops, args, env, bend_fields(ty, name)))]
+    case BCall{name, tpls, args}:
+      +key = String.append(name, tpl_key(tpls))
+      [bend_call(ops, key, eval_bt(ops, args, env, bend_params(key)))]
+    case BList{+items}:
+      +ty = expected(ts)
+      [bend_list(ops, ty, eval_bt(ops, items, env, item_types(items, expected(bend_fields(ty, "Con")))))]
     case BTNil{}: Nil{}
-    case BTOne{_, x}: [one_val(ops, eval_bt(ops, x, env))]
-    case BTMore{_, x, rest}: one_val(ops, eval_bt(ops, x, env)) <> eval_bt(ops, rest, env)
+    case BTOne{_, x}: [one_val(ops, eval_bt(ops, x, env, ts))]
+    case BTMore{_, x, rest}: one_val(ops, eval_bt(ops, x, env, ts)) <> eval_bt(ops, rest, env, List.tail(&2, Ty, ts))
 def says_bprop(+ops: Ops, +loose: Bool, p: BProp, +env: List<&2, Bind<Ty, El(ops)>>) -> Type:
   match p:
-    case BPEq{_, l, _, _, r, _, _, +ty, _}: same_val_at(ops, loose, bend_type_of(ty), one_val(ops, eval_bt(ops, l, env)), one_val(ops, eval_bt(ops, r, env)))
-    case BPNe{_, l, _, _, r, _, _, +ty, _}: diff_val_at(ops, loose, bend_type_of(ty), one_val(ops, eval_bt(ops, l, env)), one_val(ops, eval_bt(ops, r, env)))
+    case BPEq{_, l, _, _, r, _, _, ty, _}:
+      +t = bend_type_of(ty)
+      same_val_at(ops, loose, t, one_val(ops, eval_bt(ops, l, env, [t])), one_val(ops, eval_bt(ops, r, env, [t])))
+    case BPNe{_, l, _, _, r, _, _, ty, _}:
+      +t = bend_type_of(ty)
+      diff_val_at(ops, loose, t, one_val(ops, eval_bt(ops, l, env, [t])), one_val(ops, eval_bt(ops, r, env, [t])))
     case BPAnd{a, _, _, b}: Pair(says_bprop(ops, loose, a, env), says_bprop(ops, loose, b, env))
     case BPOrBar{a, _, _, b}: Or(says_bprop(ops, loose, a, env), says_bprop(ops, loose, b, env))
     case BPOrCall{a, _, b}: Or(says_bprop(ops, loose, a, env), says_bprop(ops, loose, b, env))
-    case BPPred{name, args}: bend_pred(ops, loose, name, eval_bt(ops, args, env))
+    case BPPred{+name, args}: bend_pred(ops, loose, name, eval_bt(ops, args, env, bend_params(name)))
 def for_val(+ops: Ops, q: BQ, +ty: Ty, k: Val<Ty, El(ops)> -> Type) -> Type:
   match q:
     case BQ0{}: @-x: El(ops, ty) -> k(Val{ty, x})

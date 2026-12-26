@@ -408,11 +408,11 @@ law proof.
 
 ### What you still trust
 
-For crates checked by `core`, you trust the **2,979-line Bend core**
+For crates checked by `core`, you trust the **3,005-line Bend core**
 (`checker/core/syntax.bend` 530 lines, `meaning.bend` 132 lines, `bin_spec.bend` 184 lines
 excluding proofs, `ranges.bend` 345 lines, `guards.bend` 405 lines,
 `contracts.bend` 359 lines, `f32.bend` 211 lines —
-2,166 lines for specs — and `laws_core.bend` 813 lines for laws), the per-crate table
+2,166 lines for specs — and `laws_core.bend` 839 lines for laws), the per-crate table
 of names, the crate and loader checks (`checker/crate.ts` and `checker/book.ts`,
 854 lines of TypeScript with all that they import)
 and Bend's checker. See [what the reader trusts](docs/roundtrip.md#what-is-trusted-now)

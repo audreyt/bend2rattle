@@ -10,6 +10,7 @@ import { reject } from "../source.ts";
 import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
+import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
 import { isBendData } from "./spec.ts";
 import {
   containerTypes,
@@ -1077,8 +1078,6 @@ function buildLawsCoreSource(
     ["Boo", { code: "Boo", antt: "Bool", bend: "Bool", el: "Bool", realEl: "Bool", kind: "builtin" }],
   ]);
   let textCode: string | undefined;
-  const listTypes: { code: string; elem: string; nilC: string; conC: string }[] = [];
-  const maybeTypes: { code: string; elem: string; noneC: string; someC: string }[] = [];
 
   // Pass 1: Text, kernel ADTs, proof records, plain L: ADTs
   for (const tname of [...neededTypes].sort()) {
@@ -1137,7 +1136,6 @@ function buildLawsCoreSource(
         types.set(code, {
           code, antt: tname, bend: fromK(el), el, realEl: el, kind: "list", elem: elemCode,
         });
-        listTypes.push({ code, elem: elemCode, nilC: nilC[0]![0], conC: conC[0]![0] });
         progress = true;
       } else if (entries.length === 2 && nilC.length === 1 && someC.length === 1) {
         const elemCode = tyByAntt.get(someC[0]![1][0]!);
@@ -1148,7 +1146,6 @@ function buildLawsCoreSource(
         types.set(code, {
           code, antt: tname, bend: fromK(el), el, realEl: el, kind: "maybe", elem: elemCode,
         });
-        maybeTypes.push({ code, elem: elemCode, noneC: nilC[0]![0], someC: someC[0]![0] });
         progress = true;
       } else if (entries.length === 1 && entries[0]![0].startsWith("Tuple") && entries[0]![1].length === 2) {
         const c0 = tyByAntt.get(entries[0]![1][0]!);
@@ -1172,17 +1169,11 @@ function buildLawsCoreSource(
   for (const tname of neededTypes) {
     if (!tyByAntt.has(tname)) fallback(`unsupported ADT ${tname}`);
   }
-  if (listTypes.length > 1) fallback("multiple List types in laws");
-  if (maybeTypes.length > 1) fallback("multiple Maybe types in laws");
 
   // Constructors table
   const ctrs = new Map<string, { bname: string; args: string[]; ret: string; kind: "plain" | "scon" | "proof_record" }>([
     ["true", { bname: "True", args: [], ret: "Boo", kind: "plain" }],
     ["false", { bname: "False", args: [], ret: "Boo", kind: "plain" }],
-  ]);
-  const bendCtrs = new Map<string, { bname: string; args: string[]; ret: string }>([
-    ["True", { bname: "True", args: [], ret: "Boo" }],
-    ["False", { bname: "False", args: [], ret: "Boo" }],
   ]);
   // A reserved constructor (e.g. Send) can receive Mk even if it does
   // not share its type's name. As in the ADT folds below, require the
@@ -1203,18 +1194,15 @@ function buildLawsCoreSource(
       if (info.kind === "string") {
         if (cname === "SNil") {
           ctrs.set(cname, { bname: "SNil", args: [], ret: code, kind: "plain" });
-          bendCtrs.set("SNil", { bname: "SNil", args: [], ret: code });
         } else if (cname === "SCon") {
           ctrs.set(cname, { bname: "SCon", args: fcodes, ret: code, kind: "scon" });
         }
       } else if (info.kind === "list") {
         const bname = fcodes.length === 0 ? "Nil" : "Con";
         ctrs.set(cname, { bname, args: fcodes, ret: code, kind: "plain" });
-        bendCtrs.set(bname, { bname, args: fcodes, ret: code });
       } else if (info.kind === "maybe") {
         const bname = fcodes.length === 0 ? "None" : "Some";
         ctrs.set(cname, { bname, args: fcodes, ret: code, kind: "plain" });
-        bendCtrs.set(bname, { bname, args: fcodes, ret: code });
       } else if (info.kind === "kernel") {
         const bendAdt = catalog.adtBend.get(tname) ?? tname;
         const kadts = kernelAdts.get(bendAdt)!;
@@ -1224,7 +1212,6 @@ function buildLawsCoreSource(
         // Skip constructors with erased Bend fields not present in AnTT.
         if (ctor && ctor.n !== fcodes.length) continue;
         ctrs.set(cname, { bname: `K.${bname}`, args: fcodes, ret: code, kind: "plain" });
-        bendCtrs.set(`${kernelPrefix}${bname}`, { bname: `K.${bname}`, args: fcodes, ret: code });
       } else if (info.kind === "laws_adt") {
         const bendAdt = catalog.adtBend.get(tname) ?? tname;
         const ladts = lawsAdts.get(bendAdt)!;
@@ -1233,10 +1220,8 @@ function buildLawsCoreSource(
         const ctor = decl?.$ === "ADT" ? decl.c.find((c) => c.k === `L:${bname}`) : undefined;
         if (ctor && ctor.n !== fcodes.length) continue;
         ctrs.set(cname, { bname: `L.${bname}`, args: fcodes, ret: code, kind: "plain" });
-        bendCtrs.set(bname, { bname: `L.${bname}`, args: fcodes, ret: code });
       } else if (info.kind === "pair") {
         ctrs.set(cname, { bname: "Tuple", args: fcodes, ret: code, kind: "plain" });
-        bendCtrs.set("Tuple", { bname: "Tuple", args: fcodes, ret: code });
       } else if (info.kind === "proof_record") {
         ctrs.set(cname, { bname: tname, args: fcodes, ret: code, kind: "proof_record" });
       }
@@ -1588,16 +1573,9 @@ function buildLawsCoreSource(
   }
 
   // Constructors, literals, functions
-  const listPat = (acodes: readonly string[]) => {
-    let pat = "Nil{}";
-    for (let i = acodes.length - 1; i >= 0; i--) pat = `Con{Val{${acodes[i]!}{}, a${i}}, ${pat}}`;
-    return pat;
-  };
-  const fieldsS = (n: number) => Array.from({ length: n }, (_, i) => `a${i}`).join(", ");
-
   const rtEntries: [string, string][] = [];
-  const bendCtrEntries: [string, string][] = [];
   const bendCallEntries: [string, string][] = [];
+  const bendParams: [string, string][] = [];
 
   const addRtEntry = (antt: string, hname: string) => {
     rtEntries.push([antt, `${hname}(ops, xs)`]);
@@ -1620,11 +1598,7 @@ function buildLawsCoreSource(
     addRtEntry(litName, hname);
   }
 
-  for (const [bendC, c] of bendCtrs) {
-    const hname = `bc_${bendC.replace(/\W/g, "_")}`;
-    out.push(`def ${hname}(-ops: Ops, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  match xs:\n    case ${listPat(c.args)}: Val{${c.ret}{}, ${c.bname}{${fieldsS(c.args.length)}}}\n    case _: bad(ops)\n`);
-    bendCtrEntries.push([bendC, `${hname}(ops, xs)`]);
-  }
+  out.push(bendConstructors(ctrs.values(), kernelPrefix));
 
   const emitOpsFn = (hname: string, fld: string, acodes: readonly string[], rcode: string, swap = false) => {
     const callExpr = acodes.length === 0 ? "fn" : swap ? "fn(a1, a0)" : `fn(${fieldsS(acodes.length)})`;
@@ -1658,16 +1632,19 @@ function buildLawsCoreSource(
     emitOpsFn(hname, `p_${pname}`, acodes, rcode);
     addRtEntry(pname, hname);
     bendCallEntries.push([bname, `${hname}(ops, xs)`]);
+    bendParams.push([bname, typeList(acodes)]);
   }
   emitOpsFn("p_geb", "p_leb", ["Num", "Num"], "Boo", true);
   bendCallEntries.push(["Nat.is_ge", "p_geb(ops, xs)"]);
   emitOpsFn("p_gtb", "p_ltb", ["Num", "Num"], "Boo", true);
   bendCallEntries.push(["Nat.is_gt", "p_gtb(ops, xs)"]);
+  for (const cmp of ["Nat.is_ge", "Nat.is_gt"]) bendParams.push([cmp, typeList(["Num", "Num"])]);
 
   for (const [, [bname, acode, rcode, fld]] of Object.entries(ANTT_OPS)) {
     const hname = `opfn_${fld}`;
     emitOpsFn(hname, fld, [acode, acode], rcode);
     bendCallEntries.push([bname, `${hname}(ops, xs)`]);
+    bendParams.push([bname, typeList([acode, acode])]);
   }
 
   for (const f of funcs.values()) {
@@ -1675,6 +1652,7 @@ function buildLawsCoreSource(
     emitOpsFn(hname, f.field, f.args, f.ret);
     addRtEntry(f.antt, hname);
     bendCallEntries.push([f.bendKey, `${hname}(ops, xs)`]);
+    bendParams.push([f.bendKey, typeList(f.args)]);
   }
 
   // name_val via trie
@@ -1752,35 +1730,10 @@ function buildLawsCoreSource(
   }
   out.push(`def op_val(+ops: Ops, +o: String, +x: Val<Ty, El(ops)>, +y: Val<Ty, El(ops)>) -> Val<Ty, El(ops)>:\n  ${opChain}\n`);
 
-  // Bend helpers: bend_str, bend_cons, bend_list, bend_ctr, bend_call, bend_pred
+  // Bend helpers: bend_str, bend_call, bend_pred
   out.push(textCode
     ? `def bend_str(-ops: Ops, s: String) -> Val<Ty, El(ops)>:\n  Val{${textCode}{}, s}\n`
     : `def bend_str(-ops: Ops, s: String) -> Val<Ty, El(ops)>:\n  bad(ops)\n`);
-
-  if (listTypes.length) {
-    const { code: lc, elem: ec } = listTypes[0]!;
-    out.push(
-      `def bend_cons(-ops: Ops, h: Val<Ty, El(ops)>, tl: Val<Ty, El(ops)>) -> Val<Ty, El(ops)>:\n` +
-      `  match h tl:\n` +
-      `    case Val{${ec}{}, x} Val{${lc}{}, xs}: Val{${lc}{}, Con{x, xs}}\n` +
-      `    case _ _: bad(ops)\n`,
-    );
-    out.push(
-      `def bend_list(-ops: Ops, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n` +
-      `  match xs:\n` +
-      `    case Nil{}: Val{${lc}{}, Nil{}}\n` +
-      `    case Con{h, r}: bend_cons(ops, h, bend_list(ops, r))\n`,
-    );
-  } else {
-    out.push(`def bend_cons(-ops: Ops, h: Val<Ty, El(ops)>, tl: Val<Ty, El(ops)>) -> Val<Ty, El(ops)>:\n  bad(ops)\n`);
-    out.push(`def bend_list(-ops: Ops, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  bad(ops)\n`);
-  }
-
-  emitTrieDispatch(
-    out, "bend_ctr_t", "Val<Ty, El(ops)>",
-    "+ops: Ops, +xs: List<&2, Val<Ty, El(ops)>>", "ops, xs", "bad(ops)", bendCtrEntries,
-  );
-  out.push(`def bend_ctr(+ops: Ops, +s: String, +xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  bend_ctr_t(ops, xs, s)\n`);
 
   emitTrieDispatch(
     out, "bend_call_t", "Val<Ty, El(ops)>",
@@ -1821,6 +1774,7 @@ function buildLawsCoreSource(
     if (usedPreds.length > 1) fallback("multiple predicates in laws");
     const [pname, pinfo] = usedPreds[0]!;
     const pcode = [...types.values()].find((ti) => ti.bend === pinfo.params[0]![1])!.code;
+    bendParams.push([pname, typeList([pcode])]);
     out.push(
       `def pred_${pname}(+ops: Ops, loose: Bool, xs: List<&2, Val<Ty, El(ops)>>) -> Type:\n` +
       `  match xs:\n` +
@@ -1834,6 +1788,8 @@ function buildLawsCoreSource(
       `  bend_pred_go(String.eq(s, ${quote(pname)}), ops, loose, xs)\n`,
     );
   }
+
+  emitTrieDispatch(out, "bend_params", "List<&2, Ty>", "", "", "Nil{}", bendParams);
 
   // Limit helpers (verified against specs/Lib.antt and proved true for every value of the Bend type).
   if (!limitHelpers.length) {
