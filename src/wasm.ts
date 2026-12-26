@@ -15,6 +15,7 @@ import { flatArrays } from "./wasm_arrays.ts";
 import { bangRust, type BangTarget } from "./wasm_bang.ts";
 import { isLink, wireRust } from "./wasm_codec.ts";
 import { scalarRust } from "./wasm_scalar.ts";
+import { batchAbi } from "./wasm_batch.ts";
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
 export const runtimeTag = (name: string): string => name.slice(name.indexOf(":") + 1);
@@ -186,6 +187,7 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: str
   }));
   const targets = marked(ir);
   const bangs = targets.length > 0;
+  const batch = batchAbi(found, ir, bangs);
   // Leave modules with GPU callbacks, and calls with proof fillers, on the word ABI.
   const scalar = found.map(({ def, params }, call) =>
     !bangs && params.every((p) => p !== null) ? scalarRust(def, call) : undefined);
@@ -198,8 +200,9 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: str
   const copy = (name: string) => readFileSync(join(import.meta.dir, name), "utf8");
   const js = `// Written by bend2rattle; do not edit.
 import { connect, load } from "./host.js";
-${bangs ? 'import { withGpu } from "./gpu.js";\nimport kernels from "./kernels.js";\n' : ""}
-const define = connect(await load(new URL("./index.wasm", import.meta.url)), [
+${bangs ? 'import { withGpu } from "./gpu.js";\nimport kernels from "./kernels.js";\n' : ""}${batch.enabled ? 'import { connectBatch } from "./batch.js";\n' : ""}
+const b2r_compiled = await load(new URL("./index.wasm", import.meta.url));
+const define = connect(b2r_compiled, [
 ${types.map((t) => `  ${JSON.stringify(t)},\n`).join("")}]);
 
 const functions = {
@@ -208,6 +211,7 @@ const all = (wait, forceWire) => Object.fromEntries(Object.entries(functions).ma
 
 export default all();
 export const stock = all(undefined, true);
+export const batch = ${batch.enabled ? `connectBatch(b2r_compiled, ${batch.metadata})` : "Object.freeze(Object.create(null))"};
 ${bangs ? `
 /** The same functions, each with a promise. What Bend marks with \`!\` runs on the GPU if it can, and here if not. */
 export const onGpu = (options) => all((attempt) => withGpu(attempt, kernels, options));
@@ -216,10 +220,11 @@ export const gpu = onGpu();
   return {
     files: [
       { relPath: "wasm/kernel.rs", content: plainRust(emitWasmKernel(ir, { flat, bangs, loops: true })) },
-      { relPath: "wasm/lib.rs", content: wire + scalar.join("") + bangRust(ir, targets) },
+      { relPath: "wasm/lib.rs", content: wire + scalar.join("") + bangRust(ir, targets) + batch.rust },
       { relPath: "wasm/host.js", content: copy("wasm-host.js") },
+      ...(batch.enabled ? [{ relPath: "wasm/batch.js", content: copy("wasm-batch.js") }] : []),
       { relPath: "wasm/index.js", content: js },
-      { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir, bangs) },
+      { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir, bangs) + batch.declaration },
       ...(bangs ? [
         { relPath: "wasm/kernels.js", content: `// Written by bend2rattle; do not edit.\nexport default [\n${targets.map((t) => `  ${JSON.stringify(t.kernel)},\n`).join("")}];\n` },
         { relPath: "wasm/gpu.js", content: copy("wasm-gpu.js") },
