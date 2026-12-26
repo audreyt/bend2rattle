@@ -133,9 +133,9 @@ describe("bend2rattle prove (standalone AnTT)", () => {
     });
   });
 
-  test("never says proved for a law with a hole, an axiom, a transitive axiom, or a missing law", async () => {
-    if (!hasAnTT) return;
-    await withTempDir(async (dir) => {
+  // Each mutation starts from an unmodified crate and has its own test deadline.
+  function rejectTransfer(label: string, check: (out: string, proofsPath: string, origProofs: string) => Promise<void>) {
+    test.if(hasAnTT)(`never says proved for a law with ${label}`, () => withTempDir(async (dir) => {
       const out = await emitExample(
         dir,
         "transfer",
@@ -145,69 +145,73 @@ describe("bend2rattle prove (standalone AnTT)", () => {
       );
       const proofsPath = join(out, "proofs/Lib.antt");
       const origProofs = readFileSync(proofsPath, "utf8");
+      await check(out, proofsPath, origProofs);
+    }));
+  }
 
-      // 1. Hole in law body
-      const holed = origProofs.replace(
-        /law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = .*/,
-        "law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = ?",
-      );
-      expect(holed).not.toBe(origProofs);
-      writeFileSync(proofsPath, holed);
-      const holeRes = await runCli(["prove", out, "--json"]);
-      expect(holeRes.code).toBe(1);
-      const holeJson = JSON.parse(holeRes.stdout);
-      expect(holeJson.laws[0].status).not.toBe("proved");
-      expect(holeJson.laws[0].detail).toContain("hole");
+  rejectTransfer("a hole in the proof", async (out, proofsPath, origProofs) => {
+    const holed = origProofs.replace(
+      /law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = .*/,
+      "law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = ?",
+    );
+    expect(holed).not.toBe(origProofs);
+    writeFileSync(proofsPath, holed);
+    const holeRes = await runCli(["prove", out, "--json"]);
+    expect(holeRes.code).toBe(1);
+    const holeJson = JSON.parse(holeRes.stdout);
+    expect(holeJson.laws[0].status).not.toBe("proved");
+    expect(holeJson.laws[0].detail).toContain("hole");
+  });
 
-      // 2. Transitive axiom (law calls helper which calls axiom)
-      const axiomed = origProofs
-        .replace(
+  rejectTransfer("a transitive axiom", async (out, proofsPath, origProofs) => {
+    const axiomed = origProofs
+      .replace(
+        "law-transfer_keeps_total :",
+        [
+          "axiom cheat : (amount payer payee : ℕ) → ((specs.sum ((specs.transfer (amount) (payer) (payee)))) ≡ ((payer) + (payee)))",
+          "",
+          "helper : (amount payer payee : ℕ) → ((specs.sum ((specs.transfer (amount) (payer) (payee)))) ≡ ((payer) + (payee)))",
+          "helper a p q = cheat a p q",
+          "",
           "law-transfer_keeps_total :",
-          [
-            "axiom cheat : (amount payer payee : ℕ) → ((specs.sum ((specs.transfer (amount) (payer) (payee)))) ≡ ((payer) + (payee)))",
-            "",
-            "helper : (amount payer payee : ℕ) → ((specs.sum ((specs.transfer (amount) (payer) (payee)))) ≡ ((payer) + (payee)))",
-            "helper a p q = cheat a p q",
-            "",
-            "law-transfer_keeps_total :",
-          ].join("\n"),
-        )
-        .replace(
-          /law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = .*/,
-          "law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = helper b2r_arg0 b2r_arg1 b2r_arg2",
-        );
-      expect(axiomed).toContain("= helper b2r_arg0 b2r_arg1 b2r_arg2");
-      writeFileSync(proofsPath, axiomed);
-      const axRes = await runCli(["prove", out, "--json"]);
-      expect(axRes.code).toBe(1);
-      const axJson = JSON.parse(axRes.stdout);
-      expect(axJson.laws[0].status).not.toBe("proved");
-      expect(axJson.laws[0].detail).toContain("axiom");
-
-      // 3. Missing law (removed from proofs/Lib.antt even though manifest lists it)
-      writeFileSync(
-        proofsPath,
-        origProofs.replace(/law-transfer_keeps_total[\s\S]*/, ""),
+        ].join("\n"),
+      )
+      .replace(
+        /law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = .*/,
+        "law-transfer_keeps_total b2r_arg0 b2r_arg1 b2r_arg2 = helper b2r_arg0 b2r_arg1 b2r_arg2",
       );
-      const missRes = await runCli(["prove", out, "--json"]);
-      expect(missRes.code).toBe(1);
-      const missJson = JSON.parse(missRes.stdout);
-      expect(missJson.laws[0].name).toBe("transfer_keeps_total");
-      expect(missJson.laws[0].status).toBe("unproved");
-      expect(missJson.laws[0].detail).toContain("missing");
-      expect(missJson.laws[0].diagnostic).toEqual({ kind: "missing-declaration" });
+    expect(axiomed).toContain("= helper b2r_arg0 b2r_arg1 b2r_arg2");
+    writeFileSync(proofsPath, axiomed);
+    const axRes = await runCli(["prove", out, "--json"]);
+    expect(axRes.code).toBe(1);
+    const axJson = JSON.parse(axRes.stdout);
+    expect(axJson.laws[0].status).not.toBe("proved");
+    expect(axJson.laws[0].detail).toContain("axiom");
+  });
 
-      // 4. Axiom added to specs/Lib.antt taints everything
-      writeFileSync(proofsPath, origProofs);
-      const specPath = join(out, "specs/Lib.antt");
-      const origSpec = readFileSync(specPath, "utf8");
-      writeFileSync(specPath, origSpec + "\naxiom bad_spec_axiom : ℕ\n");
-      const specAxRes = await runCli(["prove", out, "--json"]);
-      expect(specAxRes.code).toBe(1);
-      const specAxJson = JSON.parse(specAxRes.stdout);
-      expect(specAxJson.spec.ok).toBe(false);
-      expect(specAxJson.laws[0].status).not.toBe("proved");
-    });
+  rejectTransfer("a missing declaration listed by the manifest", async (out, proofsPath, origProofs) => {
+    writeFileSync(
+      proofsPath,
+      origProofs.replace(/law-transfer_keeps_total[\s\S]*/, ""),
+    );
+    const missRes = await runCli(["prove", out, "--json"]);
+    expect(missRes.code).toBe(1);
+    const missJson = JSON.parse(missRes.stdout);
+    expect(missJson.laws[0].name).toBe("transfer_keeps_total");
+    expect(missJson.laws[0].status).toBe("unproved");
+    expect(missJson.laws[0].detail).toContain("missing");
+    expect(missJson.laws[0].diagnostic).toEqual({ kind: "missing-declaration" });
+  });
+
+  rejectTransfer("an axiom in specs/Lib.antt", async out => {
+    const specPath = join(out, "specs/Lib.antt");
+    const origSpec = readFileSync(specPath, "utf8");
+    writeFileSync(specPath, origSpec + "\naxiom bad_spec_axiom : ℕ\n");
+    const specAxRes = await runCli(["prove", out, "--json"]);
+    expect(specAxRes.code).toBe(1);
+    const specAxJson = JSON.parse(specAxRes.stdout);
+    expect(specAxJson.spec.ok).toBe(false);
+    expect(specAxJson.laws[0].status).not.toBe("proved");
   });
 
   test("reports not found (not refuted) when a true law lacks induction and avoids false cascades", async () => {
