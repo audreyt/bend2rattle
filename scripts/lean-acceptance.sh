@@ -5,7 +5,7 @@
 #   b2r lean --kernel FILE.bend [--laws FILE.bend] [--proof PROOF.bend] \
 #            --out FRESH_DIR [--check] [--json]
 #
-# Required cases enforce the shared contract (valid transfer/permissions/hypotheses,
+# Required cases enforce the shared contract (valid transfer/permissions/hypotheses/lists,
 # independent `lake build`, false controls, deliberate missing proof obligations,
 # altered output + never-execute-edited-file, source freshness, symlink/nonempty-dir
 # refusals, hostile names, stale `.olean`, bad flags/duplicates, missing Lean
@@ -123,6 +123,8 @@ for required_path in \
   "$CLI_ENTRY" \
   "$REPO_ROOT/examples/transfer/kernel.bend" \
   "$REPO_ROOT/examples/permissions/kernel.bend" \
+  "$REPO_ROOT/examples/lists/kernel.bend" \
+  "$REPO_ROOT/examples/lists/LAWS.bend" \
   "$FIXTURES/hypotheses/kernel.bend" \
   "$FIXTURES/missing-proof/kernel.bend" \
   "$FIXTURES/hostile-names/kernel.bend" \
@@ -763,16 +765,17 @@ run_required_positive \
   --kernel "$REPO_ROOT/examples/transfer/kernel.bend" || true
 
 # A successful receipt must describe the actual check, not just the input.
-verify_transfer_receipt() {
+verify_lean_receipt() {
   bun -e '
     const r = await Bun.file(process.argv[1]).json();
+    const expected = Number(process.argv[3]);
     if (r.ok !== true || r.mode !== process.argv[2] || r.check?.ok !== true ||
-        r.check.leanVersion !== "4.37.1" || r.check.expectedLaws !== 1 ||
-        r.check.checkedLaws !== 1 || !Array.isArray(r.check.axioms) ||
+        r.check.leanVersion !== "4.37.1" || r.check.expectedLaws !== expected ||
+        r.check.checkedLaws !== expected || !Array.isArray(r.check.axioms) ||
         r.check.axioms.some(a => !["propext", "Quot.sound", "Classical.choice"].includes(a)) ||
         r.claims?.mathlibChecked !== false || r.claims?.bendReadBackChecked !== false)
-      throw Error("incomplete or misleading transfer receipt");
-  ' "$1" "$2"
+      throw Error("incomplete or misleading Lean receipt");
+  ' "$1" "$2" "$3"
 }
 json_out="$work/transfer_json"
 run_b2r "$B2R_TIMEOUT" "req_failed_receipt" --json --kernel "$work/missing.bend" --out "$work/not-emitted"
@@ -808,7 +811,7 @@ else
     fail_req "req_transfer_json" "b2r lean --check --json exited $LAST_RC" "$LAST_ERR"
   elif ! verify_json_object "$LAST_OUT" "$work/logs/req_transfer_json_check_parse.err"; then
     fail_req "req_transfer_json" "stdout of --check --json was not a valid JSON object" "$work/logs/req_transfer_json_check_parse.err"
-  elif ! verify_transfer_receipt "$LAST_OUT" check || ! verify_transfer_receipt "$json_emit_receipt" publish; then
+  elif ! verify_lean_receipt "$LAST_OUT" check 1 || ! verify_lean_receipt "$json_emit_receipt" publish 1; then
     fail_req "req_transfer_json" "incorrect verification receipt" "$LAST_OUT"
   else
     pass_req "req_transfer_json" "emit --json and --check --json valid JSON objects"
@@ -877,9 +880,44 @@ run_required_positive \
   --kernel "$FIXTURES/hypotheses/kernel.bend" \
   --laws "$FIXTURES/hypotheses/LAWS.bend" || true
 
+# Structural induction over the original lists and tree, with no Bend proof.
+LISTS_SRC="$REPO_ROOT/examples/lists"
+if run_required_positive "req_lists" "$work/lists" 13 "" "" \
+  --kernel "$LISTS_SRC/kernel.bend" --laws "$LISTS_SRC/LAWS.bend" --json
+then
+  if verify_lean_receipt "$work/logs/req_lists_emit.out" publish 13 &&
+     verify_lean_receipt "$work/logs/req_lists_check.out" check 13; then
+    pass_req "req_lists_receipts" "13 theorems checked on both invocations"
+  else
+    fail_req "req_lists_receipts" "incorrect list verification receipt" "$LAST_OUT"
+  fi
+fi
+
 # ---------------------------------------------------------------------------
-# 3. False Controls: False Transfer (balance check removed) & False Permissions
+# 3. False Controls: Missing sortedness premise, False Transfer & False Permissions
 # ---------------------------------------------------------------------------
+# Inserting 0 into [2, 1] leaves it out of order. Remove only the premise
+# from the copied law and require rejection by Lean, not a frontend failure.
+mkdir "$work/unsorted"
+cp "$LISTS_SRC/kernel.bend" "$work/unsorted/"
+sed '/^  for before: {K\.sorted(xs) == True{} : Bool}$/d' "$LISTS_SRC/LAWS.bend" > "$work/unsorted/LAWS.bend"
+if cmp -s "$LISTS_SRC/LAWS.bend" "$work/unsorted/LAWS.bend"; then
+  echo "ERROR: failed to remove the sortedness premise." >&2
+  exit 2
+fi
+run_b2r "$B2R_TIMEOUT" "req_unsorted" --kernel "$work/unsorted/kernel.bend" \
+  --laws "$work/unsorted/LAWS.bend" --out "$work/unsorted_out" --json
+if [[ $LAST_RC -ne 1 || -e "$work/unsorted_out" ]] || ! bun -e '
+  const r = await Bun.file(process.argv[1]).json();
+  if (r.ok !== false || r.stage !== "lean_check" || r.ir?.laws !== 13 ||
+      r.claims?.axiomsChecked !== false || !r.error.includes("law_insert_sorted"))
+    throw Error("expected Lean to reject the changed insertion law");
+' "$LAST_OUT"; then
+  fail_req "req_unsorted" "did not reject the false insertion law in Lean" "$LAST_OUT"
+else
+  pass_req "req_unsorted" "Lean rejected insertion without a sorted input"
+fi
+
 FALSE_TRANSFER_DIR="$work/false_transfer_src"
 mkdir -p "$FALSE_TRANSFER_DIR"
 cp "$REPO_ROOT/examples/transfer/LAWS.bend" "$REPO_ROOT/examples/transfer/PROOF.bend" "$FALSE_TRANSFER_DIR/"
@@ -1518,10 +1556,6 @@ if [[ $REQUIRED_ONLY -eq 0 ]]; then
   run_exploratory_feature "examples_laws" 5 \
     --kernel "$REPO_ROOT/examples/laws/kernel.bend" \
     --laws "$REPO_ROOT/examples/laws/LAWS.bend"
-
-  run_exploratory_feature "examples_lists" 13 \
-    --kernel "$REPO_ROOT/examples/lists/kernel.bend" \
-    --laws "$REPO_ROOT/examples/lists/LAWS.bend"
 
   run_exploratory_feature "examples_checkin" 8 \
     --kernel "$REPO_ROOT/examples/checkin/kernel.bend" \
