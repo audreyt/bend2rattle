@@ -1826,6 +1826,35 @@ def main() -> IO(Unit):
   }
 }, 30_000);
 
+test("recovers mixed comparison directions beyond five choices and rejects a changed threshold", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+def window(+n: Nat) -> Bool:
+  Bool.and(Nat.is_le(1n, n), Bool.and(Nat.is_le(2n, n),
+  Bool.and(Nat.is_le(3n, n), Bool.and(Nat.is_le(4n, n),
+  Bool.and(Nat.is_lt(n, 10n), Bool.and(Nat.is_le(5n, n),
+  Bool.and(Nat.is_le(6n, n), Nat.is_le(7n, n))))))))
+`);
+  try {
+    const { checkEffectsCore } = await import("./core/effects_core.ts");
+    const effects = await checkEffectsCore(engine, kernel, crate);
+    expect(effects.errors).toEqual([]);
+    expect(effects.checked).toContain("window");
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+    const path = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const bad = spec.replace("(leb (7) (n))", "(leb (8) (n))");
+    expect(bad).not.toBe(spec);
+    writeFileSync(path, bad);
+    expect((await checkEffectsCore(engine, kernel, crate)).errors.length).toBeGreaterThan(0);
+    expect((await roundtrip(engine, kernel, crate)).unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+});
+
 test("prefers is_gt/is_ge on attempt 0 when comparing a literal against a non-literal", async () => {
   const { kernel, crate, cleanup } = await translateCrate(`import Base
 

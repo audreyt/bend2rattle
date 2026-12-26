@@ -90,7 +90,7 @@ export function infer(c: Catalog, e: Expr, scope: Scope): string | undefined {
 }
 
 export type Decode = (e: Expr, type: string) => string;
-export type Choice = (a: string, b: string) => string;
+export type Choice = (a: string, b: string, preferSecondForDirectOrder?: boolean) => string;
 // Division is not here: the rules above take it together with its zero case.
 const arithmetic: ReadonlyMap<string, string> = new Map(Object.entries({ "+": "add", "-": "sub", "*": "mul", min: "min", max: "max" }));
 
@@ -174,7 +174,7 @@ export function primitive(e: Expr, type: string, ctx: { read: Decode; choose: Ch
     const direct = app(`${t}.is_${op}`, [a, b]);
     const flipped = app(`${t}.is_${op === "lt" ? "gt" : "ge"}`, [b, a]);
     const isLit = (e: Expr) => (!e.args.length && /^\d+$/.test(e.head)) || e.head === "b2r_float.canonicalize";
-    return op === "eq" ? direct : isLit(x) && !isLit(y) ? choose(flipped, direct) : choose(direct, flipped);
+    return op === "eq" ? direct : isLit(x) && !isLit(y) ? choose(flipped, direct, true) : choose(direct, flipped);
   }
   if (x && y && args.length === 2 && arithmetic.has(h) && type === "Nat") {
     const a = read(x, type), b = read(y, type);

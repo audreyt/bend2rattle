@@ -41,10 +41,11 @@ function arrowParams(t: string) {
   return { params, result };
 }
 
-// Keep the original 33-attempt budget. Try isolated later choices before
-// spending the remaining attempts on combinations of the early ones.
-export function readingMasks(choices: number): number[] {
+// Keep the original 33-attempt budget. With many comparisons, put their
+// original operand order in the search even if only some have literal LHSs.
+export function readingMasks(choices: number, directOrder = 0): number[] {
   const masks = new Set<number>();
+  if (choices > 5 && directOrder) masks.add(directOrder);
   for (let bit = 0; bit < Math.min(20, choices); bit++) masks.add(1 << bit);
   for (let m = 1; m < Math.min(32, 2 ** choices) && masks.size < 31; m++) masks.add(m);
   if (choices > 5) masks.add(-1);
@@ -53,6 +54,7 @@ export function readingMasks(choices: number): number[] {
 
 export class Reader {
   choices = 0;
+  directOrder = 0;
   private fuel = 5000;
   private depth = 0;
   private serial = 0;
@@ -61,10 +63,11 @@ export class Reader {
   constructor(readonly c: Catalog, readonly attempt: number, private suspended?: { answer: string; result: string; k: string }) {}
 
   private readonly decisions = new Map<string, number>();
-  choose = (a: string, b: string) => {
+  choose = (a: string, b: string, preferSecondForDirectOrder = false) => {
     const key = `${a}\0${b}`;
     const i = this.decisions.get(key) ?? this.choices++;
     this.decisions.set(key, i);
+    if (preferSecondForDirectOrder) this.directOrder |= 1 << i;
     return (this.attempt >> i) & 1 ? b : a;
   };
 

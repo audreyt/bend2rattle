@@ -229,7 +229,7 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
     } finally {
       if (!expanded && reader.choices > 0) {
         expanded = true;
-        masks.push(...readingMasks(reader.choices));
+        masks.push(...readingMasks(reader.choices, reader.directOrder));
       }
     }
     const text = goal.law(name, rhs);

@@ -10,7 +10,7 @@ import { links } from "../contracts.ts";
 import { crateName } from "../crate.ts";
 import { action as resolveEffectAction } from "../effects.ts";
 import { infer } from "../primitives.ts";
-import { Reader } from "../reader.ts";
+import { Reader, readingMasks } from "../reader.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
@@ -1802,11 +1802,11 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
     }
   }
   let why = "no reading";
-  let count = 1;
+  const masks = [0];
   let request: Reader["request"];
   let failure: unknown;
-  for (let n = 0; n < count; n++) {
-    const reader = new Reader(c, n === 32 ? -1 : n);
+  for (let n = 0; n < masks.length; n++) {
+    const reader = new Reader(c, masks[n]!);
     let rhs: string;
     try {
       rhs = reader.read(row.body, goal.type, goal.scope);
@@ -1814,7 +1814,7 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
       if (!n) failure = e;
       continue;
     } finally {
-      count = Math.max(count, Math.min(33, 2 ** reader.choices));
+      if (masks.length === 1 && reader.choices) masks.push(...readingMasks(reader.choices, reader.directOrder));
     }
     const text = goal.law(name, rhs);
     const err = c.source.tryLaw(text);
