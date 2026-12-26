@@ -149,8 +149,8 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/contracts.bend` | 359 | `src/kernel.rt` in full: each type with its model, each function with its contract, and Rust types against the range table |
 | `checker/core/f32.bend` | 211 | The table of the F32 operations (excluding `F32.bits`), used only if a file has floats |
 | **Spec core subtotal** | **2,166** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
-| `checker/core/laws_core.bend` | 874 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
-| **Total trusted Bend core** | **3,040** | **All eight trusted `.bend` modules** |
+| `checker/core/laws_core.bend` | 886 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
+| **Total trusted Bend core** | **3,052** | **All eight trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/crate.ts` | 280 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
 | `checker/book.ts` | 413 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
@@ -187,7 +187,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,892 lines), `effects_core.ts` (6,930 lines), `laws.ts` (2,823 lines),
+`spec.ts` (5,892 lines), `effects_core.ts` (6,930 lines), `laws.ts` (2,829 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (200 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -350,8 +350,11 @@ The following counts describe the earlier library sample:
   calling functions with direct `Char`, `U32`, or `Word(n)` arguments, or records
   holding them, go to the fallback reader (`checker/laws.ts` and
   `checker/law_limits.ts`), which still proves every added limit in Bend.
-* **Natural literals above 4,000**: the law core counts a numeral up from its
-  digits, and Bend runs out of stack between 6,000 and 7,000.
+* **Natural literals outside the law budget**: through 4,000 the core
+  evaluates the digits directly. For larger values it checks the original
+  digits against a chain of binary additions, including in hypotheses.
+  A single law with a value above 1,048,576 or more than 32 distinct
+  large values still uses the reader.
 * **Successors with restricted inputs**: the core transports the equality
   between `1n+x` and `x + 1` through the whole proposition, including
   hypotheses, constructors and function arguments. A linear list whose
@@ -672,7 +675,7 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 3,040-line Bend core
+For crates checked by the Bend core (`core`), trust the 3,052-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin_spec.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `contracts.bend`, `laws_core.bend`), the per-crate table of names, `checker/crate.ts`,
 and `checker/book.ts` (854 lines with their imports). For crates that fall

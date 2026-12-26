@@ -240,7 +240,7 @@ for (const [shape, kernelBody, claim, by] of [
   ["split string literal", 'def label() -> String:\n  "abcdefghijklmnopqrstuvwxyz"',
     '{K.label() == "abcdefghijklmnopqrstuvwxyz" : String}', "core"],
   ["large natural", "def keep(n: Nat) -> Nat:\n  n",
-    "{K.keep(35000n) == 35000n : Nat}", "reader"],
+    "{K.keep(35000n) == 35000n : Nat}", "core"],
   ["a linear number under a successor", "def bump(n: Nat) -> Nat:\n  Nat.add(n, 1n)",
     "for n: Nat\n  {K.bump(n) == 1n+n : Nat}", "core"],
   ["a linear list under a successor", "def size(xs: List<Nat>) -> Nat:\n  List.length(&1, Nat, xs)\n\ndef grow(xs: List<Nat>) -> Nat:\n  Nat.add(size(xs), 1n)",

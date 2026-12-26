@@ -494,12 +494,24 @@ type LV<-A: Data, -N: Data> is Data:
   LBoo{-b: Bool}
   LVal{v: A}
 
-# --- What src/laws.rt says ---
-
 def digits(s: String, acc: Nat) -> Nat:
   match s:
     case SNil{}: acc
     case SCon{Chr{c}, r}: digits(r, Nat.add(Nat.mul(acc, 10n), Nat.sub(U32.to_nat(c), 48n)))
+
+# A shortcut must prove its Nat is the decoding of these very digits.
+# Without an entry, the ordinary decimal interpreter still applies.
+type LawNat is Data:
+  LawNat{text: String, value: Nat, -meaning: {digits(text, 0n) == value : Nat}}
+
+# --- What src/laws.rt says ---
+
+def law_digits(+s: String, ns: List<&2, LawNat>) -> Nat:
+  match ns:
+    case Nil{}: digits(s, 0n)
+    case LawNat{text, value, _} <> rest:
+      Bool.pick(Nat, String.eq(s, text), value, law_digits(s, rest))
+
 def eval_name(+ops: Ops, m: Maybe<&2, Val<Ty, El(ops)>>, +s: String, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type) -> Type:
   match m xs:
     case Some{v} Nil{}: k(v)
@@ -508,7 +520,7 @@ def eval_name(+ops: Ops, m: Maybe<&2, Val<Ty, El(ops)>>, +s: String, +xs: List<&
 def eval_rt(+ops: Ops, t: T, +env: List<&2, Bind<Ty, El(ops)>>, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type) -> Type:
   match t xs:
     case Nm{+s} +xs: eval_name(ops, look_env(Ty, El(ops), env, s), s, xs, k)
-    case Nu{s} Nil{}: k(mk_num(ops, digits(s, 0n)))
+    case Nu{s} Nil{}: k(mk_num(ops, law_digits(s, law_nats())))
     case Ap{f, x} +xs: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, f, env, vx <> xs, k))
     case Pa{u} +xs: eval_rt(ops, u, env, xs, k)
     case Op{o, x, y} Nil{}: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, y, env, Nil{}, vy => k(op_val(ops, o, vx, vy))))
@@ -709,7 +721,7 @@ def bend_list(+ops: Ops, +ty: Ty, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(
 def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>, +ts: List<&2, Ty>) -> List<&2, Val<Ty, El(ops)>>:
   match t:
     case BVar{+s}: [Maybe.default(&2, Val<Ty, El(ops)>, look_env(Ty, El(ops), env, s), bad(ops))]
-    case BNat{s}: [mk_num(ops, digits(s, 0n))]
+    case BNat{s}: [mk_num(ops, law_digits(s, law_nats()))]
     case BStr{s}: [bend_str(ops, s)]
     case BSucc{+x}: [bend_succ(ops, numeral(x), one_val(ops, eval_bt(ops, x, env, [Num{}])))]
     case BCons{h, _, _, tl}:

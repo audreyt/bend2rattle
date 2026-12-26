@@ -12,6 +12,7 @@ import { args, live } from "../types.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
 import { emitInstance, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
+import { lawNumeralProofs, lawNumerals } from "./law_numerals.ts";
 import { groundLaw, proposition, unchanged, type BProp, type BT } from "./law_transport.ts";
 import { isBendData } from "./spec.ts";
 import {
@@ -804,11 +805,6 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
     }
   };
   const visitBt = (t: BT) => {
-    // The law interpreter counts a numeral up from its digits, with a call
-    // for each step. With Bend 2.0.41 on Bun 1.4.4 it reads 6000 and runs out
-    // of stack at 7000 (9999 and 20000 with the deeper stack of the CLI).
-    // The reader hands Bend the literal itself.
-    if (t.tag === "BNat" && Number(t.s) > 4000) fallback("large unary Nat in law");
     if (t.tag === "BCall") {
       checkQual(t.name);
       if (t.name === "Nat.is_gt") usesGt = true;
@@ -962,6 +958,7 @@ interface FuncEntry {
 
 interface LawPair {
   readonly name: string;
+  readonly numerals: readonly number[];
   readonly rt: RtLaw;
   readonly rtLength: number;
   readonly module: boolean;
@@ -1401,8 +1398,15 @@ function buildLawsCoreSource(
   // ---- Emit Bend code ----
   const imports = ["import Base", ...source.imports.filter((imp) => imp !== "import Base")];
   imports.push("import ./bin.bend as B");
-  if (usesGt) imports.push("import ./bin_lemmas.bend as BL");
+  const numerals = lawNumeralProofs(lawPairs.map((p) => p.numerals));
+  if (usesGt || numerals.needsDecimal) imports.push("import ./bin_lemmas.bend as BL");
+  if (numerals.needsDecimal) imports.push("import ./bin_spec.bend as BS");
   if (limitHelpers.length) imports.push("import ./law_limit_lemmas.bend as LL");
+  const lemmaFiles: string[] = [];
+  if (usesGt || numerals.needsDecimal || limitHelpers.length) lemmaFiles.push("bin_lemmas.bend");
+  if (numerals.needsDecimal || limitHelpers.length) lemmaFiles.push("word_lemmas.bend");
+  if (numerals.needsDecimal) lemmaFiles.push("u32_lemmas.bend", "bin_spec.bend");
+  if (limitHelpers.length) lemmaFiles.push("law_limit_lemmas.bend");
   const [trees, meaning] = core("laws_core.bend").split("# --- What src/laws.rt says ---");
 
   const out: string[] = [imports.join("\n"), "", core("syntax.bend"), core("contracts.bend").split("# --- An item and the specification ---")[0]!, trees!, ...files, RULE, "# Crate table (abstract Ops, types, and trie-dispatched name lookup).", RULE];
@@ -1970,7 +1974,8 @@ def real_pick_${t.code}(b, x, y):
     out.push(`def lim_call(-ops: Ops, +s: String, +xs: List<&2, LV<Val<Ty, El(ops)>, B.Bin>>) -> LV<Val<Ty, El(ops)>, B.Bin>:\n  lim_call_t(ops, xs, s)\n`);
   }
 
-  out.push(`# --- What src/laws.rt says ---${meaning}`, core("laws_lemmas.bend"));
+  if (numerals.needsDecimal) out.push(core("law_numeral_lemmas.bend"));
+  out.push(numerals.source, `# --- What src/laws.rt says ---${meaning}`, core("laws_lemmas.bend"));
 
   // ---- Emit ADT correspondence proofs (every non-builtin Ty against spec_datas()) ----
   out.push("", RULE, "# ADT correspondence: each non-builtin Ty matches its `pub data` in specs/Lib.antt.", RULE);
@@ -2593,7 +2598,7 @@ def real_pick_${t.code}(b, x, y):
     source: out.join("\n") + "\n",
     used: [...literals.keys(), ...limitHelpers.map((h) => h.name)],
     lawTexts,
-    lemmaFiles: limitHelpers.length ? ["bin_lemmas.bend", "word_lemmas.bend", "law_limit_lemmas.bend"] : usesGt ? ["bin_lemmas.bend"] : [],
+    lemmaFiles,
     limitHelpers: limitHelpers.map((h) => ({ name: h.name, clauses: h.clauses.length })),
   };
 }
@@ -2714,12 +2719,13 @@ export async function checkLawsCore(
         continue;
       }
       try {
+        const numerals = lawNumerals(bendFull, rtInfo.body);
         const rt = parseRtLaw(rtInfo.fn, rtInfo.body, rtInfo.label);
         if (/\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);
         if (showRtLaw(rt) !== oneBlank(rtInfo.full)) fallback(`rt verbatim mismatch on ${name}`);
         const bend = parseBendLaw(bendFull, new Set(preds.keys()));
         if (showBendLaw(bend) !== bendFull) fallback(`bend verbatim mismatch on ${name}`);
-        pairs.push({ name, rt, rtLength: rtInfo.full.length, module: rtInfo.module, bend, bendFull });
+        pairs.push({ name, numerals, rt, rtLength: rtInfo.full.length, module: rtInfo.module, bend, bendFull });
       } catch (e) {
         if (e instanceof Fallback) fb.push({ name, reason: e.message });
         else errors.push({ name, reason: message(e) });
