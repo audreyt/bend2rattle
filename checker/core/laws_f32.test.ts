@@ -33,12 +33,14 @@ law gt_zero_refl:
     const honest = emit(crate);
     expect(honest.exitCode, honest.stderr.toString()).toBe(0);
     expect(honest.stdout.toString()).toContain("CHECKED gt_zero: core");
-    expect(honest.stdout.toString()).toMatch(/CHECKED law gt_zero_refl: reader \([^)\n]*b2r_float\.Float/);
+    expect(honest.stdout.toString()).toContain("CHECKED laws: core=1 reader=0");
 
+    writeFileSync(laws, sourceLaw + "\nlaw natural:\n  for +n: Nat\n  {n == n : Nat}\n");
     const coreOnly = emit(strict, ["--require-core"]);
-    expect(coreOnly.exitCode).toBe(1);
-    expect(coreOnly.stderr.toString()).toMatch(/law gt_zero_refl/);
-    expect(existsSync(strict)).toBe(false);
+    expect(coreOnly.exitCode, coreOnly.stderr.toString()).toBe(0);
+    expect(coreOnly.stdout.toString()).toContain("CHECKED laws: core=2 reader=0");
+    expect(existsSync(join(strict, "roundtrip/LawsCore.bend"))).toBe(true);
+    writeFileSync(laws, sourceLaw);
 
     const engine = await compiler();
     const check = () => roundtrip(engine, kernel, crate, { laws });
@@ -50,6 +52,7 @@ law gt_zero_refl:
       ["different binder type", rt, "x : b2r_float.Float", "x : Bool", "law gt_zero_refl"],
       ["different Bool term", rt, "gt_zero x ≡ gt_zero x", "gt_zero x ≡ false", "law gt_zero_refl"],
       ["extra premise", rt, "gt_zero x ≡ gt_zero x", "gt_zero x ≡ false → gt_zero x ≡ gt_zero x", "law gt_zero_refl"],
+      ["missing spec import", spec, "use RattleIeee.Float as b2r_float\n", "", "law gt_zero_refl"],
       ["non-strict comparison", spec, "b2r_compare.lt", "b2r_compare.le", "gt_zero"],
       ["negative instead of positive zero", spec, "b2r_float.binary32 0", "b2r_float.binary32 2147483648", "gt_zero"],
     ] as const) {
@@ -72,6 +75,14 @@ law gt_zero_refl:
     const equality = await check();
     expect(equality.outside).toEqual([{ name: "law gt_zero_refl", reason: expect.stringContaining("NaN") }]);
     expect(equality.lawsCheckedBy).toEqual({});
+
+    writeFileSync(kernel, "import Base\n\ndef result(x: F32) -> Nat:\n  1n\n");
+    writeFileSync(laws, sourceLaw.replace(goal, "{K.result(x) == K.result(x) : Nat}"));
+    const unsupported = join(dir, "unsupported");
+    const refused = emit(unsupported, ["--require-core"]);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr.toString()).toContain("law gt_zero_refl: reader");
+    expect(existsSync(unsupported)).toBe(false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

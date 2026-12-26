@@ -469,13 +469,13 @@ law proof.
 
 ### What you still trust
 
-For crates checked by `core`, you trust the **3,076-line Bend core**
+For crates checked by `core`, you trust the **3,094-line Bend core**
 (`checker/core/syntax.bend` 530 lines, `meaning.bend` 132 lines, `bin_spec.bend` 184 lines
 excluding proofs, `ranges.bend` 345 lines, `guards.bend` 405 lines,
 `contracts.bend` 383 lines, `f32.bend` 211 lines —
-2,190 lines for specs — and `laws_core.bend` 886 lines for laws), the per-crate table
+2,190 lines for specs — and `laws_core.bend` 904 lines for laws), the per-crate table
 of names, the crate and loader checks (`checker/crate.ts` and `checker/book.ts`,
-857 lines of TypeScript with all that they import)
+872 lines of TypeScript with all that they import)
 and Bend's checker. See [what the reader trusts](docs/roundtrip.md#what-is-trusted-now)
 and, for machine code, [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 Bend cannot compute `F32`, so `f32.bend` is

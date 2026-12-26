@@ -24,7 +24,7 @@ test("reads the canonical IEEE import for inline F32 laws and preserves module r
       for (const proved of [true, false]) {
         const label = `${module ? "module" : "inline"}-${proved ? "proved" : "unproved"}`;
         const crate = join(root, label);
-        const out = Bun.spawnSync([process.execPath, join(REPO, "src/cli.ts"), "--structural", "--read-back",
+        const out = Bun.spawnSync([process.execPath, join(REPO, "src/cli.ts"), "--structural", "--read-back", "--require-core",
           "--crate-name", "inline_ieee", "--kernel", kernel, "--laws", laws, "--out", crate,
           ...(module ? ["--laws-module"] : []), ...(proved ? ["--proof", proof] : ["--allow-unproved-laws"])],
         { cwd: REPO, env: process.env, stdout: "pipe", stderr: "pipe" });
@@ -42,8 +42,9 @@ test("reads the canonical IEEE import for inline F32 laws and preserves module r
     const path = join(crate, "src/kernel.rt");
     const original = readFileSync(path, "utf8");
     const engine = await compiler();
-    await checkGhostItems(engine, kernel, laws, join(crate, "roundtrip"));
     const check = () => roundtrip(engine, kernel, crate, { laws, proved: true });
+    expect((await check()).lawsCheckedBy).toEqual({ gt_zero_refl: "core" });
+    await checkGhostItems(engine, kernel, laws, join(crate, "roundtrip"));
     const changes = [
       ["wrong module", original.replace("RattleIeee.Float as", "RattleIeee.Bits as")],
       ["wrong alias", original.replace("as b2r_float", "as b2r_other")],
@@ -104,7 +105,8 @@ async function checkGhostItems(engine: Engine, kernel: string, laws: string, wor
     ["before_rust", [float, rust, law], false],
     ["after_law", [rust, law, float], false],
   ] as const;
-  const proof = readFileSync(join(work, "CoreSpec.bend"), "utf8");
+  // An all-core read-back promotes the spec proof to Back.bend.
+  const proof = readFileSync(join(work, "Back.bend"), "utf8");
   writeFileSync(path, [proof, ...cases.map(([name, items, ok]) =>
     `def check_${name}() -> {items_closed([${items.join(", ")}]) == ${ok ? "True" : "False"}{} : Bool}:\n  {==}\n`,
   )].join("\n"));

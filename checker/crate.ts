@@ -238,6 +238,21 @@ export function checkLawsProof(
   if (tyDecl?.$ !== "ADT") reject("missing Ty");
   for (const c of tyDecl.c) {
     if (["Bad", "Num", "Boo"].includes(c.k)) continue;
+    if (c.k === "F32Input") {
+      const expected = [
+        '{El(real_ops, F32Input{}) == F32 : Type}',
+        '{ty_name(F32Input{}) == "b2r_float.Float" : String}',
+        '{rt_type_of("b2r_float.Float") == F32Input{} : Ty}',
+        '{bend_type_of("F32") == F32Input{} : Ty}',
+        '{float_spec_import(spec_parts) == True{} : Bool}',
+      ];
+      if (hasLawsModule) expected.push("{float_law_import(laws_rt) == True{} : Bool}");
+      if (hasKernelLaw) expected.push("{float_kernel_import(kernel) == True{} : Bool}");
+      for (const [i, claim] of expected.entries()) {
+        if (showType(`input_f32_${i}`) !== claim) reject(`bad Float input correspondence: ${claim}`);
+      }
+      continue;
+    }
     if (c.k === "Txt") {
       if (showType("data_Txt") !== "{data_is_text(spec_datas) == True{} : Bool}") reject("missing data_Txt");
       continue;

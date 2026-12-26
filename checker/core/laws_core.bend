@@ -141,6 +141,24 @@ type SpecPart is Data:
   SData{d: DataDecl}
   SMut{ds: List<&2, DataDecl>}
   SOther{line: String}
+
+# The binder refers to the pinned import, not a local ADT with the same name.
+def float_spec_import(ps: List<&2, SpecPart>) -> Bool:
+  match ps:
+    case Nil{}: False{}
+    case SImp{ImpUse{"RattleIeee.Float", "b2r_float"}} <> _: True{}
+    case _ <> r: float_spec_import(r)
+def float_law_import(ps: List<&2, Part>) -> Bool:
+  match ps:
+    case Nil{}: False{}
+    case Uses{ImpUse{"RattleIeee.Float", "b2r_float"}} <> _: True{}
+    case _ <> r: float_law_import(r)
+def float_kernel_import(ks: List<&2, KItem>) -> Bool:
+  match ks:
+    case Nil{}: False{}
+    case KGhost{"RattleIeee.Float", "b2r_float"} <> _: True{}
+    case _ <> r: float_kernel_import(r)
+
 def show_spec_part(p: SpecPart) -> List<&2, String>:
   match p:
     case SImp{imp}: [show_imp(imp)]

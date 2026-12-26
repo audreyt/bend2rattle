@@ -159,16 +159,16 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/contracts.bend` | 383 | `src/kernel.rt` in full: each type with its model, each function with its contract, and Rust types against the range table |
 | `checker/core/f32.bend` | 211 | The table of the F32 operations (excluding `F32.bits`), used only if a file has floats |
 | **Spec core subtotal** | **2,190** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
-| `checker/core/laws_core.bend` | 886 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
-| **Total trusted Bend core** | **3,076** | **All eight trusted `.bend` modules** |
+| `checker/core/laws_core.bend` | 904 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
+| **Total trusted Bend core** | **3,094** | **All eight trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
-| `checker/crate.ts` | 280 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
+| `checker/crate.ts` | 295 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
 | `checker/book.ts` | 416 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
 
 On Windows, `checker/bend-paths.ts` checks the pinned `bend.ts` digest and adapts
 the compiler's path handling in memory. The installed compiler stays unchanged.
 
-These two TypeScript files import others. Together that is 5 files with 857 lines, for both
+These two TypeScript files import others. Together that is 5 files with 872 lines, for both
 functions and laws. This count excludes the generated table in each proof file.
 Bend itself reads `src/kernel.rt`, `src/laws.rt`, and the imports and `pub data` blocks of
 `specs/Lib.antt`: `contracts.bend` and `laws_core.bend` print each file in full from its items,
@@ -197,7 +197,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,917 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,837 lines),
+`spec.ts` (5,917 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,855 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (202 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -272,8 +272,19 @@ either row. That both are right is assumed, too.
 The target has one NaN, with the bits `0x7fc00000`. A literal with the bits of another
 NaN has no value in the table, so Bend refuses it.
 
+For a law such as `for +x: F32` with conclusion
+`{K.gt_zero(x) == K.gt_zero(x) : Bool}`, the law core checks the
+`RattleIeee.Float` import in the spec and in the file containing the law.
+It checks that `b2r_float.Float` and `F32` select the same input slot and
+that this slot interprets as Bend `F32`. The two sides use the same opaque
+Bool-valued operation on that input. Only Bool claims are supported here,
+with scalar `F32`, `Bool` or `Nat` binders. Neither equality nor inequality
+is available on the float slot. The proof does not identify NaN payloads
+or prove the IEEE operation table. As with other laws, checking the
+translation of an unproved header does not prove the law itself.
+
 When the output reports `reader`, you also trust the fallback TypeScript reader.
-The 26 non-test files in `checker/*.ts` have 7,949 lines in all. That count
+The 28 non-test files in `checker/*.ts` have 11,949 lines in all. That count
 includes shared checks and certificate replay, not just the fallback reader.
 For a guard on an unused `let`, the reader asks Bend to prove each operand and
 each enclosing branch condition against the original program. A proof of the
@@ -685,10 +696,10 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 3,076-line Bend core
+For crates checked by the Bend core (`core`), trust the 3,094-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin_spec.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `contracts.bend`, `laws_core.bend`), the per-crate table of names, `checker/crate.ts`,
-and `checker/book.ts` (857 lines with their imports). For crates that fall
+and `checker/book.ts` (872 lines with their imports). For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text

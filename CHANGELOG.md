@@ -15,10 +15,12 @@
 * Wasm modules expose the original word codec as `stock`, use direct
   scalar exports where possible and offer `batch` for typed columns.
   `bun run bench:abi` measures all three paths on the same inputs.
-* Read back nested list patterns with carried counters and keep independent
-  functions in the core when large constants require the reader. Inline
-  laws now accept the pinned IEEE ghost imports. An `F32` quantifier still
-  needs a checked type correspondence before the core can claim it.
+* Read back nested list patterns with carried counters. The law core can
+  expand closed, nonrecursive constants from a third module. Bend checks
+  each expansion against the imported definition and the original law.
+* Both inline and separate laws can quantify over `F32` inputs to
+  Bool-valued operations. The core checks the pinned IEEE imports and
+  binder types. This does not establish equality of floating-point values.
 
 ## 0.4.0 (2026-12-26)
 

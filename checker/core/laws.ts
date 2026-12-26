@@ -11,6 +11,7 @@ import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
 import { F32_TYPE } from "./f32.ts";
 import { LawConstants } from "./law_constants.ts";
+import { floatInput, floatInputProofs } from "./law_float.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
 import { emitInstance, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
@@ -800,6 +801,8 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constan
   const listCalls = new Map<string, Set<string>>();
   const pickTypes = new Set<string>();
   const annotations = new Set<string>();
+  const claims = new Set<string>();
+  let floatBinder = false;
   let usesGt = false;
   const checkQual = (s: string) => {
     for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
@@ -842,17 +845,19 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constan
   const visitProp = (p: BProp) => {
     switch (p.tag) {
       case "BPPred": checkQual(p.name); visitBt(p.args); break;
-      case "BPEq": case "BPNe": checkQual(p.ty); annotations.add(p.ty); visitBt(p.l); visitBt(p.r); break;
+      case "BPEq": case "BPNe": checkQual(p.ty); annotations.add(p.ty); claims.add(p.ty); visitBt(p.l); visitBt(p.r); break;
       case "BPAnd": case "BPOrBar": case "BPOrCall": visitProp(p.a); visitProp(p.b); break;
     }
   };
   const visitLaw = (b: BLaw) => {
     if (b.tag === "BLawEnd") visitProp(b.prop);
-    else if (b.tag === "BLawForVal") { checkQual(b.ty); annotations.add(b.ty); visitLaw(b.rest); }
+    else if (b.tag === "BLawForVal") { checkQual(b.ty); annotations.add(b.ty); floatBinder ||= b.ty === "F32"; visitLaw(b.rest); }
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
-  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt };
+  const floatInputOnly = floatBinder && claims.size === 1 && claims.has("Bool") && !pickTypes.has("F32") &&
+    [...annotations].every(t => t === "F32" || t === "Bool" || t === "Nat");
+  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, floatInputOnly };
 }
 
 // ===========================================================================
@@ -943,7 +948,7 @@ interface TypeEntry {
   readonly bend: string;
   readonly el: string;
   readonly realEl: string;
-  readonly kind: "builtin" | "string" | "kernel" | "laws_adt" | "proof_record" | "list" | "maybe" | "pair";
+  readonly kind: "builtin" | "input" | "string" | "kernel" | "laws_adt" | "proof_record" | "list" | "maybe" | "pair";
   readonly elem?: string;
   readonly rec?: ProofRecordInfo;
 }
@@ -1016,7 +1021,7 @@ function buildLawsCoreSource(
     }
   }
   const constants = new LawConstants(source, catalog);
-  const { tplCalls, annotations, listCalls, pickTypes, usesGt } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "", constants);
+  const { tplCalls, annotations, listCalls, pickTypes, usesGt, floatInputOnly } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "", constants);
   for (const target of constants.targets.keys()) usedNames.add(target);
 
   // Keep the original spelling for the exact printer, but look up the
@@ -1053,6 +1058,7 @@ function buildLawsCoreSource(
     const target = catalog.label(spellings.get(ty) ?? toK(ty));
     if (spec.data.has(target)) addType(target);
   }
+  if (usedRtTypes.has(F32_TYPE)) addType(F32_TYPE);
 
   // Classify Bend ADTs from the real loaded book.
   const kernelAdts = new Map<string, string[]>();
@@ -1097,8 +1103,15 @@ function buildLawsCoreSource(
   // Pass 1: Text, kernel ADTs, proof records, plain L: ADTs
   for (const tname of [...neededTypes].sort()) {
     if (tyByAntt.has(tname)) continue;
+    if (tname === F32_TYPE) {
+      if (!floatInputOnly) fallback("Float is only supported as a scalar input to Bool claims");
+      const input = floatInput(spec, usedNames, usedRtTypes);
+      tyByAntt.set(tname, input.code);
+      types.set(input.code, input);
+      continue;
+    }
     const ctors = spec.data.get(tname);
-    if (!ctors) fallback(tname === F32_TYPE ? `no checked law-core type correspondence for ${tname}` : `unknown AnTT type ${tname}`);
+    if (!ctors) fallback(`unknown AnTT type ${tname}`);
     const ctorNames = [...ctors.keys()];
     const bendAdt = catalog.adtBend.get(tname) ?? tname;
     if (tname === "Text" && ctorNames.length === 2 && ctors.has("SNil") && ctors.has("SCon")) {
@@ -1201,7 +1214,7 @@ function buildLawsCoreSource(
     return matches.length === 1 ? matches[0]! : reject(`no unique constructor for ${tag} in ${type}`);
   };
   for (const [tname, code] of tyByAntt) {
-    if (tname === "ℕ" || tname === "Bool") continue;
+    if (tname === "ℕ" || tname === "Bool" || tname === F32_TYPE) continue;
     const info = types.get(code)!;
     const dataCtors = spec.data.get(tname)!;
     for (const [cname, ftypes] of dataCtors) {
@@ -1593,7 +1606,8 @@ function buildLawsCoreSource(
   for (const [mode, opSym] of [["same", "=="], ["diff", "!="]] as const) {
     for (const c of codes) {
       const el = types.get(c)!.el;
-      out.push(`def ${mode}_${c}(-ops: Ops, loose: Bool, -x: ${el}, v: Val<Ty, El(ops)>) -> Type:\n  match v:\n    case Val{${c}{}, y}: {x ${opSym} y : ${el}}\n    case _: bad_prop(loose)\n`);
+      const equality = types.get(c)?.kind === "input" ? "bad_prop(loose)" : `{x ${opSym} y : ${el}}`;
+      out.push(`def ${mode}_${c}(-ops: Ops, loose: Bool, -x: ${el}, v: Val<Ty, El(ops)>) -> Type:\n  match v:\n    case Val{${c}{}, y}: ${equality}\n    case _: bad_prop(loose)\n`);
     }
     out.push(
       `def ${mode}_val(-ops: Ops, loose: Bool, u: Val<Ty, El(ops)>, v: Val<Ty, El(ops)>) -> Type:\n  match u:\n` +
@@ -1991,6 +2005,10 @@ def real_pick_${t.code}(b, x, y):
   for (const code of codes) {
     const info = types.get(code)!;
     if (info.kind === "builtin") continue;
+    if (info.kind === "input") {
+      out.push(...floatInputProofs(lawPairs.some(p => p.module), lawPairs.some(p => !p.module)));
+      continue;
+    }
     if (info.kind === "string") {
       out.push(`law data_Txt:\n  {data_is_text(spec_datas()) == True{} : Bool}\ndef data_Txt():\n  {==}\n`);
       continue;
