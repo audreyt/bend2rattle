@@ -1,0 +1,197 @@
+{
+  "hub-module": {
+    "rows": 13,
+    "stages": {
+      "translate": {
+        "total": 13,
+        "attempted": 13,
+        "passed": 2,
+        "statuses": {
+          "fail": 11,
+          "pass": 2
+        }
+      },
+      "readback": {
+        "total": 13,
+        "attempted": 2,
+        "passed": 2,
+        "statuses": {
+          "not-run": 11,
+          "pass": 2
+        }
+      },
+      "core": {
+        "total": 13,
+        "attempted": 2,
+        "passed": 1,
+        "statuses": {
+          "not-run": 11,
+          "pass": 1,
+          "reader": 1
+        }
+      },
+      "source": {
+        "total": 13,
+        "attempted": 9,
+        "passed": 3,
+        "statuses": {
+          "fail": 6,
+          "not-run": 4,
+          "pass": 3
+        }
+      },
+      "antt": {
+        "total": 13,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 13
+        }
+      },
+      "rattle": {
+        "total": 13,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 13
+        }
+      }
+    },
+    "sourceLaws": {
+      "declared": 851,
+      "proved": 112
+    },
+    "anttLaws": {
+      "declaredWithLawsFile": 0,
+      "emittedWithLawsFile": 0,
+      "provedInPassingRows": 0
+    }
+  },
+  "hub-law-pair": {
+    "rows": 2,
+    "stages": {
+      "translate": {
+        "total": 2,
+        "attempted": 2,
+        "passed": 0,
+        "statuses": {
+          "fail": 2
+        }
+      },
+      "readback": {
+        "total": 2,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 2
+        }
+      },
+      "core": {
+        "total": 2,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 2
+        }
+      },
+      "source": {
+        "total": 2,
+        "attempted": 2,
+        "passed": 0,
+        "statuses": {
+          "fail": 2
+        }
+      },
+      "antt": {
+        "total": 2,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 2
+        }
+      },
+      "rattle": {
+        "total": 2,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 2
+        }
+      }
+    },
+    "sourceLaws": {
+      "declared": 77,
+      "proved": 0
+    },
+    "anttLaws": {
+      "declaredWithLawsFile": 77,
+      "emittedWithLawsFile": 0,
+      "provedInPassingRows": 0
+    }
+  },
+  "control": {
+    "rows": 3,
+    "stages": {
+      "translate": {
+        "total": 3,
+        "attempted": 3,
+        "passed": 3,
+        "statuses": {
+          "pass": 3
+        }
+      },
+      "readback": {
+        "total": 3,
+        "attempted": 3,
+        "passed": 3,
+        "statuses": {
+          "pass": 3
+        }
+      },
+      "core": {
+        "total": 3,
+        "attempted": 3,
+        "passed": 3,
+        "statuses": {
+          "pass": 3
+        }
+      },
+      "source": {
+        "total": 3,
+        "attempted": 2,
+        "passed": 1,
+        "statuses": {
+          "pass": 1,
+          "fail": 1,
+          "not-run": 1
+        }
+      },
+      "antt": {
+        "total": 3,
+        "attempted": 2,
+        "passed": 2,
+        "statuses": {
+          "pass": 2,
+          "not-run": 1
+        }
+      },
+      "rattle": {
+        "total": 3,
+        "attempted": 0,
+        "passed": 0,
+        "statuses": {
+          "not-run": 3
+        }
+      }
+    },
+    "sourceLaws": {
+      "declared": 6,
+      "proved": 1
+    },
+    "anttLaws": {
+      "declaredWithLawsFile": 6,
+      "emittedWithLawsFile": 6,
+      "provedInPassingRows": 6
+    }
+  }
+}

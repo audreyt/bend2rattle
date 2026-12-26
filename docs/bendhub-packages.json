@@ -1,0 +1,3082 @@
+[
+ {
+  "hash": "0x3ee417f8aab71bf27ceebed53a600d4e",
+  "name": "bend-kit-unicode",
+  "version": "0.1.1.0",
+  "entry": "unicode.bend",
+  "laws": 0,
+  "ts": 1797016357353
+ },
+ {
+  "hash": "0xd9a2fae439ac7ff9e21e0853948f94fe",
+  "name": "bend-collections",
+  "version": "1.0.0.0",
+  "entry": "",
+  "laws": 229,
+  "ts": 1790749366540
+ },
+ {
+  "hash": "0xe4067e0d858024083f36a7abe7281e89",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 229,
+  "ts": 1790359689752
+ },
+ {
+  "hash": "0xa2af805348d03b11eb853850859654f6",
+  "name": "stelliferous",
+  "version": "0.0.4.0",
+  "entry": "tensor_training.bend",
+  "laws": 4,
+  "ts": 1795267763354
+ },
+ {
+  "hash": "0x891f736d304e39940ae6e2ce2d49ecbe",
+  "name": null,
+  "version": null,
+  "entry": "doom.bend",
+  "laws": 0,
+  "ts": 1791818531174
+ },
+ {
+  "hash": "0x7d16ec09f99b830428c8e2852af315f6",
+  "name": "bend-osdev-legacy-ciphers",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 58,
+  "ts": 1792767366533
+ },
+ {
+  "hash": "0xbb55196063fb99add8900a97dfe6ee2d",
+  "name": "bend-ta",
+  "version": "0.1.0.0",
+  "entry": "PROOF.bend",
+  "laws": 179,
+  "ts": 1795632986414
+ },
+ {
+  "hash": "0x437a65a35fd0c02411bea19819f9b33f",
+  "name": "bend-osdev-acpi",
+  "version": "0.1.2.0",
+  "entry": "package.bend",
+  "laws": 56,
+  "ts": 1793114185015
+ },
+ {
+  "hash": "0x7d2c7ccb5c0f0f4fe8bb1a9ef96c7103",
+  "name": "element-regexp",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796995446900
+ },
+ {
+  "hash": "0xa0da812cb12a60ec55b88b19ad92124f",
+  "name": "bend-kit-markdown",
+  "version": "0.3.11.1",
+  "entry": "markdown.bend",
+  "laws": 0,
+  "ts": 1797709648486
+ },
+ {
+  "hash": "0xea9c6e6209a3ac3fb21596f70f09f650",
+  "name": "bend-osdev-word64",
+  "version": "0.1.1.1",
+  "entry": "package.bend",
+  "laws": 51,
+  "ts": 1792939862116
+ },
+ {
+  "hash": "0x95803fe526050e79fb3df1e14165eb7c",
+  "name": "bend-osdev-aria",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 4,
+  "ts": 1793023766038
+ },
+ {
+  "hash": "0x621d5d62e9ee32e3bf88ceb5d237dfc4",
+  "name": "element-crypto",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 3,
+  "ts": 1796995394509
+ },
+ {
+  "hash": "0x9ee2e9a299991dcc089fe22c7f3ceb5f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790191042430
+ },
+ {
+  "hash": "0x3bdc0c9f5265bb49f7fc76b61f529f24",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 152,
+  "ts": 1790731044421
+ },
+ {
+  "hash": "0xda83506fb9f059ead7afcfa2f498df5f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 152,
+  "ts": 1789919283623
+ },
+ {
+  "hash": "0xc6059d2889c9ff6bbb3bbe43befb9f33",
+  "name": "lawful-bytes",
+  "version": "0.1.1.1",
+  "entry": "PROOF.bend",
+  "laws": 422,
+  "ts": 1794300947310
+ },
+ {
+  "hash": "0x7a66255b2e354c73838e88d45f7d1593",
+  "name": "bend-osdev-gf",
+  "version": "0.1.2.0",
+  "entry": "package.bend",
+  "laws": 57,
+  "ts": 1793114351583
+ },
+ {
+  "hash": "0x0bb07023b4031983409e58ff9c69e4b6",
+  "name": "bendtorch",
+  "version": "3.0.0.0",
+  "entry": "package.bend",
+  "laws": 57,
+  "ts": 1797735889874
+ },
+ {
+  "hash": "0x581b7b5abb55b3363cb439c0fb72d761",
+  "name": "minebender-game",
+  "version": "1.0.0.0",
+  "entry": "PROOF.bend",
+  "laws": 438,
+  "ts": 1793132502098
+ },
+ {
+  "hash": "0xeb25eff332574f4f1d48668b83cdda30",
+  "name": null,
+  "version": null,
+  "entry": "package.bend",
+  "laws": 13,
+  "ts": 1792767499311
+ },
+ {
+  "hash": "0x2b280a281d356b8e5cd7b338ab267df1",
+  "name": "bend-osdev-apparmor",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 51,
+  "ts": 1792329229970
+ },
+ {
+  "hash": "0x922883dfb92864314351fac0bbd64a8f",
+  "name": "bend-mathlib",
+  "version": "0.8.2.0",
+  "entry": "all.bend",
+  "laws": 851,
+  "ts": 1795602363369
+ },
+ {
+  "hash": "0xd418d61d2fe12e4e07faf4df8571d3bc",
+  "name": null,
+  "version": null,
+  "entry": "all.bend",
+  "laws": 851,
+  "ts": 1797182517537
+ },
+ {
+  "hash": "0x4205241c820f278e5d2fb5255c89a6a1",
+  "name": null,
+  "version": null,
+  "entry": "bend-mathlib/algebra.bend",
+  "laws": 818,
+  "ts": 1793201992989
+ },
+ {
+  "hash": "0x9723178d6eb34ef44894f6d6656cab71",
+  "name": "bend-kit-collections",
+  "version": "0.3.0.0",
+  "entry": "collections.bend",
+  "laws": 53,
+  "ts": 1796937951160
+ },
+ {
+  "hash": "0x01313a4f070f7ffd2bd276fcd2143eda",
+  "name": "bend-osdev-crypto",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 208,
+  "ts": 1792767456216
+ },
+ {
+  "hash": "0xd540f80fb3fc67996fd02d84dd2be6c5",
+  "name": "hhefesto-text",
+  "version": "1.4.0.0",
+  "entry": "Package.bend",
+  "laws": 26,
+  "ts": 1797027267634
+ },
+ {
+  "hash": "0x72aa159312099184b98e33378b057a0a",
+  "name": "bend-float64",
+  "version": "0.1.8.0",
+  "entry": "package.bend",
+  "laws": 51,
+  "ts": 1794610941648
+ },
+ {
+  "hash": "0x96ab58f86121cb4f3fb48b3c8a045989",
+  "name": "lawful-words",
+  "version": "0.1.0.1",
+  "entry": "PROOF.bend",
+  "laws": 396,
+  "ts": 1794300859149
+ },
+ {
+  "hash": "0xab9c812df432dacce3e8b343e9fd7ab7",
+  "name": "bend-osdev-u32",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 135,
+  "ts": 1792939856193
+ },
+ {
+  "hash": "0xf4b936e0e6b2608080d2f02bb3ce9abe",
+  "name": "bend-osdev-cipher-modes",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 22,
+  "ts": 1792767352763
+ },
+ {
+  "hash": "0x82090c86776811917f7c7e0c4eacdbfc",
+  "name": "emerging-ezimg",
+  "version": "1.5.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1794851172618
+ },
+ {
+  "hash": "0x2a08fdaf2b3aa16ae55ed9f5bb4a08ba",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789886869214
+ },
+ {
+  "hash": "0x4fe62fe5f303701e054d22654c4b3949",
+  "name": "hhefesto-frp",
+  "version": "1.6.0.0",
+  "entry": "Package.bend",
+  "laws": 334,
+  "ts": 1797363028766
+ },
+ {
+  "hash": "0xd2f271f58fab093efd852b011541e7d9",
+  "name": "bend-lint-rules",
+  "version": "0.3.10.0",
+  "entry": "rules.bend",
+  "laws": 22,
+  "ts": 1797384219081
+ },
+ {
+  "hash": "0x0bf236f7bc3ba21b1b36cad3c0ecfa7c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789886067684
+ },
+ {
+  "hash": "0x165c100ad73c506a5905a4a8273884a3",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789884145665
+ },
+ {
+  "hash": "0xd84f91a0afea422022cbb4f397ca1abb",
+  "name": "bend-osdev-aes",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 2,
+  "ts": 1792940237444
+ },
+ {
+  "hash": "0x17b1d81789c1d8452301453a7acd4c81",
+  "name": "emerging-ezaudio",
+  "version": "0.7.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1794850006170
+ },
+ {
+  "hash": "0x0844eac98651ff4f1b20d796422eea66",
+  "name": "hhefesto-algebra",
+  "version": "1.2.0.0",
+  "entry": "Package.bend",
+  "laws": 0,
+  "ts": 1797384988618
+ },
+ {
+  "hash": "0x3db8fc3ab5ba012b34ead11a441dd57c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789883056447
+ },
+ {
+  "hash": "0xd682b1044923d779552add429a997e84",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789882719390
+ },
+ {
+  "hash": "0x6f51b0319916bc200dd5f3949f31668e",
+  "name": "gralha-bendquest",
+  "version": "0.1.0.0",
+  "entry": "kernel.bend",
+  "laws": 247,
+  "ts": 1792172040419
+ },
+ {
+  "hash": "0x2bed70c224809e66391958ec40c0d0c7",
+  "name": "bend-kit-regex",
+  "version": "0.11.0.2",
+  "entry": "regex.bend",
+  "laws": 0,
+  "ts": 1797705289325
+ },
+ {
+  "hash": "0x7ac3d173083047725064b6e6915eb3cb",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789882141682
+ },
+ {
+  "hash": "0x0c46c789483b48a99efa2c996652d510",
+  "name": "bend-bpe-tokenizer",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 12,
+  "ts": 1794507014242
+ },
+ {
+  "hash": "0xd04c3185dce130521497bf85ab03f249",
+  "name": "bend-osdev-hashes",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 77,
+  "ts": 1792439253125
+ },
+ {
+  "hash": "0xf40d06f265422706966baaec48c3e5f2",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789881770080
+ },
+ {
+  "hash": "0xd5e9362591c1667c9894b781190e1ac9",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 33,
+  "ts": 1789678625490
+ },
+ {
+  "hash": "0xdb1a48217ce90c2b3cea359bdd495c4e",
+  "name": "hhefesto-markdown",
+  "version": "1.2.0.0",
+  "entry": "Package.bend",
+  "laws": 1,
+  "ts": 1796974392578
+ },
+ {
+  "hash": "0xde7817074d0d382dc55dfca454298427",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790346599729
+ },
+ {
+  "hash": "0x83c5c81fb41f55ca634bdc7bde39a51b",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790346448862
+ },
+ {
+  "hash": "0x28d4b52339c956db4dde62d14b4c6fab",
+  "name": "bend-ml-llama",
+  "version": "0.4.1.0",
+  "entry": "package.bend",
+  "laws": 28,
+  "ts": 1797992737687
+ },
+ {
+  "hash": "0x9ae568b385f74ccab3450a43a203c1d1",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789879979538
+ },
+ {
+  "hash": "0x16d5cc503cc2ac0bbdd98ca927ac8989",
+  "name": "bend-ml-tensor-array",
+  "version": "0.1.22.0",
+  "entry": "main.bend",
+  "laws": 18,
+  "ts": 1795581406314
+ },
+ {
+  "hash": "0x280bc675add1f8444361c6ba709ff7ab",
+  "name": "bend-kit-bytes",
+  "version": "0.3.3.5",
+  "entry": "publish.bend",
+  "laws": 0,
+  "ts": 1796706335245
+ },
+ {
+  "hash": "0xd79254973edee82bcf56616220876efe",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790368593424
+ },
+ {
+  "hash": "0xb652b3fca73c8a28ae49abaa395bb530",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790346581578
+ },
+ {
+  "hash": "0x47fd85dd809332039766cf6e32914f54",
+  "name": "emerging-eztoml",
+  "version": "0.11.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1794854573428
+ },
+ {
+  "hash": "0x0e34ba1cf6853295f057fdd5402b7301",
+  "name": "hhefesto-squares",
+  "version": "1.0.0.0",
+  "entry": "Functor.bend",
+  "laws": 75,
+  "ts": 1796790068916
+ },
+ {
+  "hash": "0x8ec67f2e1f7c722e8add8e3e607a1ca3",
+  "name": "unified-nsga-iii",
+  "version": "0.2.3.0",
+  "entry": "lib.bend",
+  "laws": 0,
+  "ts": 1795933344935
+ },
+ {
+  "hash": "0xb394b5997edb05025e33977930018c47",
+  "name": "bend-ndarray",
+  "version": "0.1.4.0",
+  "entry": "package.bend",
+  "laws": 22,
+  "ts": 1794616352186
+ },
+ {
+  "hash": "0x17ed6969a461f3beadf325142f2bea6b",
+  "name": "hhefesto-json",
+  "version": "1.1.0.0",
+  "entry": "Package.bend",
+  "laws": 46,
+  "ts": 1797027175532
+ },
+ {
+  "hash": "0x9c6acaf2940be00c91fe8f32e2863f50",
+  "name": "element-html",
+  "version": "0.1.0.2",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796995427916
+ },
+ {
+  "hash": "0x9002be0d1d41f9332b25b858637fff0a",
+  "name": "bendtorch-gpu",
+  "version": "3.0.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1797735928963
+ },
+ {
+  "hash": "0x7ad0b5748484836e4eae5e34484734e0",
+  "name": "lawful-fields",
+  "version": "0.1.1.1",
+  "entry": "PROOF.bend",
+  "laws": 167,
+  "ts": 1794300999744
+ },
+ {
+  "hash": "0x856d414a32087762da315b6efc605eaa",
+  "name": "yaml-for-bend",
+  "version": "0.1.1.0",
+  "entry": "yaml.bend",
+  "laws": 0,
+  "ts": 1793072908470
+ },
+ {
+  "hash": "0xc517d5d3635f5bc3ec47170caccaebf0",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790876805599
+ },
+ {
+  "hash": "0x9fae2d11be141cc220d6a37e498b4020",
+  "name": "bend-osdev-bpf",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 67,
+  "ts": 1792329237056
+ },
+ {
+  "hash": "0x48cee57f42dae6ba4c727fbf982cdd4d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 118,
+  "ts": 1789921739043
+ },
+ {
+  "hash": "0xfd3d075802ae2530601e71909dc4e468",
+  "name": "bereston-utf8-spec",
+  "version": "1.0.0.0",
+  "entry": "PROOF.bend",
+  "laws": 11,
+  "ts": 1797654478245
+ },
+ {
+  "hash": "0xed663d72842a6d8914ab03d5e3846199",
+  "name": "hhefesto-deck",
+  "version": "1.0.0.0",
+  "entry": "Deck.bend",
+  "laws": 35,
+  "ts": 1796607635083
+ },
+ {
+  "hash": "0xdf198d67659100c90a58ecd6b01d034d",
+  "name": "bend-prot",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 154,
+  "ts": 1791134485306
+ },
+ {
+  "hash": "0xaca75f7679c88e3442b04b98baf3b711",
+  "name": "bend-osdev-algo",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 58,
+  "ts": 1792439267450
+ },
+ {
+  "hash": "0x62b52d7278b7e8d169267cc3e37ca77d",
+  "name": "bend-kit-f64",
+  "version": "0.1.4.3",
+  "entry": "f64.bend",
+  "laws": 0,
+  "ts": 1797080653878
+ },
+ {
+  "hash": "0xcb736d4ba05caf2040c65b10cd3218d9",
+  "name": "element-raster",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796753972940
+ },
+ {
+  "hash": "0x78e4c5cfd42fafc071e5198d80269647",
+  "name": "bend-kit-hash",
+  "version": "0.3.2.4",
+  "entry": "hash.bend",
+  "laws": 0,
+  "ts": 1795734285037
+ },
+ {
+  "hash": "0x52150ded266f8cb1e6b4f2be59b41d91",
+  "name": "bend-kit-http2",
+  "version": "0.6.0.5",
+  "entry": "http2.bend",
+  "laws": 0,
+  "ts": 1796836584433
+ },
+ {
+  "hash": "0x12996a27cbeef5e5ba1e8cd909be0e05",
+  "name": "bend-toon-codec",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1792991122929
+ },
+ {
+  "hash": "0xaedcbedcbe1c3df31795343ff6f64678",
+  "name": "bend-osdev-caps",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 40,
+  "ts": 1792329222279
+ },
+ {
+  "hash": "0x15cc157649e26d54c7c549cb80d4a2a9",
+  "name": "bend-osdev-bytes",
+  "version": "0.1.1.1",
+  "entry": "package.bend",
+  "laws": 117,
+  "ts": 1793114167769
+ },
+ {
+  "hash": "0xcd07e24a626a62e74603d48f436cd679",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789799386887
+ },
+ {
+  "hash": "0x17768ee6992327a9e94940296270eb23",
+  "name": "bend-osdev-pkcs7",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 7,
+  "ts": 1792940258194
+ },
+ {
+  "hash": "0x5d44a9c565ddd6bb1d6065fc26e1368f",
+  "name": "element-math",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796724043111
+ },
+ {
+  "hash": "0x597f8af3f77d8983aacfa076df42d235",
+  "name": "ezjson",
+  "version": "1.5.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1794851520419
+ },
+ {
+  "hash": "0xf8d2948fe25df08ae8d37c3c80a363ba",
+  "name": "bend-osdev-array",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 38,
+  "ts": 1792939889865
+ },
+ {
+  "hash": "0x7fac88c9586171e58e205ceb355ebac1",
+  "name": "bend-osdev-aead",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 9,
+  "ts": 1792767474817
+ },
+ {
+  "hash": "0xd65851cd1dee629f72e346cda168bc1d",
+  "name": "bend-edit-distance",
+  "version": "0.2.2.0",
+  "entry": "lib.bend",
+  "laws": 0,
+  "ts": 1792019061571
+ },
+ {
+  "hash": "0x1efee7e6292e6267db2ca5c7e267456a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789873137840
+ },
+ {
+  "hash": "0x9c00036bcd9556a4ab0f442a1bdecc28",
+  "name": null,
+  "version": null,
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1793922824841
+ },
+ {
+  "hash": "0x64697f57fea19681b5fa4f87014ce63d",
+  "name": "shake",
+  "version": "0.9.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1794846837585
+ },
+ {
+  "hash": "0x5d092e40b48ee431bc4b160e8797f9d5",
+  "name": "bend-time-lib",
+  "version": "0.4.0.1",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790851959234
+ },
+ {
+  "hash": "0xfcfaebefd5553d7c2403dcd5c4130b80",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789842404353
+ },
+ {
+  "hash": "0x2c172a8ac85e328d5e6af8aa51cec1f8",
+  "name": "lawful-arrays",
+  "version": "0.1.0.1",
+  "entry": "PROOF.bend",
+  "laws": 117,
+  "ts": 1794300895279
+ },
+ {
+  "hash": "0x81c67699424929b5c44cd8577e18117f",
+  "name": "emerging-ezjson",
+  "version": "1.1.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790346514326
+ },
+ {
+  "hash": "0xef65dbdf8b486965da1ccc2748aaadac",
+  "name": "bend-kit-scheduler",
+  "version": "0.6.0.0",
+  "entry": "scheduler.bend",
+  "laws": 34,
+  "ts": 1798086647316
+ },
+ {
+  "hash": "0x999adc34209a88c2495b3a5407a5ad25",
+  "name": "bend-osdev-mode-core",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 33,
+  "ts": 1792940046533
+ },
+ {
+  "hash": "0xe338cc8f5dfb74d481215a1e1f32f8b4",
+  "name": "element-flexbox",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796753982378
+ },
+ {
+  "hash": "0x9b6a4fc7ceea91864a75396e1b8365e5",
+  "name": "bend-datetime",
+  "version": "0.4.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790001074178
+ },
+ {
+  "hash": "0x38c59765d1dfcdb7e4b4aa026bafb649",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790499898496
+ },
+ {
+  "hash": "0xe03885ed80ec3da089076b8dd6f8e83f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790499861069
+ },
+ {
+  "hash": "0x2506d6dacfa0d20ab0ddb0fcce4d9d25",
+  "name": "bend-ml-tensor-gpu",
+  "version": "0.1.5.4",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1795581794350
+ },
+ {
+  "hash": "0xb13667d52aa56e002b4d09883d7fce3e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 44,
+  "ts": 1790386736875
+ },
+ {
+  "hash": "0xd8f70327683b21776ccf8aa205a4e092",
+  "name": "bend-kit-lemmas",
+  "version": "0.1.5.1",
+  "entry": "lemmas.bend",
+  "laws": 91,
+  "ts": 1795200496577
+ },
+ {
+  "hash": "0x5118d7c8d8a6cbdfca48647d1a5a6fde",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790050944949
+ },
+ {
+  "hash": "0x33fa1e8e9ce79cb0b4983b81c36ecdd3",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790504147041
+ },
+ {
+  "hash": "0x5f97f469d15c04a181dae0e4e64e1d3d",
+  "name": "bend-lawful-stdlib",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 78,
+  "ts": 1790265865148
+ },
+ {
+  "hash": "0xf776c27e08f75fc19a070c691bcbb111",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790300066290
+ },
+ {
+  "hash": "0x0ec61393be9127ba6f1b06c3c0ddd6cb",
+  "name": null,
+  "version": null,
+  "entry": "lemmas.bend",
+  "laws": 91,
+  "ts": 1797182669183
+ },
+ {
+  "hash": "0x7416fd5d3aaa4d160ba8eab2354272c3",
+  "name": "bend-kit-bech32",
+  "version": "0.1.0.2",
+  "entry": "publish.bend",
+  "laws": 2,
+  "ts": 1797649861911
+ },
+ {
+  "hash": "0xe3a7f78ee5245da17fe27e3556f94e74",
+  "name": "bend-visgraph",
+  "version": "2.0.0.0",
+  "entry": "bend_visgraph.bend",
+  "laws": 0,
+  "ts": 1792460515865
+ },
+ {
+  "hash": "0x7a52b371e038cf76c1fc2e721c75bc4e",
+  "name": "bend-schema-lib",
+  "version": "0.4.1.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1791473748262
+ },
+ {
+  "hash": "0xb6e6ecbad123cebebba6b71d5258ad0f",
+  "name": "bend-semver-checks",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1792831466023
+ },
+ {
+  "hash": "0xe988c43e41a26d86daacec9c2dd2dd63",
+  "name": "element-tls13",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796995405157
+ },
+ {
+  "hash": "0xa875024509e170a87962a5c0d837f68a",
+  "name": "hhefesto-rational",
+  "version": "1.0.0.0",
+  "entry": "Package.bend",
+  "laws": 0,
+  "ts": 1797383948035
+ },
+ {
+  "hash": "0x9aaa3659911a785ceb143f33bf8fbe81",
+  "name": "lawful-halves",
+  "version": "0.1.0.1",
+  "entry": "PROOF.bend",
+  "laws": 12,
+  "ts": 1794300975510
+ },
+ {
+  "hash": "0x871fbaa34668931fc27fda009a9da24e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789878586764
+ },
+ {
+  "hash": "0x085b03c84ca37125e38dddede7b91e55",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790346058499
+ },
+ {
+  "hash": "0x4c3090ea8722081700f9d99ea7503e43",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 82,
+  "ts": 1791000454208
+ },
+ {
+  "hash": "0x340691c4c9cfde2764a3ed46e48d644a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 39,
+  "ts": 1790384917920
+ },
+ {
+  "hash": "0xe732782c490292c188a9095f67f89d02",
+  "name": "gralha-coverage",
+  "version": "0.1.0.1",
+  "entry": "cover.bend",
+  "laws": 0,
+  "ts": 1793048139921
+ },
+ {
+  "hash": "0x1f4d6c03caf955232d0b0dc6e6f36cf4",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789801459498
+ },
+ {
+  "hash": "0x1fa18605879d9f91e4f8bd58833580a3",
+  "name": "apparent-bend-cron",
+  "version": "0.1.0.0",
+  "entry": "publish.bend",
+  "laws": 55,
+  "ts": 1797598766583
+ },
+ {
+  "hash": "0x534e77ab9e7d8d3c817c84cab8139f38",
+  "name": "bend-lint-api",
+  "version": "0.3.10.0",
+  "entry": "api.bend",
+  "laws": 44,
+  "ts": 1795028374957
+ },
+ {
+  "hash": "0x69c99c0f096dfc2091a8d0dd318160ab",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789878421428
+ },
+ {
+  "hash": "0x8b91ddb61d8feadeb79809e42245b488",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790503997125
+ },
+ {
+  "hash": "0x9e60c0cda1f9561416e870237a834a3d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789877968705
+ },
+ {
+  "hash": "0x5c26418ab13c9e565c5b1309d2f085a0",
+  "name": "bend-osdev-cipher-core",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 16,
+  "ts": 1792940273813
+ },
+ {
+  "hash": "0xeef3a8486d410ea6f25709aac90dbf40",
+  "name": "bend-parallel",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790373900493
+ },
+ {
+  "hash": "0x4ff94cd9a03eee1d38142effbcc617fb",
+  "name": "bend-osdev-cbc",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 3,
+  "ts": 1792940266122
+ },
+ {
+  "hash": "0x2ce98a4060c5dd7e90aef4e8af9737d6",
+  "name": "bend-kit-json",
+  "version": "0.7.3.3",
+  "entry": "json.bend",
+  "laws": 0,
+  "ts": 1796701267314
+ },
+ {
+  "hash": "0xeadf637ad6b77b30b0c642f3c3acc598",
+  "name": "bend-kit-int",
+  "version": "0.3.0.0",
+  "entry": "int.bend",
+  "laws": 0,
+  "ts": 1798036208240
+ },
+ {
+  "hash": "0x56c9a175583841b4cf3016ad46191557",
+  "name": "element-compress",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1793924165743
+ },
+ {
+  "hash": "0x60e46720aff40d72f996bffcc38640f4",
+  "name": "bend-kit-base58",
+  "version": "0.1.0.1",
+  "entry": "publish.bend",
+  "laws": 2,
+  "ts": 1796923286462
+ },
+ {
+  "hash": "0x2ad6ff920703e1072523fe3c75cab12d",
+  "name": "element-css-syntax",
+  "version": "0.1.0.3",
+  "entry": "package.bend",
+  "laws": 2,
+  "ts": 1796995450039
+ },
+ {
+  "hash": "0x6ce79f1afc193de100ced4c79d7e2350",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789990436531
+ },
+ {
+  "hash": "0x1fc9a856b1a00de4c6c2556e832164d0",
+  "name": "bend-kit-protobuf",
+  "version": "0.2.2.2",
+  "entry": "protobuf.bend",
+  "laws": 0,
+  "ts": 1795735939485
+ },
+ {
+  "hash": "0xbfb6718181103ac566eb0ff5308d47ac",
+  "name": "bend-openai-sdk",
+  "version": "0.1.0.1",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790786109206
+ },
+ {
+  "hash": "0xd2e0b2819dcc854bda21f542b308ada3",
+  "name": "bend-anthropic-sdk",
+  "version": "0.1.0.1",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790786131813
+ },
+ {
+  "hash": "0x0cb4383d1371c1d8dd5a9aa51eab97c3",
+  "name": "element-text",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796995365345
+ },
+ {
+  "hash": "0x6b36ca35f3471ed4d4f08be26914f985",
+  "name": "bend-kit-bignum",
+  "version": "0.1.0.1",
+  "entry": "bignum.bend",
+  "laws": 0,
+  "ts": 1797010783762
+ },
+ {
+  "hash": "0xda09635d9d188749939d77eb0a5769b8",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790275757535
+ },
+ {
+  "hash": "0xe6b82fa6c4c459c7023adf4b12a3ac46",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 5,
+  "ts": 1789777367917
+ },
+ {
+  "hash": "0x014d1ec5074b05cc46cbfd40d4033fe1",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 16,
+  "ts": 1789857305465
+ },
+ {
+  "hash": "0x4198ac9516630627ad267983294b8fad",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790504090417
+ },
+ {
+  "hash": "0x09727f2e3edd91028d60228469c8929b",
+  "name": "bend-osdev-cast5",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 4,
+  "ts": 1793023784407
+ },
+ {
+  "hash": "0x6bcc5639f884b922a3ea766a6acc017c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789740654817
+ },
+ {
+  "hash": "0x295194e8f7031f725fc982125441e608",
+  "name": "bend-kit-crdt",
+  "version": "0.2.3.6",
+  "entry": "crdt.bend",
+  "laws": 0,
+  "ts": 1796934048887
+ },
+ {
+  "hash": "0x7d1714d98ca88352be07e0302e547a19",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789924325817
+ },
+ {
+  "hash": "0xda004b6e25aca0ce4a1c90a4af87bee0",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789876896421
+ },
+ {
+  "hash": "0xc44756803df60c834d5bba7605cd1c37",
+  "name": "bend-ml-tensor-fork",
+  "version": "0.1.7.3",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1795581798260
+ },
+ {
+  "hash": "0xce7bfa94c40ded8493cdb39d330add0c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 14,
+  "ts": 1790448277322
+ },
+ {
+  "hash": "0x44dbbb9fe7023c9f8cc89550f8343cd3",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789924452487
+ },
+ {
+  "hash": "0xf6096dc904e6bf39c5e2b709dd75eabe",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789878194402
+ },
+ {
+  "hash": "0x3634fe674d6719bb123e604b67b8775a",
+  "name": "bend-kit-migrate",
+  "version": "0.4.1.3",
+  "entry": "migrate.bend",
+  "laws": 0,
+  "ts": 1796995427930
+ },
+ {
+  "hash": "0xce17616509f7a12021b2ba6618bac110",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 11,
+  "ts": 1789855986843
+ },
+ {
+  "hash": "0x64a14ed3ebe66ae2700afc3c3bafd113",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 11,
+  "ts": 1789856069555
+ },
+ {
+  "hash": "0x3b876eed3a748ea7fba8a7834d3c610b",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789679217692
+ },
+ {
+  "hash": "0x270918a112d8d0c44312380f880b1fd1",
+  "name": "bend-kit-tar",
+  "version": "0.3.0.4",
+  "entry": "tar.bend",
+  "laws": 0,
+  "ts": 1796936455967
+ },
+ {
+  "hash": "0x88d5b48c03f82f217d3a2aa0656744f4",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 32,
+  "ts": 1790448030319
+ },
+ {
+  "hash": "0x0f4c90ca7b38fcb135001407d071eb2c",
+  "name": "bend-kit-router",
+  "version": "0.2.0.1",
+  "entry": "router.bend",
+  "laws": 0,
+  "ts": 1796955960192
+ },
+ {
+  "hash": "0xc34dbfa4546832efbf24799ff33b61f6",
+  "name": "bend-kit-bits",
+  "version": "0.4.0.2",
+  "entry": "bits.bend",
+  "laws": 0,
+  "ts": 1795734245062
+ },
+ {
+  "hash": "0x2f30cd781790fb9c9a267dd2a3b52f44",
+  "name": "bend-kit-cbor",
+  "version": "0.4.0.0",
+  "entry": "cbor.bend",
+  "laws": 0,
+  "ts": 1796719823561
+ },
+ {
+  "hash": "0xba6940aab8a335b70bf79944bd9b53c4",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790000862734
+ },
+ {
+  "hash": "0xf07a0f56616e1669c6cd0284255c2fd1",
+  "name": "bend-kit-template",
+  "version": "0.4.0.3",
+  "entry": "template.bend",
+  "laws": 0,
+  "ts": 1797709425954
+ },
+ {
+  "hash": "0xebdf72b20ad527103f6efc0d2aa8f1ec",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789966098191
+ },
+ {
+  "hash": "0xddd6eeb6b8d8d870626f5c4b3ea6f64e",
+  "name": "bendtorch-fast",
+  "version": "3.0.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1797735894361
+ },
+ {
+  "hash": "0x7ed28cfa2f23ba1523294686e90d1e0b",
+  "name": "element-x509",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 1,
+  "ts": 1796995401545
+ },
+ {
+  "hash": "0x9ee7342e5aba51ed171798b850c1c311",
+  "name": "bend-gpu-kernels",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 4,
+  "ts": 1794426711081
+ },
+ {
+  "hash": "0xd684886d10b431b9dce6c3b2d1ef1980",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 25,
+  "ts": 1790447789148
+ },
+ {
+  "hash": "0x7a77d751f1a239b5a366af461ab7f041",
+  "name": "bend-osdev-crc",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 30,
+  "ts": 1792439122690
+ },
+ {
+  "hash": "0x794a2e86f2dba29beddd4e74cabf361b",
+  "name": "bend-kit-stats",
+  "version": "0.1.8.2",
+  "entry": "stats.bend",
+  "laws": 0,
+  "ts": 1797705211350
+ },
+ {
+  "hash": "0x1faa3a37f3ee9c9d4bd49a89c7013e77",
+  "name": "bend-kit-url",
+  "version": "0.4.2.0",
+  "entry": "url.bend",
+  "laws": 0,
+  "ts": 1796951149793
+ },
+ {
+  "hash": "0xa017fd0d7ab5be03e837cd7fd69dcdfd",
+  "name": "bend-osdev-blowfish",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 3,
+  "ts": 1793023770974
+ },
+ {
+  "hash": "0x23d6c01e38291fa6120695d15d993373",
+  "name": "hhefesto-route",
+  "version": "1.0.0.0",
+  "entry": "Package.bend",
+  "laws": 12,
+  "ts": 1795438906951
+ },
+ {
+  "hash": "0x559a0abb492a951db15be435191b6d0a",
+  "name": "bend-ml-bpe-tokenizer",
+  "version": "0.1.3.0",
+  "entry": "main.bend",
+  "laws": 5,
+  "ts": 1792163254232
+ },
+ {
+  "hash": "0x888714bde93f46c139372bb9fdc57a19",
+  "name": "bend-encoding",
+  "version": "0.2.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1789898590175
+ },
+ {
+  "hash": "0xda3b2fd4e59297519c52e7bd64cb55c5",
+  "name": "bend-osdev-camellia",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 4,
+  "ts": 1793023777263
+ },
+ {
+  "hash": "0xa2203fa800985a49e0255336bb562c81",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789898594183
+ },
+ {
+  "hash": "0x9e60cf5f65843e6569fdd2141ef6a717",
+  "name": "hhefesto-bcrypt",
+  "version": "1.0.0.0",
+  "entry": "Package.bend",
+  "laws": 0,
+  "ts": 1795331907658
+ },
+ {
+  "hash": "0xd6a37ba3983bb2898a615a7941723713",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790447442766
+ },
+ {
+  "hash": "0x389d6a9e5b70b55901d6e2c2a9a0f262",
+  "name": "bend-ml-json",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1797732495666
+ },
+ {
+  "hash": "0xb618c7a3b7cc335880c0ff4267b5bd98",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790364995897
+ },
+ {
+  "hash": "0x7bd24d368ebfcad9cc9e619cb6e740cd",
+  "name": "near-architecture",
+  "version": "0.9.1.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790352071691
+ },
+ {
+  "hash": "0x05a6d0cd384bf4ebc144f0bc1b2d2350",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297406154
+ },
+ {
+  "hash": "0xe01785b64266bf3ba0068183b9f9f5e3",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297999493
+ },
+ {
+  "hash": "0xb8e08f92b233e37463500e01c2e5b973",
+  "name": "hhefesto-wire",
+  "version": "1.0.0.0",
+  "entry": "Package.bend",
+  "laws": 7,
+  "ts": 1795438875815
+ },
+ {
+  "hash": "0xfa97cc8246066bff0b9237beb9af14d2",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790271851537
+ },
+ {
+  "hash": "0xe51b068dc5f92ecaf521f01446595881",
+  "name": "element-rfc3986",
+  "version": "0.1.0.2",
+  "entry": "package.bend",
+  "laws": 2,
+  "ts": 1796724050508
+ },
+ {
+  "hash": "0x90b8f1a2bac415251e8ad069cd6d29ec",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790504100122
+ },
+ {
+  "hash": "0x028439ae3c7614b8a470815572d7aa60",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790385414866
+ },
+ {
+  "hash": "0x99e32f5f97dad3791a32b01d133555c5",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 23,
+  "ts": 1790447821880
+ },
+ {
+  "hash": "0x4a188e5715da911e34269eec9825493f",
+  "name": "element-font",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1796753968413
+ },
+ {
+  "hash": "0xcb1037dffa3f9df9a6eb28d07cb17072",
+  "name": "gralha-css-style",
+  "version": "0.1.0.1",
+  "entry": "css.bend",
+  "laws": 0,
+  "ts": 1793048144883
+ },
+ {
+  "hash": "0xc409b77d3230ca33374caf6b0993f0cb",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 27,
+  "ts": 1790447526401
+ },
+ {
+  "hash": "0x9c7a61e05d37da832cbd93dd7ae504d9",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790126683318
+ },
+ {
+  "hash": "0x6648eb78d8a978a0e437eabbfbc841cd",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789895123664
+ },
+ {
+  "hash": "0xc32529938d761e2edd8df97037c08070",
+  "name": "bend-kit-csv",
+  "version": "0.3.0.5",
+  "entry": "csv.bend",
+  "laws": 0,
+  "ts": 1797044320117
+ },
+ {
+  "hash": "0x00ea07e5784260b3d4790e23a83ee685",
+  "name": "bend-kit-parse",
+  "version": "0.2.0.1",
+  "entry": "parse.bend",
+  "laws": 0,
+  "ts": 1796996526224
+ },
+ {
+  "hash": "0x5373b51232bd779207e26f1299a4339a",
+  "name": "hhefesto-time",
+  "version": "1.2.0.0",
+  "entry": "Package.bend",
+  "laws": 0,
+  "ts": 1796969778175
+ },
+ {
+  "hash": "0x4e6a6615b0feb5ac27adea952228511e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789678617752
+ },
+ {
+  "hash": "0xca121451e07e108916294b5ba3a15228",
+  "name": "element-image",
+  "version": "0.1.0.1",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1793924179675
+ },
+ {
+  "hash": "0xa74be722130dca68310c18dc011b13c7",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790126300371
+ },
+ {
+  "hash": "0x6d01c86071ce2c22092b722bcfc6eb98",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789895105056
+ },
+ {
+  "hash": "0x0e024c0379406f469e12da1d8267c06e",
+  "name": null,
+  "version": null,
+  "entry": "PROOF.bend",
+  "laws": 16,
+  "ts": 1794072971502
+ },
+ {
+  "hash": "0xc881aca5522201b79e03cfebccc53018",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790504083971
+ },
+ {
+  "hash": "0x9fc0cec754888f0fecabce899ddf2ee5",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790178642158
+ },
+ {
+  "hash": "0x29742a6f4a4244bd67c547157a88b9de",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789939912998
+ },
+ {
+  "hash": "0x2f05a850481b0f5b4b2e39aea41edc25",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790106541894
+ },
+ {
+  "hash": "0x083872843a8a55fa2adcfae9f7ed7d1e",
+  "name": "gralha-xml-doc",
+  "version": "0.1.0.1",
+  "entry": "xml.bend",
+  "laws": 0,
+  "ts": 1793048131546
+ },
+ {
+  "hash": "0x42ccf781b5402dc205fe40b5b1c781d9",
+  "name": "bend-kit-resources",
+  "version": "0.1.0.1",
+  "entry": "resources.bend",
+  "laws": 0,
+  "ts": 1796934377093
+ },
+ {
+  "hash": "0x6d15da24c6555ddee2181d043774a796",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789678610290
+ },
+ {
+  "hash": "0x0d479d846e9ce92faa45a2346110fce8",
+  "name": null,
+  "version": null,
+  "entry": "PROOF.bend",
+  "laws": 13,
+  "ts": 1794024922293
+ },
+ {
+  "hash": "0x2213bb53d5eea36896815fc5b459bb6e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297398140
+ },
+ {
+  "hash": "0x16458a2db4f36577294543ec2a6d420c",
+  "name": "bend-net-json",
+  "version": "0.3.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790271869643
+ },
+ {
+  "hash": "0xdb0941eac21e6b9f90ed667d7e262d56",
+  "name": "element-asn1",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1793922796828
+ },
+ {
+  "hash": "0xda0a79228db9e23e2b16a2d1327feab5",
+  "name": null,
+  "version": null,
+  "entry": "package.bend",
+  "laws": 3,
+  "ts": 1793023792725
+ },
+ {
+  "hash": "0xca9dfb5c846431be07849e0dbdac4c47",
+  "name": "bend-kit-encoding",
+  "version": "0.5.0.3",
+  "entry": "encoding.bend",
+  "laws": 0,
+  "ts": 1795734168620
+ },
+ {
+  "hash": "0xf5507d46d06a1a8043dcb1a582194615",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 8,
+  "ts": 1790448118631
+ },
+ {
+  "hash": "0x498c837faf89711c8803bb21f694c5ca",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 32,
+  "ts": 1789694940154
+ },
+ {
+  "hash": "0xd48e7ce018b6fa7dc613b629e4260a23",
+  "name": "mlbend-generative",
+  "version": "0.1.1.0",
+  "entry": "main.bend",
+  "laws": 6,
+  "ts": 1793109881070
+ },
+ {
+  "hash": "0x874f22564c9f7947263463f6904f7d44",
+  "name": "bend-kit-cache",
+  "version": "0.3.2.0",
+  "entry": "cache.bend",
+  "laws": 0,
+  "ts": 1795324738040
+ },
+ {
+  "hash": "0x5cad3183e43311709dddaded42dc4e56",
+  "name": null,
+  "version": null,
+  "entry": "utf8.bend",
+  "laws": 0,
+  "ts": 1794301722874
+ },
+ {
+  "hash": "0x04b9afdd6d6a56039c5ce6dfb1e55294",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790000413069
+ },
+ {
+  "hash": "0x3f15daecd30cac66472f8e312600ba3b",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297397033
+ },
+ {
+  "hash": "0x0aca9962d9b7dbca5790ded426f38379",
+  "name": "bend-net-url",
+  "version": "0.4.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790296622597
+ },
+ {
+  "hash": "0x8c53c8750d898bc2fa6d79766656fd5e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790271884215
+ },
+ {
+  "hash": "0x9aa5cf63f9cadca1f47dd83c6a439234",
+  "name": "bend-kit-gateway",
+  "version": "0.5.0.0",
+  "entry": "gateway.bend",
+  "laws": 0,
+  "ts": 1795330032413
+ },
+ {
+  "hash": "0x40badfa1b062cce779cfa261097d9f52",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790176435242
+ },
+ {
+  "hash": "0xe7b62cfd70190f15c1a2ba2201be65b0",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790129787721
+ },
+ {
+  "hash": "0x48e80e20946abebea50e06561806a40d",
+  "name": "bend-ml-tensor",
+  "version": "0.1.2.0",
+  "entry": "",
+  "laws": 2,
+  "ts": 1791095993677
+ },
+ {
+  "hash": "0x2f326102284e109617025c8abc5cc38a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790105756865
+ },
+ {
+  "hash": "0x492532af6deb895462a134d016a53dfe",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1791595570827
+ },
+ {
+  "hash": "0xf8e0b6f26d85b2a47d9bebc846bb1e53",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790176427299
+ },
+ {
+  "hash": "0x5a0b4c611cf9941b168cfd98c67ef15c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790130713674
+ },
+ {
+  "hash": "0x738b30530890e825e0ab81092b94cbfc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790386605582
+ },
+ {
+  "hash": "0x344dda79a6778dd4cf91ebdb4288bc16",
+  "name": "hhefesto-bucket",
+  "version": "1.0.0.0",
+  "entry": "Package.bend",
+  "laws": 18,
+  "ts": 1795331915136
+ },
+ {
+  "hash": "0xe7cbe6684dd31616b6b8e2f83096a120",
+  "name": null,
+  "version": null,
+  "entry": "PROOF.bend",
+  "laws": 9,
+  "ts": 1794014337698
+ },
+ {
+  "hash": "0x59279b68893c8c86cbcf854fcfc9db2f",
+  "name": "gralha-http-core",
+  "version": "0.1.0.0",
+  "entry": "http.bend",
+  "laws": 2,
+  "ts": 1792513845280
+ },
+ {
+  "hash": "0xa3c2445eb44c5d8406e6229be518fccb",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790000376982
+ },
+ {
+  "hash": "0x0ed882696c6c048c64c66242a999a426",
+  "name": "bend-ml-autograd",
+  "version": "0.1.1.0",
+  "entry": "",
+  "laws": 1,
+  "ts": 1791095999843
+ },
+ {
+  "hash": "0xea2956cd4e05ac318643319cb7fb3c29",
+  "name": "bend-kit-fmt",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790516925033
+ },
+ {
+  "hash": "0x2997b34519267605d9e11af48ae387c7",
+  "name": "bend-kit-netip",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790653708034
+ },
+ {
+  "hash": "0x67bc295335339eaf9387ddb5aa34190a",
+  "name": "bend-kit-concurrency",
+  "version": "0.2.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1791573863162
+ },
+ {
+  "hash": "0x3bd2345a1c2ae8b6c5b838dec1e35a1a",
+  "name": "element-ints",
+  "version": "0.1.0.0",
+  "entry": "package.bend",
+  "laws": 0,
+  "ts": 1793922770917
+ },
+ {
+  "hash": "0xb5c8145e53a6a127d611f45f602666ec",
+  "name": "bendlib-kernel-list",
+  "version": "1.0.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790347513536
+ },
+ {
+  "hash": "0xdcce81c809e7aeb2e2c2fb775d28e0dc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297390883
+ },
+ {
+  "hash": "0x2975cbb5ff2b1033bbbf3c4756c85fbf",
+  "name": "bend-net-bytes",
+  "version": "0.2.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790274283728
+ },
+ {
+  "hash": "0x2370002bb215388f2e71cae632c87c34",
+  "name": "gralha-text-scan",
+  "version": "0.1.0.1",
+  "entry": "scan.bend",
+  "laws": 0,
+  "ts": 1793048097032
+ },
+ {
+  "hash": "0xb1a81026c64fbbc00a8570155d77383d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790203441312
+ },
+ {
+  "hash": "0xa8182854f375cd61135ccd32993993cc",
+  "name": "mlbend-preprocess",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 1,
+  "ts": 1792654441360
+ },
+ {
+  "hash": "0xfeda1cb3f8c4b9576ff8c9fdc7be7891",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 36,
+  "ts": 1789677683811
+ },
+ {
+  "hash": "0xc6ecb72f45a1b2f83318765698582f7f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 25,
+  "ts": 1789695019757
+ },
+ {
+  "hash": "0x53dde92df75268075f1bc6c33ecbb079",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 2,
+  "ts": 1789745806522
+ },
+ {
+  "hash": "0x07516e23611e5287ce89bcff661be83f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790449884931
+ },
+ {
+  "hash": "0xe5e8eb844800e2501837cb316d9f2eae",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790203097507
+ },
+ {
+  "hash": "0x3b8f9f546e51ef5efc252d01094290fb",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 32,
+  "ts": 1789677362545
+ },
+ {
+  "hash": "0x7e29b7224f420229b0320d908dff8769",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 2,
+  "ts": 1789745608541
+ },
+ {
+  "hash": "0x9afaa60ee4d17706cb14d6ec20d1d4ae",
+  "name": "mlbend-metrics",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 1,
+  "ts": 1792572078837
+ },
+ {
+  "hash": "0x58fe986421eb4ce77da94e55266bfe22",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 26,
+  "ts": 1789677694583
+ },
+ {
+  "hash": "0x4c13780015689c83e56d725a171fc6e9",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 21,
+  "ts": 1789694852535
+ },
+ {
+  "hash": "0xeee386202b4478fe0b6193bd4395caea",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790266200420
+ },
+ {
+  "hash": "0xd9193642e70279e288909ba354d1bb6a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 21,
+  "ts": 1789694477071
+ },
+ {
+  "hash": "0x09966385f3a8541fb22fd49450cdf477",
+  "name": "bend-ml-nat-lemmas",
+  "version": "0.1.2.0",
+  "entry": "main.bend",
+  "laws": 17,
+  "ts": 1792884639901
+ },
+ {
+  "hash": "0xe9f3bed1492e9cfc695abcb783a9e247",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790128128235
+ },
+ {
+  "hash": "0x0c4fbc7d44d2e3e47247a6c1f12c05e0",
+  "name": "mlbend-cluster",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 1,
+  "ts": 1792696974311
+ },
+ {
+  "hash": "0x5af6678dfaeeeb1cd1ffcb22d02217bc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 28,
+  "ts": 1789677632208
+ },
+ {
+  "hash": "0x97687e0483c49ddb64fe1ee5f5244927",
+  "name": "mlbend-report",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 2,
+  "ts": 1793029981120
+ },
+ {
+  "hash": "0xc6de6e524c84b0784158389ee44fd48f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 34,
+  "ts": 1789677634681
+ },
+ {
+  "hash": "0xbe30b4c12fa21816c2b0e099f42f766e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 34,
+  "ts": 1789677688587
+ },
+ {
+  "hash": "0xdf88d6b259873c74c8d91fe09934de63",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 13,
+  "ts": 1789677692622
+ },
+ {
+  "hash": "0xfbae09b27ff064ae28a2dd82f08f4391",
+  "name": "gralha-http-server",
+  "version": "0.1.0.0",
+  "entry": "server.bend",
+  "laws": 0,
+  "ts": 1792513849937
+ },
+ {
+  "hash": "0x14e48621ef66156b0eb652524b8594d4",
+  "name": "bend-kit-retry",
+  "version": "0.3.0.0",
+  "entry": "retry.bend",
+  "laws": 0,
+  "ts": 1793193233530
+ },
+ {
+  "hash": "0xedb848fc7835fe5f9d34e575a7612788",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 13,
+  "ts": 1789695472407
+ },
+ {
+  "hash": "0x36062a6887f9a7dac4ca208d99d96105",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 25,
+  "ts": 1789694550404
+ },
+ {
+  "hash": "0x12ed1da25aa4f36622687d603aeb34e0",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 9,
+  "ts": 1789993275833
+ },
+ {
+  "hash": "0x626ab1802f5b21fc5e2ae6566d88347a",
+  "name": "hhefesto-sha2",
+  "version": "1.0.0.0",
+  "entry": "Sha2.bend",
+  "laws": 0,
+  "ts": 1795331897402
+ },
+ {
+  "hash": "0x64aa7934c3659ee6a818595494b38921",
+  "name": "bend-csv-parser",
+  "version": "0.1.0.1",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790748823714
+ },
+ {
+  "hash": "0x59cd2884b6325289afe009cad736353a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789675995697
+ },
+ {
+  "hash": "0xbdd0ed8296de5a3e70071442c332a8ec",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789797847096
+ },
+ {
+  "hash": "0xcc241f125bd10140bf0de054c2512463",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 25,
+  "ts": 1789677629873
+ },
+ {
+  "hash": "0xea73a86e2118529cadd597fb3727979b",
+  "name": "mlbend-pipeline",
+  "version": "0.1.0.0",
+  "entry": "main.bend",
+  "laws": 1,
+  "ts": 1792770356169
+ },
+ {
+  "hash": "0x9f15483a7cabc6e91e5092cc41829c43",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 1,
+  "ts": 1790003699170
+ },
+ {
+  "hash": "0x831d2a84246839cb2e33f4e7653d3f09",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 22,
+  "ts": 1789677290994
+ },
+ {
+  "hash": "0x4b7f9a0323ec18e3ac8e3a9514a1906d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 34,
+  "ts": 1789677649535
+ },
+ {
+  "hash": "0x5a02f49892413b8561a33a7642d823e2",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 1,
+  "ts": 1789935495267
+ },
+ {
+  "hash": "0x92b0674fe90445059e34a1165b692b0e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 21,
+  "ts": 1789677665288
+ },
+ {
+  "hash": "0x7c4a9991ecb5a4f22ed5a8334c9ac2ec",
+  "name": "hhefesto-radix",
+  "version": "1.0.0.0",
+  "entry": "Radix.bend",
+  "laws": 0,
+  "ts": 1795331871048
+ },
+ {
+  "hash": "0x1cdf369e776ae78acfdfab21f9105842",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790105762615
+ },
+ {
+  "hash": "0x84d32acb301a82c625437e3c7be7f626",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790105971945
+ },
+ {
+  "hash": "0xf941a081d658b4ed09b0d1c5a3d26f48",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 26,
+  "ts": 1789696881888
+ },
+ {
+  "hash": "0x36850d3ea56845a044f30fd80ec1da6c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 25,
+  "ts": 1789677686202
+ },
+ {
+  "hash": "0xcc99578c1df5dd4557ca2ffa56ffce5f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 18,
+  "ts": 1789677629006
+ },
+ {
+  "hash": "0x58d0718042afbd57ac3a0124bfc0570f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297399845
+ },
+ {
+  "hash": "0x697f24d2ad7ac8b3f8c00016670be6af",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 14,
+  "ts": 1789694395532
+ },
+ {
+  "hash": "0xd32972012bf211e458b8725704c0a3d2",
+  "name": "bend-net-encoding",
+  "version": "0.2.1.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790296631313
+ },
+ {
+  "hash": "0xcf34b194ae12d241582d6ab00bc424e2",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790176463080
+ },
+ {
+  "hash": "0xcaf87330c1ce7eab5a1056378519aed8",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790128131660
+ },
+ {
+  "hash": "0x3161253b0faa968bcbea78a196fb0a67",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790503972483
+ },
+ {
+  "hash": "0xd395e827d4f2e55365bfb5173c04c4ee",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 1,
+  "ts": 1789675775273
+ },
+ {
+  "hash": "0x0f1da4e80677f1d50e6f638a7d6f27ef",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 1,
+  "ts": 1790003694569
+ },
+ {
+  "hash": "0x085d89db9ee8a21865e959816bb20e5b",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789813372861
+ },
+ {
+  "hash": "0x9ed9d2a83d17c8cb5d268ff52c77412d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790402295123
+ },
+ {
+  "hash": "0x464866dd0fbd191e9b4adc04f0fb781f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 1,
+  "ts": 1789934431333
+ },
+ {
+  "hash": "0x87443356945470112b78ad5f17a0cfb9",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 15,
+  "ts": 1789677306750
+ },
+ {
+  "hash": "0x4281bc413bf6e8133778749c9d315cbb",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789676712511
+ },
+ {
+  "hash": "0xe49a3e6521e1b71e55654a885f27bcc1",
+  "name": "bend-scanner",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1789895097014
+ },
+ {
+  "hash": "0xdb1e37671e3c0872f3bf78d730b5b176",
+  "name": "bend-kit-authz",
+  "version": "0.1.0.0",
+  "entry": "authz.bend",
+  "laws": 0,
+  "ts": 1791747849628
+ },
+ {
+  "hash": "0xab5b72f8eac09d083aa0b359ebe0a970",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 13,
+  "ts": 1789696862802
+ },
+ {
+  "hash": "0xfd7037736e4fa1794a671d0278638da7",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 9,
+  "ts": 1789695207328
+ },
+ {
+  "hash": "0x010f315b70bbac62ddd97e2e3de5f9cc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 2,
+  "ts": 1789993457223
+ },
+ {
+  "hash": "0x2c63b99c875a43494881cedcbf2f440f",
+  "name": "gralha-image",
+  "version": "0.1.0.1",
+  "entry": "image.bend",
+  "laws": 0,
+  "ts": 1793048136903
+ },
+ {
+  "hash": "0xca47b110029aa12cfc4d84615cad4ec1",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 4,
+  "ts": 1790504047845
+ },
+ {
+  "hash": "0x89df026edd2acf2673b5e469e037eaf1",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789811226947
+ },
+ {
+  "hash": "0xe91e783c63981e14b05dcd524cc215be",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789676683747
+ },
+ {
+  "hash": "0xff0c68fa4ce715b1f30ee5944192f0b7",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 6,
+  "ts": 1789694698093
+ },
+ {
+  "hash": "0xa7cf27ec43eaf330fae4f6dc71a5f4aa",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 7,
+  "ts": 1789696959282
+ },
+ {
+  "hash": "0x64899be1eb10f0eeadb8816f50fda60d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789676145109
+ },
+ {
+  "hash": "0xd29b5061c68e1be166e0476f4daf7ff8",
+  "name": "near-n-checker",
+  "version": "0.1.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790367368829
+ },
+ {
+  "hash": "0x1ee1b5d0c2a66817bf368b849f3117fc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789811224480
+ },
+ {
+  "hash": "0x6c83f750e96a9f15a6f1f53c4af9521e",
+  "name": "hhefesto-entropy",
+  "version": "1.0.0.0",
+  "entry": "Entropy.bend",
+  "laws": 0,
+  "ts": 1795331905668
+ },
+ {
+  "hash": "0x19fe2a68aca335d0b2f345065652553f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789675038148
+ },
+ {
+  "hash": "0x61995e10548d45d2441f35cc3adcea7b",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789674828982
+ },
+ {
+  "hash": "0x13e6f540958655a0df6133e871e59feb",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789676211488
+ },
+ {
+  "hash": "0x9d23342b3ff0307de441520a624274dc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790105778720
+ },
+ {
+  "hash": "0x993b989cb899a5e5c6facb3d6fbccf8f",
+  "name": "bend-collections-laws",
+  "version": "1.0.0.0",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790756917159
+ },
+ {
+  "hash": "0x81d2c29deebe358e50ee7ccba839dd8e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789676845817
+ },
+ {
+  "hash": "0x8d2ea06277454348c1b3fdaf2e31ed48",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789674695765
+ },
+ {
+  "hash": "0xcf57eb9f3da1111716e82e5b91407ff9",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789676541821
+ },
+ {
+  "hash": "0xe160436f9c54f3dba1bd01de3117931e",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790297401784
+ },
+ {
+  "hash": "0x983079cc7642e53dbc9aaf7fa2636b20",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 3,
+  "ts": 1789690033779
+ },
+ {
+  "hash": "0xee542cbbb769c012fbef4eac7dcba335",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790176471897
+ },
+ {
+  "hash": "0x727917e5dd8856a2c2be2f67d09d1479",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790105766165
+ },
+ {
+  "hash": "0x7205ddcee53cfdb6b62686553b824b13",
+  "name": "bend-math-lib",
+  "version": "0.0.0.1",
+  "entry": "",
+  "laws": 0,
+  "ts": 1790207428740
+ },
+ {
+  "hash": "0xab13df3d6c442b9408d79d186652b3aa",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 8,
+  "ts": 1790521626716
+ },
+ {
+  "hash": "0xa5cb3bcb5934c7197270026df10c23dc",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790268958733
+ },
+ {
+  "hash": "0x087b02a9ebc7a23bd4c4c4a87bb1f0a0",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790268968246
+ },
+ {
+  "hash": "0xcea4c3f899099eb5eb7e6595eaa9971a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789810420902
+ },
+ {
+  "hash": "0xfa577b9cd7c0487dc8d5d772f4bba913",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789810375248
+ },
+ {
+  "hash": "0xb10c0c8e52a7d95c49835e5b3323e0b1",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789698561822
+ },
+ {
+  "hash": "0xa3f5e2fc8515dbafa901157d6f7c8165",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789698289192
+ },
+ {
+  "hash": "0x83672278b5d9f1e7dc3aea38c485282b",
+  "name": null,
+  "version": null,
+  "entry": "t0_ctl.bend",
+  "laws": 0,
+  "ts": 1792758540841
+ },
+ {
+  "hash": "0x5aa4baca6ab29461acfb0fd1dc5ebd4d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789745051522
+ },
+ {
+  "hash": "0xce16f354e68f7bbd659db8de167a2393",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790641392954
+ },
+ {
+  "hash": "0xb7229d741aa933e2e867adec2dc08b18",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1788993477735
+ },
+ {
+  "hash": "0x6ab8d4bb6183370cf3b7d5d7fda20aff",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 1,
+  "ts": 1790013372259
+ },
+ {
+  "hash": "0x83a18da24b5b66102742c5af7d7b0042",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790739231950
+ },
+ {
+  "hash": "0x8947fffee0049f5ad019cde59ee85f49",
+  "name": null,
+  "version": null,
+  "entry": "a_miss.bend",
+  "laws": 0,
+  "ts": 1792758578427
+ },
+ {
+  "hash": "0x7e63a5b990a375c304ed462c071214a6",
+  "name": null,
+  "version": null,
+  "entry": "lib.bend",
+  "laws": 0,
+  "ts": 1792728036675
+ },
+ {
+  "hash": "0xb3a098ff6dc4d99175172fdd297772c2",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790363478157
+ },
+ {
+  "hash": "0x620817c98527a8266f3d358cbccd59ca",
+  "name": null,
+  "version": null,
+  "entry": "p2.bend",
+  "laws": 0,
+  "ts": 1792758425918
+ },
+ {
+  "hash": "0xf88f5d82b9261703194f56692124890c",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789689044289
+ },
+ {
+  "hash": "0x13679fe15eb8d9c2ba383ca1c28500e2",
+  "name": null,
+  "version": null,
+  "entry": "aaa.bend",
+  "laws": 0,
+  "ts": 1792758653110
+ },
+ {
+  "hash": "0xf7d71946d0c6202be0bb46b856a24e00",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1791057179771
+ },
+ {
+  "hash": "0x9e18757b65714673c7fddd46dc3bb087",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790672965683
+ },
+ {
+  "hash": "0x41508d9a237af9feeadc631044885e10",
+  "name": null,
+  "version": null,
+  "entry": "pure.bend",
+  "laws": 0,
+  "ts": 1792136245787
+ },
+ {
+  "hash": "0x048f9c2bb24106d7c46e31b01c4ac293",
+  "name": null,
+  "version": null,
+  "entry": "hello.bend",
+  "laws": 0,
+  "ts": 1794061959913
+ },
+ {
+  "hash": "0x2ea7d0da084a045dccdbd4acf1233947",
+  "name": null,
+  "version": null,
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1797450699485
+ },
+ {
+  "hash": "0xdc5e239cf0bf288e1735d5852f820f34",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789712924828
+ },
+ {
+  "hash": "0x12f999ada320a7bea091744591457c0e",
+  "name": null,
+  "version": null,
+  "entry": "__proto__/pp.bend",
+  "laws": 0,
+  "ts": 1792759627826
+ },
+ {
+  "hash": "0x3965e42284fae3ef14ee9cdd7149a39a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790400190921
+ },
+ {
+  "hash": "0x2d5ae5a1268279072d81354834e35bbb",
+  "name": null,
+  "version": null,
+  "entry": "pub.bend",
+  "laws": 1,
+  "ts": 1794427545462
+ },
+ {
+  "hash": "0x7a019df486729acf073c96a1eee7b4c2",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1788993082555
+ },
+ {
+  "hash": "0xd9ce20e8ecfc32a842f51a9b5fa1b1fc",
+  "name": null,
+  "version": null,
+  "entry": "p2909a.bend",
+  "laws": 0,
+  "ts": 1792759620703
+ },
+ {
+  "hash": "0x41cd64187181773244c93c026261ec96",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1789689060764
+ },
+ {
+  "hash": "0x694f30532f6fa93914a4b25c3dcdd5b7",
+  "name": null,
+  "version": null,
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1792947545522
+ },
+ {
+  "hash": "0x28f6ecc344c73ee11f306ee894f311ba",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790529246913
+ },
+ {
+  "hash": "0x572e7528b6d2e42fdbff472e55343d61",
+  "name": null,
+  "version": null,
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1792947899635
+ },
+ {
+  "hash": "0xb119ca8e936f516c654b0f73a931860a",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790527522053
+ },
+ {
+  "hash": "0x5f8aaa5a5f52e3f77b0140072e47d78d",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1791414129993
+ },
+ {
+  "hash": "0x71a250c2d42ef873aaef6879cd1b5ef8",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790581880667
+ },
+ {
+  "hash": "0x79033ea0e16c66b295864bb15f33bdf1",
+  "name": null,
+  "version": null,
+  "entry": "hello.bend",
+  "laws": 0,
+  "ts": 1792804655918
+ },
+ {
+  "hash": "0x604607e4df359ba51bcfcbab355479de",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790573981012
+ },
+ {
+  "hash": "0xeb05f403bd3281ca0d68940b4cfd7834",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790708038742
+ },
+ {
+  "hash": "0x3ba41c050ed77fea39afbb6cabb06e98",
+  "name": null,
+  "version": null,
+  "entry": "p2909c.bend",
+  "laws": 0,
+  "ts": 1792759642741
+ },
+ {
+  "hash": "0x2a888ea481604c8ab4f68a408f625503",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1790712872177
+ },
+ {
+  "hash": "0x5617337c9f77bc8853cef623e8ef3478",
+  "name": null,
+  "version": null,
+  "entry": "pub.bend",
+  "laws": 0,
+  "ts": 1794434470899
+ },
+ {
+  "hash": "0x3ef5b2ba099f7d2bca1d803865fa0067",
+  "name": null,
+  "version": null,
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1794778289380
+ },
+ {
+  "hash": "0x9eff48008b00051424f986458d3db328",
+  "name": null,
+  "version": null,
+  "entry": "probe2896.bend",
+  "laws": 0,
+  "ts": 1792756523751
+ },
+ {
+  "hash": "0xd6b5ccf2ca01896fada1dfd4c0b34f31",
+  "name": null,
+  "version": null,
+  "entry": "main.bend",
+  "laws": 0,
+  "ts": 1792567676407
+ },
+ {
+  "hash": "0x4b10c00f8a6d14867fd1eceea3e8dfc2",
+  "name": null,
+  "version": null,
+  "entry": "helper1probe.bend",
+  "laws": 0,
+  "ts": 1792759710597
+ },
+ {
+  "hash": "0xf69b5709595602b3833766a07c0f52f2",
+  "name": null,
+  "version": null,
+  "entry": "__proto__/pp.bend",
+  "laws": 0,
+  "ts": 1792805819344
+ },
+ {
+  "hash": "0xcb9902663d945544a844d2d3070a4e9f",
+  "name": null,
+  "version": null,
+  "entry": "hello.bend",
+  "laws": 0,
+  "ts": 1792804457443
+ },
+ {
+  "hash": "0x778e6cbc1a6e1821244a2df531d5db2f",
+  "name": null,
+  "version": null,
+  "entry": "",
+  "laws": 0,
+  "ts": 1792567669892
+ }
+]

@@ -1,0 +1,70 @@
+{
+  "format": "b2r-bendhub-corpus-v1",
+  "hub": "https://hub.bend-lang.com",
+  "root": "0x922883dfb92864314351fac0bbd64a8f",
+  "packages": [
+    {
+      "label": "bend-mathlib@0.8.2.0",
+      "id": "0x922883dfb92864314351fac0bbd64a8f",
+      "manifestSha256": "922883dfb92864314351fac0bbd64a8faa2813b3c59eb1972e9eafe21bb7b901",
+      "files": {
+        "LICENSE": "c07ec7f05f7fb37a6ffd4a817420b5734ddc5b6f2a457cd0bdb52520ffb5a817",
+        "README.md": "9ff081067edd8d0e84c800d5dbc7df618eec7a4f48a422831289fcb6a59d4bb3",
+        "algebra.bend": "8f44e4423552be70d5255f2013faacc8eb4e3520f259f83c1d4b988acd9fed0d",
+        "all.bend": "84909abf753ac9c49833f48bf513a0f3eed3321a670e3bb1d5aa123144e5b393",
+        "bool.bend": "3230c8c1751ec8948a59ccd10027752aae86dfe491d3c6905271189cc9677b7c",
+        "equal.bend": "8c1f7212a92f4377b3558361e868d67d80069b69ccc6cb3d2b07da61369518b2",
+        "list.bend": "4a83fdbd5363fa673133075b772ccc2d78c79a14efb6f0fd7eb2a6d03ebc6d03",
+        "maybe.bend": "892a170d52e5b6be5c74a00c1f9123be933e30c4a1317f9d3f8e1b5becb6d5dd",
+        "nat.bend": "96803462b8f308b1e8671109747a180409688b49635dee52107759cd341decd3",
+        "order.bend": "9eec4b709dc0b70f67ce7ab167d6c9a4ad722129d5abb9bb548ad7996e1fd7e4",
+        "perm.bend": "8b00d2202d1b3bd52d4f9687467a4d718b7192fb49aa146fc33255903a645cc6",
+        "sort.bend": "1876136033b5fc3be1d4e488bdc2607e858a12017f526858bbef872485f5ae4c",
+        "string.bend": "f474e769c05b62d19b7e3d70e5962c60316b9f4f0d7152a211eb3175b023eda7",
+        "u32.bend": "c5bbe06c25d6b2fb74a90dd9803e46af9415f051ad4e6dfe40e9473e823eb7f8"
+      }
+    },
+    {
+      "label": "bendlib-kernel-list (immutable import in perm.bend)",
+      "id": "0xb5c8145e53a6a127d611f45f602666ec",
+      "manifestSha256": "b5c8145e53a6a127d611f45f602666ec9293883b6df27250590717dddacf20da",
+      "files": {
+        "LICENSE": "c07ec7f05f7fb37a6ffd4a817420b5734ddc5b6f2a457cd0bdb52520ffb5a817",
+        "list.bend": "ba51f526ec07829b070f9bd77ec9fc2337eef3b56fc1e05b3e55a402ea397787"
+      }
+    }
+  ],
+  "controlRevision": "1a7fcc71feb09e35c5906f7fab708d0363d8df65",
+  "controls": [
+    {
+      "dir": "examples/transfer",
+      "kernel": "kernel.bend",
+      "laws": "LAWS.bend",
+      "proof": "PROOF.bend",
+      "files": {
+        "kernel.bend": "81c8428f1db161c637331510b7cd58e6e558a1419abcdf2a961fac95cf82fed2",
+        "LAWS.bend": "dfd274953bacab26a54159309160dc4aa04e25fd97726ce8047eed55db5998bf",
+        "PROOF.bend": "722fda5e07dfb1d33c56e5d99331407ab1c198ce00999cb2eed8a20717012bcc"
+      }
+    },
+    {
+      "dir": "examples/laws",
+      "kernel": "kernel.bend",
+      "laws": "LAWS.bend",
+      "proof": null,
+      "files": {
+        "kernel.bend": "6430b19096ce3c59c1f7e31e06082dd7b4b050574e0fb48dd2fc41e4f213347f",
+        "LAWS.bend": "06563bbc9b08031050d5d6fc10502217e7dabc2ee230cbb6cc6272fc413e5786"
+      }
+    },
+    {
+      "dir": "examples/brackets",
+      "kernel": "kernel.bend",
+      "laws": null,
+      "proof": null,
+      "files": {
+        "kernel.bend": "60b6e205231a3d26847cfdd2a1579e47eb2b01f6cd2de2055b2a08c2e1954b36"
+      }
+    }
+  ]
+}

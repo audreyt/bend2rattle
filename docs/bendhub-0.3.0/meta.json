@@ -1,0 +1,39 @@
+{
+  "format": "b2r-bendhub-survey-v1",
+  "revision": "1a7fcc71feb09e35c5906f7fab708d0363d8df65",
+  "srcTree": "686e78bea29b1e6a2fbd4b5c12a932232a32fab4",
+  "checkerTree": "77076297da7e433d9f2f2aedbf3f59106d028672",
+  "toolCheckout": "eebd096bfd629d107bb6c8ead616ccaf9f8a32da",
+  "toolSha256": {
+    "bendhub-corpus.ts": "295135ca66968722d997d6dd4fe3e5ab17c76fc94fd0e2fb38d72f78f72a4e7a",
+    "bendhub-process.ts": "0d4930fd8f4374e979f2364bd8c86226c440fd3b393838a3bbea3cc0df8a81ad",
+    "bendhub-source.ts": "b314d4a0aa7c9c8a06c0e601163e3311f943f1d52e803aa25fc4219dc98c1db8",
+    "bendhub-verdict.ts": "1f28cdfc7145c435281fc2122e8484b29b9013d14e7b2aa33cfb6357ccf3234e",
+    "bendhub.ts": "b3efcd5d4cb7c6dc8cc7b049947ac3bb6f58b7e63278ad6826f38a12528f1a34"
+  },
+  "corpusSha256": "49fe2683b033ead27d3f0d1d94abaa5e8281b442f5a4c3ecd863ffdd09443093",
+  "bendLockSha256": "f9980ebf605852713f254bcccb91d940c60353cbcf688b428688f6acce98199c",
+  "anttLockSha256": "2832934509e015345ae8c21aa5ea875a745a9de821c8239d8ce543def8666a55",
+  "b2r": "0.3.0",
+  "bun": "1.4.4",
+  "platform": "darwin",
+  "arch": "arm64",
+  "compilerRevision": "4196f030447ad669a56a6fefa061203d8d0c1d5b",
+  "anttBinarySha256": "4fce63aefb17ac8cb0fbce7faaa2426f9af467ed25c2ffddfcd9b4405c912df7",
+  "budgetsMs": {
+    "translate": 20000,
+    "readback": 30000,
+    "source": 20000,
+    "antt": 45000,
+    "core": "part of readback",
+    "rattle": 0
+  },
+  "limits": {
+    "rssMiB": 1024,
+    "rssSampleMs": 200,
+    "outputBytes": 262144,
+    "anttMiB": 512
+  },
+  "workers": 1,
+  "entries": 18
+}
