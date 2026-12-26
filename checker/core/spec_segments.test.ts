@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compiler, Source } from "../book.ts";
@@ -178,3 +178,21 @@ def inherited() -> Nat:
     expect((await roundtrip(engine, kernel, dir)).unread).not.toEqual([]);
   });
 }, 45_000);
+
+test("reader fallback after a large decoded field does not publish an unchecked semantic proof", async () => {
+  await fixture(`type Record is Data:
+  Stored{n: Nat}
+
+def save_value() -> Record:
+  Stored{262144n}
+`, async (kernel, dir) => {
+    const report = await roundtrip(engine, kernel, dir);
+    expect(report.unread, JSON.stringify(report.unread)).toEqual([]);
+    expect(report.confirmed).toBe(1);
+    expect(report.checkedBy, JSON.stringify(report.checkedBy)).toEqual({ save_value: "reader" });
+    expect(existsSync(join(dir, "roundtrip/CoreSpec.bend"))).toBe(false);
+    const source = new Source(engine, kernel);
+    const proof = await source.checkFile(join(dir, "roundtrip/Back.bend"));
+    expect(proof.tlds.back_save_value_1?.$).toBe("Def");
+  });
+}, 30_000);

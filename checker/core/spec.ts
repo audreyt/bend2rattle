@@ -5262,6 +5262,12 @@ export async function checkSpecCore(
       for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: "the specification is too large for the core" });
       return { wholeFileChecked: false, checked: [], fallback, outside, errors };
     };
+    // --read-back exports every file in workDir on reader success. A stack
+    // refusal is not a checked proof. Discard only the candidate just written.
+    const overflow = (): CoreSpecResult => {
+      rmSync(proofFile);
+      return tooLarge();
+    };
     // 1. Parse whole specs/Lib.antt into the SpecFile AST.
     const sf = parseSpecFile(specText);
     const bytes = Buffer.byteLength(specText);
@@ -5293,7 +5299,7 @@ export async function checkSpecCore(
       try {
         await source.checkFile(proofFile);
       } catch (e) {
-        if (message(e) === TOO_LARGE) return tooLarge();
+        if (message(e) === TOO_LARGE) return overflow();
         errors.push({ name: "whole-file", reason: message(e) });
         return { wholeFileChecked: false, checked, fallback, outside, errors, proofFile: ownedTmp ? undefined : proofFile };
       }
@@ -5864,7 +5870,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
         }
       }
     } catch (e) {
-      if (message(e) === TOO_LARGE) return tooLarge();
+      if (message(e) === TOO_LARGE) return overflow();
       throw e;
     }
     const equations = [...known.values()].reduce((n, ls) => n + ls.length, 0);
