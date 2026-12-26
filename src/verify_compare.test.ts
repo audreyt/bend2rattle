@@ -18,13 +18,45 @@ def word(n: U32) -> Nat:
 
 def empty(n: Nat) -> Bool:
   Nat.is_le(n, 0n)
+
+def grow(n: Nat) -> Nat:
+  Nat.add(n, 1n)
+
+def charArg(c: Char) -> U32:
+  match c:
+    case Chr{code}:
+      code
+
+def charResult(n: U32) -> Char:
+  Chr{n}
+
+def step(n: Nat, w: U32, inc: Bool, x: F32) -> U32:
+  match inc:
+    case True{}:
+      U32.add(w, U32.add(U32.from_nat(n), F32.to_u32(x)))
+    case False{}:
+      w
+
+def select(flag: Bool, x: F32, y: F32) -> F32:
+  Bool.pick(F32, flag, x, y)
+
+def divide(x: F32, y: F32) -> F32:
+  F32.div(x, y)
 `;
 const month = { fn: "afterMonth", args: [120, 80, 40], expected: 80 };
 const keep = { fn: "keep", args: [7], expected: 7 };
+const float = (f32: `0x${string}`) => ({ f32 });
+const positiveZero = float("0x00000000");
+const negativeZero = float("0x80000000");
+const positiveInfinity = float("0x7f800000");
+const negativeInfinity = float("0xff800000");
+const nan = float("0xff812345");
 
 for (const [value, reason] of [
   ["7.00000000000000001", /integer literals/],
+  ["7e0", /integer literals/],
   ['8,"expect\\u0065d":7', /Duplicate key/],
+  ['{"f32":"0x00000000","f\\u00332":"0x80000000"}', /Duplicate key/],
 ] as const) {
   test(`a rounded or shadowed expected answer cannot certify a case: ${value}`, async () => {
     const files = fixture([]);
@@ -57,6 +89,10 @@ for (const [label, input] of [
   ["string answer", [{ ...keep, expected: "7" }]], ["fraction", [{ ...keep, args: [1.5] }]],
   ["negative", [{ ...keep, args: [-1] }]], ["out of range", [{ ...keep, args: [2 ** 48] }]],
   ["source as an argument", [{ ...keep, args: ["7n)"] }]],
+  ["short F32 bits", [{ ...keep, expected: float("0x800") }]],
+  ["non-hex F32 bits", [{ ...keep, expected: float("0x8000000z") }]],
+  ["extra field in F32", [{ ...keep, expected: { ...negativeZero, sign: true } }]],
+  ["source in F32 bits", [{ ...keep, expected: float('0x00000000"}') }]],
 ] as const) {
   test(`comparison refuses ${label} before starting a target`, async () => {
     await expect(compareTargets(fixture(input))).rejects.toThrow(/nonempty JSON array|expected .*Nat/);
@@ -64,11 +100,18 @@ for (const [label, input] of [
 }
 
 for (const [label, row, reason] of [
-  ["code in a name", { ...keep, fn: "keep(7n))\n" }, /not an exported Nat function/],
-  ["inherited name", { ...keep, fn: "constructor" }, /not an exported Nat function/],
-  ["non-Nat argument", { ...keep, fn: "word" }, /not an exported Nat function/],
-  ["non-Nat result", { ...keep, fn: "empty" }, /not an exported Nat function/],
+  ["code in a name", { ...keep, fn: "keep(7n))\n" }, /not an exported scalar function/],
+  ["inherited name", { ...keep, fn: "constructor" }, /not an exported scalar function/],
+  ["non-scalar argument", { ...keep, fn: "charArg" }, /not an exported scalar function/],
+  ["non-scalar result", { ...keep, fn: "charResult" }, /not an exported scalar function/],
   ["extra argument", { ...keep, args: [7, 9] }, /arity 1, got 2/],
+  ["U32 argument overflow", { ...keep, fn: "word", args: [2 ** 32] }, /argument 1 must be U32/],
+  ["U32 expected overflow", { fn: "step", args: [1, 2, false, negativeZero], expected: 2 ** 32 }, /answer must be U32/],
+  ["non-Nat argument to Nat", { ...keep, args: [true] }, /argument 1 must be Nat/],
+  ["numeric answer for Bool", { fn: "empty", args: [0], expected: 1 }, /answer must be Bool/],
+  ["numeric argument for Bool", { fn: "select", args: [0, positiveZero, negativeZero], expected: negativeZero }, /argument 1 must be Bool/],
+  ["numeric argument for F32", { fn: "select", args: [true, 0x80000000, positiveZero], expected: negativeZero }, /argument 2 must be F32/],
+  ["numeric answer for F32", { fn: "select", args: [true, positiveZero, negativeZero], expected: 0 }, /answer must be F32/],
 ] as const) {
   test(`comparison refuses ${label} even after a valid case`, async () => {
     const files = fixture([month, row]);
@@ -96,6 +139,77 @@ test.if(hasWasm)("native Bend, projected Rust and emitted Wasm agree in case ord
     { ...zero, native: 0, rust: 0, wasm: 0 },
     { ...month, native: 80, rust: 80, wasm: 80 },
   ]);
+}, 60_000);
+
+test.if(hasWasm)("mixed scalar signatures compare real unsigned, boolean and binary32 values on all three backends", async () => {
+  const maxU32 = 2 ** 32 - 1;
+  const maxFinite = float("0x7f7fffff");
+  const minSubnormal = float("0x00000001");
+  const onePlusUlp = float("0x3F800001");
+  const cases = [
+    { fn: "word", args: [maxU32], expected: maxU32, argTypes: ["U32"], resultType: "Nat" },
+    { fn: "empty", args: [0], expected: true, argTypes: ["Nat"], resultType: "Bool" },
+    { fn: "empty", args: [3], expected: false, argTypes: ["Nat"], resultType: "Bool" },
+    { fn: "step", args: [1, maxU32, true, onePlusUlp], expected: 1, argTypes: ["Nat", "U32", "Bool", "F32"], resultType: "U32" },
+    { fn: "step", args: [1, maxU32, false, onePlusUlp], expected: maxU32, argTypes: ["Nat", "U32", "Bool", "F32"], resultType: "U32" },
+    ...[
+      [false, positiveZero, negativeZero, negativeZero],
+      [true, positiveZero, negativeZero, positiveZero],
+      [true, maxFinite, minSubnormal, maxFinite],
+      [false, maxFinite, minSubnormal, minSubnormal],
+      [true, positiveInfinity, negativeInfinity, positiveInfinity],
+      [false, positiveInfinity, negativeInfinity, negativeInfinity],
+      [true, float("0x3f800001"), positiveZero, float("0x3f800001")],
+    ].map(([flag, x, y, expected]) => (
+      { fn: "select", args: [flag, x, y], expected, argTypes: ["Bool", "F32", "F32"], resultType: "F32" }
+    )),
+  ];
+  const nanInput = { fn: "select", args: [true, nan, positiveZero], expected: nan };
+  const nanOutput = { fn: "divide", args: [positiveZero, positiveZero], expected: nan };
+  const files = fixture([...cases.map(({ fn, args, expected }) => ({ fn, args, expected })), nanInput, nanOutput]);
+  emit(files, true);
+  const rows = await compareTargets(files);
+  expect(rows.slice(0, -2)).toMatchObject(cases.map(row => ({
+    ...row, native: row.expected, rust: row.expected, wasm: row.expected,
+    nativeBackend: "bend-c", rustBackend: "rustc-projection", wasmBackend: "wasm/index.wasm",
+  })));
+  const canonical = float("0x7fc00000");
+  expect(rows.at(-2)).toMatchObject({ ...nanInput, native: canonical, rust: canonical, wasm: canonical });
+  const nanRow = rows.at(-1);
+  expect(nanRow).toMatchObject({ ...nanOutput, argTypes: ["F32", "F32"], resultType: "F32" });
+  for (const actual of [nanRow?.native, nanRow?.rust, nanRow?.wasm]) {
+    if (typeof actual !== "object") throw new TypeError("Expected a tagged F32 answer");
+    expect(Number(actual.f32) & 0x7fffffff).toBeGreaterThan(0x7f800000);
+  }
+}, 60_000);
+
+test.if(hasWasm)("changing only the emitted Wasm result from negative to positive zero fails", async () => {
+  const row = { fn: "select", args: [true, negativeZero, positiveZero], expected: negativeZero };
+  const files = fixture([month, row]);
+  emit(files, true);
+  const flipped = fixture([row], source.replace("Bool.pick(F32, flag, x, y)", "Bool.pick(F32, flag, y, x)"));
+  emit(flipped, true);
+  const binary = "wasm/index.wasm";
+  copyFileSync(join(flipped.crate, binary), join(files.crate, binary));
+  await expect(compareTargets(files)).rejects.toMatchObject({
+    caseNumber: 2, result: { ...row, native: negativeZero, rust: negativeZero, wasm: positiveZero, resultType: "F32" },
+  });
+}, 60_000);
+
+test.if(hasWasm)("a NaN expectation does not accept any backend returning infinity", async () => {
+  const row = { fn: "select", args: [true, positiveInfinity, negativeInfinity], expected: nan };
+  const files = fixture([month, row]);
+  emit(files, true);
+  await expect(compareTargets(files)).rejects.toMatchObject({
+    caseNumber: 2,
+    result: { ...row, native: positiveInfinity, rust: positiveInfinity, wasm: positiveInfinity, resultType: "F32" },
+  });
+}, 60_000);
+
+test("a Nat calculation beyond the native limit fails instead of certifying a wrapped answer", async () => {
+  const files = fixture([{ fn: "grow", args: [2 ** 48 - 1], expected: 0 }]);
+  emit(files, false);
+  await expect(compareTargets(files)).rejects.toMatchObject({ target: "Bend native" });
 }, 60_000);
 
 for (const [changed, results] of [

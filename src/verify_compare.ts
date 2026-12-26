@@ -2,12 +2,18 @@ import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle, type LTerm } from "./loader.ts";
+import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { plainRust } from "./plain-rust.ts";
 import { isRecord } from "./prove_input.ts";
 import { telescope } from "./structural.ts";
+import {
+  answerScalar, caseValue, inputScalar, sameScalar, scalar, scalarType, valueJson,
+  type ComparisonScalarType, type ComparisonValue, type Scalar,
+} from "./verify_compare_scalars.ts";
 import { planJson } from "./verify_json.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
+
+export type { ComparisonScalarType, ComparisonValue } from "./verify_compare_scalars.ts";
 
 type CompareOptions = {
   readonly kernel: string;
@@ -17,22 +23,18 @@ type CompareOptions = {
 
 type Case = {
   readonly fn: string;
-  readonly args: readonly number[];
-  readonly expected: number;
+  readonly args: readonly ComparisonValue[];
+  readonly expected: ComparisonValue;
 };
-
-// Bend's native runtime stops at 48 bits, before either Rust or the Wasm host does.
-function nat(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value < 2 ** 48;
-}
 
 function readCases(file: string): readonly Case[] {
   const input = planJson(readFileSync(file, "utf8"), file);
   if (!Array.isArray(input) || !input.length) throw new TypeError("Comparison cases must be a nonempty JSON array.");
   return input.map((row: unknown, i) => {
     if (!isRecord(row) || Object.keys(row).length !== 3 || typeof row.fn !== "string" || !row.fn ||
-        !Array.isArray(row.args) || !row.args.every(nat) || !nat(row.expected)) {
-      throw new TypeError(`Case ${i + 1}: expected {fn: string, args: Nat[], expected: Nat} with Nat below 2^48.`);
+        !Array.isArray(row.args) || !row.args.every(caseValue) || !caseValue(row.expected)) {
+      throw new TypeError(`Case ${i + 1}: expected {fn, args, expected} with scalar values: ` +
+        `Nat below 2^48, U32 below 2^32, a boolean, or {"f32":"0x01234567"}.`);
     }
     return { fn: row.fn, args: row.args, expected: row.expected };
   });
@@ -52,30 +54,46 @@ function rustNames(crate: string): ReadonlyMap<string, string> {
   return names;
 }
 
+type Signature = {
+  readonly argTypes: readonly ComparisonScalarType[];
+  readonly resultType: ComparisonScalarType;
+};
+
 // Case strings are lookup keys only. The two drivers use identifiers from the
 // checked book and the fresh translation, never a spelling supplied by a case.
 function bind(cases: readonly Case[], bundle: LoadedBendBundle, crate: string) {
   const names = rustNames(crate);
-  const targets = new Map<string, { readonly bend: string; readonly rust: string; readonly arity: number }>();
-  const isNat = (t: LTerm) => t.$ === "Ref" && t.k === "Nat";
+  const targets = new Map<string, Signature & { readonly bend: string; readonly rust: string }>();
   for (const [bend, def] of Object.entries(bundle.book.tlds)) {
     if (bundle.libraryNames.has(bend) || def.$ !== "Def" || def.x || !/^[A-Za-z_]\w*(?:\.\w+)*$/.test(bend)) continue;
     const rust = names.get(bend);
     if (!rust) continue;
     const { binders, result } = telescope(bundle.bend.term_lower(def.T));
-    if (def.n === binders.length && isNat(result) && binders.every(b => b.q.$ !== "None" && isNat(b.A))) {
-      targets.set(bend, { bend, rust, arity: def.n });
+    const resultType = scalarType(result);
+    const argTypes = binders.map(b => b.q.$ === "None" ? undefined : scalarType(b.A));
+    if (def.n === binders.length && resultType && argTypes.every(t => t !== undefined)) {
+      targets.set(bend, { bend, rust, argTypes, resultType });
     }
   }
-  return cases.map(({ fn, args }, i) => {
+  return cases.map((row, i) => {
+    const { fn, args, expected } = row;
     const target = targets.get(fn);
-    if (!target) throw new Bend2RattleUnsupportedError(`case ${i + 1}`, `${JSON.stringify(fn)} is not an exported Nat function`);
-    if (args.length !== target.arity) throw new TypeError(`Case ${i + 1}: ${fn} expects arity ${target.arity}, got ${args.length}.`);
-    return { ...target, args };
+    if (!target) throw new Bend2RattleUnsupportedError(`case ${i + 1}`, `${JSON.stringify(fn)} is not an exported scalar function`);
+    if (args.length !== target.argTypes.length) {
+      throw new TypeError(`Case ${i + 1}: ${fn} expects arity ${target.argTypes.length}, got ${args.length}.`);
+    }
+    const typedArgs = target.argTypes.map((type, j) => {
+      const parsed = scalar(type, args[j]);
+      if (!parsed) throw new TypeError(`Case ${i + 1}: ${fn} argument ${j + 1} must be ${type}.`);
+      return inputScalar(parsed);
+    });
+    const answer = scalar(target.resultType, expected);
+    if (!answer) throw new TypeError(`Case ${i + 1}: ${fn} expected answer must be ${target.resultType}.`);
+    return { row, call: { ...target, args: typedArgs }, answer };
   });
 }
 
-type Calls = ReturnType<typeof bind>;
+type Calls = readonly ReturnType<typeof bind>[number]["call"][];
 
 class TargetError extends Error {
   readonly name = "TargetError";
@@ -84,11 +102,13 @@ class TargetError extends Error {
   }
 }
 
+type ComparisonResult = Case & Signature & {
+  readonly native: ComparisonValue; readonly rust: ComparisonValue; readonly wasm: ComparisonValue;
+};
+
 class ComparisonMismatch extends Error {
   readonly name = "ComparisonMismatch";
-  constructor(readonly caseNumber: number, readonly result: Case & {
-    readonly native: number; readonly rust: number; readonly wasm: number;
-  }) {
+  constructor(readonly caseNumber: number, readonly result: ComparisonResult) {
     super(`Case ${caseNumber} mismatch: ${JSON.stringify(result)}`);
   }
 }
@@ -110,6 +130,23 @@ function bendNat(n: number): string {
   return n < 2 ** 32 ? `${n}n` : `Nat.add(Nat.mul(${Math.floor(n / 65536)}n, 65536n), ${n % 65536}n)`;
 }
 
+function bendArg(arg: Scalar): string {
+  switch (arg.type) {
+    case "Nat": return bendNat(arg.value);
+    case "U32": return String(arg.value);
+    case "Bool": return arg.value ? "True{}" : "False{}";
+    case "F32": {
+      // Base's F32 constructor takes a 32-bit word, least-significant bit first.
+      let word = "WNil{}";
+      for (let i = 31; i >= 0; i--) {
+        word = `WCon{${(arg.value >>> i) & 1 ? "True{}" : "False{}"}, ${word}}`;
+      }
+      return `F32{${word}}`;
+    }
+    default: return arg satisfies never;
+  }
+}
+
 // Load exactly the bytes that the native driver imports. The loader's restricted
 // mode admits Base but no other modules, @unsafe or foreign implementations.
 async function loadKernel(dir: string, kernel: string) {
@@ -119,7 +156,16 @@ async function loadKernel(dir: string, kernel: string) {
 }
 
 async function runNative(dir: string, compilerDir: string, calls: Calls) {
-  const answers = calls.map(({ bend, args }) => `Nat.show(K.${bend}(${args.map(bendNat).join(", ")}))`);
+  const answers = calls.map(({ bend, args, resultType }) => {
+    const call = `K.${bend}(${args.map(bendArg).join(", ")})`;
+    switch (resultType) {
+      case "Nat": return `Nat.show(${call})`;
+      case "U32": return `U32.show(${call})`;
+      case "Bool": return `Bool.pick(String, ${call}, "true", "false")`;
+      case "F32": return `U32.show(F32.bits(${call}))`;
+      default: return resultType satisfies never;
+    }
+  });
   const main = `import Base
 import ./kernel.bend as K
 
@@ -131,11 +177,24 @@ def main() -> IO(Unit):
   return run(dir, "Bend native", [join(dir, "native"), "+RTS", "--threads", "1", "--gpu", "off"]);
 }
 
+function rustArg(arg: Scalar): string {
+  switch (arg.type) {
+    case "Nat": return `${arg.value}u64`;
+    case "U32": return `${arg.value}u32`;
+    case "Bool": return String(arg.value);
+    case "F32": return `f32::from_bits(${arg.value}u32)`;
+    default: return arg satisfies never;
+  }
+}
+
+const RUST_TYPES = { Nat: "u64", U32: "u32", Bool: "bool", F32: "f32" } as const;
+
 async function runRust(dir: string, crate: string, calls: Calls) {
   const kernel = readFileSync(join(crate, "src/kernel.rt"), "utf8");
   writeFileSync(join(dir, "kernel.rs"), plainRust(kernel));
-  const statements = calls.map(({ rust, args }) =>
-    `    let value: u64 = kernel::${rust}(${args.map(n => `${n}u64`).join(", ")});\n    println!("{}", value);`);
+  const statements = calls.map(({ rust, args, resultType }) =>
+    `    let value: ${RUST_TYPES[resultType]} = kernel::${rust}(${args.map(rustArg).join(", ")});\n` +
+    `    println!("{}", ${resultType === "F32" ? "value.to_bits()" : "value"});`);
   writeFileSync(join(dir, "main.rs"), `mod kernel;\nfn main() {\n${statements.join("\n")}\n}\n`);
   await run(dir, "Rust build", [process.env.RUSTC ?? "rustc", "--edition=2021", "-Coverflow-checks=on", "main.rs", "-o", "rust"]);
   return run(dir, "Rust projection", [join(dir, "rust")]);
@@ -144,11 +203,21 @@ async function runRust(dir: string, crate: string, calls: Calls) {
 // A fresh process bounds execution and prevents a cached module from answering
 // for a different index.wasm. Only the calls, not the expected answers, cross.
 const WASM_DRIVER = `const { default: kernel } = await import(process.argv[2]);
-for (const { bend, args } of await Bun.file("calls.json").json()) {
+const float = new DataView(new ArrayBuffer(4));
+for (const { bend, args, resultType } of await Bun.file("calls.json").json()) {
   if (!Object.hasOwn(kernel, bend)) throw new TypeError("Missing Wasm export: " + bend);
-  const value = kernel[bend](...args);
-  if (typeof value !== "number") throw new TypeError("Expected a Nat from " + bend);
-  console.log(value);
+  const value = kernel[bend](...args.map(({ type, value }) => {
+    if (type !== "F32") return value;
+    float.setUint32(0, value);
+    return float.getFloat32(0);
+  }));
+  if (typeof value !== (resultType === "Bool" ? "boolean" : "number")) {
+    throw new TypeError("Expected " + resultType + " from " + bend);
+  }
+  if (resultType === "F32") {
+    float.setFloat32(0, value);
+    console.log(float.getUint32(0));
+  } else console.log(value);
 }
 `;
 
@@ -163,11 +232,10 @@ function answers(target: string, output: string, count: number) {
   const lines = output.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
   if (lines.length !== count) throw new TargetError(target, `${lines.length} answers for ${count} cases`);
-  return (i: number): number => {
-    const line = lines[i];
-    const value = Number(line);
-    if (!line || !/^(0|[1-9]\d*)$/.test(line) || !nat(value)) throw new TargetError(target, `expected a Nat for case ${i + 1}`);
-    return value;
+  return (i: number, type: ComparisonScalarType): Scalar => {
+    const answer = answerScalar(type, lines[i]);
+    if (!answer) throw new TargetError(target, `expected ${type} for case ${i + 1}`);
+    return answer;
   };
 }
 
@@ -176,13 +244,20 @@ export async function compareTargets({ kernel, crate, casesFile }: CompareOption
   const cases = readCases(casesFile);
   using work = mkdtempDisposableSync(join(tmpdir(), "b2r-compare-"));
   const bundle = await loadKernel(work.path, kernel);
-  const calls = bind(cases, bundle, crate);
+  const bound = bind(cases, bundle, crate);
+  const calls = bound.map(({ call }) => call);
   const native = answers("Bend native", await runNative(work.path, bundle.compilerDir, calls), cases.length);
   const rust = answers("Rust projection", await runRust(work.path, crate, calls), cases.length);
   const wasm = answers("Wasm", await runWasm(work.path, crate, calls), cases.length);
-  return cases.map((row, i) => {
-    const result = { ...row, native: native(i), rust: rust(i), wasm: wasm(i) };
-    if (result.native !== row.expected || result.rust !== row.expected || result.wasm !== row.expected) {
+  return bound.map(({ row, call: { argTypes, resultType }, answer }, i) => {
+    const nativeValue = native(i, resultType);
+    const rustValue = rust(i, resultType);
+    const wasmValue = wasm(i, resultType);
+    const result = {
+      ...row, argTypes, resultType,
+      native: valueJson(nativeValue), rust: valueJson(rustValue), wasm: valueJson(wasmValue),
+    };
+    if (![nativeValue, rustValue, wasmValue].every(value => sameScalar(value, answer))) {
       throw new ComparisonMismatch(i + 1, result);
     }
     return {
