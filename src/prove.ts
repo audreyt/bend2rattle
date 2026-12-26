@@ -13,6 +13,7 @@ import {
   type ResolvedAnTT,
 } from "./antt_lock.ts";
 import { toSnakeIdent } from "./ir.ts";
+import { resolveBindings, stageTheorems, verifiedTheorem } from "./prove_bindings.ts";
 import { isAnTTReport, isManifest } from "./prove_input.ts";
 import {
   classifyDeclaration,
@@ -43,6 +44,8 @@ import { checkSourceFreshness, collectTheoremFiles, type UserTheoremFile } from 
 export interface ProveOptions {
   readonly dir: string;
   readonly proofs?: readonly string[];
+  /** Explicit proof file label, AnTT declaration name and original Bend short name. */
+  readonly bindings?: readonly { readonly file: string; readonly theorem: string; readonly law: string }[];
   readonly kernel?: string;
   readonly laws?: string;
   readonly nativeExtensions?: readonly AnTTNativeExt[];
@@ -212,6 +215,10 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     message,
   });
 
+  if (options.bindings !== undefined && (!Array.isArray(options.bindings) || !options.bindings.length ||
+      !options.kernel || !options.laws || !options.proofs?.length)) {
+    return failUsage("Law bindings require a nonempty list, --kernel, --laws and explicit AnTT proof files.");
+  }
   if (options.laws && !options.kernel) {
     return failUsage("--laws requires --kernel FILE.bend so bend2rattle can re-emit and verify specs/Lib.antt and law statements", 2);
   }
@@ -282,12 +289,24 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
   // Fresh per-run tag ensures this crate's specs and laws are always kernel-checked fresh,
   // while std/native/RattleCoreSpecs can still reuse the shared AnTT cache.
   const runTag = `b2r_${randomBytes(6).toString("hex")}`;
+  const theoremLibrary = `${runTag}_theorems`;
 
   const proofsPath = join(dir, "proofs/Lib.antt");
   const rawProofs = existsSync(proofsPath) ? readFileSync(proofsPath, "utf8") : undefined;
-  const stripped = rawProofs !== undefined
+  let stripped = rawProofs !== undefined
     ? stripProofsForAnTT(rawProofs, crateName, "specs")
     : undefined;
+  let bindings: ReturnType<typeof resolveBindings> | undefined;
+  if (options.bindings) {
+    if (!expectedSource || !stripped) return failUsage("Law bindings require fresh source and proofs/Lib.antt.");
+    try {
+      bindings = resolveBindings(options, theoremFiles, expectedSource);
+      stripped = bindings.apply(stripped, theoremLibrary);
+    } catch (err) {
+      if (err instanceof TypeError) return failUsage(err.message);
+      throw err;
+    }
+  }
 
   const manifestLaws = manifest.laws ?? [];
   const hasExpectedLaws = Boolean(
@@ -342,7 +361,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     if (crateName && crateName !== "specs") {
       writeShimProject(crateShimDir, `${runTag}_crate`, specsDir, pubNames, depsMounts, exts);
     }
-    const specMounts: Record<string, string> = {
+    const clientMounts: Record<string, string> = {
       ...depsMounts,
       specs: specsDir,
       ...(crateName && crateName !== "specs"
@@ -393,6 +412,11 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     const outcomes: LawOutcome[] = [];
     const theorems: TheoremOutcome[] = [];
     let indeterminate = isIndeterminateVerdict(specRep.verdict);
+
+    const thDir = join(work, "theorems_pkg");
+    const stageClients = () => stageTheorems(thDir, { name: theoremLibrary, mounts: clientMounts, ...nativeField(exts) }, theoremFiles);
+    if (bindings && !specLimited) stageClients();
+    const specMounts = bindings ? { ...clientMounts, [theoremLibrary]: thDir } : clientMounts;
 
     // 2. Check laws in proofs/Lib.antt (if any).
     let pendingLaws: {
@@ -678,19 +702,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     // 3. Check user AnTT theorem files against the live spec.
     const theoremReports: { readonly file: UserTheoremFile; readonly report?: AnTTReport; readonly err?: string }[] = [];
     if (!specLimited && theoremFiles.length > 0) {
-      const thDir = join(work, "theorems_pkg");
-      mkdirSync(join(thDir, "src"), { recursive: true });
-      writeFileSync(
-        join(thDir, "antt-project.json"),
-        JSON.stringify({ name: `${runTag}_theorems`, mounts: specMounts, ...nativeField(exts) }, null, 2),
-      );
-      writeFileSync(
-        join(thDir, "src/Lib.antt"),
-        theoremFiles.map((f) => `pub mod ${f.moduleName}`).join("\n") + "\n",
-      );
-      for (const f of theoremFiles) {
-        writeFileSync(join(thDir, `src/${f.moduleName}.antt`), readFileSync(f.path, "utf8"));
-      }
+      if (!bindings) stageClients();
       for (const f of theoremFiles) {
         const run = await runAnTTReport(resolved, join(thDir, `src/${f.moduleName}.antt`), cacheDir, reportOpts);
         if (run.report) {
@@ -720,7 +732,14 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
           });
           continue;
         }
-        const item = classifyDeclaration(displayName, entry.report, entry.decl, tainted, specOk);
+        const binding = bindings?.byDecl.get(declName);
+        const item = classifyDeclaration(displayName, entry.report, entry.decl, tainted, specOk, binding ? "theorem" : "law");
+        const theorem = binding && verifiedTheorem(binding, theoremReports, tainted);
+        if (binding && item.status === "proved" && (!theorem || !entry.decl.depends_on.includes(theorem))) {
+          outcomes.push({ name: displayName, declName, status: "unproved",
+            detail: `Missing or unverified binding ${binding.client.label}:${binding.theorem}` });
+          continue;
+        }
         if (item.status === "proved" && expectedSource && options.laws) {
           const vEntry = statementVerifyDecls.get(`verify-${declName}`);
           const vItem = vEntry
