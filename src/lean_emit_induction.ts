@@ -1,5 +1,6 @@
-import type { IrDef, IrLawBinder, IrProp } from "./ir.ts";
+import type { IrDef, IrLawBinder, IrProp, IrType } from "./ir.ts";
 import type { LawProofContext } from "./lean_emit_proof.ts";
+import { mentions } from "./mentions.ts";
 
 export function collectTransitiveDefs(
   roots: ReadonlySet<string>,
@@ -66,14 +67,52 @@ function composition(ctx: LawProofContext, goal: ListGoal, eq: Extract<IrProp, {
   return { rules, folded };
 }
 
+// A list fold can pass a different state to the tail. In contrast, a
+// comparison key passed unchanged to every recursive call isn't state.
+function changesState(def: IrDef, ctx: LawProofContext): boolean {
+  const isList = (t: IrType) => t.kind === "Adt" && ctx.names.lists.has(t.name);
+  const index = def.decreasing ?? 0;
+  if (typeof index !== "number" || !def.params.some((p, i) => i === index && isList(p.type))) return false;
+  return mentions(def.body, (call) => call.kind === "Call" && call.fn === def.shortName &&
+    def.params.some((p, i) => {
+      const arg = call.args[i];
+      return !isList(p.type) && (arg?.kind !== "Var" || arg.name !== p.rustName);
+    }));
+}
+
+// Keep the list spine, including records that package it with the final
+// state. Stop at scalar/element helpers: the induction hypothesis applies
+// to *any* next state, so computing that state is unnecessary.
+function foldDefinitions(ctx: LawProofContext, goal: ListGoal, folded: ReadonlySet<string>) {
+  const { ir, names, validated } = ctx;
+  const carriers = new Set(names.lists.keys());
+  const carries = (t: IrType) => t.kind === "Adt" && carriers.has(t.name);
+  // Validation orders components after their dependencies.
+  for (const group of validated.adtGroups) {
+    if (group.some((a) => a.ctors.some((c) => c.fields.some((f) => carries(f.type))))) {
+      for (const adt of group) carriers.add(adt.shortName);
+    }
+  }
+  const stop = new Set(folded);
+  for (const d of ir.defs) {
+    if (!carries(d.returnType) && !d.params.some((p) => carries(p.type))) stop.add(d.shortName);
+  }
+  return collectTransitiveDefs(goal.roots, validated.actualCalls, stop);
+}
+
 export function listProof(ctx: LawProofContext, goal: ListGoal): string[] | undefined {
   const { ir, law, names, binderLean, localScope, validated } = ctx;
-  const { induction } = goal;
   if (law.conclusion.kind !== "Eq") return;
   const lists = law.binders.filter((b) => b.type.kind === "Adt" && names.lists.has(b.type.name));
-  if (!lists.length || (induction && !lists.includes(induction))) return;
+  if (!lists.length || (goal.induction && !lists.includes(goal.induction))) return;
   const { rules, folded } = composition(ctx, goal, law.conclusion);
-  const unfold = collectTransitiveDefs(goal.roots, validated.actualCalls, folded);
+  const stateful = ir.defs.some((d) => goal.reachable.has(d.shortName) &&
+    validated.recursiveDefs.has(d.shortName) && changesState(d, ctx));
+  // A non-recursive observer can hide the only decreasing list argument.
+  const induction = goal.induction ?? (stateful && lists.length === 1 ? lists[0] : undefined);
+  const unfold = stateful && induction
+    ? foldDefinitions(ctx, goal, folded)
+    : collectTransitiveDefs(goal.roots, validated.actualCalls, folded);
   const defs = ir.defs.filter((def) => unfold.has(def.shortName));
   const producers = defs.filter((d) => d.returnType.kind === "Adt" && names.lists.has(d.returnType.name));
   const branch = producers.some((d) => d.body.kind === "Match" &&
@@ -81,11 +120,14 @@ export function listProof(ctx: LawProofContext, goal: ListGoal): string[] | unde
   const leanName = (d: IrDef) => names.defNames.get(d.shortName);
   const lines: string[] = [];
   if (induction) {
-    // An accumulator may change at each step. Quantify the other lists in
-    // the induction hypothesis instead of specializing them to the initial values.
-    const others = lists.filter((b) => b !== induction).map((b) => binderLean.get(b.name));
+    // State can be passed through wrappers or alongside other accumulators.
+    const others = (stateful ? law.binders : lists).filter((b) => b !== induction).map((b) => binderLean.get(b.name));
     const generalize = others.length ? ` generalizing ${others.join(" ")}` : "";
     lines.push(`induction ${binderLean.get(induction.name)}${generalize}`);
+    if (stateful && !branch) {
+      lines.push(`all_goals simp_all only [${[...rules, ...defs.map(leanName)].join(", ")}]`);
+      return lines;
+    }
     if (branch && law.hypotheses.length) {
       // Expose adjacent elements to predicates that inspect a tail's head.
       const tail = localScope.claimHelper("tail");
