@@ -134,7 +134,7 @@ describe("bend2rattle prove with user AnTT theorem files", () => {
     });
   }, 30_000); // Separate cold CLI invocations for both crates and discovery.
 
-  test("rejects old proof when the Bend program changes (both re-translated and stale)", async () => {
+  test.each(["stale", "re-translated"] as const)("rejects old proof when the Bend program changes (%s)", async (mode) => {
     if (!hasAnTT) return;
     await withTempDir(async (dir) => {
       const kernel = join(dir, "kernel.bend");
@@ -160,17 +160,19 @@ describe("bend2rattle prove with user AnTT theorem files", () => {
       const userFile = join(dir, "Extra.antt");
       writeFileSync(userFile, TRANSFER_EXISTENTIAL);
 
-      // Passes initially with --kernel freshness check.
-      const ok = await runCli(["prove", out, "--kernel", kernel, "--proof", userFile]);
-      expect(ok.code).toBe(0);
-
-      // 1. Mutate kernel.bend WITHOUT re-translating out -> --kernel must catch staleness!
+      if (mode === "stale") {
+        const ok = await runCli(["prove", out, "--kernel", kernel, "--proof", userFile]);
+        expect(ok.code, ok.stderr).toBe(0);
+      }
       writeFileSync(kernel, origKernel.replace("Nat.is_le(amount, payer)", "True{}"));
-      const stale = await runCli(["prove", out, "--kernel", kernel, "--proof", userFile]);
-      expect(stale.code).toBe(1);
-      expect(stale.stdout + stale.stderr).toMatch(/stale|changed/i);
+      if (mode === "stale") {
+        const stale = await runCli(["prove", out, "--kernel", kernel, "--proof", userFile]);
+        expect(stale.code).toBe(1);
+        expect(stale.stdout + stale.stderr).toMatch(/stale|changed/i);
+        return;
+      }
 
-      // 2. Re-translate the broken kernel into the SAME out directory -> old proof must FAIL!
+      // Re-translate into the SAME out directory. A stale-file check is no longer enough.
       await runBend2Rattle({
         compilerLock: LOCK,
         kernel,
@@ -185,6 +187,8 @@ describe("bend2rattle prove with user AnTT theorem files", () => {
       const broken = await runCli(["prove", out, "--kernel", kernel, "--proof", userFile, "--json"]);
       expect(broken.code).toBe(1);
       const rep = JSON.parse(broken.stdout);
+      expect(rep.source.checkedSpec).toBe(true);
+      expect(rep.spec.ok).toBe(true);
       expect(rep.theorems[0].status).not.toBe("proved");
     });
   });

@@ -256,7 +256,7 @@ describe("bend2rattle prove source verification and tamper resistance", () => {
     }
   });
 
-  test("states plainly what was and was not compared when --kernel and --laws are omitted or partial", async () => {
+  test.each(["neither", "kernel", "both"] as const)("states plainly what was and was not compared with %s source input(s)", async (inputs) => {
     if (!hasAnTT) return;
     const dir = mkdtempSync(join(tmpdir(), "b2r-provenance-test-"));
     try {
@@ -278,18 +278,21 @@ describe("bend2rattle prove source verification and tamper resistance", () => {
         lawsModule: true,
       });
 
-      const plainOut = formatProveResult(await proveCrate({ dir: out }));
-      expect(plainOut).toMatch(/not compared/i);
-      expect(plainOut).toContain("--kernel");
-      expect(plainOut).toContain("--laws");
-
-      const kernelOnlyOut = formatProveResult(await proveCrate({ dir: out, kernel }));
-      expect(kernelOnlyOut).toContain("specs/Lib.antt");
-      expect(kernelOnlyOut).toMatch(/law statements.*not compared/i);
-
-      const bothOut = formatProveResult(await proveCrate({ dir: out, kernel, laws }));
-      expect(bothOut).toContain("compared specs/Lib.antt and law statements");
-      expect(bothOut).not.toMatch(/not compared/i);
+      const source = inputs === "neither" ? {} : inputs === "kernel" ? { kernel } : { kernel, laws };
+      const result = await proveCrate({ dir: out, ...source });
+      expect(result.exitCode).toBe(0);
+      const report = formatProveResult(result);
+      if (inputs === "neither") {
+        expect(report).toMatch(/not compared/i);
+        expect(report).toContain("--kernel");
+        expect(report).toContain("--laws");
+      } else if (inputs === "kernel") {
+        expect(report).toContain("specs/Lib.antt");
+        expect(report).toMatch(/law statements.*not compared/i);
+      } else {
+        expect(report).toContain("compared specs/Lib.antt and law statements");
+        expect(report).not.toMatch(/not compared/i);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
