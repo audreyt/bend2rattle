@@ -40,6 +40,23 @@ export function safePath(name: string): boolean {
     !["__proto__", "constructor", "prototype"].includes(p));
 }
 
+/** Decode the contents as data only. Callers check the manifest pin before using these records. */
+export function manifestFiles(raw: Buffer): Map<string, string> {
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(raw); }
+  catch (e) { if (e instanceof TypeError) throw new InputIssue("integrity", "non-UTF-8 manifest"); throw e; }
+  const lines = text.split("\n");
+  if (lines.pop() !== "") throw new InputIssue("integrity", "malformed manifest terminator");
+  const files = new Map<string, string>();
+  for (const line of lines) {
+    const fields = /^([a-f0-9]{64}) ([^\r\n]+)$/.exec(line);
+    const sha = fields?.[1], path = fields?.[2];
+    if (!sha || !path || files.has(path)) throw new InputIssue("integrity", "ill-formed or duplicate manifest record");
+    files.set(path, sha);
+  }
+  return files;
+}
+
 /** A bounded, no-follow read; a short/missing/changed input is never passed to the compiler. */
 export function readData(path: string, max: number): Buffer {
   try {

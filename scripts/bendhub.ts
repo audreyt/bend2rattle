@@ -6,13 +6,17 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { defaultLock, resolveCompilerCache, sha256Hex } from "../src/loader.ts";
 import { corpusPath, prepareCorpus, repo, type Entry } from "./bendhub-corpus.ts";
+import { auditHashes } from "./bendhub-hashes.ts";
 import { packageLimits, readCohort } from "./bendhub-origin.ts";
 import { prepareOrigin, type Blocked } from "./bendhub-packages.ts";
 import { budgets, cacheHome, invoke, limits, type Invocation } from "./bendhub-process.ts";
 import { anttVerdict, emission, fail, failure, pass, readbackVerdict, skipped, sourceVerdict, summarize, type Row, type Verdict } from "./bendhub-verdict.ts";
 
 const usage = `usage: bun scripts/bendhub.ts [--cohort ORIGINS.json] --verify-inputs [--store DIR]
+       bun scripts/bendhub.ts --cohort ORIGINS.json --hashes FRESH_DIR --store DIR [--allow-hashes IDS.json]
        bun scripts/bendhub.ts [--cohort ORIGINS.json] --out FRESH_DIR [--store DIR] [--expect-revision COMMIT]
+--hashes only hashes staged bytes: object and per-file expected/observed SHA-256 receipts;
+no Bend parser, translation or proof. Optional --allow-hashes adds staged official dependency IDs.
 Offline, fixed-input survey. --cohort selects one row per Hub origin, preserves unavailable rows,
 and reads official <hash>/.manifest plus unchanged sources. Optional --aliases FILE freezes
 additional name@version mappings. Without --cohort, run the older module/control regression.
@@ -103,12 +107,18 @@ function blocked(job: Blocked): Row {
 
 async function main() {
   const { values } = parseArgs({ options: { out: { type: "string" }, store: { type: "string" },
-    cohort: { type: "string" }, aliases: { type: "string" },
+    cohort: { type: "string" }, aliases: { type: "string" }, hashes: { type: "string" }, "allow-hashes": { type: "string" },
     "expect-revision": { type: "string" }, "verify-inputs": { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
   if (values.help) return console.log(usage);
-  if (Boolean(values.out) === Boolean(values["verify-inputs"]) || values.aliases && !values.cohort) throw new Error(usage);
+  if ([values.out, values["verify-inputs"], values.hashes].filter(Boolean).length !== 1 ||
+    values.aliases && !values.cohort || values["allow-hashes"] && !values.hashes) throw new Error(usage);
   const store = resolve(values.store ?? process.env.BEND_LIB ?? join(homedir(), ".bend/lib"));
+  if (values.hashes) {
+    if (!values.cohort || values.aliases || values["expect-revision"]) throw new Error(usage);
+    if (!auditHashes({ cohort: values.cohort, store, out: values.hashes, allow: values["allow-hashes"] })) process.exitCode = 1;
+    return;
+  }
   const work = realpathSync(mkdtempSync(join(tmpdir(), "hub-sweep-")));
   try {
     const cohort = values.cohort ? readCohort(values.cohort, values.aliases) : undefined;

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { sha256Hex } from "../src/loader.ts";
@@ -87,5 +87,39 @@ test("an anonymous origin uses the unique original LAWS import; unrelated laws a
     const list = join(work, "list.json");
     writeFileSync(list, JSON.stringify([o, o]));
     expect(() => readCohort(list)).toThrow("Duplicate package origin");
+  } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+test("hash-only CLI records observed/expected bytes without a compiler, and never trusts a bad manifest or a symlink", () => {
+  const work = mkdtempSync(join(tmpdir(), "hub-hashes-test-"));
+  try {
+    const store = join(work, "store"), out = join(work, "ledger");
+    const src = { "app/source.bend": "not a program\n", "CASE.md": "case", "changed.bend": "expected", "link.bend": "bytes" };
+    const root = put(store, src), dep = put(store, { "dep.bend": "still not a program" });
+    const bad = put(store, { "do-not-trust.bend": "not part of an authenticated inventory" });
+    writeFileSync(join(store, root.hash, "changed.bend"), "observed");
+    rmSync(join(store, root.hash, "CASE.md"));
+    writeFileSync(join(store, root.hash, "case.md"), "case"); // exact spelling matters even on macOS
+    rmSync(join(store, root.hash, "link.bend"));
+    symlinkSync(join(store, root.hash, "changed.bend"), join(store, root.hash, "link.bend"));
+    writeFileSync(join(store, bad.hash, ".manifest"), "untrusted manifest");
+    const origins = join(work, "origins.json"), allow = join(work, "allow.json");
+    writeFileSync(origins, JSON.stringify([root, bad]));
+    writeFileSync(allow, JSON.stringify([dep.hash]));
+    const proc = Bun.spawnSync([process.execPath, "--no-env-file", join(repo, "scripts/bendhub.ts"), "--cohort", origins,
+      "--store", store, "--hashes", out, "--allow-hashes", allow], { cwd: work, timeout: 5000,
+      env: { ...process.env, XDG_CACHE_HOME: join(work, "no-compiler"), BEND_HUB: "disabled:" }, stdout: "pipe", stderr: "pipe" });
+    expect(proc.exitCode).toBe(1);
+    const lines = (name: string) => readFileSync(join(out, name), "utf8").trim().split("\n").map(s => JSON.parse(s));
+    const files = lines("files.jsonl");
+    expect(files).toHaveLength(5);
+    expect(files.find(r => r.path === "app/source.bend")).toMatchObject({ status: "verified",
+      observedSha256: sha256Hex(src["app/source.bend"]), expectedSha256: sha256Hex(src["app/source.bend"]) });
+    expect(files.find(r => r.path === "changed.bend")).toMatchObject({ status: "mismatch",
+      observedSha256: sha256Hex("observed"), expectedSha256: sha256Hex("expected") });
+    expect(files.find(r => r.path === "CASE.md")).toMatchObject({ status: "missing", observedSha256: null });
+    expect(files.find(r => r.path === "link.bend")).toMatchObject({ status: "unsafe", observedSha256: null });
+    expect(files.find(r => r.hash === dep.hash)).toMatchObject({ status: "verified", kind: "staged-dependency" });
+    expect(lines("objects.jsonl").find(r => r.hash === bad.hash)).toMatchObject({ status: "mismatch", declaredFiles: null });
   } finally { rmSync(work, { recursive: true, force: true }); }
 });

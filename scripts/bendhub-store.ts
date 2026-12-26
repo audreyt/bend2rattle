@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { sha256Hex } from "../src/loader.ts";
 import { inspectSource } from "./bendhub-corpus.ts";
-import { digest, hashId, InputIssue, packageLimits, readData, safePath, versioned } from "./bendhub-origin.ts";
+import { digest, hashId, InputIssue, manifestFiles, packageLimits, readData, safePath, versioned } from "./bendhub-origin.ts";
 
 interface Module { readonly hash: string; readonly path: string }
 type Import = Module & { readonly external?: true; readonly alias?: string };
@@ -50,15 +50,10 @@ export class HubStore {
     const sum = sha256Hex(raw);
     if (!sum.startsWith(hash.slice(2))) throw new InputIssue("integrity", `wrong official manifest bytes: ${hash}`);
     this.manifests[hash] = sum;
-    const files = new Map<string, string>();
-    const lines = raw.toString("utf8").split("\n");
-    if (lines.pop() !== "") throw new InputIssue("integrity", `${hash}: malformed manifest terminator`);
-    for (const line of lines) {
-      const match = /^([a-f0-9]{64}) ([^\r\n]+)$/.exec(line);
-      const [sha, name] = match?.slice(1) ?? [];
-      if (!sha || !name || !safePath(name) || files.has(name)) throw new InputIssue("unsafe", `${hash}: unsafe or duplicate manifest path`);
+    const files = manifestFiles(raw);
+    for (const name of files.keys()) {
+      if (!safePath(name)) throw new InputIssue("unsafe", `${hash}: unsafe manifest path`);
       if (/\.(c|cc|cpp|cxx|js|mjs|cjs|node|wasm|so|dylib|dll)$/i.test(name)) throw new InputIssue("unsafe", `${hash}: native or script package`);
-      files.set(name, sha);
     }
     if (files.size > packageLimits.files) throw new InputIssue("limit", `${hash}: more than ${packageLimits.files} manifest files`);
     this.inventories.set(hash, files);

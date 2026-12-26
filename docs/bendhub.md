@@ -10,9 +10,24 @@ copy of the original December 24 job list**. The separate module/control
 measurement below is not a package survey.
 
 ```sh
+bun scripts/bendhub.ts --cohort docs/bendhub-packages.json --store "$STORE" --hashes "$FRESH_HASH_LEDGER"
 bun scripts/bendhub.ts --cohort docs/bendhub-packages.json --store "$STORE" --verify-inputs
 bun scripts/bendhub.ts --cohort docs/bendhub-packages.json --store "$STORE" --expect-revision 1a7fcc7 --out "$OUT"
 ```
+
+The first command is a **byte audit only**: it does not load the Bend
+compiler, interpret source, resolve imports or run a package. Pass
+`--allow-hashes OFFICIAL_IDS.json` to include locally present dependency
+directories whose IDs also occur in that frozen official JSON array.
+`objects.jsonl` records every raw manifest's expected Hub ID and observed
+full SHA-256. `files.jsonl` records each declared path, expected and
+observed SHA-256, byte count and status, including missing or changed
+bytes. A nonmatching manifest cannot authorize any file reads. Names are
+matched case-sensitively, even on a case-insensitive volume. Missing
+assets, wrong hashes, unsafe file types and audit bounds do not get a
+green status. The hash audit permits files up to 16 MiB (1 GiB total),
+so it can authenticate inputs too large for the 1 MiB translation gate.
+Re-audit at source-ready; data present in staging may change before then.
 
 Use the identical cohort, runner, store and optional alias map for candidate
 comparisons. One origin is one denominator unit even if unavailable, unsafe,
@@ -35,6 +50,13 @@ create a proof. Optional `manifestSha256` pins the full manifest digest.
 Optional `kernel`, `lawsPath` and `proofPath` select unchanged `.bend`
 files anywhere within that package; a null laws/proof path disables that
 role. An invalid explicit selection never falls back to a friendlier program.
+For these 385 rows, 144 have positive registry law counts. Of the 175
+nonempty explicit paths, three are nested; **213 without a flat entry**
+does not mean 213 absent entries. In the 385 official file inventories,
+100 have exact `LAWS.bend` at the package root, 101 if matching that
+root filename case-insensitively, and 102 have an exact `LAWS.bend`
+somewhere in the tree. None of these counts is a proof rate or an
+instruction to reinterpret a case variant or unrelated nested law file.
 
 * Use `kernel`, otherwise the nonempty registry `entry`. For a blank entry,
   try the sole directly imported local module in root `LAWS.bend`, then
