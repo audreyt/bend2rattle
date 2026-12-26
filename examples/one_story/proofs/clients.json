@@ -1,0 +1,5 @@
+{
+  "format": "b2r-clients-v1",
+  "modules": [{"file": "one.antt", "theorems": ["law-one_slot"]}],
+  "bindings": [{"file": "one.antt", "theorem": "law-one_slot", "law": "one_slot"}]
+}

@@ -1,0 +1,17 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "append on replacement",
+      "find": "Bool.pick(Nat, append, 1n+n, 1n)",
+      "replace": "Bool.pick(Nat, append, 1n, 1n+n)",
+      "expect": {"law": "one_slot"}
+    },
+    {
+      "name": "discard the new revision",
+      "find": "case Update{revision, _}:\n      revision",
+      "replace": "case Update{_, prior}:\n      latest(prior)",
+      "expect": {"law": "update_lands"}
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "format": "b2r-clients-v1",
+  "modules": [
+    {"file": "Reserve.antt", "theorems": ["reserve_after_each_month"]}
+  ]
+}

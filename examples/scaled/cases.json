@@ -1,0 +1,8 @@
+[
+  {"fn":"major","args":[99],"expected":0},
+  {"fn":"minor","args":[99],"expected":99},
+  {"fn":"major","args":[100],"expected":1},
+  {"fn":"minor","args":[100],"expected":0},
+  {"fn":"major","args":[101],"expected":1},
+  {"fn":"minor","args":[101],"expected":1}
+]

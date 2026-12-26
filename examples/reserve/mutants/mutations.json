@@ -1,0 +1,17 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "forget the reserve in month two",
+      "find": "after_month(carried, reserve, second)",
+      "replace": "after_month(carried, 0n, second)",
+      "expect": {
+        "file": "Reserve.antt",
+        "theorem": "reserve_after_each_month",
+        "rejection": "TypeMismatch",
+        "case": 13,
+        "changed": 79
+      }
+    }
+  ]
+}

@@ -18,6 +18,8 @@ import manifest from "../package.json" with { type: "json" };
 
 const usage = `usage: b2r setup [--antt]
        b2r demo
+       b2r verify FILE.bend --proof antt [--require-core] [--clients DIR] [--mutations DIR]
+                  [--laws FILE.bend] [--compare native,wasm,rust] [--cases FILE.json] [--receipt NEW.json]
        b2r receipt --kernel FILE.bend --out DIR [--json] [--require-core] [source options]
        b2r prove DIR [options]
        b2r mathlib PROJECT --mathlib DIR --crate DIR [options]
@@ -30,6 +32,9 @@ setup downloads the Bend compiler that this version is made for, and checks it. 
 Add --antt to also fetch, verify and build the pinned AnTT prover (needs git and Rust ${anttLock.rust_toolchain},
 ~51 MB in cache plus ~1.5 GB temporary build space, ~8 min on first build).
 After setup, run demo to see Bend check a transfer law's translation and reject a change. No Rattle needed.
+
+verify checks a fresh private translation, then proves the laws and any named clients with AnTT.
+  Defaults: LAWS.bend and cases.json beside the kernel. Run b2r verify --help for details.
 
 receipt compares an existing structural read-back crate with a fresh translation; it writes nothing.
   Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, and --wasm as used.
@@ -234,6 +239,11 @@ if (import.meta.main) {
       return;
     }
     const help = argv.includes("-h") || argv.includes("--help");
+    if (argv[0] === "verify") {
+      if (!help) (await import("../checker/stack.ts")).deepen(import.meta.path);
+      process.exitCode = await (await import("./verify.ts")).verifyCli(argv.slice(1), translate);
+      return;
+    }
     if (argv.length === 0 || (help && (argv[0] !== "receipt" || argv.length === 2))) return console.log(usage);
     if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-V")) return console.log(manifest.version);
     if (argv[0] === "receipt" || argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);

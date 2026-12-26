@@ -37,6 +37,9 @@ jobs:
             "https://github.com/leanprover/lean4/releases/download/v4.37.1/$archive"
           echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $archive" | sha256sum --check
           tar --zstd -xf "$archive"
+          # Bend's native comparison needs the host SDK, not Lean's private clang.
+          host_clang=$(command -v clang)
+          echo "CC=$host_clang" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/lean-4.37.1-linux/bin" >> "$GITHUB_PATH"
       - run: bun run check
       - run: bash scripts/package.sh out/package

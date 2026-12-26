@@ -1,0 +1,15 @@
+from Prim.Native.Nat use ℕ, ◌≤◌
+from specs use after_month, after_two_months
+
+-- The first month's guarantee supplies the second month's premise.
+pub reserve_after_each_month :
+    (balance reserve first second : ℕ) → reserve ≤ balance
+    → (reserve ≤ after_month balance reserve first)
+      × (reserve ≤ after_two_months balance reserve first second)
+unfolding after_month after_two_months
+reserve_after_each_month balance reserve first second funded =
+    let kept = step balance first funded in
+    (kept, step (after_month balance reserve first) second kept)
+  where
+    step : (before bill : ℕ) → reserve ≤ before → reserve ≤ after_month before reserve bill
+    step before bill enough = grind

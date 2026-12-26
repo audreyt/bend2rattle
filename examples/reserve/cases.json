@@ -1,0 +1,15 @@
+[
+  {"fn": "after_month", "args": [120, 80, 40], "expected": 80},
+  {"fn": "after_month", "args": [120, 80, 41], "expected": 120},
+  {"fn": "after_month", "args": [79, 80, 1], "expected": 79},
+  {"fn": "after_two_months", "args": [0, 0, 0, 0], "expected": 0},
+  {"fn": "after_two_months", "args": [8, 0, 5, 3], "expected": 0},
+  {"fn": "after_two_months", "args": [79, 80, 2, 3], "expected": 79},
+  {"fn": "after_two_months", "args": [80, 80, 0, 1], "expected": 80},
+  {"fn": "after_two_months", "args": [120, 80, 12, 15], "expected": 93},
+  {"fn": "after_two_months", "args": [120, 80, 25, 15], "expected": 80},
+  {"fn": "after_two_months", "args": [120, 80, 25, 16], "expected": 95},
+  {"fn": "after_two_months", "args": [120, 80, 16, 25], "expected": 104},
+  {"fn": "after_two_months", "args": [120, 80, 41, 15], "expected": 105},
+  {"fn": "after_two_months", "args": [120, 80, 40, 1], "expected": 80}
+]

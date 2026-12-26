@@ -1,0 +1,9 @@
+use Rattle.locked.specs as specs
+from RattleGenerated.Prelude use true, ◌≡◌
+from std.Path use refl
+
+pub law-locked_trace_keeps_debt : (xs : specs.ListEditStep) → ((specs.locked (xs) (true)) ≡ true)
+unfolding specs.locked specs.pending specs.plan
+law-locked_trace_keeps_debt specs.NilEditStep = refl
+law-locked_trace_keeps_debt (specs.ConEditStep specs.Unrelated tail) = law-locked_trace_keeps_debt tail
+law-locked_trace_keeps_debt (specs.ConEditStep (specs.More r) tail) = law-locked_trace_keeps_debt tail

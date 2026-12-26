@@ -1,0 +1,7 @@
+{
+  "format": "b2r-clients-v1",
+  "modules": [{"file": "debt.antt", "theorems": ["law-locked_trace_keeps_debt"]}],
+  "bindings": [
+    {"file": "debt.antt", "theorem": "law-locked_trace_keeps_debt", "law": "locked_trace_keeps_debt"}
+  ]
+}

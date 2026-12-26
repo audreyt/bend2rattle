@@ -1,0 +1,8 @@
+use Rattle.one_story.specs as specs
+from RattleGenerated.Prelude use false, ◌≡◌
+from std.Path use refl
+
+pub law-one_slot : (t : specs.Trace) → ((specs.slots (t) (false)) ≡ 1)
+law-one_slot specs.Start = refl
+law-one_slot (specs.Update r t) = refl
+law-one_slot (specs.Other t) = law-one_slot t
