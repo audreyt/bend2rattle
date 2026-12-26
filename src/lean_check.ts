@@ -592,6 +592,7 @@ interface ScopeEntry {
 
 interface AnalyzedSource {
   readonly theorems: readonly DeclaredTheorem[];
+  readonly commandLines: readonly number[];
   readonly embeddedAuditByLine: ReadonlyMap<number, string>;
   readonly imports: readonly string[];
 }
@@ -695,6 +696,7 @@ function analyzeLeanSource(source: string, expectedLaws: number): AnalyzedSource
   const tokens = lexLean(source);
   const scopeStack: ScopeEntry[] = [];
   const theorems: DeclaredTheorem[] = [];
+  const commandLines: number[] = [];
   const theoremSet = new Set<string>();
   const embeddedAudits: EmbeddedAudit[] = [];
   const imports: string[] = [];
@@ -706,6 +708,12 @@ function analyzeLeanSource(source: string, expectedLaws: number): AnalyzedSource
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (!tok) continue;
+
+    // Diagnostic locations only: a later command ends the preceding theorem.
+    if (bracketDepth === 0 && (tok.kind === "command" ||
+        (isUnquotedIdent(tok) && COMMAND_START_KEYWORDS.has(tok.canonical)))) {
+      commandLines.push(tok.line);
+    }
 
     // 1. Global forbidden token checks (at any bracket depth).
     if (tok.kind === "command") {
@@ -981,7 +989,7 @@ function analyzeLeanSource(source: string, expectedLaws: number): AnalyzedSource
     }
   }
 
-  return { theorems, embeddedAuditByLine, imports };
+  return { theorems, commandLines, embeddedAuditByLine, imports };
 }
 
 function buildSanitizedEnv(
@@ -1422,6 +1430,25 @@ function verifyRealPathMatches(reportedPath: string, expectedRealPath: string, c
   }
 }
 
+function clipDiagnostic(text: string, limit: number): string {
+  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
+}
+
+function formatElaborationError({ line, data }: LeanDiagnostic, source: AnalyzedSource): string {
+  const command = source.commandLines.findLast((start) => start <= line);
+  const theorem = source.embeddedAuditByLine.get(line) ??
+    source.theorems.find((t) => t.line === command)?.canonicalName;
+  const location = theorem ? `line ${line} (theorem '${clipDiagnostic(theorem, 160)}')` : `line ${line}`;
+
+  // A long local context can push the first goal out of a prefix-only excerpt.
+  // Keep the headline and case, then the hypotheses nearest that goal.
+  const goal = data.indexOf("\n⊢");
+  const excerpt = data.length > 1024 && goal > 768
+    ? `${data.slice(0, 128)}…\n…${data.slice(goal - 384)}`
+    : data;
+  return `${location}: ${clipDiagnostic(excerpt, 1024)}`;
+}
+
 export async function checkLean(
   source: string,
   expectedLaws: number,
@@ -1489,14 +1516,14 @@ export async function checkLean(
     );
 
     const buildDiagnostics = parseLeanJsonDiagnostics(buildRes.stdout, "B2R.lean");
-    const errors: string[] = [];
+    const errors: LeanDiagnostic[] = [];
     const badWarnings: string[] = [];
-    const seenEmbeddedLines = new Set<number>();
+    const embeddedAudits = new Map<number, ParsedAxiomLine>();
 
     for (const diag of buildDiagnostics) {
       verifyRealPathMatches(diag.fileName, b2rRealPath, "B2R.lean");
       if (diag.severity === "error") {
-        errors.push(`line ${diag.line}: ${diag.data}`);
+        errors.push(diag);
       } else if (diag.severity === "warning") {
         if (diag.kind === "hasSorry" || /\bsorry\b/i.test(diag.data)) {
           badWarnings.push(`line ${diag.line} (${diag.kind || "warning"}): ${diag.data}`);
@@ -1510,17 +1537,16 @@ export async function checkLean(
             `Unexpected Lean information message at line ${diag.line}: ${diag.data.slice(0, 200)}`,
           );
         }
-        if (seenEmbeddedLines.has(diag.line)) {
+        if (embeddedAudits.has(diag.line)) {
           throw new LeanCheckError(`Duplicate Lean audit message at B2R.lean line ${diag.line}`);
         }
-        seenEmbeddedLines.add(diag.line);
         const parsed = parsePrintAxiomsOutput(diag.data);
         if (!parsed || parsed.theoremName !== expectedTarget) {
           throw new LeanCheckError(
             `Malformed embedded '#print axioms' output at line ${diag.line} (expected '${expectedTarget}'): ${diag.data}`,
           );
         }
-        validateAxiomList(parsed.theoremName, parsed.axioms);
+        embeddedAudits.set(diag.line, parsed);
       } else {
         throw new LeanCheckError(`Unexpected Lean diagnostic severity '${diag.severity}' at line ${diag.line}`);
       }
@@ -1532,16 +1558,26 @@ export async function checkLean(
     if (buildRes.stderr.trim() !== "") {
       throw new LeanCheckError(`Lean elaboration wrote to stderr: ${buildRes.stderr.trim()}`);
     }
-    if (errors.length > 0 || buildRes.exitCode !== 0) {
-      const detail = errors.length > 0 ? errors.join("\n") : `Lean exited with status ${buildRes.exitCode}`;
-      throw new LeanCheckError(`Lean elaboration failed:\n${detail}`);
+    // Lean can recover from a failed proof with sorryAx. Validate the entire
+    // diagnostic stream above, but report the cause before auditing dependencies.
+    if (errors.length > 0) {
+      const details = errors.sort((a, b) => a.line - b.line).slice(0, 3)
+        .map((diag) => formatElaborationError(diag, analyzed));
+      if (errors.length > details.length) details.push(`… ${errors.length - details.length} more error(s)`);
+      throw new LeanCheckError(`Lean elaboration failed:\n${details.join("\n")}`);
+    }
+    for (const { theoremName, axioms } of embeddedAudits.values()) {
+      validateAxiomList(theoremName, axioms);
+    }
+    if (buildRes.exitCode !== 0) {
+      throw new LeanCheckError(`Lean elaboration failed:\nLean exited with status ${buildRes.exitCode}`);
     }
     if (badWarnings.length > 0) {
       throw new LeanCheckError(`Lean proof-gap or disallowed warning(s):\n${badWarnings.join("\n")}`);
     }
-    if (seenEmbeddedLines.size !== analyzed.embeddedAuditByLine.size) {
+    if (embeddedAudits.size !== analyzed.embeddedAuditByLine.size) {
       throw new LeanCheckError(
-        `Embedded '#print axioms' count mismatch: expected ${analyzed.embeddedAuditByLine.size}, observed ${seenEmbeddedLines.size}`,
+        `Embedded '#print axioms' count mismatch: expected ${analyzed.embeddedAuditByLine.size}, observed ${embeddedAudits.size}`,
       );
     }
     if (!existsSync(oleanPath)) {
