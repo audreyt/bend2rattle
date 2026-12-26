@@ -767,12 +767,22 @@ test("the law core judges every primitive of its table, Nat.min and a pair", asy
   }
 }, 120_000);
 
-test("a reversed comparison does not admit an unsupported unary literal into the core", async () => {
+test("a reversed comparison needs a checked literal within the binary proof budget", async () => {
   const at = writeLaws("large_gt", "def id(n: Nat) -> Nat:\n  n\n",
-    "law large:\n  {Nat.is_gt(4001n, 0n) == True{} : Bool}\n");
+    "law large:\n  {Nat.is_gt(4001n, 0n) == True{} : Bool}\n\n" +
+    "law beyond:\n  {Nat.is_gt(1048577n, 0n) == True{} : Bool}\n");
   const result = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
-  expect(result.checked).toEqual([]);
-  expect(result.fallback).toEqual([{ name: "large", reason: "large unary Nat in law" }]);
+  expect(result.errors).toEqual([]);
+  expect(result.checked).toEqual(["large"]);
+  expect(result.fallback).toEqual([{ name: "beyond", reason: "large Nat in law exceeds literal proof budget" }]);
+  const honest = readFileSync(at.rt, "utf8");
+  const changed = honest.replace("ltb 0 4001", "ltb 4001 0");
+  expect(changed).not.toBe(honest);
+  writeFileSync(at.rt, changed);
+  const forged = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+  expect(forged.errors.map((e) => e.name)).toEqual(["large"]);
+  expect(forged.checked).toEqual([]);
+  expect(forged.fallback).toEqual(result.fallback);
 });
 
 test("the core checks successors alongside other laws and never retries a refused law in the reader", async () => {
