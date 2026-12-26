@@ -1,8 +1,10 @@
-# bend2rattle
+# bend2rattle (`b2r`)
 
-Write down a law that your program has to obey. Get code with a machine-checked proof
-that it does, down to the bytes of an x86-64 executable. If the program breaks the law, you
-often get the input that shows it.
+**0.3.0** · [Try it](#try-it) · [What gets proved?](#who-checks-the-translator) · [Run on the web](docs/wasm.md)
+
+**Can a transfer create money?** In [Bend 2](https://github.com/bendlang/bend)
+you can write both the [function](examples/transfer/kernel.bend) and the
+law it should obey:
 
 <!-- from examples/transfer/LAWS.bend -->
 ```python
@@ -14,40 +16,175 @@ law transfer_keeps_total:
   {K.sum(K.transfer(amount, payer, payee)) == Nat.add(payer, payee) : Nat}
 ```
 
-Forget the balance check in [`transfer`](examples/transfer), and 8 seconds later you read:
+bend2rattle translates the program and law into Rattle code and an AnTT
+specification. With `--read-back`, an independent reader asks Bend to prove
+that the specification and translated law match your source. On your laptop,
+AnTT can prove the law about **that same generated specification**, not a
+handwritten copy of `transfer`.
 
-```text
-The hypotheses hold, and the goal fails, where it asks for
-`specs.sum (specs.transfer amount payer payee) ≡ payer + payee`, at
-`payer - amount` = `0`, `amount` = `1`, `payer` = `0`, `payee` = `0`
+* **Change the program.** Remove the balance check and translate again.
+  Read-back agrees: the translation kept the bug. AnTT finds a counterexample.
+  Send `1` from an account with `0` to one with `2`. Subtraction stops at
+  zero, but the other account still gets `1`. The total goes from `2` to `3`.
+* **Change only the translation.** Replace `payer + payee` with `payer + payer`
+  in the translated law. Now read-back rejects it: the original law counts
+  both accounts.
+
+**Already using Lean?** [`b2r lean`](docs/lean.md) generates a Lake library
+and checks the law with Lean 4.37.1. A separate Mathlib project imports the
+result and proves that a whole batch preserves the total. The example also
+shows why a theorem about the total alone cannot tell you whether any
+money moved.
+
+Translation and read-back run on **macOS and Linux** (ARM64 or x86-64)
+and **Windows 11** (tested on ARM64 with x64 Bun). Standalone AnTT proofs
+and AnTT Mathlib checks require macOS or Linux. Checking machine code against the specification takes
+[full Rattle](https://github.com/anthropics/rattle) on **x86-64 Linux**.
+No proof covers [WebAssembly or GPU kernels](docs/wasm.md#on-a-gpu).
+
+## Try it
+
+### Catch a changed translation
+
+Use [Bun](https://bun.sh) 1.4.4 or later. The **0.3.0** [package](docs/RELEASING.md#check-a-release)
+is called `bend2rattle`. Its command is `b2r`. Both `b2r` and `bend2rattle`
+run the same CLI, so existing scripts keep working. On Windows 11 use PowerShell
+for the commands below. The shell scripts in this repository require Bash.
+
+```sh
+bun install -g bend2rattle@0.3.0
+b2r setup
+b2r demo
 ```
 
-Somebody with nothing sends 1, and 1 appears. Put the check back, and the law is proved for
-every amount that fits in 64 bits, [without a proof from you](#leave-out-the-proof).
+Version 0.2.0 uses the long command only and has neither `demo` nor `prove`.
+To try this version from a
+[repository checkout](https://github.com/audreyt/bend2rattle) instead, run
+these commands at its root:
 
-You write in [Bend 2](https://github.com/bendlang/bend), a small functional language.
-bend2rattle translates [most of it](#how-much-of-bend-works) into
-[Rattle](https://github.com/anthropics/rattle), which is close to Rust and proves things about
-machine code.
+```sh
+bun install --frozen-lockfile
+bun src/cli.ts setup
+bun src/cli.ts demo
+```
 
-## You do not have to trust the translator
+`setup` downloads and checks the pinned Bend compiler. `demo` first reports
+`2/2 equations and 1 law matched`. Then it counts the payer twice and shows
+why Bend rejects `transfer_keeps_total`. This checks the translation without
+AnTT or Rattle. It does not prove the law.
 
-AI agents wrote most of this project, directed by [Audrey Tang](https://github.com/audreyt).
-No proof says that their translator is right for every program. So two others check each
-translation:
+### Prove the law
 
-* **Bend proves that the translation says the same as your program.** With `--read-back`,
-  nothing is written if it cannot. It can for 1,033 of the 1,372 programs that we translate from
-  Bend's own repository, but only for 81 of 199 from [BendHub](https://hub.bend-lang.com).
-* **Rattle proves that the machine code does what the translation says**, and that the laws hold.
+For the [transfer example](examples/transfer), start at the checkout root.
+You need Git and [Rust](https://rustup.rs) with Cargo. This builds the
+standalone prover using the toolchain in [`antt.lock.json`](antt.lock.json):
 
-We try to get wrong translations past them. In three rounds we made
-[28,884 changes](docs/verification.md#changed-specifications) to the translations of the 1,032
-programs that 0.1.0 confirmed then. Bend's check let 532 through, and 13 ran out of time. We went through all 532: none
-changes what the program does.
+```sh
+bun src/cli.ts setup --antt
+```
 
-You still trust [some code of ours](docs/roundtrip.md#what-is-trusted-now), and Bend and Rattle.
-[More about each check](#who-checks-the-translator).
+Run the next three blocks in the same Bash session. The first command in
+`check_transfer` translates and checks the result against the source.
+`--allow-unproved-laws` lets you [leave out the Bend proof](#leave-out-the-proof).
+The second command asks AnTT to prove the law.
+
+```sh
+work=$(mktemp -d)
+check_transfer() {
+  bun src/cli.ts --structural --read-back --laws-module --allow-unproved-laws \
+    --crate-name transfer --kernel "$1/kernel.bend" --laws "$1/LAWS.bend" --out "$2" &&
+  bun src/cli.ts prove "$2" --kernel "$1/kernel.bend" --laws "$1/LAWS.bend"
+}
+check_transfer examples/transfer "$work/good"
+```
+
+Look for `confirmed=2` and `core_laws=1` on the `ROUNDTRIP` line, then:
+
+```text
+law     proved     transfer_keeps_total
+```
+
+AnTT proves the equation for **all** natural numbers. The
+[generated `u64` code](#what-goes-in-what-comes-out) has additional
+conditions to prevent overflow.
+
+### Break the program, then test the reader
+
+Remove just the balance check in a copy. Keep the law unchanged.
+
+```sh
+mkdir "$work/careless"
+cp examples/transfer/LAWS.bend "$work/careless/"
+sed 's/Nat\.is_le(amount, payer)/True{}/' examples/transfer/kernel.bend > "$work/careless/kernel.bend"
+check_transfer "$work/careless" "$work/bad"
+```
+
+Read-back still succeeds. AnTT exits with status `1` and prints a line
+starting with:
+
+```text
+law     refuted    transfer_keeps_total
+```
+
+The counterexample follows on the same line. The numbers can vary. `not found`
+would mean the prover found no proof, **not** that it found a counterexample.
+Here `Source:` says it could not check all law statements: there is no
+accepted proof to compare with the original law.
+
+Now keep the original source but give the reader the specification of the
+buggy program. Run it on a copy so you keep both sets of proof files:
+
+```sh
+cp -R "$work/bad" "$work/mismatch"
+bun checker/roundtrip.ts --kernel examples/transfer/kernel.bend \
+  --laws examples/transfer/LAWS.bend --out "$work/mismatch"
+```
+
+This time Bend rejects `back_transfer_1` (exit `1`): the original branches on
+the balance, but the translated function always pays. Compare
+`$work/good/specs/Lib.antt` with `$work/bad/specs/Lib.antt`, or see
+[the equation Bend checks for `sum`](#who-checks-the-translator).
+
+### Choose what to check or run
+
+* **Bend without AnTT:** `bun run setup` gets Bend alone. Run
+  `bash scripts/transfer.sh` to check the [example](examples/transfer) with
+  its supplied [Bend proof](examples/transfer/PROOF.bend). The script prints
+  the directory containing `transfer/src/laws.rt` and `transfer/roundtrip/Back.bend`.
+* **Your own theorem:** [Prove laws without Rattle](docs/prove.md) shows how
+  to import `transfer` from the generated spec and prove that a whole list
+  of transfers preserves the total. Use `prove DIR --proof theorems.antt`.
+* **Advanced: [a local AnTT project with Mathlib](docs/mathlib.md).**
+  `b2r mathlib PROJECT --mathlib DIR --crate DIR` checks a prepared
+  project and the dependencies it imports, including the generated spec.
+  Review the project's axioms and native extensions. This does not import
+  Lean proofs or prove arbitrary theorems for you.
+* **[Native Lean and Mathlib](docs/lean.md):** generate `B2R.lean` from a
+  small pure kernel, check the laws and inspect the axiom report. Use
+  `import B2R` in a separate Lake project.
+* **Full Rattle:** on x86-64 Linux, [bootstrap Rattle](docs/BOOTSTRAP.md#rattle-verification)
+  and set `RATTLE_ROOT`. `bash scripts/transfer.sh --rattle` checks the library.
+  For an executable, see [the reminder example](#laws-for-a-language-model).
+* **Web:** add `--wasm` when translating. Call the module from JavaScript or
+  use its `gpu` export for eligible `!` calls, including calls on lists and
+  trees. [Check where each call ran](docs/wasm.md#on-a-gpu): a call can fall
+  back to WebAssembly. These are execution paths, not proofs.
+
+### Your own program
+
+For translation and read-back alone, even the 0.2.0 package works. If you
+already ran setup, skip the first two commands. In a checkout, substitute
+`bun src/cli.ts` for `b2r`. With 0.2.0, use `bend2rattle` instead of `b2r`.
+
+```sh
+bun add --global bend2rattle
+b2r setup
+b2r --structural --read-back --kernel kernel.bend --crate-name example --out out/example
+```
+
+`kernel.bend` is your program. For laws, add `--laws LAWS.bend --laws-module`
+and either `--proof PROOF.bend` or `--allow-unproved-laws`.
+See [how much of Bend works](#how-much-of-bend-works) and [the limits](#limits).
 
 ## Laws for a language model
 
@@ -69,53 +206,27 @@ pub fn helper_cannot_answer_for_second()
 {}
 ```
 
-`bash scripts/checkin.sh` proves the laws, translates them, compares 51,508
-decisions and checks that each of eight plausible mistakes is rejected by the law
-that names it. With `--rattle`, Rattle proves the whole program and builds an
-executable, which makes the same decisions. The laws do not say that the model reads
-a message correctly.
-
-## Try it
-
-You need [Bun](https://bun.sh) 1.4.4 or later and Bash, on macOS or Linux. You do not need
-Rattle for this:
-
-```sh
-bun add --global bend2rattle
-bend2rattle setup
-bend2rattle --structural --read-back --kernel kernel.bend --crate-name example --out out/example
-```
-
-`kernel.bend` is your program. If you have laws, add `--laws LAWS.bend --laws-module`, and either
-`--proof PROOF.bend` or `--allow-unproved-laws`. To run the proofs you need x86-64 Linux and
-[a bootstrapped Rattle](docs/BOOTSTRAP.md#rattle-verification). Once you have it, the example
-at the top takes about 8 seconds. You can
-[check the package](docs/RELEASING.md#check-a-release) that you downloaded.
-
-For the example at the top, take the source:
-
-```sh
-git clone https://github.com/audreyt/bend2rattle
-cd bend2rattle
-bun install --frozen-lockfile
-bun run setup
-bash scripts/transfer.sh
-```
-
-It prints a directory. Look at `transfer/src/laws.rt` and
-`transfer/roundtrip/Back.bend` there. In the source, write `bun src/cli.ts` for `bend2rattle`.
+`bash scripts/checkin.sh` checks the Bend proofs, translates the laws and
+compares the decisions with Bend. The 0.2.0 run compared 51,508 decisions and
+rejected eight plausible mistakes, each on the law that names it. With
+`--rattle`, the script checks the generated program with Rattle and compares
+the executable's answers. The laws do not say that the model reads a message
+correctly.
 
 ## Limits
 
-* **Rattle can reject a true law about a `U32`.** A number in its laws has no upper limit. So it
-  says that `a + 0 == a` fails at `a` = 4294967296, which is no `U32`. Add the limit to your law,
-  `for fits: {U32.is_le(a, 4294967295) == True{} : Bool}`, and Rattle proves it. `Char`, a record
-  with a `U32` in it, and a type with a size, such as `Word(n)`, have the same gap. What Rattle
-  does prove also holds in Bend.
-* **A law has to name its types.** A law about every type, as with `for -A: Data`, is
-  refused. State it for the types that you use. On
-  [BendHub](docs/verification.md#packages-from-bendhub), 12% of the laws are of this kind.
-* **One CPU thread.** In Rattle a parallel call, or one for the GPU with `!`, becomes an
+* **Which numbers does a law cover?** In 0.2.0, Rattle could reject
+  `a + 0 == a` for a `U32` at `a = 4294967296`. The translated law allowed
+  every natural number unless you wrote the bound yourself. Version 0.3.0
+  adds `a ≤ 4294967295` to the law. During [read-back](docs/roundtrip.md#read-the-laws-back),
+  Bend proves that every `U32` meets that bound. The translator also adds
+  bounds for `Char` and length conditions for `Word(n)`, including inside
+  [supported records and containers](docs/structural.md#laws).
+* **A law can range over types.** Version 0.3.0 supports `for -A: Data` in
+  laws about generic functions and records. [Read-back](docs/roundtrip.md#what-the-core-does-not-do)
+  uses the TypeScript reader for these laws. A law about every function still
+  needs concrete functions to stand in for that argument.
+* **One CPU thread in Rattle.** A parallel call, or one for the GPU with `!`, becomes an
   ordinary call. [In a web page](docs/wasm.md#on-a-gpu) it can run on a GPU. Programs that share an array run in a
   [fixed order](docs/structural.md#shared-arrays).
 * **Everything has to terminate.** Rattle proves that each function does, so the
@@ -182,7 +293,7 @@ pub fn transfer_keeps_total()
 {}
 ```
 
-* **Rattle finds the proof by itself.** You can also [write one in
+* **AnTT or Rattle can prove this law automatically.** You can also [write a proof in
   Bend](examples/transfer/PROOF.bend), and then Bend checks the law first.
 * **The translator adds `fits`.** A `Nat` in Bend has no upper limit, and a `u64`
   has one. `fits` says when nothing overflows, and every caller has to show it.
@@ -209,43 +320,74 @@ law times_sort:
   {K.times(n, K.sort(xs)) == K.times(n, xs) : Nat}
 ```
 
-Together they say that `sort` works. There is no proof of them, neither in Bend nor in
-Rattle. The translator sees on which argument the functions recurse and sets up the
-induction. Rattle's tactic does the rest, with the laws higher up in the file as
-lemmas. It proves all 13 laws of the example this way. If it finds no proof, state a
+Together they say that `sort` works. You do not have to write either proof.
+The translator sees on which argument the functions recurse and sets up the
+induction. Rattle's tactic proved all 13 laws in the 0.2.0 example, using the
+laws higher up in the file as lemmas. If it finds no proof, state a
 step on the way as a law of its own, or [write the proof](docs/structural.md#laws).
 
 ## How much of Bend works?
 
-| Tried with Bend 2.0.41 on 2026-12-22 | Result |
+In 0.3.0 we reran the [629 language probes](docs/coverage.md): 618 translated
+and matched the Rust projection, 10 were proof-only and one was an intentional
+hole that Bend itself refuses to run. These are not machine-code proofs.
+
+Separately, Rattle on x86-64 Linux proved the generated contracts for
+**785 of 785 test libraries**, plus the transfer and permissions examples.
+On 2026-12-26 we rebuilt the changed libraries after fixing copy equality
+and law binders, then compared all the final sources byte for byte against
+the proved inputs. Libraries have no executable verdict. A proof against a
+generated specification is not a proof that it says what the Bend source says.
+
+The table below gives **0.2.0 reference results** with Bend 2.0.41.
+The Rattle rows distinguish the original runs from the
+smaller reruns on libraries whose translations changed.
+
+| Tried with Bend 2.0.41 | Result |
 | --- | --- |
 | [Every form in Bend's syntax reference and every definition in its library](docs/coverage.md), 629 in all | None is refused. 618 give the same answers as Bend, 10 hold only proofs, and 1 is an unfinished program that Bend refuses to run too |
 | [Every program in Bend's own repository](docs/official.md) that has something to run, 1,388 in all | 1,372 are translated. The other 16 cannot be shown to terminate, or need endlessly many types |
 | The 1,089 of these that have a plain `main` | 1,036 gave the same answer as Bend, and none gave another. 53 could not be compared |
-| Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms. 0.2.0 writes 11 of them differently, and Rattle proved these again on 2026-12-26 |
-| Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic finds no proof, and 2 ran out of memory. 0.2.0 writes 34 of them differently. On 2026-12-26 Rattle proved 29 of these again, and the other 5 it had not proved before |
+| Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms. Rattle also proved the 11 that 0.2.0 translated differently |
+| Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic found no proof, and 2 ran out of memory. Of the 34 that 0.2.0 translated differently, Rattle proved 29 again. The same 5 remained unproved in both versions |
 | The 778 small libraries, each with one change in its specification, on 2026-12-24 | Rattle rejected 777. The other one still means the same |
 | 49 libraries with one false equation or law | Rattle rejected all of them |
-| [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries, on 2026-12-26 | It confirms 730, 665 of them with the Bend core alone, and refuses a changed copy of each |
-| `--read-back` on the 1,372 programs, with 20 seconds for each, on 2026-12-26 | It confirms 1,033, 374 of them with the Bend core alone |
-| [385 packages from BendHub](docs/verification.md#packages-from-bendhub), on 2026-12-24 | 199 are translated, and 45 more have nothing that runs. Bend 2.0.41 itself refuses 65, and we refuse 66. The other 10 miss a file, or are too large or slow for this test |
+| [`--read-back`](docs/roundtrip.md#results) on the 778 small libraries | It confirmed 730, 665 of them with the Bend core alone, and refused a changed copy of each of the 730 |
+| `--read-back` on the 1,372 programs, with 20 seconds for each | It confirmed 1,033, 374 of them with the Bend core alone |
+| [385 packages](docs/verification.md#packages-from-bendhub) from [BendHub](https://hub.bend-lang.com), on 2026-12-24 | 199 are translated, and 45 more have nothing that runs. Bend 2.0.41 itself refuses 65, and we refuse 66. The other 10 miss a file, or are too large or slow for this test |
 | `--read-back` on these 199 | It confirms 81 |
 | Rattle on Linux, with these 199 | It proved 144, among them 27 of the 49 that have laws. For most of the others its tactic finds no proof |
 
+In an earlier test of **0.1.0**, we made
+[28,884 changes](docs/verification.md#changed-specifications) to the translations
+of the 1,032 programs that passed read-back then. Bend accepted 532 changes and
+13 timed out. On inspection, none of the 532 changed what the program did.
+
 ## Who checks the translator?
 
-The translator is written in TypeScript, and no proof says that it is right for every
-program. You do not have to trust it, because each translation can be checked:
+AI agents wrote most of this project, directed by [Audrey Tang](https://github.com/audreyt).
+There is no proof that the TypeScript translator is right for every program.
+Instead, [`checker/`](checker) reads a particular translation without importing
+the translator from `src/`.
 
 | Question | Who checks it? |
 | --- | --- |
-| Does the Rattle code terminate, and compute what its definition in `specs/` says? | Rattle proves it, for every input that meets `requires` |
-| Does that definition say the same as your program? | Bend proves it. [A one-tree core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) prints the exact spec text and proves its meaning; a TypeScript fallback reader handles the remaining shapes |
-| Do the laws in `laws.rt` say the same as yours? | [The law core in Bend](docs/roundtrip.md#the-one-tree-core-in-bend) proves that each follows from the other, apart from [some differences](docs/roundtrip.md#read-the-laws-back) |
+| Does `specs/Lib.antt` describe your program? | With `--read-back`, Bend checks the equations against your source. [The Bend core](docs/roundtrip.md#the-one-tree-core-in-bend) ties the exact spec text to its meaning. A TypeScript reader handles some other cases. |
+| Did the translation keep the law? | Read-back compares `src/laws.rt` with `LAWS.bend`. Bend checks that each statement follows from the other, subject to [differences in how types are represented](docs/roundtrip.md#read-the-laws-back). |
+| Does the law hold? | Standalone AnTT checks the specification and proofs of the translated laws. This proves nothing about generated Rust or an executable. |
+| Does the machine code implement the specification? | Full Rattle on x86-64 Linux checks termination and the contracts, including the laws. The guarantees apply only when the `requires` conditions hold. |
 
-With `--read-back`, Bend's proofs come before you get anything, and each function
-and law is labeled `core` or `reader`. If a proof is missing, the translator
-writes no file. This is what the checker proves for `sum`, for each pair of
+With `--kernel` and `--laws`, `prove` also uses the translator to regenerate
+the specification and law statements. It compares the spec with `specs/Lib.antt`
+and asks AnTT to check that each accepted proof in `proofs/Lib.antt` proves
+the regenerated statement. This catches stale output. It is **not** independent
+read-back. Without those options, `prove` checks the output as it stands.
+You trust AnTT's kernel and the native extensions listed on its `Trust:` line
+(`nat` by default). The kernel does not check the native arithmetic.
+
+With `--read-back`, each function and law is labeled `core` or `reader`.
+If Bend cannot prove the correspondence, the translator writes no output.
+This is what the checker proves for `sum`, for each pair of
 accounts:
 
 <!-- from transfer/roundtrip/Back.bend -->
@@ -256,38 +398,46 @@ law back_sum_1:
   {K.sum(Tuple{v0, v1}) == Nat.add(v0, v1) : Nat}
 ```
 
-The Bend core checks all five examples in full (`transfer`, `laws`, `lists`,
-`checkin`, and `press`: 103 functions and all 148 laws) and **665 of the 778**
-small libraries (`2,029` of `2,253` functions). With the fallback reader,
-`--read-back` confirms **730 of the 778** small libraries (and rejects a changed
-spec for all 730) and **1,033 of the 1,372** programs. A refusal does not have to mean an
-error: for some of the other programs the core needs more than 20 seconds. For
-[the others](docs/roundtrip.md#results), leave it out and rely on
-[the tests](docs/verification.md), which compare the answers with Bend's own runtime.
-[AnTT itself](docs/verification.md#antt-computes-the-specs) also computes 21,627
-closed answers of `specs/Lib.antt` across 10 examples and 769 of the 778 small
-libraries and compares them with Bend, sharing no code with our checker; that is a
-test over sampled inputs, not a proof.
+A refusal can mean the checker ran out of time or cannot read a construct.
+Skipping `--read-back` loses the independent check against your source.
+[Comparing answers with Bend](docs/verification.md) is useful but covers only
+the inputs tested. For example, the 0.2.0 checks compared
+[21,627 answers computed by AnTT](docs/verification.md#antt-computes-the-specs)
+with Bend across 10 examples and 769 small libraries. That was a test, not a
+law proof.
 
-For crates checked by `core`, you trust the **2,595-line Bend core**
-(`checker/core/syntax.bend` 504 lines, `meaning.bend` 132 lines, `bin.bend` 259
-lines, `ranges.bend` 322 lines, `guards.bend` 401 lines, `f32.bend` 207 lines —
-1,825 lines for specs — and `laws_core.bend` 770 lines for laws), the per-crate table
-of names, the contract and loader checks (`checker/contracts.ts` and `checker/book.ts`,
-1,079 lines of TypeScript with all that they import, and 1,080 more for laws), Bend's checker, and
-[what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
+### What you still trust
+
+For crates checked by `core`, you trust the **2,979-line Bend core**
+(`checker/core/syntax.bend` 530 lines, `meaning.bend` 132 lines, `bin_spec.bend` 184 lines
+excluding proofs, `ranges.bend` 345 lines, `guards.bend` 405 lines,
+`contracts.bend` 359 lines, `f32.bend` 211 lines —
+2,166 lines for specs — and `laws_core.bend` 813 lines for laws), the per-crate table
+of names, the crate and loader checks (`checker/crate.ts` and `checker/book.ts`,
+854 lines of TypeScript with all that they import)
+and Bend's checker. See [what the reader trusts](docs/roundtrip.md#what-is-trusted-now)
+and, for machine code, [what Rattle trusts](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md).
 Bend cannot compute `F32`, so `f32.bend` is
-[a table that you trust](docs/roundtrip.md#f32). The core does not cover an `F32` taken
-apart into its bits (8 of the 65 fallback libraries), some multi-step IO/handle/UI
-continuations (30), a few dependent/mutual/`Hidden` (15) or closure (4) shapes, very
-large literal tables or unary `Nat` literals (8), or
-[some laws](docs/roundtrip.md#what-the-core-does-not-do); those fall back to the
-TypeScript reader (`checker/`). Adding the Bend core and cached AnTT raises
-`bun run verify:local` from 3m12s before to 5m36s without AnTT (~6m50s with
-cached AnTT), within the 25-minute CI limit.
+[a table that you trust](docs/roundtrip.md#f32). For anything labeled `reader`,
+you also trust the TypeScript fallback reader.
+
+In the [0.2.0 results](docs/roundtrip.md#results), the core checked all five
+examples (`transfer`, `laws`, `lists`, `checkin`, `press`: 103 functions and
+148 laws) and 2,029 of 2,253 functions in the small libraries. The 65 libraries
+that needed the reader included `F32` bit operations (8), multi-step IO, handle
+or UI continuations (30), dependent, mutually recursive or `Hidden` types (15),
+closures (4) and large tables or unary `Nat` literals (8).
+[Some laws](docs/roundtrip.md#what-the-core-does-not-do) also needed the reader.
+See [the original timing comparison](docs/roundtrip.md#ci-timing-before-and-after)
+for the cost of the additional checks.
 
 ## Read on
 
+* [Who approved the send?](docs/permissions.md) Prove that a model's
+  suggestion alone cannot authorize a send. The host still has to enforce
+  the decision.
+* [Read a receipt](docs/receipt.md): check one translation against the
+  original files and see which checks ran.
 * [Structural mode](docs/structural.md): how types, functions, closures, IO and
   arrays look in Rattle.
 * [WebAssembly and WebGPU](docs/wasm.md): call your functions from a web page, and run what Bend
@@ -296,8 +446,9 @@ cached AnTT), within the 25-minute CI limit.
 * [The round trip](docs/roundtrip.md): from a definition back to a law in Bend.
 * [Other modes](docs/modes.md): smaller translators for special cases, from before
   `--structural`, and certificates that a separate checker replays.
-* [Bootstrap](docs/BOOTSTRAP.md): a core written in Bend that writes its own
-  Rattle code again, byte for byte.
+* [Bootstrap](docs/BOOTSTRAP.md): the CLI uses a proved Bend pass to derive
+  overflow checks and count recursive calls. A separate example reproduces
+  its own generated source byte for byte.
 
 ## License
 

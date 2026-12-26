@@ -1,8 +1,8 @@
 // The part of a kernel that is the same for every kernel: the buffers, the queue of
 // tasks, the join nodes and the errors.
-import { ARRAYS, HEAP } from "./gpu_arrays.ts";
+import { ARRAYS, HEAP, NODES } from "./gpu_arrays.ts";
 import type { Entry } from "./gpu_segments.ts";
-import { FLOATS, OPERATIONS } from "./gpu_prims.ts";
+import { ELEMENTARY, FLOAT_FIX, FLOATS, NAT_DIVMOD, OPERATIONS } from "./gpu_prims.ts";
 
 /** The words of a join node before the stack that it keeps. */
 export const HDR = 10;
@@ -18,6 +18,11 @@ export interface Shader {
   readonly fn: string;
   readonly heap: boolean;
   readonly loops: boolean;
+  readonly arrays: boolean;
+  readonly nodes: boolean;
+  readonly approximate: boolean;
+  readonly elementary: boolean;
+  readonly natDiv: boolean;
   readonly task: number;
   readonly node: number;
   /** The widest answer of a function of segments. */
@@ -224,7 +229,7 @@ fn pause() {
 
 // A lane takes one task. A task that goes on after a fork takes its stack back from
 // the node; any other starts with its arguments in the first frame.
-const step = (entries: readonly Entry[], heap: boolean, loops: boolean) => `@compute @workgroup_size(64)
+const step = ({ entries, arrays, loops, approximate }: Shader) => `@compute @workgroup_size(64)
 fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   if (lane.x >= ain[3] || atomicLoad(&ctl[0]) != 0u || atomicLoad(&ctl[6]) != 0u) { return; }
   my_lane = lane.x;
@@ -242,8 +247,7 @@ fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
   let by_wg = select(max(1u, P.work / max(1u, (live + 15u) >> 4u)), 0xffffffffu, P.work == 0u);
   limit = min(by_lane, by_wg);
   ${loops ? "cap_at" : "let cap_at"} = select(P.stepCap + 1u, 0xffffffffu, P.stepCap == 0xffffffffu);
-  stop_at = min(limit, cap_at);
-  f_exact = f_fma_exact();
+  stop_at = min(limit, cap_at);${approximate ? "\n  f_exact = f_fma_exact();" : ""}
   if (fid == CONT || fid == YIELD) {
     let idx = tin[at + 6u];
     cur = idx * NODE;
@@ -260,7 +264,7 @@ fn step(@builtin(global_invocation_id) lane: vec3<u32>) {
     t_width = atomicLoad(&nodes[cur + 7u]);
     sp = atomicLoad(&nodes[cur + 8u]);
     fp = atomicLoad(&nodes[cur + 9u]);
-    for (var k = 0u; k < sp; k++) { S[k] = atomicLoad(&nodes[cur + HDR + k]); }${heap ? `
+    for (var k = 0u; k < sp; k++) { S[k] = atomicLoad(&nodes[cur + HDR + k]); }${arrays ? `
     if (fid == YIELD) {
       let loc = atomicLoad(&nodes[cur + HDR + sp]);
       loc_live = loc & 0xffu;
@@ -324,7 +328,8 @@ export function shader(s: Shader): string {
   return [
     `// The kernel of ${s.fn}!. Written by bend2rattle; do not edit.`,
     BUFFERS, s.heap ? HEAP : "", ...consts.map((c) => `const ${c};`), `var<private> ret: array<u32, ${s.ret}>;`,
-    state(s.loops), fork(s.heap), s.heap ? ARRAYS : "", OPERATIONS, FLOATS,
-    ...s.functions, ...segments, run, step(s.entries, s.heap, s.loops),
+    state(s.loops), fork(s.arrays), s.arrays ? ARRAYS : "", s.nodes ? NODES : "",
+    OPERATIONS, s.natDiv ? NAT_DIVMOD : "", FLOAT_FIX, s.approximate ? FLOATS : "", s.elementary ? ELEMENTARY : "",
+    ...s.functions, ...segments, run, step(s),
   ].filter((part) => part !== "").join("\n");
 }

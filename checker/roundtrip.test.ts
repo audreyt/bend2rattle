@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { expr, parseExpr } from "./antt.ts";
 import { compiler, Source } from "./book.ts";
 import { roundtrip } from "./roundtrip.ts";
@@ -27,9 +27,9 @@ pub fn pick(b: bool, n: u64) -> u64
 `;
 const row = (name: string) => ({ bend_name: name, antt_name: name, rust_name: name });
 const link = row("pick");
-const signature = (name: string, params: readonly (readonly [string, string])[], ret: string) => `#[total]
-pub fn ${name}(${params.map(([x, t]) => `${x}: ${t}`).join(", ")}) -> ${ret}
-    ensures def_eq { result ≡ specs.${name}${params.map(([x]) => ` (${x})`).join("")} }
+const signature = (name: string, params: readonly (readonly [string, string])[], ret: string, types: readonly string[] = []) => `#[total]
+pub fn ${name.toLowerCase()}${types.length ? `<${types.join(", ")}>` : ""}(${params.map(([x, t]) => `${x}: ${t}`).join(", ")}) -> ${ret}
+    ensures def_eq { result ≡ specs.${name}${types.map((t) => ` ${t}::Value`).join("")}${params.map(([x]) => ` (${x})`).join("")} }
 { todo!() }
 `;
 
@@ -480,42 +480,63 @@ test("rejects narrowed or mismatched Rust parameter, return, and ADT field types
   expect(badEnumField.unread.length).toBeGreaterThan(0);
 }, 60_000);
 
-test("reads back renamed types, constructors, and type-returning functions across pairs, lists, generics, IO, and laws", async () => {
+async function checkProgram(kernelText: string, lawsText?: string) {
   const { emitRattleCrate } = await import("../src/emit_rattle.ts");
   const { extractIrModule } = await import("../src/ir.ts");
   const { loadVerifiedBendBundle } = await import("../src/loader.ts");
   const lock = join(import.meta.dir, "..", "bend-compiler.lock.json");
 
-  const checkProgram = async (kernelText: string, lawsText?: string) => {
-    const dir = mkdtempSync(join(tmpdir(), "b2r-renamed-"));
-    try {
-      const kernelPath = join(dir, "kernel.bend");
-      writeFileSync(kernelPath, kernelText);
-      const lawsPath = lawsText ? join(dir, "LAWS.bend") : undefined;
-      if (lawsPath && lawsText) writeFileSync(lawsPath, lawsText);
-      const bundle = await loadVerifiedBendBundle({
-        compilerLockPath: lock,
-        kernelPath,
-        ...(lawsPath ? { lawsPath, allowUnprovedLaws: true } : {}),
-        structural: true,
-      });
-      const ir = extractIrModule(bundle, { structural: true });
-      const out = join(dir, "crate");
-      const emitted = emitRattleCrate(bundle, ir, {
-        crateName: "renamed_test",
-        ...(lawsText ? { lawsSource: lawsText, lawsModule: true } : {}),
-      });
-      for (const f of emitted.files) {
-        const target = join(out, f.relPath);
-        mkdirSync(join(target, ".."), { recursive: true });
-        writeFileSync(target, f.content);
-      }
-      return await roundtrip(engine, kernelPath, out, lawsPath ? { laws: lawsPath } : undefined);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  const dir = mkdtempSync(join(tmpdir(), "b2r-renamed-"));
+  try {
+    const kernelPath = join(dir, "kernel.bend");
+    writeFileSync(kernelPath, kernelText);
+    const lawsPath = lawsText ? join(dir, "LAWS.bend") : undefined;
+    if (lawsPath && lawsText) writeFileSync(lawsPath, lawsText);
+    const bundle = await loadVerifiedBendBundle({
+      compilerLockPath: lock,
+      kernelPath,
+      ...(lawsPath ? { lawsPath, allowUnprovedLaws: true } : {}),
+      structural: true,
+    });
+    const ir = extractIrModule(bundle, { structural: true });
+    const out = join(dir, "crate");
+    const emitted = emitRattleCrate(bundle, ir, {
+      crateName: "renamed_test",
+      ...(lawsText ? { lawsSource: lawsText, lawsModule: true } : {}),
+    });
+    for (const f of emitted.files) {
+      const target = join(out, f.relPath);
+      mkdirSync(join(target, ".."), { recursive: true });
+      writeFileSync(target, f.content);
     }
-  };
+    return await roundtrip(engine, kernelPath, out, lawsPath ? { laws: lawsPath } : undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
+test("reads back a worker that unpacks a type index and its dependent payload", async () => {
+  const result = await checkProgram(`import Base
+type S is Data:
+  SNat{}
+  SWrap{s: S}
+  SList{e: S}
+def M(s: S) -> Data:
+  match s:
+    case SNat{}: Nat
+    case SWrap{i}: M(i)
+    case SList{e}: List<&2, M(e)>
+def enc(s: S, x: M(s)) -> Nat:
+  match s x:
+    case SNat{} n: n
+    case SWrap{i} v: enc(i, v)
+    case SList{e} Nil{}: 0n
+    case SList{+e} Con{h, t}: Nat.add(enc(e, h), enc(SList{e}, t))
+`);
+  expect(result).toMatchObject({ functions: 2, equations: 5, confirmed: 5, unread: [], outside: [] });
+});
+
+test("reads back renamed types, constructors, and type-returning functions across pairs, lists, generics, IO, and laws", async () => {
   // 1. Type-returning functions Vec, Option, Box, usize (vec_safe_lookup shape).
   const vecSafe = await checkProgram(`import Base
 
@@ -623,6 +644,16 @@ def use_all(v: Vec, o: Option, xs: List<Vec>, p: Vec & Option) -> Nat:
   expect(genericRenamed.outside).toEqual([]);
   expect(genericRenamed.confirmed).toBe(genericRenamed.equations);
   expect(Object.values(genericRenamed.checkedBy ?? {})).toEqual(Array(genericRenamed.functions).fill("core"));
+
+  // The list model uses A even when the caller instantiates Wrapper at B.
+  const renamedParam = await checkProgram(`import Base
+type Wrapper<-A: Data> is Data:
+  Wrap{xs: List<&2, A>}
+def take(-B: Data, w: Wrapper<B>) -> List<&2, B>:
+  match w:
+    case Wrap{xs}: xs
+`);
+  expect(renamedParam).toMatchObject({ functions: 1, equations: 1, confirmed: 1, unread: [], outside: [] });
 
   // 2b. Parameterized renamed ADTs (Box<Vec>) + dependent Bool->Type family (Bag) + Flat + u32 in core.
   const nestedRenamed = await checkProgram(`import Base
@@ -861,3 +892,1563 @@ def f(a: VecA, v: Vec) -> Nat:
     }, "manifest constructors for Vec2 do not match specs");
   });
 }, 120_000);
+
+test("a literal named lit_fits is not mistaken for a guard", async () => {
+  const kernel = `import Base\ndef tag() -> String:\n  "_fits"\n`;
+  const eqs = `pub data Text : Type 0 where\n  SNil : Text\n  SCon : ℕ → Text → Text\nunfoldable pub lit_fits : Text\nlit_fits = (SCon 95 (SCon 102 (SCon 105 (SCon 116 (SCon 115 SNil)))))\nunfoldable pub tag : Text\ntag = lit_fits`;
+  const rt = `pub enum Text { SNil, SCon(u32, Box<Text>) }
+impl Model for Text { ghost Value = { specs.Text }; ghost SNil = { specs.SNil }; ghost SCon = { λ c r. specs.SCon c r }; }
+` + signature("tag", [], "Text");
+  const { report } = await check(eqs, kernel, rt, [row("tag")]);
+  expect(report.unread).toEqual([]);
+  expect(report.outside).toEqual([]);
+  expect(report.confirmed).toBe(1);
+});
+
+test("a guard declared before its function still has to justify its bound", async () => {
+  const equations = `abbrev pub pick_fits : Bool → ℕ → Bool\npick_fits b n = ltb n 10\n${spec}`;
+  const { report } = await check(equations, source, requires("specs.pick_fits (b) (n)"));
+  expect(report.unread).toEqual([{ name: "pick_fits", reason: "it asks for more than the function needs: ltb" }]);
+});
+
+test("stops and reports plainly when checking exceeds the memory limit", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-rt-mem-"));
+  try {
+    const kernel = join(dir, "input.bend");
+    writeFileSync(kernel, `import Base
+
+def spin(+n: Nat, +x: U32) -> U32:
+  match n:
+    case 0n: x
+    case 1n+p: U32.add(spin(p, x), spin(p, U32.inc(x)))
+
+def main() -> U32:
+  spin(24n, 1)
+`);
+    for (const sub of ["src", "specs"]) mkdirSync(join(dir, sub));
+    writeFileSync(join(dir, "src/lib.rt"), "pub mod kernel;\n");
+    writeFileSync(join(dir, "BUILD.bazel"), 'rattle_library(\n    name = "x",\n)\n');
+    writeFileSync(join(dir, "src/kernel.rt"), `${signature("spin", [["n", "u64"], ["x", "u32"]], "u32")}\n${signature("main", [], "u32")}`);
+    writeFileSync(join(dir, "specs/Lib.antt"), [
+      "unfoldable pub spin : ℕ → ℕ → ℕ",
+      "spin zero x = x",
+      "spin (suc p) x = (((spin (p) (x)) + (spin (p) ((((x) + (1)) % 4294967296)))) % 4294967296)",
+      "unfoldable pub main : ℕ",
+      "main = (spin (24) (1))",
+    ].join("\n") + "\n");
+    writeFileSync(join(dir, "bend2rattle.manifest.json"), JSON.stringify({
+      crate_name: "x",
+      runtime_defs: [row("spin"), row("main")],
+      laws: [],
+    }));
+    const proc = Bun.spawn(
+      [process.execPath, join(import.meta.dir, "roundtrip.ts"), "--kernel", kernel, "--out", dir, "--memory-limit", "256"],
+      { stdout: "pipe", stderr: "pipe", timeout: 15_000 },
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(code).toBe(1);
+    expect(stderr).toMatch(/^UNREAD crate: memory limit exceeded \(.*256 MB during main\)/m);
+    expect(stdout).toContain("ROUNDTRIP functions=0 equations=0 confirmed=0 outside=0 unread=1");
+    expect(readFileSync(join(dir, "roundtrip/Back.bend"), "utf8")).toContain("memory limit exceeded");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
+const REPO = resolve(import.meta.dir, "..");
+async function translateCrate(kernelSrc: string, extra?: Record<string, string>, lawsSrc?: string) {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-rt-tr-"));
+  const kernel = join(dir, "input.bend");
+  const crate = join(dir, "crate");
+  mkdirSync(crate);
+  writeFileSync(kernel, kernelSrc);
+  for (const [name, content] of Object.entries(extra ?? {})) writeFileSync(join(dir, name), content);
+  const laws = join(dir, "LAWS.bend");
+  if (lawsSrc) writeFileSync(laws, lawsSrc);
+  const proc = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock",
+    join(REPO, "bend-compiler.lock.json"), "--crate-name", "tr", "--kernel", kernel, "--out", crate,
+    ...(lawsSrc ? ["--laws", laws, "--laws-module", "--allow-unproved-laws"] : [])],
+    { cwd: REPO, stderr: "pipe", stdout: "pipe", timeout: 15_000 });
+  if (proc.exitCode !== 0) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error(proc.stderr.toString());
+  }
+  return { dir, kernel, crate, laws, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("reads escaped constructors in laws and rejects a different constructor with the same payload", async () => {
+  const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
+type Packet is Data:
+  Copy{bit: Bool}
+  Send{bit: Bool}
+def bit(p: Packet) -> Bool:
+  match p:
+    case Copy{x}: x
+    case Send{x}: False{}
+`, undefined, `import Base
+import ./input.bend as Original
+
+law copy_bit:
+  for x: Bool
+  {Original.bit(Original.Copy{x}) == x : Bool}
+`);
+  try {
+    const run = () => roundtrip(engine, kernel, crate, { laws });
+    const honest = await run();
+    expect(honest.unread).toEqual([]);
+    expect(honest).toMatchObject({ equations: 2, confirmed: 2, outside: [], lawsCheckedBy: { copy_bit: "core" } });
+
+    const path = join(crate, "src/laws.rt");
+    const original = readFileSync(path, "utf8");
+    const forged = original.replace("(MkCopy x)", "(specs.MkSend x)");
+    expect(forged).not.toBe(original);
+    writeFileSync(path, forged);
+    const bad = await run();
+    expect(bad.laws).toBe(0);
+    expect(bad.unread.find((p) => p.name === "law copy_bit")?.reason).toMatch(/expected.*K\.Copy\{.*observed.*K\.Send\{/s);
+  } finally {
+    cleanup();
+  }
+});
+
+test("keeps Copy distinct from a real MkCopy and rejects swapped source names", async () => {
+  const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
+type Packet is Data:
+  Copy{bit: Bool}
+  MkCopy{bit: Bool}
+def bit(p: Packet) -> Bool:
+  match p:
+    case Copy{x}: x
+    case MkCopy{x}: False{}
+`, undefined, `import Base
+import ./input.bend as K
+
+law copy_bit:
+  for x: Bool
+  {K.bit(K.Copy{x}) == x : Bool}
+
+law other_bit:
+  for x: Bool
+  {K.bit(K.MkCopy{x}) == False{} : Bool}
+`);
+  try {
+    const run = () => roundtrip(engine, kernel, crate, { laws });
+    const honest = await run();
+    expect(honest).toMatchObject({ confirmed: 2, unread: [], outside: [], lawsCheckedBy: { copy_bit: "core", other_bit: "core" } });
+
+    const path = join(crate, "bend2rattle.manifest.json");
+    const original = readFileSync(path, "utf8");
+    const forged = original.replace(/"bend_constructors":\s*\[\s*"Copy",\s*"MkCopy"\s*\]/, '"bend_constructors": ["MkCopy", "Copy"]');
+    expect(forged).not.toBe(original);
+    writeFileSync(path, forged);
+    expect((await run()).unread.map((p) => p.reason).join("\n")).toContain("manifest names wrong constructor MkCopy");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a String law in the core and a U32 law in the reader must each cover the maximum", async () => {
+  const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
+def keep(s: String) -> String: s
+def identity(n: U32) -> U32: n
+`, undefined, `import Base
+import ./input.bend as K
+
+law text:
+  for +s: String
+  {K.keep(s) == s : String}
+
+law number:
+  for +n: U32
+  {K.identity(n) == n : U32}
+`);
+  try {
+    const run = () => roundtrip(engine, kernel, crate, { laws });
+    const honest = await run();
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.lawsCheckedBy).toEqual({ text: "core", number: "reader" });
+    const specPath = join(crate, "specs/Lib.antt");
+    const original = readFileSync(specPath, "utf8");
+    const shorter = original.replace(/^b2r_in_Text .+?4294967295/m, (s) => s.replace("4294967295", "4294967294"));
+    expect(shorter).not.toBe(original);
+    writeFileSync(specPath, shorter);
+    const badText = await run();
+    expect(badText.lawsCheckedBy).toEqual({ number: "reader" });
+    expect(badText.unread).toContainEqual({
+      name: "law b2r_in_Text",
+      reason: expect.stringContaining("Location: dom_lim_b2r_in_Text"),
+    });
+
+    writeFileSync(specPath, original);
+    const path = join(crate, "src/laws.rt");
+    const rt = readFileSync(path, "utf8");
+    expect(rt).toContain("leb n 4294967295 ≡ true");
+    writeFileSync(path, rt.replace("leb n 4294967295", "leb n 4294967294"));
+    const badNumber = await run();
+    expect(badNumber.lawsCheckedBy).toEqual({ text: "core" });
+    expect(badNumber.unread.find((p) => p.name === "law number")?.reason).toContain("law_number_1");
+  } finally {
+    cleanup();
+  }
+}, 20_000);
+
+test("splits a free-variable elim after an IO reply such as IO.try / IO.pass", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def tmp(salt: U32) -> String:
+  "/tmp/b2r_" ++ U32.show(salt)
+
+def write_go(w: File & Result<&1, &1, U32 & String, Unit>) -> IO(Unit):
+  (f, r) = w
+  do IO<Unit>:
+    u : Unit <- IO.pass(Unit, r)
+    File.close(f)
+
+def read_go(m: File & Result<&1, &1, U32 & String, String>) -> IO(U32):
+  (f, r) = m
+  do IO<U32>:
+    data : String <- IO.pass(String, r)
+    IO.print(data)
+    File.close(f)
+    return 0
+
+def main() -> IO(U32):
+  do IO<U32>:
+    +salt : U32 <- IO.try(U32, IO.random_u32())
+    f : File <- IO.try(File, File.open(tmp(salt), "w"))
+    w : File & Result<&1, &1, U32 & String, Unit> <- File.write(f, "hi")
+    x : Unit <- write_go(w)
+    g : File <- IO.try(File, File.open(tmp(salt), "r"))
+    m : File & Result<&1, &1, U32 & String, String> <- File.read(g, 8)
+    done : U32 <- read_go(m)
+    y : Unit <- IO.print(tmp(salt))
+    return done
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("HaltU32");
+    writeFileSync(specPath, orig.replace("HaltU32", "ExitU32"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads String literals containing surrogate or above-Unicode code points", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def txt() -> String:
+  SCon{Chr{55296}, SCon{Chr{1114112}, SNil{}}}
+
+def main() -> IO(Unit):
+  IO.print(txt())
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("55296");
+    writeFileSync(specPath, orig.replace("55296", "55297"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("normalizes type aliases before reading primitive numerals and operations", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def alias(T: Data) -> Data:
+  T
+
+def pick_u32() -> alias(U32):
+  42
+
+def main() -> alias(U32):
+  U32.add(pick_u32(), 1)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("42");
+    writeFileSync(specPath, orig.replace("42", "43"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads U32.from_nat of Nat subtraction ((a - b) % 4294967296)", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def sub_to_u32(n: Nat, m: Nat) -> U32:
+  U32.from_nat(Nat.sub(n, m))
+
+def main() -> IO(Unit):
+  IO.print(U32.show(sub_to_u32(9n, 4n)))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("(n) - (m)");
+    writeFileSync(specPath, orig.replace("(n) - (m)", "(m) - (n)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("prefers U32 over Nat when comparing large 32-bit numerals", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def cmp_big() -> List<Cmp>:
+  [U32.cmp(2147483648, 2147483647), U32.cmp(2147483647, 2147483648), U32.cmp(4294967295, 4294967295)]
+
+def eq_big() -> List<Bool>:
+  [U32.is_eq(2147483648, 2147483647), U32.is_lt(2147483647, 2147483648)]
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("2147483647");
+    writeFileSync(specPath, orig.replaceAll("2147483647", "2147483648"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 10_000);
+
+test("splits long IO chains past 48 continuation steps and expansion fuel", async () => {
+  const steps = Array.from({ length: 26 }, (_, i) => `    x${i} : U32 <- IO.try(U32, IO.random_u32())`).join("\n");
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+${steps}
+    IO.print(U32.show(x25))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("HaltUnit");
+    writeFileSync(specPath, orig.replace("HaltUnit", "ExitUnit"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads Continue steps whose continuation state is an After datatype", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def compose(-A: Type, -B: Type, -C: Type, f: A -> B, g: B -> C) -> A -> C:
+  x => g(f(x))
+
+def chain(+n: Nat) -> U32 -> U32:
+  match n:
+    case 0n:
+      x => x
+    case 1n+p:
+      k = U32.add(1, U32.from_nat(p))
+      compose(U32, U32, U32, x => U32.add(x, k), chain(p))
+
+def main() -> U32:
+  (chain(3n))(10)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("10");
+    writeFileSync(specPath, orig.replace("(10)", "(11)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("proves CPS apply.*.into.* closure cases against apply.* and refuses mutations in them", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type Tag is Data:
+  Num{}
+  Fun{}
+
+def Pick(t: Tag) -> Type:
+  match t:
+    case Num{}: U32
+    case Fun{}: U32 -> U32
+
+type Chain<-t: Tag> is Type:
+  End{}
+  Link{value: Pick(t), next: Chain<Fun{}>}
+
+def use(c: Chain<Num{}>) -> U32:
+  match c:
+    case End{}: 0
+    case Link{x, next}:
+      match next:
+        case End{}: x
+        case Link{f, rest}: f(x)
+
+def make() -> Chain<Num{}>:
+  Link{41, Link{x => U32.add(x, 1), End{}}}
+
+def main() -> IO(Unit):
+  IO.print(U32.show(use!(make())))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    const badLine = orig.replace(
+      /(apply_FnU32ToU32_into_Unit[^\n]*FnU32ToU321[^\n]*)\(1\)/,
+      "$1(2)",
+    );
+    expect(badLine).not.toBe(orig);
+    writeFileSync(specPath, badLine);
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("alpha-renames shadowed binders (x^N) when splitting IO continuations", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def job(ms: U32, v: U32) -> IO(U32):
+  do IO<U32>:
+    u : Unit <- IO.sleep(ms)
+    return v
+
+def main() -> IO(U32):
+  do IO<U32>:
+    a : Chan(U32) <- IO.fork(U32, job(5, 1))
+    b : Chan(U32) <- IO.fork(U32, job(1, 2))
+    c : Chan(U32) <- IO.fork(U32, job(9, 3))
+    x : U32 <- IO.join(U32, a)
+    y : U32 <- IO.join(U32, b)
+    z : U32 <- IO.join(U32, c)
+    u : Unit <- IO.print(U32.show(U32.add(x, U32.add(y, z))))
+    return 0
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("(9)");
+    writeFileSync(specPath, orig.replace("(9)", "(8)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reduces a closed-scrutinee elim before splitting an IO continuation", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def same(xs: List<&2, U32>, ys: List<&2, U32>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}: True{}
+    case x <> xt y <> yt: Bool.and(U32.is_eq(x, y), same(xt, yt))
+    case _ _: False{}
+
+def check(name: String, ok: Bool) -> IO(Unit):
+  match ok:
+    case True{}: IO.print(name)
+    case False{}: IO.die(Unit, 1, "FAIL " ++ name)
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    u : Unit <- check("equal", same([1, 2, 3], [1, 2, 3]))
+    +salt : U32 <- IO.try(U32, IO.random_u32())
+    IO.print(U32.show(salt))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("ConU32 (3)");
+    writeFileSync(specPath, orig.replace("ConU32 (3)", "ConU32 (4)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("splits IO.spawn actions and continuations (IO.within) and refuses mutations inside spawned code", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def show(r: Maybe<&1, String>) -> IO(Unit):
+  match r:
+    case Some{s}: IO.print("got: " ++ s)
+    case None{}: IO.print("timed out")
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    r : Maybe<&1, String> <- IO.within(String, 10, do IO<String>:
+      u : Unit <- IO.sleep(150)
+      v : Unit <- IO.print("late")
+      return "late")
+    show(r)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    // Mutate inside the spawned deadline action (10ms -> 11ms, and Wait NoneText -> SomeText).
+    for (const [from, to] of [
+      [/ChanTryrecvUnitUnit \(([^)]+)\) \(10\)/, "ChanTryrecvUnitUnit ($1) (11)"],
+      [/ChanSendMaybeTextUnit \(([^)]+)\) \(NoneText\)/, "ChanSendMaybeTextUnit ($1) ((SomeText (lit_late)))"],
+    ] as const) {
+      const mutated = orig.replace(from, to);
+      expect(mutated).not.toBe(orig);
+      writeFileSync(specPath, mutated);
+      const bad = await roundtrip(engine, kernel, crate);
+      expect(bad.unread.length).toBeGreaterThan(0);
+    }
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("recovers erased call arguments, erased closure parameters, and hidden constructor fields", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type Box is Data:
+  MkBox{-tag: Nat, val: U32}
+
+type AnyBox is Type:
+  MkAny{-A: Type, v: A, tag: Nat}
+
+def pick(-x: Nat, y: Nat) -> Nat:
+  y
+
+def apply(f: @-x: Nat -> @y: Nat -> Nat) -> Nat:
+  f(3n, 4n)
+
+def tree(+d: Nat, +i: U32, -z: Nat) -> U32:
+  match d:
+    case 0n: i
+    case 1n+q: U32.add(tree(q, i, z), tree(q, U32.inc(i), z))
+
+def mk(-A: Type, x: A) -> AnyBox:
+  MkAny{A, x, 7n}
+
+def peek(b: AnyBox) -> Nat:
+  match b:
+    case MkAny{A, v, tag}: tag
+
+def box_open(b: Box) -> U32:
+  match b:
+    case MkBox{t, v}: v
+
+def main() -> U32:
+  U32.add(U32.add(tree(2n, 1, 0n), box_open(MkBox{5n, 42})), U32.from_nat(Nat.add(apply(x => y => pick(x, y)), peek(mk(Nat, 3n)))))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("42");
+    writeFileSync(specPath, orig.replace("(42)", "(43)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("proves wrapped U32 tables, finite F32 pattern tables, and canonical non-finite F32 literals", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def catch_u32(n: U32) -> U32:
+  match n:
+    case 0: 10
+    case 1: 11
+    case U32{WCon{b, r}}: 12
+    case _: 13
+
+def match_f32(x: F32) -> U32:
+  match x:
+    case 1.5: 1
+    case y: 0
+
+def pos_inf() -> F32:
+  F32{WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{False{}, WCon{True{}, WCon{True{}, WCon{True{}, WCon{True{}, WCon{True{}, WCon{True{}, WCon{True{}, WCon{True{}, WCon{False{}, WNil{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+
+def main() -> U32:
+  U32.add(catch_u32(1), U32.add(match_f32(1.5), match_f32(pos_inf())))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("1069547520");
+    writeFileSync(specPath, orig.replace("1069547520", "1069547521"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("recovers % rewrite transports across types and match arms while checking payloads from AnTT", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+law Vec:
+  for n: Nat
+  Type
+
+def Vec(n):
+  match n:
+    case 0n: Unit
+    case 1n+p: Nat & Vec(p)
+
+law add_zero:
+  for n: Nat
+  {n == Nat.add(n, 0n) : Nat}
+
+def add_zero(n):
+  match n:
+    case 0n: {==}
+    case 1n+p:
+      %add_zero(p) : {1n+p == 1n+_ : Nat}
+      {==}
+
+def fire(e: {0 == 0 : U32}) -> U32:
+  %e : U32; 9
+
+def vpad(n: Nat, v: Vec(n)) -> Vec(Nat.add(n, 0n)):
+  %add_zero(n) : Vec(_)
+  v
+
+def main() -> U32:
+  fire({==})
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("fire = 9");
+    writeFileSync(specPath, orig.replace("fire = 9", "fire = 10"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads IO actions parameterized by EqProof types such as Chan({0 == 0 : U32})", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def send_proof(+d: Chan({0 == 0 : U32})) -> IO(Unit):
+  do IO<Unit>:
+    r : Result<&1, &1, {0 == 0 : U32}, Unit> <- Chan.send({0 == 0 : U32}, d, {==})
+    IO.pure(Unit, Unit{})
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    +d : Chan({0 == 0 : U32}) <- Chan.new({0 == 0 : U32}, 1)
+    u : Unit <- send_proof(d)
+    p : Maybe<&1, {0 == 0 : U32}> <- Chan.recv({0 == 0 : U32}, d)
+    v : Unit <- Chan.close({0 == 0 : U32}, d)
+    IO.print("ok")
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("ChanNewEqProofUnit (1)");
+    writeFileSync(specPath, orig.replace("ChanNewEqProofUnit (1)", "ChanNewEqProofUnit (2)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("infers scrutinee datatype from byName when not in top-level signatures", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def main() -> U32:
+  a = {(\\{LT: 10; EQ: 20; GT: 30}) : (Cmp) -> (U32)}(U32.cmp(1, 2))
+  {(x => -e = {1n : Nat}; x) : (U32) -> (U32)}(a)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("LT ↦ 10");
+    writeFileSync(specPath, orig.replace("LT ↦ 10", "LT ↦ 11"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("splits F32 word-pattern eliminations via unpack 32 (bits x)", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def drop(-n: Nat, w: Word(n)) -> U32:
+  match w:
+    case rest:
+      42
+
+def take(x: F32) -> U32:
+  match x:
+    case F32{WCon{head, tail}}:
+      drop!(31n, tail)
+
+def main() -> U32:
+  take(3.5)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("k_drop w = 42");
+    writeFileSync(specPath, orig.replace("k_drop w = 42", "k_drop w = 43"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads Step values whose normalized type is an unfolded IO(A) alias", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def Program(-A: Type) -> Type:
+  IO(A)
+
+def Entry() -> Type:
+  Program(Unit)
+
+def main() -> Entry:
+  do IO<Unit>:
+    u : Unit <- IO.print("alias")
+    IO.print("runs")
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("IOPrintUnit (lit_alias)");
+    writeFileSync(specPath, orig.replace("IOPrintUnit (lit_alias)", "IOPrintUnit (lit_runs)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("inlines specialized generated helpers including Nat-pattern recursion", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def K(A: Nat) -> Type:
+  Nat
+
+def go(n: Nat, f: Nat -> Type) -> Nat:
+  match n:
+    case 0n:
+      0n
+    case 1n+p:
+      go(p, K)
+
+def main() -> Nat:
+  go(3n, K)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("go_Nat zero = 0");
+    writeFileSync(specPath, orig.replace("go_Nat zero = 0", "go_Nat zero = 1"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("alpha-renames shadowed pattern binders inside nested elim expressions", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def step(events: List<Event>, n: U32) -> Maybe<U32>:
+  match events:
+    case Nil{}:
+      Some{n}
+    case e <> rest:
+      match e:
+        case Close{}:
+          None{}
+        case _:
+          step(rest, U32.inc(n))
+
+def tick(events: List<Event>, n: U32) -> IO(Maybe<U32>):
+  do IO<Maybe<U32>>:
+    u : Unit <- IO.print("t")
+    IO.pure(Maybe<U32>, step(events, n))
+
+def view(n: U32) -> U32 & Image:
+  +m = n
+  (m, Pix{m})
+
+def show(m: Maybe<U32>) -> IO(Unit):
+  match m:
+    case None{}:
+      IO.print("q")
+    case Some{n}:
+      IO.print(U32.show(n))
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    a : Maybe<U32> <- App.play(~U32, ~App{view, tick}, [[Key{97, True{}}], [Key{98, True{}}]], 0)
+    u : Unit <- show(a)
+    b : Maybe<U32> <- App.play(~U32, ~App{view, tick}, [[Key{97, True{}}], [Close{}]], 5)
+    show(b)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("+ 1) % 4294967296");
+    writeFileSync(specPath, orig.replace("+ 1) % 4294967296", "+ 2) % 4294967296"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("prefers is_gt/is_ge on attempt 0 when comparing a literal against a non-literal", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def check(+a: U32, +b: U32, +c: U32, +x: F32, +y: F32, +z: F32) -> Bool:
+  Bool.and(U32.is_lt(a, 10),
+  Bool.and(U32.is_lt(b, 20),
+  Bool.and(U32.is_lt(c, 30),
+  Bool.and(U32.is_gt(a, 1),
+  Bool.and(F32.is_gt(x, 0.0),
+  Bool.and(F32.is_gt(y, 0.0),
+  Bool.and(F32.is_lt(z, 1.0), F32.is_gt(z, 0.001))))))))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("(ltb (1) (a))");
+    writeFileSync(specPath, orig.replace("(ltb (1) (a))", "(ltb (2) (a))"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("infers U32 through guarded division and reads U32.to_nat shift counts", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def shift_and_div(+b: U32, +cols: U32) -> U32:
+  +left = Bool.pick(U32, U32.is_lt(b, 224), 1, Bool.pick(U32, U32.is_lt(b, 240), 2, 3))
+  +row = (b / cols : U32)
+  Bool.pick(U32, (row > 0 : U32), U32.shrn(63, U32.to_nat(left)), left)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("(63) / 2 ^");
+    writeFileSync(specPath, orig.replace("(63) / 2 ^", "(62) / 2 ^"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads live proof arguments passed as EqProof (Shown) to foreign IO effects", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+law keep:
+  for e: {0 == 0 : U32}
+  IO(U32)
+
+def keep(e):
+  import "./keep.js"
+
+def main() -> IO(U32):
+  do IO<U32>:
+    a : U32 <- keep({==})
+    u : Unit <- IO.print(U32.show(a))
+    return 0
+`, { "keep.js": "export default () => 7;\n" });
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("EmitU32 (0)");
+    writeFileSync(specPath, orig.replace("EmitU32 (0)", "EmitU32 (1)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("proves U32 literal tables inside IO reply continuations", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def ping(x: U32) -> IO(U32):
+  import "./ping.js"
+
+def done(code: U32) -> IO(Unit):
+  match code:
+    case 0:
+      do IO<Unit>:
+        IO.print("zero")
+        IO.exit(7)
+    case _:
+      IO.print("code: " ++ U32.show(code))
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    c : U32 <- ping(1)
+    done(c)
+    a : U32 <- ping(2)
+    IO.print("next: " ++ U32.show(a))
+`, { "ping.js": "export default () => 1;\n" });
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("ExitUnit (7)");
+    writeFileSync(specPath, orig.replace("ExitUnit (7)", "ExitUnit (8)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("splits IO continuations after a recursive IO helper called on a concrete Nat", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def sent(r: Result<&1, &1, U32, Unit>) -> IO(Unit):
+  match r:
+    case Done{u}:
+      IO.pure(Unit, Unit{})
+    case Fail{v}:
+      IO.die(Unit, 1, "send failed")
+
+def put(n: Nat, +c: Chan(U32), +next: U32) -> IO(Unit):
+  match n:
+    case 0n:
+      IO.pure(Unit, Unit{})
+    case 1n+p:
+      do IO<Unit>:
+        r : Result<&1, &1, U32, Unit> <- Chan.send(U32, c, next)
+        u : Unit <- sent(r)
+        put(p, c, U32.inc(next))
+
+def full(r: Poll<&1, &1, Result<&1, &1, U32, Unit>, U32>) -> IO(Unit):
+  match r:
+    case Wait{v}:
+      IO.print(U32.show(v))
+    case Ready{r}:
+      IO.die(Unit, 1, "full")
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    +c : Chan(U32) <- Chan.new(U32, 4)
+    a : Unit <- put(3n, c, 0)
+    r : Poll<&1, &1, Result<&1, &1, U32, Unit>, U32> <- Chan.try_send(U32, c, 99, 0)
+    u : Unit <- full(r)
+    b : Unit <- Chan.close(U32, c)
+    IO.print("done")
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("put_into_Unit (3)");
+    writeFileSync(specPath, orig.replace("put_into_Unit (3)", "put_into_Unit (2)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reduces constant cond (eqb n m) before splitting free-variable elims in IO continuations", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def wrote(r: Result<&1, &1, U32, Unit>) -> IO(Unit):
+  match r:
+    case Done{u}:
+      IO.pure(Unit, Unit{})
+    case Fail{n}:
+      IO.die(Unit, n, "unexpected fail")
+
+def check_code(ok: Bool, n: U32) -> IO(Unit):
+  match ok:
+    case True{}:
+      IO.print("matched")
+    case False{}:
+      IO.die(Unit, n, "wrong code")
+
+def bad_write(r: Result<&1, &1, U32, Unit>, k: U32) -> IO(Unit):
+  match r:
+    case Done{u}:
+      IO.die(Unit, 1, "expected fail")
+    case Fail{+n}:
+      check_code(U32.is_eq(n, k), n)
+
+def outcome(r: Result<&1, &1, U32, Unit>, want: U32) -> IO(Unit):
+  match want:
+    case 0: wrote(r)
+    case k: bad_write(r, k)
+
+def trial(c: Chan(U32), +want: U32) -> IO(Unit):
+  do IO<Unit>:
+    r : Result<&1, &1, U32, Unit> <- Chan.send(U32, c, want)
+    outcome(r, want)
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    +c : Chan(U32) <- Chan.new(U32, 2)
+    u : Unit <- trial(c, 0)
+    v : Unit <- trial(c, 5)
+    Chan.close(U32, c)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("ChanSendU32Unit (b2r_answer) (0)");
+    writeFileSync(specPath, orig.replace("ChanSendU32Unit (b2r_answer) (0)", "ChanSendU32Unit (b2r_answer) (1)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+
+    // An occurrence outside the constant branch must still be accounted
+    // for, even when substitution would erase the extra binding.
+    const extra = orig.replace("main = (ChanNewU32Unit (2) (AfterChanU32InUnit0))",
+      "main = (let extra = AfterUnitInUnit1 in (ChanNewU32Unit (2) (AfterChanU32InUnit0)))");
+    expect(extra).not.toBe(orig);
+    writeFileSync(specPath, extra);
+    expect((await roundtrip(engine, kernel, crate)).unread).toContainEqual({
+      name: "resume_AfterUnitInUnit", reason: "unread case AfterUnitInUnit1",
+    });
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("infers erased call arguments from equality-proof constraints and dependent argument types", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type Owner is Type:
+  Owner{n: Nat}
+
+type Box<-original: Owner> is Type:
+  Box{owner: Owner, -same: {owner == original : Owner}}
+
+def pick(-original: Owner, owner: Owner, -same: {owner == original : Owner}, flag: Bool) -> Box<original>:
+  match flag:
+    case False{}:
+      Box{owner, same}
+    case True{}:
+      Box{owner, same}
+
+def num(-original: Owner, box: Box<original>) -> Nat:
+  match box:
+    case Box{owner, same}:
+      match owner:
+        case Owner{n}:
+          n
+
+def main() -> Nat:
+  Nat.add(num(Owner{1n}, pick(Owner{1n}, Owner{1n}, {==}, True{})),
+  Nat.add(num(Owner{2n}, pick(Owner{2n}, Owner{2n}, {==}, False{})),
+  Nat.add(num(Owner{3n}, pick(Owner{3n}, Owner{3n}, {==}, True{})),
+  Nat.add(num(Owner{4n}, pick(Owner{4n}, Owner{4n}, {==}, False{})),
+    num(Owner{5n}, pick(Owner{5n}, Owner{5n}, {==}, True{}))))))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("MkOwner (5)");
+    writeFileSync(specPath, orig.replace("MkOwner (5)", "MkOwner (6)"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("the reader refuses a zero test on the dividend in all three guarded division models", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def quotient(a: U32, b: U32) -> U32:
+  U32.div(a, b)
+
+def remainder(a: U32, b: U32) -> U32:
+  U32.mod(a, b)
+
+def both(a: Nat, b: Nat) -> Nat & Nat:
+  Nat.divmod(a, b)
+
+def main() -> IO(Unit):
+  IO.print(U32.show(quotient(9, 3)))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    const models = { quotient: "U32.div", remainder: "U32.mod", both: "Nat.divmod" };
+    for (const name of Object.keys(models)) expect(honest.checkedBy?.[name]).toBe("reader");
+    const path = join(crate, "specs/Lib.antt");
+    const text = readFileSync(path, "utf8");
+    writeFileSync(path, text.replace(/^(quotient|remainder|both) a b = .+$/gm, (line) => line.replace("eqb (b)", "eqb (a)")));
+    const bad = await roundtrip(engine, kernel, crate);
+    for (const [name, op] of Object.entries(models)) {
+      expect(bad.unread).toContainEqual({ name: `back_${name}_1`, reason: expect.stringContaining(`expected : ${op}(`) });
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("preserves guarded U32.mod by a constant divisor at top level", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def rem(a: U32, b: U32) -> U32:
+  U32.mod(U32.add(a, b), 65521)
+
+def main() -> IO(Unit):
+  IO.print(U32.show(rem(10, 20)))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const orig = readFileSync(specPath, "utf8");
+    expect(orig).toContain("65521");
+    writeFileSync(specPath, orig.replaceAll("65521", "65522"));
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("checks both branches of a nested callback with a repeated erased index", async () => {
+  const kernel = `import Base
+type Item<-n: Nat> is Data:
+  Item{x: Nat}
+def get(-n: Nat, b: Item<n>) -> Nat:
+  match b:
+    case Item{x}: x
+def pick(b: Item<1n>, flag: Bool) -> Nat:
+  f = Bool.pick(Item<1n> -> Nat, flag, y => get(1n, y), y => Nat.add(get(1n, y), 1n))
+  Nat.add(f(b), 2n)
+`;
+  const rt = `pub struct Item { pub x: u64 }
+impl Model for Item { ghost Value = { specs.Item }; ghost Item = { λ x. specs.MkItem x }; }
+${signature("get", [["b", "Item"]], "u64")}
+${signature("pick", [["b", "Item"], ["flag", "bool"]], "u64")}`;
+  const read = (delta: number) => check(`pub data Item : Type 0 where
+  MkItem : ℕ → Item
+unfoldable pub get : Item → ℕ
+get (MkItem x) = x
+unfoldable pub pick : Item → Bool → ℕ
+pick b flag = ((elim flag [ true ↦ (get b) | false ↦ ((get b) + ${delta}) ]) + 2)`, kernel, rt, [row("get"), link]);
+  expect((await read(1)).report).toMatchObject({ equations: 3, confirmed: 3, unread: [], outside: [] });
+  expect((await read(2)).report.unread[0]?.reason).toContain("Bend rejected back_pick_2");
+});
+
+test("a bounded existential goes to the reader without displacing a core law", async () => {
+  const laws = `import Base
+import ./input.bend as Original
+
+law first:
+  for +n: Nat
+  {Original.pick(True{}, n) == n : Nat}
+
+law maximum:
+  exs m: U32
+  {m == 4294967295 : U32}
+`;
+  const read = (cap: string) => check(spec, source, contract, [link], laws, {
+    first: "(n : ℕ) → specs.pick true n ≡ n",
+    maximum: `(m : ℕ) × (leb m ${cap} ≡ true × m ≡ 4294967295)`,
+  });
+  const honest = await read("4294967295");
+  expect(honest.report).toMatchObject({
+    laws: 2, lawsCheckedBy: { first: "core", maximum: "reader" }, unread: [], outside: [],
+  });
+  const forged = await read("4294967296");
+  expect(forged.report.lawsCheckedBy).toEqual({ first: "core" });
+  expect(forged.report.unread).toEqual([{ name: "law maximum", reason: "wrong or missing U32 domain for law.m" }]);
+});
+
+test("checks both parts of an existential law and refuses a changed witness equation", async () => {
+  const laws = `import Base
+import ./input.bend as K
+
+law some:
+  for +n: Nat
+  exs m: Nat
+  {K.pick(True{}, n) == m : Nat} & {m == n : Nat}
+`;
+  const read = (rhs: string) => check(spec, source, contract, [link], laws, {
+    some: `(n : ℕ) → (m : ℕ) × (specs.pick true n ≡ m × m ≡ ${rhs})`,
+  });
+  expect((await read("n")).report).toMatchObject({ confirmed: 2, laws: 1, lawsCheckedBy: { some: "reader" }, unread: [], outside: [] });
+  const { report } = await read("0");
+  expect(report.laws).toBe(0);
+  expect(report.unread[0]).toMatchObject({ name: "law some", reason: expect.stringContaining("Rattle has") });
+});
+
+test("confirms polymorphic ADTs, functions, and universally quantified type laws", async () => {
+  const kernel = `import Base
+
+type Boxed<a, -A: Kind(a)> is Kind(a):
+  Boxed{val: A}
+
+def make(a, -A: Kind(a), x: A) -> Boxed<a, A>:
+  Boxed{x}
+
+def get(a, -A: Kind(a), b: Boxed<a, A>) -> A:
+  match b:
+    case Boxed{x}: x
+`;
+  const laws = "import Base\nimport ./input.bend as K\n\nlaw get_make:\n  for -a: Quant\n  for -A: Kind(a)\n  for x: A\n  {K.get(a, A, K.make(a, A, x)) == x : A}\n";
+  const polySpec = `pub data Boxed (A : Type 0) : Type 0 where
+  MkBoxed : A → Boxed A
+unfoldable pub make : (A : Type 0) → A → Boxed A
+make A x = (MkBoxed x)
+unfoldable pub get : (A : Type 0) → Boxed A → A
+get A b = (elim b [ MkBoxed x ↦ x ])`;
+  const polyRt = `#[derive(Clone, Drop)]
+pub struct Boxed<A> {
+    pub val: A,
+}
+impl<A: Model> Model for Boxed<A> {
+    ghost Value = { specs.Boxed A::Value };
+    ghost Boxed = { λ val. specs.MkBoxed val };
+}
+#[total]
+pub fn make<A>(x: A) -> Boxed<A>
+    ensures def_eq { result ≡ specs.make A::Value (x) }
+{ Boxed { val: x } }
+#[total]
+pub fn get<A>(b: Boxed<A>) -> A
+    ensures def_eq { result ≡ specs.get A::Value (b) }
+{ match b { Boxed { val } => val } }`;
+  const { report } = await check(polySpec, kernel, polyRt, [row("make"), row("get")],
+    laws, { get_make: "(A : Type 0) → (x : A) → specs.get A (specs.make A x) ≡ x" });
+  expect(report).toMatchObject({ functions: 2, equations: 2, confirmed: 2, laws: 1, outside: [], unread: [] });
+  const forged = await check(polySpec, kernel, polyRt, [row("make"), row("get")],
+    laws, { get_make: "(A : Type 0) → (x : Bool) → specs.get A (specs.make A x) ≡ x" });
+  expect(forged.report.laws).toBe(0);
+  expect(forged.report.unread[0]?.reason).toContain("no variable for x: A");
+});
+
+test("confirms laws with recursive Type-level predicates", async () => {
+  const kernel = `import Base
+
+def sum(xs: List<&2, Nat>) -> Nat:
+  match xs:
+    case Nil{}: 0n
+    case Con{h, t}: Nat.add(h, sum(t))
+
+def all_zero(xs: List<&2, Nat>) -> Type:
+  match xs:
+    case Nil{}: Unit
+    case Con{h, t}: {h == 0n : Nat} & all_zero(t)
+`;
+  const laws = "import Base\nimport ./input.bend as K\n\nlaw sum_zero:\n  for xs: List<&2, Nat>\n  for ok: K.all_zero(xs)\n  {K.sum(xs) == 0n : Nat}\n";
+  const predSpec = `pub data ListNat : Type 0 where
+  NilNat : ListNat
+  ConNat : ℕ → ListNat → ListNat
+unfoldable pub sum : ListNat → ℕ
+sum NilNat = 0
+sum (ConNat h t) = (h + (sum t))
+unfoldable pub all_zero : ListNat → Type 0
+all_zero NilNat = Unit
+all_zero (ConNat h t) = ((h ≡ 0) × (all_zero t))`;
+  const predRt = `#[derive(Clone, Drop)]
+pub enum ListNat {
+    NilNat,
+    ConNat(u64, Box<ListNat>),
+}
+impl Model for ListNat {
+    ghost Value = { specs.ListNat };
+    ghost NilNat = { specs.NilNat };
+    ghost ConNat = { λ head tail. specs.ConNat head tail };
+}
+#[total]
+pub fn sum(xs: ListNat) -> u64
+    ensures def_eq { result ≡ specs.sum (xs) }
+{ match xs { ListNat::NilNat => 0u64, ListNat::ConNat(h, t) => h + sum(*t) } }`;
+  const { report } = await check(predSpec, kernel, predRt, [row("sum")],
+    laws, { sum_zero: "(xs : specs.ListNat) → specs.all_zero xs → specs.sum xs ≡ 0" });
+  expect(report).toMatchObject({ functions: 1, equations: 2, confirmed: 2, laws: 1, outside: [], unread: [] });
+});
+
+test("confirms defunctionalized closures in arrays, pairs, lists, and records and refuses forged specs", async () => {
+  const applyRt = `#[total]\npub fn apply_fn_u32_to_u32(b2r_fn: FnU32ToU32, b2r_arg0: u32) -> u32\n    ensures def_eq { result ≡ specs.apply_FnU32ToU32 (b2r_fn) (b2r_arg0) }\n{ todo!() }`;
+  const applyLink = { bend_name: "apply.FnU32ToU32", antt_name: "apply_FnU32ToU32", rust_name: "apply_fn_u32_to_u32" };
+  const fnAdt = `pub data FnU32ToU32 : Type 0 where\n  FnU32ToU321 : ℕ → FnU32ToU32\n  FnU32ToU322 : FnU32ToU32\nunfoldable pub apply_FnU32ToU32 : FnU32ToU32 → ℕ → ℕ\napply_FnU32ToU32 b2r_fn b2r_arg0 = (elim b2r_fn [ FnU32ToU321 x ↦ ((x + b2r_arg0) % 4294967296) | FnU32ToU322 ↦ ((b2r_arg0 * 2) % 4294967296) ])`;
+  const oneFnAdt = `pub data FnU32ToU32 : Type 0 where\n  FnU32ToU321 : ℕ → FnU32ToU32\nunfoldable pub apply_FnU32ToU32 : FnU32ToU32 → ℕ → ℕ\napply_FnU32ToU32 b2r_fn b2r_arg0 = (elim b2r_fn [ FnU32ToU321 x ↦ ((x + b2r_arg0) % 4294967296) ])`;
+
+  // 1. Closure in an array (exact shape of `closure in an array`: `first (ALeaf f) n = apply f n`).
+  const arrKernel = `import Base\ndef first(a: Array<(U32 -> U32)>, n: U32) -> U32:\n  match a:\n    case ALeaf{f}: f(n)\n    case ANode{l, r}: first(l, n)\ndef probe(x: U32, n: U32) -> U32:\n  first(ALeaf{y => U32.add(x, y)}, n)\n`;
+  const arrSpec = `${oneFnAdt}\npub data ArrayFnU32ToU32 : Type 0 where\n  ALeafFnU32ToU32 : FnU32ToU32 → ArrayFnU32ToU32\n  ANodeFnU32ToU32 : ArrayFnU32ToU32 → ArrayFnU32ToU32 → ArrayFnU32ToU32\nunfoldable pub first : ArrayFnU32ToU32 → ℕ → ℕ\nfirst (ALeafFnU32ToU32 f) n = (apply_FnU32ToU32 f n)\nfirst (ANodeFnU32ToU32 l r) n = (first l n)\nunfoldable pub probe : ℕ → ℕ → ℕ\nprobe x n = (first (ALeafFnU32ToU32 (FnU32ToU321 x)) n)`;
+  const fnModel = `pub enum FnU32ToU32 { FnU32ToU321(u32), }
+impl Model for FnU32ToU32 { ghost Value = { specs.FnU32ToU32 }; ghost FnU32ToU321 = { λ x. specs.FnU32ToU321 x }; }`;
+  const probe = signature("probe", [["x", "u32"], ["n", "u32"]], "u32");
+  const arrRt = [fnModel, `pub enum ArrayFnU32ToU32 { ALeafFnU32ToU32(FnU32ToU32), ANodeFnU32ToU32(Box<ArrayFnU32ToU32>, Box<ArrayFnU32ToU32>), }
+impl Model for ArrayFnU32ToU32 { ghost Value = { specs.ArrayFnU32ToU32 }; ghost ALeafFnU32ToU32 = { λ f. specs.ALeafFnU32ToU32 f }; ghost ANodeFnU32ToU32 = { λ l r. specs.ANodeFnU32ToU32 l r }; }`,
+    applyRt, signature("first", [["a", "ArrayFnU32ToU32"], ["n", "u32"]], "u32"), probe].join("\n");
+  const arrLinks = [applyLink, row("first"), row("probe")];
+  const renamed = await check(arrSpec, arrKernel, arrRt.replace("apply_fn_u32_to_u32", "apply_fn"),
+    [{ ...applyLink, rust_name: "apply_fn" }, row("first"), row("probe")]);
+  expect(renamed.report.unread).toEqual([{ name: "crate", reason: "wrong contract for apply.FnU32ToU32" }]);
+  expect((await check(arrSpec, arrKernel, arrRt, arrLinks)).report).toMatchObject({ functions: 2, equations: 3, confirmed: 3, unread: [], outside: [] });
+  expect((await check(arrSpec.replace("x + b2r_arg0", "x + 1"), arrKernel, arrRt, arrLinks)).report.unread[0]?.reason).toContain("Bend rejected back_probe_1");
+  expect((await check(arrSpec.replace("apply_FnU32ToU32 f n", "apply_FnU32ToU32 f 0"), arrKernel, arrRt, arrLinks)).report.unread[0]?.reason).toContain("Bend rejected back_first_1");
+
+  // 2. Closure in a pair (`run (Tuple f x) = apply f x`).
+  const pairKernel = `import Base\ndef run(p: Sigma<&1, &2, U32 -> U32, _ => U32>) -> U32:\n  Tuple{f, x} = p\n  f(x)\ndef probe(x: U32, n: U32) -> U32:\n  run(Tuple{y => U32.add(x, y), n})\n`;
+  const pairSpec = `${oneFnAdt}\npub data PairFnU32ToU32U32 : Type 0 where\n  TupleFnU32ToU32U32 : FnU32ToU32 → ℕ → PairFnU32ToU32U32\nunfoldable pub run : PairFnU32ToU32U32 → ℕ\nrun (TupleFnU32ToU32U32 f x) = (apply_FnU32ToU32 f x)\nunfoldable pub probe : ℕ → ℕ → ℕ\nprobe x n = (run (TupleFnU32ToU32U32 (FnU32ToU321 x) n))`;
+  const pairRt = [fnModel, `pub enum PairFnU32ToU32U32 { TupleFnU32ToU32U32(FnU32ToU32, u32), }
+impl Model for PairFnU32ToU32U32 { ghost Value = { specs.PairFnU32ToU32U32 }; ghost TupleFnU32ToU32U32 = { λ f x. specs.TupleFnU32ToU32U32 f x }; }`,
+    applyRt, signature("run", [["p", "PairFnU32ToU32U32"]], "u32"), probe].join("\n");
+  const pairLinks = [applyLink, row("run"), row("probe")];
+  expect((await check(pairSpec, pairKernel, pairRt, pairLinks)).report).toMatchObject({ functions: 2, equations: 2, confirmed: 2, unread: [], outside: [] });
+  expect((await check(pairSpec.replace("x + b2r_arg0", "b2r_arg0"), pairKernel, pairRt, pairLinks)).report.unread[0]?.reason).toContain("Bend rejected back_probe_1");
+
+  // 3. Closures in a multi-element list (tail type `List<&1, (@_:U32 -> U32)>` has parenthesized arrow).
+  const listKernel = `import Base\ndef run(xs: List<&1, U32 -> U32>, n: U32) -> U32:\n  match xs:\n    case Nil{}: n\n    case Con{f, t}: run(t, f(n))\ndef probe(x: U32, n: U32) -> U32:\n  run(Con{y => U32.add(x, y), Con{y => U32.mul(y, 2), Nil{}}}, n)\n`;
+  const listSpec = `${fnAdt}\npub data ListFnU32ToU32 : Type 0 where\n  NilFnU32ToU32 : ListFnU32ToU32\n  ConFnU32ToU32 : FnU32ToU32 → ListFnU32ToU32 → ListFnU32ToU32\nunfoldable pub run : ListFnU32ToU32 → ℕ → ℕ\nrun NilFnU32ToU32 n = n\nrun (ConFnU32ToU32 f t) n = (run t (apply_FnU32ToU32 f n))\nunfoldable pub probe : ℕ → ℕ → ℕ\nprobe x n = (run (ConFnU32ToU32 (FnU32ToU321 x) (ConFnU32ToU32 FnU32ToU322 NilFnU32ToU32)) n)`;
+  const listRt = [`pub enum FnU32ToU32 { FnU32ToU321(u32), FnU32ToU322, }
+impl Model for FnU32ToU32 { ghost Value = { specs.FnU32ToU32 }; ghost FnU32ToU321 = { λ x. specs.FnU32ToU321 x }; ghost FnU32ToU322 = { specs.FnU32ToU322 }; }
+pub enum ListFnU32ToU32 { NilFnU32ToU32, ConFnU32ToU32(FnU32ToU32, Box<ListFnU32ToU32>), }
+impl Model for ListFnU32ToU32 { ghost Value = { specs.ListFnU32ToU32 }; ghost NilFnU32ToU32 = { specs.NilFnU32ToU32 }; ghost ConFnU32ToU32 = { λ f t. specs.ConFnU32ToU32 f t }; }`,
+    applyRt, signature("run", [["xs", "ListFnU32ToU32"], ["n", "u32"]], "u32"), probe].join("\n");
+  const listLinks = [applyLink, row("run"), row("probe")];
+  expect((await check(listSpec, listKernel, listRt, listLinks)).report).toMatchObject({ functions: 2, equations: 3, confirmed: 3, unread: [], outside: [] });
+  expect((await check(listSpec.replace("b2r_arg0 * 2", "b2r_arg0 * 3"), listKernel, listRt, listLinks)).report.unread[0]?.reason).toContain("Bend rejected back_probe_1");
+
+  // 4. Closure in a user record (`run (MkFnBox f) n = apply f n`).
+  const recKernel = `import Base\ntype FnBox is Type:\n  FnBox{f: U32 -> U32}\ndef run(box: FnBox, n: U32) -> U32:\n  FnBox{f} = box\n  f(n)\ndef probe(x: U32, n: U32) -> U32:\n  run(FnBox{y => U32.add(x, y)}, n)\n`;
+  const recSpec = `${oneFnAdt}\npub data FnBox : Type 0 where\n  MkFnBox : FnU32ToU32 → FnBox\nunfoldable pub run : FnBox → ℕ → ℕ\nrun (MkFnBox f) n = (apply_FnU32ToU32 f n)\nunfoldable pub probe : ℕ → ℕ → ℕ\nprobe x n = (run (MkFnBox (FnU32ToU321 x)) n)`;
+  const recRt = [fnModel, `pub struct FnBox { pub f: FnU32ToU32, }
+impl Model for FnBox { ghost Value = { specs.FnBox }; ghost FnBox = { λ f. specs.MkFnBox f }; }`,
+    applyRt, signature("run", [["box", "FnBox"], ["n", "u32"]], "u32"), probe].join("\n");
+  const recLinks = [applyLink, row("run"), row("probe")];
+  expect((await check(recSpec, recKernel, recRt, recLinks)).report).toMatchObject({ functions: 2, equations: 2, confirmed: 2, unread: [], outside: [] });
+  expect((await check(recSpec.replace("x + b2r_arg0", "x"), recKernel, recRt, recLinks)).report.unread[0]?.reason).toContain("Bend rejected back_probe_1");
+});
+
+test("confirms polymorphic functions with live Type/Quant params, 1 or 2 type params, and 0/1/2 concrete callers, refusing forged specs", async () => {
+  const polyId = signature("id", [["x", "A"]], "A", ["A"]);
+
+  // 1. Live (non-erased) `A: Type` parameter, called at zero concrete types (`type_param_match` shape).
+  const liveTypeKernel = `import Base\ndef main(A: Type, b: Bool, n: Nat) -> Nat:\n  match b:\n    case True{}: n\n    case False{}: 0n\n`;
+  const liveTypeSpec = `unfoldable pub main : (A : Type 0) → Bool → ℕ → ℕ\nmain A b n = (elim b [ true ↦ n | false ↦ 0 ])`;
+  const liveTypeRt = signature("main", [["b", "bool"], ["n", "u64"]], "u64", ["A"]);
+  expect((await check(liveTypeSpec, liveTypeKernel, liveTypeRt, [row("main")])).report).toMatchObject({ functions: 1, equations: 2, confirmed: 2, unread: [], outside: [] });
+  expect((await check(liveTypeSpec.replace("false ↦ 0", "false ↦ 1"), liveTypeKernel, liveTypeRt, [row("main")])).report.unread[0]?.reason).toContain("Bend rejected back_main_2");
+  expect((await check(`unfoldable pub main : (A : Type 0) → (B : Type 0) → Bool → ℕ → ℕ\nmain A B b n = (elim b [ true ↦ n | false ↦ 0 ])`, liveTypeKernel, signature("main", [["b", "bool"], ["n", "u64"]], "u64", ["A", "B"]), [row("main")])).report.unread[0]?.reason).toContain("type parameter arity of K:main");
+  const liveIdKernel = `import Base\ndef id(A: Type, x: A) -> A:\n  x\n`;
+  expect((await check(`unfoldable pub id : (A : Type 0) → A → A\nid A x = x`, liveIdKernel, polyId, [row("id")])).report).toMatchObject({ functions: 1, equations: 1, confirmed: 1, unread: [], outside: [] });
+  expect((await check(`unfoldable pub id : ℕ → ℕ\nid x = x`, liveIdKernel, signature("id", [["x", "u64"]], "u64"), [row("id")])).report.unread[0]?.reason).toContain("unknown target type ℕ for A");
+
+  // 2. Non-erased `Quant` parameters with both polymorphic `f` and 1 concrete caller `f_Nat`, plus static helper `m` (`meet_at_run_time` shape).
+  const quantKernel = `import Base\ndef m(a: Quant, b: Quant) -> Quant:\n  a <&> b\ndef f(a: Quant, b: Quant, -A: Kind(a <&> b), x: A) -> A:\n  x\ndef g(a: Quant, b: Quant, -A: Kind(m(a, b)), x: A) -> A:\n  f(a, b, A, x)\ndef main() -> Nat:\n  g(&2, &2, Nat, 3n)\n`;
+  const quantSpec = `unfoldable pub f_Nat : ℕ → ℕ\nf_Nat x = x\nunfoldable pub g_Nat : ℕ → ℕ\ng_Nat x = (f_Nat x)\nunfoldable pub main : ℕ\nmain = (g_Nat 3)\nunfoldable pub f : (A : Type 0) → A → A\nf A x = x`;
+  const quantRt = [signature("f_Nat", [["x", "u64"]], "u64"), signature("g_Nat", [["x", "u64"]], "u64"), signature("main", [], "u64"), signature("f", [["x", "A"]], "A", ["A"])].join("\n");
+  const quantLinks = [
+    { bend_name: "f.Nat", antt_name: "f_Nat", rust_name: "f_nat" },
+    { bend_name: "g.Nat", antt_name: "g_Nat", rust_name: "g_nat" },
+    row("main"),
+    row("f"),
+  ];
+  expect((await check(quantSpec, quantKernel, quantRt, quantLinks)).report).toMatchObject({ functions: 4, equations: 4, confirmed: 4, unread: [], outside: [] });
+  const quantForgedMono = (await check(quantSpec.replace("f_Nat x = x", "f_Nat x = 0"), quantKernel, quantRt, quantLinks)).report;
+  expect(quantForgedMono.unread.map((p) => p.name)).toContain("back_f_Nat_1");
+  expect(quantForgedMono.unread.find((p) => p.name === "back_f_Nat_1")?.reason).toContain("Bend rejected back_f_Nat_1");
+  const quantForgedPoly = (await check(quantSpec.replace("f A x = x", "f A x = 0"), quantKernel, quantRt, quantLinks)).report;
+  expect(quantForgedPoly.unread[0]?.reason).toContain("numeral 0 at A");
+  const quantWrongSig = (await check(quantSpec.replace("f : (A : Type 0) → A → A", "f : (A : Type 0) → ℕ → A"), quantKernel, quantRt, quantLinks)).report;
+  expect(quantWrongSig.unread[0]?.reason).toContain("unknown target type ℕ for A");
+
+  // 3. One type parameter called at two concrete types (`Nat` and `Bool`) alongside generic `id`.
+  const twoCallsKernel = `import Base\ndef id(-A: Data, x: A) -> A:\n  x\ndef use_n(n: Nat) -> Nat:\n  id(Nat, n)\ndef use_b(b: Bool) -> Bool:\n  id(Bool, b)\n`;
+  const twoCallsSpec = `unfoldable pub id_Nat : ℕ → ℕ\nid_Nat x = x\nunfoldable pub id_Bool : Bool → Bool\nid_Bool x = x\nunfoldable pub use_n : ℕ → ℕ\nuse_n n = (id_Nat n)\nunfoldable pub use_b : Bool → Bool\nuse_b b = (id_Bool b)\nunfoldable pub id : (A : Type 0) → A → A\nid A x = x`;
+  const twoCallsRt = [signature("id_Nat", [["x", "u64"]], "u64"), signature("id_Bool", [["x", "bool"]], "bool"), signature("use_n", [["n", "u64"]], "u64"), signature("use_b", [["b", "bool"]], "bool"), polyId].join("\n");
+  const twoCallsLinks = [
+    { bend_name: "id.Nat", antt_name: "id_Nat", rust_name: "id_nat" },
+    { bend_name: "id.Bool", antt_name: "id_Bool", rust_name: "id_bool" },
+    row("use_n"), row("use_b"), row("id"),
+  ];
+  expect((await check(twoCallsSpec, twoCallsKernel, twoCallsRt, twoCallsLinks)).report).toMatchObject({ functions: 5, equations: 5, confirmed: 5, unread: [], outside: [] });
+  expect((await check(twoCallsSpec.replace("id_Bool x = x", "id_Bool x = false"), twoCallsKernel, twoCallsRt, twoCallsLinks)).report.unread[0]?.reason).toContain("Bend rejected back_id_Bool_1");
+
+  // 4. Two type parameters: uncalled `swap<A, B>` + partially specialized `mk_Nat<A>` + `tag_right<A>`.
+  const twoTpKernel = `import Base\ndef swap(-A: Data, -B: Data, p: Pair(A, B)) -> Pair(B, A):\n  (a, b) = p\n  (b, a)\ndef mk(-A: Data, -B: Data, a: A, b: B) -> Pair(A, B):\n  (a, b)\ndef tag_right(-A: Data, a: A) -> Pair(A, Nat):\n  mk(A, Nat, a, 1n)\n`;
+  const twoTpSpec = `pub data Pair (A : Type 0) (B : Type 0) : Type 0 where\n  Tuple : A → B → Pair A B\nunfoldable pub swap : (A : Type 0) → (B : Type 0) → Pair A B → Pair B A\nswap A B p = (elim p [ Tuple a b ↦ (Tuple b a) ])\nunfoldable pub mk_Nat : (A : Type 0) → A → ℕ → Pair A ℕ\nmk_Nat A a b = (Tuple a b)\nunfoldable pub tag_right : (A : Type 0) → A → Pair A ℕ\ntag_right A a = (mk_Nat A a 1)`;
+  const twoTpRt = [`pub struct Pair<A, B> { pub fst: A, pub snd: B, }
+impl<A: Model, B: Model> Model for Pair<A, B> { ghost Value = { specs.Pair A::Value B::Value }; ghost Pair = { λ fst snd. specs.Tuple fst snd }; }`,
+    signature("swap", [["p", "Pair<A, B>"]], "Pair<B, A>", ["A", "B"]),
+    signature("mk_Nat", [["a", "A"], ["b", "u64"]], "Pair<A, u64>", ["A"]),
+    signature("tag_right", [["a", "A"]], "Pair<A, u64>", ["A"])].join("\n");
+  const twoTpLinks = [row("swap"), { bend_name: "mk.Nat", antt_name: "mk_Nat", rust_name: "mk_nat" }, row("tag_right")];
+  expect((await check(twoTpSpec, twoTpKernel, twoTpRt, twoTpLinks)).report).toMatchObject({ functions: 3, equations: 3, confirmed: 3, unread: [], outside: [] });
+  expect((await check(twoTpSpec, twoTpKernel, twoTpRt.replace("Pair<A, u64>", "Pair<A, u32>"), twoTpLinks)).report.unread[0]?.reason).toContain("Rust type u32 does not match Bend Nat");
+  expect((await check(twoTpSpec, twoTpKernel, twoTpRt.replace("pub fst: A", "pub fst: B"), twoTpLinks)).report.unread[0]?.reason).toContain("Pair in src/kernel.rt is not Pair in the specs");
+  // Forged swapped return type in polymorphic signature (`Pair A B` instead of `Pair B A`):
+  expect((await check(twoTpSpec.replace("Pair A B → Pair B A", "Pair A B → Pair A B"), twoTpKernel, twoTpRt, twoTpLinks)).report.unread[0]?.reason).toContain("unknown target type A for B");
+  // Forged constructor swap in body (`Tuple a b` instead of `Tuple b a`):
+  expect((await check(twoTpSpec.replace("Tuple b a", "Tuple a b"), twoTpKernel, twoTpRt, twoTpLinks)).report.unread[0]?.reason).toContain("Bend rejected back_swap_1");
+  // Forged constant in partially specialized generic call (`0` instead of `1`):
+  expect((await check(twoTpSpec.replace("mk_Nat A a 1", "mk_Nat A a 0"), twoTpKernel, twoTpRt, twoTpLinks)).report.unread[0]?.reason).toContain("Bend rejected back_tag_right_1");
+});

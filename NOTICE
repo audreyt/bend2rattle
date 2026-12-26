@@ -16,3 +16,7 @@ External tools are not covered by this dedication:
 
 The generated example runtime includes Bend runtime code and its license.
 It is generated locally and is not part of the source distribution.
+
+`src/guards/preconditions.mjs` is compiled from `src/guards/preconditions.bend`
+by Bend 2.0.41 and includes Bend's Apache-2.0 JavaScript runtime and license
+header.

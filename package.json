@@ -1,6 +1,6 @@
 {
   "name": "bend2rattle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Translate programs and laws from Bend 2 into Rattle, and have Bend check each translation",
   "keywords": ["bend", "rattle", "antt", "compiler", "formal-verification", "proof"],
   "homepage": "https://github.com/audreyt/bend2rattle#readme",
@@ -13,20 +13,23 @@
   "author": "Audrey Tang",
   "type": "module",
   "bin": {
+    "b2r": "src/cli.ts",
     "bend2rattle": "src/cli.ts"
   },
   "files": [
     "src",
     "checker",
     "bend-compiler.lock.json",
+    "antt.lock.json",
     "CHANGELOG.md",
     "NOTICE",
+    "!**/AGENTS.md",
     "!**/*.test.ts"
   ],
   "engines": {
     "bun": ">=1.4.4"
   },
-  "os": ["darwin", "linux"],
+  "os": ["darwin", "linux", "win32"],
   "packageManager": "bun@1.4.4",
   "publishConfig": {
     "access": "public"
@@ -41,6 +44,7 @@
     "test:example": "bun run build:example && bun test ./examples/press/kernel-hardening.test.ts",
     "bootstrap": "bash scripts/bootstrap.sh",
     "verify:local": "bash scripts/verify.sh --rust",
+    "verify:lean": "bash scripts/lean-acceptance.sh && bash examples/lean-lifetime/check.sh",
     "verify:wasm": "bun test ./scripts/wasm.test.ts && bun scripts/differential.ts --wasm",
     "verify:gpu": "bun test ./scripts/gpu-host.test.ts ./scripts/gpu.test.ts --timeout 60000 && bun scripts/differential.ts --gpu",
     "verify": "bash scripts/verify.sh"

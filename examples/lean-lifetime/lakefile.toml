@@ -1,0 +1,6 @@
+name = "lean_lifetime"
+version = "0.1.0"
+defaultTargets = ["Lifetime"]
+
+[[lean_lib]]
+name = "Lifetime"

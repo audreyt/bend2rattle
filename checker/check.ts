@@ -2,7 +2,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { bendURL } from "./bend-paths.ts";
 import { reconstruct } from "./certificate.ts";
 import { cacheKey, file, pins, sha256 } from "./pins.ts";
 import { inventory, reject, type Bend, type Book } from "./source.ts";
@@ -19,7 +19,7 @@ async function pinned(cache: string, dir: string): Promise<Bend> {
     if (sha256(bytes) !== digest) reject(`Bend pin mismatch: ${name}`);
     writeFileSync(join(dir, name), bytes);
   }
-  return import(pathToFileURL(join(dir, "bend.ts")).href);
+  return import(bendURL(join(dir, "bend.ts")));
 }
 
 async function checkBook(bend: Bend, dir: string, proof: boolean): Promise<Book> {

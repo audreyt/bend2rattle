@@ -2,12 +2,17 @@
 // crashes if this limit is larger than the stack. So stay below both.
 const DEEP = 'ulimit -S -s 20480 2>/dev/null || ulimit -S -s hard; size=$(ulimit -s); [ "$size" != unlimited ] && [ "$size" -lt 20480 ] || size=20480; BUN_JSC_maxPerThreadStackUsage=$((size * 819)) exec "$0" "$@"';
 
-/**
- * Start this program again with a deeper stack, unless it has one. Bend counts down
- * both numbers to compare them, with a call for each step.
- */
+export function checkerCommand(script: string): string[] {
+  const cmd = [process.execPath, script, ...process.argv.slice(2)];
+  // Windows has no ulimit. Keep Bun's native stack guard; never guess a larger limit.
+  if (process.platform === "win32" || process.env.BUN_JSC_maxPerThreadStackUsage) return cmd;
+  return ["bash", "-c", DEEP, ...cmd];
+}
+
+/** Bend counts down both numbers to compare them, with a call for each step. */
 export function deepen(script: string): void {
-  if (process.env.BUN_JSC_maxPerThreadStackUsage) return;
-  const { exitCode } = Bun.spawnSync(["bash", "-c", DEEP, process.execPath, script, ...process.argv.slice(2)], { stdio: ["inherit", "inherit", "inherit"] });
+  const cmd = checkerCommand(script);
+  if (cmd[0] === process.execPath) return;
+  const { exitCode } = Bun.spawnSync(cmd, { stdio: ["inherit", "inherit", "inherit"] });
   process.exit(exitCode ?? 1);
 }

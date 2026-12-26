@@ -15,6 +15,11 @@ umask 022
 git -c tar.umask=022 archive HEAD | tar -x -C "$work/source"
 (cd "$work/source" && bun pm pack --destination "$work/packed" > /dev/null)
 package=$(ls "$work/packed")
+tar -tzf "$work/packed/$package" > "$work/contents"
+if grep -E '(^|/)AGENTS\.md$|\.test\.ts$|(^|/)\.senpi/' "$work/contents"; then
+  echo "Development files must not be shipped" >&2
+  exit 1
+fi
 
 export HOME="$work/home" XDG_CACHE_HOME="$work/home/cache"
 example=$work/source/examples/transfer
@@ -23,11 +28,19 @@ args=(--structural --read-back --laws-module --crate-name transfer
 cd "$work/app"
 echo '{ "private": true }' > package.json
 bun add "$work/packed/$package" > /dev/null 2>&1
-bun run bend2rattle setup
-bun run bend2rattle "${args[@]}" --out installed
+for cmd in b2r bend2rattle; do
+  test -x "node_modules/.bin/$cmd"
+  "node_modules/.bin/$cmd" --help > "$cmd.help"
+done
+cmp b2r.help bend2rattle.help
+head -1 b2r.help | grep -q '^usage: b2r setup '
+bun run b2r setup
+bun run b2r "${args[@]}" --out installed
+bun run bend2rattle "${args[@]}" --out compatibility
 bun "$work/source/src/cli.ts" "${args[@]}" --out checkout
 diff -r checkout installed
+diff -r installed compatibility
 
 cp "$work/packed/$package" "$out/"
 cd "$out"
-bun -e 'const [f] = process.argv.slice(1); console.log(`${new Bun.CryptoHasher("sha256").update(await Bun.file(f).bytes()).digest("hex")}  ${f}`)' "$package" | tee SHA256SUMS
+bun -e 'const [f] = process.argv.slice(1); console.log(new Bun.CryptoHasher("sha256").update(await Bun.file(f).bytes()).digest("hex") + "  " + f)' "$package" | tee SHA256SUMS

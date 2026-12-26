@@ -1,4 +1,5 @@
-import { Bend2RattleUnsupportedError, MAX_SAFE_NAT, stripPrefix, toSnakeIdent, wideStep } from "./ir.ts";
+import { adtsInType, Bend2RattleUnsupportedError, MAX_SAFE_NAT, stripPrefix, toSnakeIdent, typeVarsInType, wideStep } from "./ir.ts";
+import { components } from "./graph.ts";
 import type {
   IrAdt,
   IrDef,
@@ -6,6 +7,7 @@ import type {
   IrLaw,
   IrModule,
   IrPattern,
+  IrPredicate,
   IrProp,
   IrType,
 } from "./ir.ts";
@@ -21,6 +23,17 @@ import { NATIVE_OPERATIONS } from "./structural.ts";
 import { Names } from "./names.ts";
 import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import { inductionBinder, type DirectLawAttachment, type LawPlanningResult, type WitnessLawPlan } from "./laws.ts";
+import { emitBaseProofLemmas } from "./laws_base.ts";
+import {
+  selectAccumulatorGeneralization,
+  selectGuardedWrapper,
+  selectLockstepInduction,
+  selectSingleArmMatchHelper,
+  selectStateGeneralization,
+  selectStructFieldInduction,
+  splitListEqualityLaw,
+} from "./laws_induction.ts";
+import { buildCallGraphIndex, calledDefs, predicateNames, selectOpenedDefs, someExpression, type CallGraphIndex } from "./laws_unfold.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, childField, sizeEquations } from "./recursive.ts";
 import { copiedArray, treeClones } from "./recursive_ownership.ts";
@@ -82,6 +95,11 @@ export interface EmitOutput {
   manifest: Bend2RattleManifest;
 }
 
+function anttTypeAtom(t: IrType, prefixSpecs: boolean): string {
+  const s = anttType(t, prefixSpecs);
+  return s.includes(" ") ? `(${s})` : s;
+}
+
 function anttType(t: IrType, prefixSpecs: boolean): string {
   const sp = prefixSpecs ? "specs." : "";
   switch (t.kind) {
@@ -99,8 +117,12 @@ function anttType(t: IrType, prefixSpecs: boolean): string {
       return `Option (${anttType(t.inner, prefixSpecs)})`;
     case "List":
       return `List (${anttType(t.inner, prefixSpecs)})`;
+    case "TypeVar":
+      return t.name;
     case "Adt":
-      return `${sp}${t.name}`;
+      return t.typeArgs?.length
+        ? `${sp}${t.name} ${t.typeArgs.map((a) => anttTypeAtom(a, prefixSpecs)).join(" ")}`
+        : `${sp}${t.name}`;
   }
 }
 
@@ -125,8 +147,12 @@ function rustParamType(t: IrType, owned: boolean, borrowedLifetime: string | nul
     case "List":
       if (t.inner.kind === "String" && !owned) return `&${lt}[&${lt}str]`;
       return `&[${rustValueType(t.inner, owned)}]`;
-    case "Adt":
+    case "TypeVar":
       return t.name;
+    case "Adt":
+      return t.typeArgs?.length
+        ? `${t.name}<${t.typeArgs.map((a) => rustValueType(a, owned)).join(", ")}>`
+        : t.name;
   }
 }
 
@@ -150,8 +176,12 @@ function rustValueType(t: IrType, owned: boolean): string {
     case "List":
       if (t.inner.kind === "String" && !owned) return "Vec<&'static str>";
       return `Vec<${rustValueType(t.inner, owned)}>`;
-    case "Adt":
+    case "TypeVar":
       return t.name;
+    case "Adt":
+      return t.typeArgs?.length
+        ? `${t.name}<${t.typeArgs.map((a) => rustValueType(a, owned)).join(", ")}>`
+        : t.name;
   }
 }
 
@@ -351,15 +381,17 @@ function emitAnttExpr(
       }
     }
     case "Call": {
-      const def = ir.defByName.get(expr.fn);
+      const def = ir.defByName.get(expr.fn) ?? ir.limitDefByName?.get(expr.fn);
       if (!def) throw new Error(`Unknown def in AnTT emitter: ${expr.fn}`);
-      if (expr.args.length === 0) return `${sp}${def.anttName}`;
-      const args = expr.args.map((x, i) => {
+      const typeArgs = expr.typeArgs?.map((t) => anttTypeAtom(t, inClause)) ?? [];
+      const valArgs = expr.args.map((x, i) => {
         const name = expr.patternArgs?.[i];
         const pattern = name === undefined ? undefined : env.get(name);
         return `(${pattern ?? emitAnttExpr(x, ir, env, inClause, replaceTarget)})`;
-      }).join(" ");
-      return `(${sp}${def.anttName} ${args})`;
+      });
+      const allArgs = [...typeArgs, ...valArgs];
+      if (allArgs.length === 0) return `${sp}${def.anttName}`;
+      return `(${sp}${def.anttName} ${allArgs.join(" ")})`;
     }
     case "If": {
       if (expr.literal) {
@@ -614,15 +646,47 @@ function emitAnttProp(
   ir: IrModule,
   env: Map<string, string>,
   replaceTarget?: { call: Extract<IrExpr, { kind: "Call" }>; replacement: string },
+  inClause = true,
 ): string {
+  if (prop.kind === "False") return "⊥";
+  if (prop.kind === "True") return "Unit";
+  if (prop.kind === "PredCall") {
+    const pred = ir.predicates?.find((p) => p.shortName === prop.name);
+    const sp = inClause ? "specs." : "";
+    const pName = `${sp}${pred?.anttName ?? prop.name}`;
+    if (prop.args.length === 0) return pName;
+    const args = prop.args.map((a) => `(${emitAnttExpr(a, ir, env, inClause, replaceTarget)})`).join(" ");
+    return `(${pName} ${args})`;
+  }
+  if (prop.kind === "PredMatch") {
+    const scrut = emitAnttExpr(prop.scrutinee, ir, env, inClause, replaceTarget);
+    const arms = coveringArms(prop.arms, ir, env).map(({ pattern, binds, body, whole }) => {
+      const inner = new Map(env);
+      for (const b of binds) inner.set(b, b);
+      if (whole) inner.set(whole, pattern);
+      const head = pattern.startsWith("(") ? pattern.slice(1, -1) : pattern;
+      return `${head} \u21a6 ${emitAnttProp(body, ir, inner, replaceTarget, inClause)}`;
+    });
+    return `(elim ${scrut} [ ${arms.join(" | ")} ])`;
+  }
   if (prop.kind === "Eq") {
-    const l = emitAnttExpr(prop.lhs, ir, env, true, replaceTarget);
-    const r = emitAnttExpr(prop.rhs, ir, env, true, replaceTarget);
+    const l = emitAnttExpr(prop.lhs, ir, env, inClause, replaceTarget);
+    const r = emitAnttExpr(prop.rhs, ir, env, inClause, replaceTarget);
     return `(${l} ${prop.differs ? "≢" : "≡"} ${r})`;
   }
-  const l = emitAnttProp(prop.left, ir, env, replaceTarget);
-  const r = emitAnttProp(prop.right, ir, env, replaceTarget);
-  return `(${l} ⊎ ${r})`;
+  if (prop.kind === "Or" || prop.kind === "And") {
+    const l = emitAnttProp(prop.left, ir, env, replaceTarget, inClause);
+    const r = emitAnttProp(prop.right, ir, env, replaceTarget, inClause);
+    return `(${l} ${prop.kind === "Or" ? "⊎" : "×"} ${r})`;
+  }
+  if (prop.kind === "Implies") {
+    const l = emitAnttProp(prop.premise, ir, env, replaceTarget, inClause);
+    const r = emitAnttProp(prop.body, ir, env, replaceTarget, inClause);
+    return `(${l} → ${r})`;
+  }
+  const inner = new Map(env).set(prop.name, prop.name);
+  const sep = prop.kind === "Exists" ? "×" : "→";
+  return `((${prop.name} : ${anttType(prop.type, inClause)}) ${sep} ${emitAnttProp(prop.body, ir, inner, replaceTarget, inClause)})`;
 }
 
 function collectUsedPrims(ir: IrModule): Set<string> {
@@ -665,16 +729,30 @@ function collectUsedPrims(ir: IrModule): Set<string> {
     }
   };
   for (const d of ir.defs) visit(d.body);
+  for (const d of ir.limitDefs ?? []) visit(d.body);
   const visitProp = (p: IrProp): void => {
+    if (p.kind === "False" || p.kind === "True") return;
     if (p.kind === "Eq") {
       visit(p.lhs);
       visit(p.rhs);
+    } else if (p.kind === "PredCall") {
+      p.args.forEach(visit);
+    } else if (p.kind === "PredMatch") {
+      visit(p.scrutinee);
+      p.arms.forEach((a) => visitProp(a.body));
+    } else if (p.kind === "Exists" || p.kind === "ForAll") {
+      visitProp(p.body);
+    } else if (p.kind === "Implies") {
+      visitProp(p.premise);
+      visitProp(p.body);
     } else {
       visitProp(p.left);
       visitProp(p.right);
     }
   };
+  for (const pred of ir.predicates ?? []) visitProp(pred.body);
   for (const law of ir.laws) {
+    law.limits?.forEach(visitProp);
     law.hypotheses.forEach(visitProp);
     visitProp(law.conclusion);
   }
@@ -734,7 +812,20 @@ function hasNatMatch(ir: IrModule): boolean {
         return false;
     }
   };
-  return ir.defs.some((d) => visit(d.body));
+  const visitProp = (p: IrProp): boolean => {
+    if (p.kind === "PredMatch") {
+      return p.arms.some((a) => a.pattern.kind === "NatZero" || a.pattern.kind === "NatSucc") ||
+        visit(p.scrutinee) || p.arms.some((a) => visitProp(a.body));
+    }
+    if (p.kind === "Eq") return visit(p.lhs) || visit(p.rhs);
+    if (p.kind === "PredCall") return p.args.some(visit);
+    if (p.kind === "Exists" || p.kind === "ForAll") return visitProp(p.body);
+    if (p.kind === "Implies") return visitProp(p.premise) || visitProp(p.body);
+    if (p.kind === "Or" || p.kind === "And") return visitProp(p.left) || visitProp(p.right);
+    return false;
+  };
+  return ir.defs.some((d) => visit(d.body)) || !!ir.limitDefs?.some((d) => visit(d.body)) ||
+    !!ir.predicates?.some((p) => visitProp(p.body));
 }
 
 /** The types in order, with those that contain each other in one group. */
@@ -828,6 +919,10 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
   const lines = specImports(ir);
   const usedPrims = collectUsedPrims(ir);
   if (steps.size) lines.push("from std.Path use refl, \u25cc\u2261\u25cc");
+  if (ir.predicates?.length) {
+    const ops = [...(steps.size ? [] : ["\u25cc\u2261\u25cc"]), "\u25cc\u2262\u25cc", "\u25cc\u228e\u25cc"];
+    lines.push(`from RattleGenerated.Prelude use ${ops.join(", ")}`);
+  }
   lines.push("");
   const eq = ir.support?.eq ?? "str_eq";
   const empty = ir.support?.empty ?? "str_is_empty";
@@ -892,8 +987,13 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
 
   const groups = typeGroups(ir);
   for (const group of groups) {
-    lines.push(...together("", group.map((adt) => [`pub data ${adt.shortName} : Type 0 where`, ...adt.ctors.map((ctor) =>
-      `  ${ctor.shortName} : ${[...ctor.fields.map((f) => anttType(f.type, false)), adt.shortName].join(" → ")}`)])));
+    lines.push(...together("", group.map((adt) => {
+      const tps = adt.typeParams ?? [];
+      const tpDecl = tps.length ? ` ${tps.map((p) => `(${p} : Type 0)`).join(" ")}` : "";
+      const selfApp = tps.length ? `${adt.shortName} ${tps.join(" ")}` : adt.shortName;
+      return [`pub data ${adt.shortName}${tpDecl} : Type 0 where`, ...adt.ctors.map((ctor) =>
+        `  ${ctor.shortName} : ${[...ctor.fields.map((f) => anttType(f.type, false)), selfApp].join(" → ")}`)];
+    })));
   }
 
   for (const group of groups) {
@@ -904,26 +1004,63 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
     if (any) lines.push(`abbrev pub ${anyName} : ${shortName}`, `${anyName} = ${emitAnttExpr(any, ir, new Map(), false)}`, "");
   }
 
+  if (ir.limitDefs?.length) {
+    const limitScope = { ...ir, defByName: new Map([...ir.defByName, ...(ir.limitDefByName ?? [])]) };
+    const limitGroups = components(ir.limitDefs.map((d) => d.shortName), (n) =>
+      [...(ir.limitDefByName?.get(n)?.calls ?? [])].filter((c) => ir.limitDefByName?.has(c)));
+    for (const group of limitGroups) {
+      lines.push(...together("abbrev", group.map((name) => {
+        const def = ir.limitDefByName!.get(name)!;
+        const tps = def.typeParams ?? [];
+        const paramTys = [...tps.map((p) => `(${p} : Type 0)`), ...def.params.map((p) => anttType(p.type, false))];
+        const retTy = anttType(def.returnType, false);
+        const sig = paramTys.length === 0 ? retTy : `${paramTys.join(" → ")} → ${retTy}`;
+        const { clauses } = recursiveClauses(def, limitScope);
+        const lhs = [def.anttName, ...tps].join(" ");
+        return [`pub ${def.anttName} : ${sig}`, ...clauses.map(({ patterns, body }) => `${lhs} ${patterns} = ${body}`)];
+      })));
+    }
+  }
+
+  const mutualGroupOf = new Map<string, readonly IrDef[]>();
+  for (const group of ir.recursiveGroups) {
+    if (group.length <= 1) continue;
+    const members = group.map((n) => ir.defByName.get(n)!);
+    for (const m of members) mutualGroupOf.set(m.shortName, members);
+  }
+  const callsFor = (d: IrDef) => {
+    const members = mutualGroupOf.get(d.shortName);
+    return callCount(d, members ? new Set(members.map((m) => m.shortName)) : new Set([d.shortName]));
+  };
   // The conditions and call counts exist only in the specs.
-  const definitions = ir.defs.flatMap((d) => [d, conditions.get(d.shortName) ?? [], steps.has(d) ? callCount(d) : []].flat());
+  const definitions = ir.defs.flatMap((d) => [d, conditions.get(d.shortName) ?? [], steps.has(d) ? callsFor(d) : []].flat());
   const scope = { ...ir, defByName: new Map(definitions.map((d) => [d.shortName, d])) };
-  for (const def of definitions) {
+  const emitSingleDef = (def: IrDef, groupNames: ReadonlySet<string>, withMark: boolean, unfoldable = closed.has(def)) => {
+    const out: string[] = [];
+    const tps = def.typeParams ?? [];
+    const tpSig = tps.map((p) => `(${p} : Type 0)`);
+    const tpPrefix = tps.length ? `${tps.join(" ")} ` : "";
     const paramTys = def.params.map((p) => anttType(p.type, false));
     const retTy = anttType(def.returnType, false);
-    const sig = paramTys.length === 0 ? retTy : `${paramTys.join(" → ")} → ${retTy}`;
-    lines.push(`${closed.has(def) ? "unfoldable" : "abbrev"} pub ${def.anttName} : ${sig}`);
+    const allSig = [...tpSig, ...paramTys];
+    const sig = allSig.length === 0 ? retTy : `${allSig.join(" → ")} → ${retTy}`;
+    const prefix = withMark ? `${unfoldable ? "unfoldable" : "abbrev"} ` : "";
+    out.push(`${prefix}pub ${def.anttName} : ${sig}`);
     const env = new Map<string, string>();
     for (const p of def.params) env.set(p.rustName, p.rustName);
+    let stepLines: string[] = [];
     if (def.recursive && ir.structural) {
-      const { clauses, expansion } = recursiveClauses(def, scope);
-      for (const { patterns, body } of clauses) lines.push(`${def.anttName} ${patterns} = ${body}`);
+      const { clauses, expansion } = recursiveClauses(def, scope, groupNames);
+      for (const { patterns, body } of clauses) out.push(`${def.anttName} ${tpPrefix}${patterns} = ${body}`);
       if (steps.has(def)) {
-        const binders = def.params.map((p, i) => `(${p.rustName} : ${paramTys[i]})`).join(" ");
+        const binders = [...tpSig, ...def.params.map((p, i) => `(${p.rustName} : ${paramTys[i]})`)].join(" ");
         const args = def.params.map((p) => p.rustName).join(" ");
         const step = `${def.anttName}-step`;
-        lines.push("", `pub ${step} : ${binders} \u2192 ${def.anttName} ${args} \u2261 ${expansion}`);
-        if (closed.has(def)) lines.push(`unfolding ${def.anttName}`);
-        for (const { patterns } of clauses) lines.push(`${step} ${patterns} = refl`);
+        stepLines = [
+          `pub ${step} : ${binders} \u2192 ${def.anttName} ${tpPrefix}${args} \u2261 ${expansion}`,
+          ...(unfoldable ? [`unfolding ${def.anttName}`] : []),
+          ...clauses.map(({ patterns }) => `${step} ${tpPrefix}${patterns} = refl`),
+        ];
       }
     } else if (def.recursive) {
       const first = def.params[0]!;
@@ -943,16 +1080,64 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
         const armEnv = new Map(env);
         if (ir.trees && first.type.kind === "Adt") armEnv.set(first.rustName, pat.text);
         for (const b of pat.binds) armEnv.set(b, b);
-        const lhs = [def.anttName, pat.text, ...restParams].join(" ");
-        lines.push(`${lhs} = ${emitAnttExpr(arm.body, ir, armEnv, false)}`);
+        const lhs = [def.anttName, ...tps, pat.text, ...restParams].join(" ");
+        out.push(`${lhs} = ${emitAnttExpr(arm.body, ir, armEnv, false)}`);
       }
     } else {
       const bodyStr = emitAnttExpr(def.body, scope, env, false);
-      const lhs =
-        def.params.length === 0
-          ? def.anttName
-          : `${def.anttName} ${def.params.map((p) => p.rustName).join(" ")}`;
-      lines.push(`${lhs} = ${bodyStr}`);
+      const lhsParts = [def.anttName, ...tps, ...def.params.map((p) => p.rustName)];
+      out.push(`${lhsParts.join(" ")} = ${bodyStr}`);
+    }
+    return { out, stepLines };
+  };
+
+  const emittedDefs = new Set<string>();
+  const lastOfGroup = new Map<string, string>();
+  for (const def of ir.defs) {
+    const members = mutualGroupOf.get(def.shortName);
+    if (members) lastOfGroup.set(members[0]!.shortName, def.shortName);
+  }
+  for (const def of ir.defs) {
+    if (emittedDefs.has(def.shortName)) continue;
+    const members = mutualGroupOf.get(def.shortName);
+    if (members) {
+      if (lastOfGroup.get(members[0]!.shortName) !== def.shortName) continue;
+      for (const m of members) emittedDefs.add(m.shortName);
+      const groupNames = new Set(members.map((m) => m.shortName));
+      const mark = members.every((m) => closed.has(m)) ? "unfoldable" : "abbrev";
+      const parts = members.map((m) => emitSingleDef(m, groupNames, false, mark === "unfoldable"));
+      lines.push(...together(mark, parts.map((p) => p.out)));
+      for (const p of parts) if (p.stepLines.length) lines.push(...p.stepLines, "");
+      const fitsMembers = members.flatMap((m) => conditions.get(m.shortName) ?? []);
+      if (fitsMembers.length > 0) {
+        const fitsNames = new Set(fitsMembers.map((f) => f.shortName));
+        const fitsMark = fitsMembers.every((f) => closed.has(f)) ? "unfoldable" : "abbrev";
+        const fitsParts = fitsMembers.map((f) => emitSingleDef(f, fitsNames, false, fitsMark === "unfoldable"));
+        lines.push(...together(fitsMark, fitsParts.map((p) => p.out)));
+        for (const p of fitsParts) if (p.stepLines.length) lines.push(...p.stepLines, "");
+      }
+      const stepMembers = members.filter((m) => steps.has(m)).map(callsFor);
+      if (stepMembers.length > 0) {
+        const stepNames = new Set(stepMembers.map((s) => s.shortName));
+        const stepParts = stepMembers.map((s) => emitSingleDef(s, stepNames, false, false));
+        lines.push(...together("abbrev", stepParts.map((p) => p.out)));
+      }
+      continue;
+    }
+    emittedDefs.add(def.shortName);
+    for (const item of [def, conditions.get(def.shortName) ?? [], steps.has(def) ? callCount(def) : []].flat()) {
+      const { out, stepLines } = emitSingleDef(item, new Set([item.shortName]), true);
+      lines.push(...out);
+      if (stepLines.length) lines.push("", ...stepLines);
+      lines.push("");
+    }
+  }
+
+  for (const pred of ir.predicates ?? []) {
+    const paramTys = pred.params.map((p) => anttType(p.type, false));
+    lines.push(`unfoldable pub ${pred.anttName} : ${[...paramTys, "Type 0"].join(" → ")}`);
+    for (const { patterns, body } of predicateClauses(pred, scope)) {
+      lines.push(`${pred.anttName} ${patterns} = ${body}`);
     }
     lines.push("");
   }
@@ -960,10 +1145,29 @@ function emitSpecsLibAntt(ir: IrModule, { conditions, steps, closed }: SpecPlan)
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+function predicateClauses(pred: IrPredicate, ir: IrModule): { patterns: string; body: string }[] {
+  const clauses: { patterns: string; body: string }[] = [];
+  const parts = new Set(pred.params.map((p) => p.rustName));
+  const visit = (body: IrProp, patterns: readonly string[], env: ReadonlyMap<string, string>, open: ReadonlySet<string>): void => {
+    if (body.kind === "PredMatch" && body.scrutinee.kind === "Var" && open.has(body.scrutinee.name)) {
+      const target = body.scrutinee.name;
+      for (const { pattern, binds, body: arm, whole } of coveringArms(body.arms, ir, env)) {
+        const inner = caseEnv(env, target, pattern, binds, whole);
+        visit(arm, patterns.map((text) => inCase(text, target, pattern)), inner,
+          new Set([...open, ...binds].filter((x) => x !== target)));
+      }
+      return;
+    }
+    clauses.push({ patterns: patterns.join(" "), body: emitAnttProp(body, ir, new Map(env), undefined, false) });
+  };
+  visit(pred.body, pred.params.map((p) => p.rustName), new Map([...parts].map((p) => [p, p])), parts);
+  return clauses;
+}
+
 // AnTT accepts recursion only through the patterns on the left of a clause.
 // Turn each match on a parameter, or on a part of one, into clauses, and
 // carry the lets above it to the right-hand sides.
-function recursiveClauses(def: IrDef, ir: IrModule) {
+function recursiveClauses(def: IrDef, ir: IrModule, groupNames: ReadonlySet<string> = new Set([def.shortName])) {
   const clauses: { patterns: string; body: string }[] = [];
   const parts = new Set(def.params.map((p) => p.rustName));
   const visit = (
@@ -979,7 +1183,7 @@ function recursiveClauses(def: IrDef, ir: IrModule) {
     const right: IrExpr = direct || lets.length === 0 ? body : { kind: "Let", bindings: [...lets], body };
     // A match that sits in an argument has to move to the left as well, if a
     // recursive call depends on it.
-    const split = direct ? body : recursiveMatch(right, open, def.shortName);
+    const split = direct ? body : recursiveMatch(right, open, groupNames);
     if (split?.kind !== "Match" || split.scrutinee.kind !== "Var") {
       const result = emitAnttExpr(right, ir, new Map(env), false);
       clauses.push({ patterns: patterns.join(" "), body: result });
@@ -1000,20 +1204,20 @@ function recursiveClauses(def: IrDef, ir: IrModule) {
 }
 
 /** The first match on an open variable whose arms call the function again. */
-function recursiveMatch(node: unknown, open: ReadonlySet<string>, name: string): IrExpr | undefined {
+function recursiveMatch(node: unknown, open: ReadonlySet<string>, names: ReadonlySet<string>): IrExpr | undefined {
   if (typeof node !== "object" || node === null) return;
   const expr = node as IrExpr;
-  if (expr.kind === "Match" && expr.scrutinee.kind === "Var" && open.has(expr.scrutinee.name) && callsFunction(expr.arms, name)) return expr;
+  if (expr.kind === "Match" && expr.scrutinee.kind === "Var" && open.has(expr.scrutinee.name) && callsAny(expr.arms, names)) return expr;
   for (const child of Object.values(node)) {
-    const found = recursiveMatch(child, open, name);
+    const found = recursiveMatch(child, open, names);
     if (found) return found;
   }
 }
 
-function callsFunction(node: unknown, name: string): boolean {
+function callsAny(node: unknown, names: ReadonlySet<string>): boolean {
   if (typeof node !== "object" || node === null) return false;
   const expr = node as IrExpr;
-  return (expr.kind === "Call" && expr.fn === name) || Object.values(node).some((child) => callsFunction(child, name));
+  return (expr.kind === "Call" && names.has(expr.fn)) || Object.values(node).some((child) => callsAny(child, names));
 }
 
 function replaceNode<T>(node: T, from: IrExpr, to: IrExpr): T {
@@ -1023,16 +1227,16 @@ function replaceNode<T>(node: T, from: IrExpr, to: IrExpr): T {
   return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, replaceNode(v, from, to)])) as T;
 }
 
-interface CoveringArm {
+interface CoveringArm<T = IrExpr> {
   readonly pattern: string;
   readonly binds: readonly string[];
-  readonly body: IrExpr;
+  readonly body: T;
   /** The name of the whole value, if a wildcard gave it one. */
   readonly whole?: string;
 }
 
 /** The arms of a match with every wildcard written out per constructor. */
-function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrModule, env: ReadonlyMap<string, string>): CoveringArm[] {
+function coveringArms<T>(arms: readonly { pattern: IrPattern; body: T }[], ir: IrModule, env: ReadonlyMap<string, string>): CoveringArm<T>[] {
   const first = arms.find((a) => a.pattern.kind !== "Wildcard")!.pattern;
   const rest = patternNames(ir, env).claim("rest_n");
   const all: { readonly key: string; readonly pattern: string; readonly binds: readonly string[] }[] =
@@ -1048,7 +1252,7 @@ function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrMo
   const key = (p: IrPattern) => p.kind === "Bool" ? String(p.value) : p.kind === "NatZero" ? "zero" : p.kind === "NatSucc" ? "suc"
     : p.kind === "Ctor" ? p.ctor : "";
   const wildcard = arms.find((a) => a.pattern.kind === "Wildcard");
-  return all.flatMap((c): CoveringArm[] => {
+  return all.flatMap((c): CoveringArm<T>[] => {
     const arm = arms.find((a) => a.pattern.kind !== "Wildcard" && key(a.pattern) === c.key);
     if (arm) {
       const { text, binds } = anttClausePattern(arm.pattern);
@@ -1058,15 +1262,6 @@ function coveringArms(arms: Extract<IrExpr, { kind: "Match" }>["arms"], ir: IrMo
     const whole = wildcard.pattern.kind === "Wildcard" ? wildcard.pattern.bind : undefined;
     return [{ pattern: c.pattern, binds: c.binds, body: wildcard.body, ...(whole && { whole }) }];
   });
-}
-
-function calledDefs(node: unknown, ir: IrModule, found: Set<IrDef> = new Set()): Set<IrDef> {
-  if (typeof node !== "object" || node === null) return found;
-  const e = node as IrExpr;
-  const def = e.kind === "Call" ? ir.defByName.get(e.fn) : undefined;
-  if (def) found.add(def);
-  for (const child of Object.values(node)) calledDefs(child, ir, found);
-  return found;
 }
 
 /** Whether any path gives a result. A match on an empty type has none, and then there is nothing to show. */
@@ -1113,44 +1308,450 @@ function branchProof(def: IrDef): string | undefined {
 }
 
 /**
- * A proof of a law about specs/. If functions in it recurse on one of its
- * arguments, take that apart: the law for the smaller parts is then known. The
- * laws above it can help too.
+ * AnTT's bare_constructor_near compares folded spellings at most two edits
+ * apart (including swaps). Three missing characters rule out a near match.
+ * Fall back to length, never a search through user-controlled prefixes.
  */
-function lawProof(law: IrLaw, ir: IrModule, goal: string, opened: readonly IrDef[], above: readonly string[], limit: string): string[] {
-  const name = lemmaName(law);
+function patternVarAllocator(ir: IrModule, fresh: Names): () => string {
+  // Generated identifiers are ASCII. Internal underscores are joints,
+  // leading and trailing ones are significant. Builtins like true, false
+  // and zero are too short or lack at least three letters of "b2rarg".
+  let padding = 0;
+  for (const adt of ir.adts) {
+    for (const ctor of adt.ctors) {
+      const folded = ctor.shortName.toLowerCase().replace(/(?<!^)_(?!$)/g, "");
+      let missing = "b2rarg";
+      for (const ch of folded) missing = missing.replace(ch, "");
+      if (missing.length <= 2) padding = Math.max(padding, folded.length + 3 - 7);
+    }
+  }
+  const prefix = "b2r_arg" + "v".repeat(padding);
+  let index = 0;
+  return () => fresh.claim(`${prefix}${index++}`);
+}
+
+function inductionRows(
+  type: IrType,
+  ir: IrModule,
+  nextPat: () => string,
+): { readonly pattern: string; readonly smaller: readonly string[] }[] {
+  if (type.kind === "Adt") {
+    return ir.adtByName.get(type.name)!.ctors.map((ctor) => {
+      const fields = ctor.fields.map((f) => ({ name: nextPat(), type: f.type }));
+      return {
+        pattern: fields.length ? `(specs.${ctor.shortName} ${fields.map((f) => f.name).join(" ")})` : `specs.${ctor.shortName}`,
+        smaller: fields.filter((f) => f.type.kind === "Adt" && f.type.name === type.name).map((f) => f.name),
+      };
+    });
+  }
+  if (type.kind === "Nat") {
+    const less = nextPat();
+    return [{ pattern: "zero", smaller: [] }, { pattern: `(suc ${less})`, smaller: [less] }];
+  }
+  return [{ pattern: nextPat(), smaller: [] }];
+}
+
+/**
+ * Emit a single AnTT lemma declaration (`name : ...`, `unfolding ...`, equations) and return
+ * the emitted lines together with the reordered binder list so callers know its exact argument order.
+ */
+function emitLemmaDecl(
+  declName: string,
+  law: IrLaw,
+  ir: IrModule,
+  opened: readonly IrDef[],
+  closed: ReadonlySet<IrDef>,
+  above: readonly string[],
+  baseHints: readonly string[],
+  baseNames: ReadonlySet<string>,
+  limit: string,
+  helperPrefix?: string,
+): { readonly lines: readonly string[]; readonly binders: readonly IrLaw["binders"][number][] } {
+  const tps = law.typeParams ?? [];
+  const tpBinders = tps.map((p) => `(${p} : Type 0)`);
+  const name = [declName, ...tps].join(" ");
   const env = new Map(law.binders.map((b) => [b.name, b.name]));
   const fresh = patternNames(ir, env);
-  const on = inductionBinder(law, ir);
-  const binders = on ? [on, ...law.binders.filter((b) => b !== on)] : law.binders;
+  for (const tp of tps) fresh.claim(tp);
+  const nextPat = patternVarAllocator(ir, fresh);
+  const openedSet = new Set(opened);
+  const activeDefs = ir.defs.filter((d) => !closed.has(d) || openedSet.has(d));
+  const activeIr = activeDefs.length < ir.defs.length
+    ? { ...ir, defs: activeDefs, defByName: new Map(activeDefs.map((d) => [d.shortName, d])) }
+    : ir;
+  const lockstep = selectLockstepInduction(law, activeIr, baseNames);
+  const on = lockstep ? undefined : inductionBinder(law, activeIr) ?? lengthLimitSplitBinder(law, activeIr);
+  const structInd = lockstep || on ? undefined : selectStructFieldInduction(law, activeIr);
+  const accGen = on ? selectAccumulatorGeneralization(law, on, ir) : undefined;
+  const stateGen = on && !accGen ? selectStateGeneralization(law, on, ir, baseNames) : undefined;
+  const lead = on ?? structInd?.binder;
+  const binders = lockstep
+    ? [lockstep[0], lockstep[1], ...law.binders.filter((b) => b !== lockstep[0] && b !== lockstep[1])]
+    : lead
+      ? [lead, ...law.binders.filter((b) => b !== lead)]
+      : law.binders;
   const given = law.hypotheses.map(() => fresh.claim("given"));
-  const names = (bs: readonly IrLaw["binders"][number][]) => bs.map((b) => b.name).join(" ");
-  const grind = (known: readonly string[]) => `grind (${["default_tactic", ...known].join(", ")})${limit}`;
-  const prove = (known: readonly string[]) => above.length ? `first_of (${grind(known)}, ${grind([...known, ...above])})` : grind(known);
-  const rows = !on ? [{ pattern: "", smaller: [] }]
-    : on.type.kind === "Adt" ? ir.adtByName.get(on.type.name)!.ctors.map((ctor) => {
-      const fields = ctor.fields.map((f) => ({ name: fresh.claim(`${on.name}_part`), type: f.type }));
-      return { pattern: fields.length ? `(specs.${ctor.shortName} ${fields.map((f) => f.name).join(" ")})` : `specs.${ctor.shortName}`,
-        smaller: fields.filter((f) => f.type.kind === "Adt" && on.type.kind === "Adt" && f.type.name === on.type.name).map((f) => f.name) };
-    }) : ["zero", "suc"].map((ctor) => {
-      const less = fresh.claim(`${on.name}_less`);
-      return ctor === "zero" ? { pattern: ctor, smaller: [] } : { pattern: `(suc ${less})`, smaller: [less] };
-    });
+  // Give grind a closed instance of universal hypotheses. Keep the full
+  // hypothesis in scope and leave every instance for AnTT to typecheck.
+  const instances = law.hypotheses.flatMap((p, i) => {
+    if (p.kind !== "ForAll") return [];
+    if (p.type.kind === "Nat") return [`${given[i]} 0`];
+    if (p.type.kind === "Bool") return [`${given[i]} true`, `${given[i]} false`];
+    return [];
+  });
+  const grind = (known: readonly string[]) => `grind (${["default_tactic", ...instances, ...known].join(", ")})${limit}`;
+  const extras = [...baseHints, ...above];
+  const prove = (known: readonly string[], prop: IrProp = law.conclusion): string => {
+    if (prop.kind === "And") return `(${prove(known, prop.left)}, ${prove(known, prop.right)})`;
+    if (extras.length === 0) return grind(known);
+    if (baseHints.length > 0 && above.length > 0) {
+      return `first_of (${grind([...known, ...baseHints])}, ${grind([...known, ...extras])})`;
+    }
+    return `first_of (${grind(known)}, ${grind([...known, ...extras])})`;
+  };
+
+  const sigLine = `${declName} : ${[...tpBinders, ...binders.map((b) => `(${b.name} : ${anttType(b.type, true)})`), ...[...law.hypotheses, law.conclusion].map((p) => emitAnttProp(p, ir, env))].join(" → ")}`;
+  const unfold = [...opened.map((d) => d.anttName), ...predicateNames(law, ir)];
+  const unfoldLines = unfold.length ? [`unfolding ${unfold.map((n) => `specs.${n}`).join(" ")}`] : [];
+  const restBinders = binders.slice(lockstep ? 2 : lead ? 1 : 0);
+  const restPats = restBinders.map(() => nextPat());
+  const restNames = restPats.join(" ");
+  let bodyLines: string[];
+
+  if (on && stateGen && helperPrefix) {
+    // Emit the generalized inductive proof as a private top-level helper so a too-strong
+    // generalization can never refute the parent law itself.
+    const sgenDecl = `${helperPrefix}sgen`;
+    const sgenName = [sgenDecl, ...tps].join(" ");
+    const genNames = stateGen.paramTypes.map((_, i) => fresh.claim(`gen_${i}`));
+    const goEnv = new Map(env);
+    for (const g of genNames) goEnv.set(g, g);
+    const { hypotheses: genHyps, conclusion: genConcl } = stateGen.buildProps(genNames);
+    const onPat = nextPat();
+    const callEnv = new Map<string, string>([[on.name, onPat]]);
+    restBinders.forEach((b, i) => callEnv.set(b.name, restPats[i]!));
+    const initArgs = stateGen.inits.map((init) => emitAnttExpr(init, ir, callEnv, true));
+    const sgenSig = `${sgenDecl} : ${[
+      ...tpBinders,
+      `(${on.name} : ${anttType(on.type, true)})`,
+      ...restBinders.map((b) => `(${b.name} : ${anttType(b.type, true)})`),
+      ...genNames.map((g, i) => `(${g} : ${anttType(stateGen.paramTypes[i]!, true)})`),
+      ...[...genHyps, genConcl].map((p) => emitAnttProp(p, ir, goEnv)),
+    ].join(" → ")}`;
+    const hypsMentionOn = someExpression(genHyps, (e) => e.kind === "Var" && e.name === on.name);
+    const sgenRestPats = restBinders.map(() => nextPat());
+    const sgenRestNames = sgenRestPats.join(" ");
+    const genPats = stateGen.paramTypes.map(() => nextPat());
+    const rows = inductionRows(on.type, ir, nextPat);
+    const sgenIh = (x: string): string[] => {
+      const out = [`${sgenName} ${x}`];
+      if (restBinders.length > 0) out.push([sgenName, x, sgenRestNames].join(" "));
+      if (stateGen.allInvariant && !hypsMentionOn) {
+        const full = [sgenName, x, sgenRestNames, ...genPats, ...given].filter(Boolean).join(" ");
+        if (!out.includes(full)) out.push(full);
+      }
+      return out;
+    };
+    const sgenLines = [
+      sgenSig,
+      ...unfoldLines,
+      ...rows.map(({ pattern, smaller }) =>
+        `${[sgenName, pattern, sgenRestNames, ...genPats, ...given].filter(Boolean).join(" ")} = ${prove(smaller.flatMap(sgenIh))}`),
+      "",
+    ];
+    const wrapUnf = [...new Set(stateGen.unwrapped.filter((d) => closed.has(d)))];
+    const wrapUnfoldLines = wrapUnf.length > 0 ? [`unfolding ${wrapUnf.map((d) => `specs.${d.anttName}`).join(" ")}`] : [];
+    const callLine = `${[name, onPat, restNames, ...given].filter(Boolean).join(" ")} = ${[sgenName, onPat, restNames, ...initArgs, ...given].filter(Boolean).join(" ")}`;
+    return { lines: [...sgenLines, sigLine, ...wrapUnfoldLines, callLine, ""], binders };
+  }
+
+  if (lockstep) {
+    const [b1, b2] = lockstep;
+    const rows1 = inductionRows(b1.type, ir, nextPat);
+    const rows2 = inductionRows(b2.type, ir, nextPat);
+    const hypsMentionLead = someExpression(law.hypotheses, (e) => e.kind === "Var" && (e.name === b1.name || e.name === b2.name));
+    bodyLines = [];
+    for (const r1 of rows1) {
+      for (const r2 of rows2) {
+        const ih: string[] = [];
+        for (const s1 of r1.smaller) {
+          for (const s2 of r2.smaller) {
+            ih.push(`${name} ${s1} ${s2}`);
+            if (restBinders.length > 0) ih.push([name, s1, s2, restNames].join(" "));
+            if (!hypsMentionLead && (restBinders.length > 0 || given.length > 0)) {
+              ih.push([name, s1, s2, restNames, ...given].filter(Boolean).join(" "));
+            }
+          }
+        }
+        bodyLines.push(`${[name, r1.pattern, r2.pattern, restNames, ...given].filter(Boolean).join(" ")} = ${prove(ih)}`);
+      }
+    }
+  } else if (on && accGen && law.conclusion.kind === "Eq") {
+    const go = fresh.claim("go");
+    const accNames = accGen.accTypes.map((_, i) => fresh.claim(`acc_${i}`));
+    const goEnv = new Map(env);
+    for (const a of accNames) goEnv.set(a, a);
+    const { lhs, rhs } = accGen.buildEq(accNames);
+    const genConcl: IrProp = { ...law.conclusion, lhs, rhs };
+    const onPat = nextPat();
+    const callEnv = new Map<string, string>([[on.name, onPat]]);
+    restBinders.forEach((b, i) => callEnv.set(b.name, restPats[i]!));
+    const initArgs = accGen.inits.map((init) => emitAnttExpr(init, ir, callEnv, true));
+    const goSig = [
+      `(${on.name} : ${anttType(on.type, true)})`,
+      ...restBinders.map((b) => `(${b.name} : ${anttType(b.type, true)})`),
+      ...accNames.map((a, i) => `(${a} : ${anttType(accGen.accTypes[i]!, true)})`),
+      ...[...law.hypotheses, genConcl].map((p) => emitAnttProp(p, ir, goEnv)),
+    ].join(" → ");
+    const goRestPats = restBinders.map(() => nextPat());
+    const goRestNames = goRestPats.join(" ");
+    const accPats = accGen.accTypes.map(() => nextPat());
+    const rows = inductionRows(on.type, ir, nextPat);
+    bodyLines = [
+      `${[name, onPat, restNames, ...given].filter(Boolean).join(" ")} = ${[go, onPat, restNames, ...initArgs, ...given].filter(Boolean).join(" ")}`,
+      "  where",
+      `    ${go} : ${goSig}`,
+      ...rows.map(({ pattern, smaller }) =>
+        `    ${[go, pattern, goRestNames, ...accPats, ...given].filter(Boolean).join(" ")} = ${prove(smaller.map((x) => `${go} ${x}`))}`),
+    ];
+  } else if (on && stateGen) {
+    const go = fresh.claim("go");
+    const genNames = stateGen.paramTypes.map((_, i) => fresh.claim(`gen_${i}`));
+    const goEnv = new Map(env);
+    for (const g of genNames) goEnv.set(g, g);
+    const { hypotheses: genHyps, conclusion: genConcl } = stateGen.buildProps(genNames);
+    const onPat = nextPat();
+    const callEnv = new Map<string, string>([[on.name, onPat]]);
+    restBinders.forEach((b, i) => callEnv.set(b.name, restPats[i]!));
+    const initArgs = stateGen.inits.map((init) => emitAnttExpr(init, ir, callEnv, true));
+    const goSig = [
+      `(${on.name} : ${anttType(on.type, true)})`,
+      ...restBinders.map((b) => `(${b.name} : ${anttType(b.type, true)})`),
+      ...genNames.map((g, i) => `(${g} : ${anttType(stateGen.paramTypes[i]!, true)})`),
+      ...[...genHyps, genConcl].map((p) => emitAnttProp(p, ir, goEnv)),
+    ].join(" → ");
+    const hypsMentionOn = someExpression(genHyps, (e) => e.kind === "Var" && e.name === on.name);
+    const goRestPats = restBinders.map(() => nextPat());
+    const goRestNames = goRestPats.join(" ");
+    const genPats = stateGen.paramTypes.map(() => nextPat());
+    const rows = inductionRows(on.type, ir, nextPat);
+    const goIh = (x: string): string[] => {
+      const out = [`${go} ${x}`];
+      if (restBinders.length > 0) out.push([go, x, goRestNames].join(" "));
+      if (stateGen.allInvariant && !hypsMentionOn) {
+        const full = [go, x, goRestNames, ...genPats, ...given].filter(Boolean).join(" ");
+        if (!out.includes(full)) out.push(full);
+      }
+      return out;
+    };
+    bodyLines = [
+      `${[name, onPat, restNames, ...given].filter(Boolean).join(" ")} = ${[go, onPat, restNames, ...initArgs, ...given].filter(Boolean).join(" ")}`,
+      "  where",
+      `    ${go} : ${goSig}`,
+      ...rows.map(({ pattern, smaller }) =>
+        `    ${[go, pattern, goRestNames, ...genPats, ...given].filter(Boolean).join(" ")} = ${prove(smaller.flatMap(goIh))}`),
+    ];
+  } else if (structInd) {
+    const go = fresh.claim("go");
+    const fields = structInd.ctor.fields.map(() => nextPat());
+    const indVar = fresh.claim(`${structInd.binder.name}_field`);
+    const structPat = `(specs.${structInd.ctor.shortName} ${fields.join(" ")})`;
+    const rebuilt = `(specs.${structInd.ctor.shortName} ${fields.map((f, i) => (i === structInd.fieldIndex ? indVar : f)).join(" ")})`;
+    const goEnv = new Map(env);
+    goEnv.set(structInd.binder.name, rebuilt);
+    const goSig = [
+      `(${indVar} : ${anttType(structInd.fieldType, true)})`,
+      ...restBinders.map((b) => `(${b.name} : ${anttType(b.type, true)})`),
+      ...[...law.hypotheses, law.conclusion].map((p) => emitAnttProp(p, ir, goEnv)),
+    ].join(" → ");
+    const goRestPats = restBinders.map(() => nextPat());
+    const goRestNames = goRestPats.join(" ");
+    const rows = inductionRows(structInd.fieldType, ir, nextPat);
+    bodyLines = [
+      `${[name, structPat, restNames, ...given].filter(Boolean).join(" ")} = ${[go, fields[structInd.fieldIndex]!, restNames, ...given].filter(Boolean).join(" ")}`,
+      "  where",
+      `    ${go} : ${goSig}`,
+      ...rows.map(({ pattern, smaller }) =>
+        `    ${[go, pattern, goRestNames, ...given].filter(Boolean).join(" ")} = ${prove(smaller.map((x) => `${go} ${x}`))}`),
+    ];
+  } else {
+    const rows = on ? inductionRows(on.type, ir, nextPat) : [{ pattern: "", smaller: [] }];
+    const hypsMentionOn = Boolean(on && someExpression(law.hypotheses, (e) => e.kind === "Var" && e.name === on.name));
+    const ihArgs = (x: string): string[] => {
+      const out = [`${name} ${x}`];
+      if (given.length === 0 || restBinders.length + given.length >= 3) {
+        if (restBinders.length > 0) out.push([name, x, restNames].join(" "));
+        if (!hypsMentionOn && (restBinders.length > 0 || given.length > 0)) {
+          const full = [name, x, restNames, ...given].filter(Boolean).join(" ");
+          if (!out.includes(full)) out.push(full);
+        }
+      }
+      return out;
+    };
+    bodyLines = rows.map(({ pattern, smaller }) =>
+      `${[name, pattern, restNames, ...given].filter(Boolean).join(" ")} = ${prove(smaller.flatMap(ihArgs))}`);
+  }
+
+  return { lines: [sigLine, ...unfoldLines, ...bodyLines, ""], binders };
+}
+
+/**
+ * A proof of a law about specs/. If functions in it recurse on one or two of its
+ * arguments (directly, through a wrapper, or inside a record field), take those
+ * apart: the law for the smaller parts is then known. Guarded-update wrappers are
+ * proved via a small private unguarded helper without unfolding their deep guard.
+ */
+function lawProof(
+  law: IrLaw,
+  ir: IrModule,
+  goal: string,
+  opened: readonly IrDef[],
+  closed: ReadonlySet<IrDef>,
+  above: readonly string[],
+  baseHints: readonly string[],
+  baseLemmas: ReturnType<typeof emitBaseProofLemmas>,
+  callGraph: CallGraphIndex,
+  baseNames: ReadonlySet<string>,
+  limit: string,
+): string[] {
+  const slug = moduleName(law);
+  const name = lemmaName(law);
+  const tps = law.typeParams ?? [];
+  const names = (bs: readonly IrLaw["binders"][number][]) =>
+    [...tps, ...bs.map((b) => b.name)].join(" ");
+
+  const emitForLaw = (
+    declName: string,
+    curLaw: IrLaw,
+    curOpened: readonly IrDef[],
+    curAbove: readonly string[],
+    curBaseHints: readonly string[],
+    allowSplit: boolean,
+  ): { readonly lines: readonly string[]; readonly binders: readonly IrLaw["binders"][number][] } => {
+    const wrapper = () => {
+      const env = new Map(curLaw.binders.map((b) => [b.name, b.name]));
+      const fresh = patternNames(ir, env);
+      for (const tp of tps) fresh.claim(tp);
+      const nextPat = patternVarAllocator(ir, fresh);
+      const patOf = new Map(curLaw.binders.map((b) => [b.name, nextPat()]));
+      const patNames = (bs: readonly IrLaw["binders"][number][]) =>
+        [...tps, ...bs.map((b) => patOf.get(b.name)!)].join(" ");
+      const given = curLaw.hypotheses.map(() => fresh.claim("given"));
+      const sigLine = `${declName} : ${[
+        ...tps.map((tp) => `(${tp} : Type 0)`),
+        ...curLaw.binders.map((b) => `(${b.name} : ${anttType(b.type, true)})`),
+        ...[...curLaw.hypotheses, curLaw.conclusion].map((p) => emitAnttProp(p, ir, env)),
+      ].join(" → ")}`;
+      return { given, sigLine, patNames };
+    };
+    if (allowSplit) {
+      const parts = splitListEqualityLaw(curLaw, ir);
+      if (parts) {
+        const helperLines: string[] = [];
+        const { given, sigLine, patNames } = wrapper();
+        const partCalls: string[] = [];
+        parts.forEach((partLaw, i) => {
+          const partName = `b2r_law_${slug}__part${i}`;
+          const partMentioned = calledDefs([partLaw.hypotheses, partLaw.conclusion], ir);
+          for (const def of partMentioned) calledDefs(def.body, ir, partMentioned);
+          const partFullOpened = [...partMentioned].filter((d) => closed.has(d));
+          const partBaseHints = baseLemmas.forLaw(partMentioned);
+          const partOpened = selectOpenedDefs(partLaw, ir, partFullOpened, closed, callGraph, partBaseHints.length);
+          const emittedPart = emitForLaw(partName, partLaw, partOpened, curAbove, partBaseHints, false);
+          helperLines.push(...emittedPart.lines);
+          partCalls.push([partName, patNames(emittedPart.binders), ...given].filter(Boolean).join(" "));
+        });
+        const bodyLine = `${[declName, patNames(curLaw.binders), ...given].filter(Boolean).join(" ")} = grind (default_tactic, ${partCalls.join(", ")})${limit}`;
+        return { lines: [...helperLines, sigLine, bodyLine, ""], binders: curLaw.binders };
+      }
+    }
+
+    const guarded = selectGuardedWrapper(curLaw, ir, callGraph, baseNames);
+    if (guarded) {
+      const ugName = declName === name ? `b2r_law_${slug}__ug` : `${declName}_ug`;
+      const ugMentioned = calledDefs([guarded.ugLaw.hypotheses, guarded.ugLaw.conclusion], ir);
+      for (const def of ugMentioned) calledDefs(def.body, ir, ugMentioned);
+      const ugFullOpened = [...ugMentioned].filter((d) => closed.has(d));
+      const ugBaseHints = baseLemmas.forLaw(ugMentioned);
+      const ugOpened = selectOpenedDefs(guarded.ugLaw, ir, ugFullOpened, closed, callGraph, ugBaseHints.length);
+      const ug = emitLemmaDecl(ugName, guarded.ugLaw, ir, ugOpened, closed, [], ugBaseHints, baseNames, limit);
+
+      const { given, sigLine, patNames } = wrapper();
+      const unfoldLines = closed.has(guarded.wrapper) ? [`unfolding specs.${guarded.wrapper.anttName}`] : [];
+      const ugCall = [
+        ugName,
+        patNames(ug.binders),
+        ...guarded.keptHypIndices.map((i) => given[i]!),
+      ].filter(Boolean).join(" ");
+      const bodyLine = `${[declName, patNames(curLaw.binders), ...given].filter(Boolean).join(" ")} = grind (default_tactic, ${ugCall})${limit}`;
+      return { lines: [...ug.lines, sigLine, ...unfoldLines, bodyLine, ""], binders: curLaw.binders };
+    }
+
+    const singleArm = selectSingleArmMatchHelper(curLaw, ir, baseNames);
+    if (singleArm) {
+      const genName = declName === name ? `b2r_law_${slug}__gen` : `${declName}_gen`;
+      const subMentioned = calledDefs([singleArm.subLaw.hypotheses, singleArm.subLaw.conclusion], ir);
+      for (const def of subMentioned) calledDefs(def.body, ir, subMentioned);
+      const subFullOpened = [...subMentioned].filter((d) => closed.has(d));
+      const subBaseHints = baseLemmas.forLaw(subMentioned);
+      const subOpened = selectOpenedDefs(singleArm.subLaw, ir, subFullOpened, closed, callGraph, subBaseHints.length);
+      const sub = emitLemmaDecl(genName, singleArm.subLaw, ir, subOpened, closed, [], subBaseHints, baseNames, limit, `${genName}_`);
+
+      const { given, sigLine, patNames } = wrapper();
+      const wrapOpened = singleArm.wrappers.filter((d) => closed.has(d));
+      const unfoldLines = wrapOpened.length > 0 ? [`unfolding ${wrapOpened.map((d) => `specs.${d.anttName}`).join(" ")}`] : [];
+      const genCall = [genName, patNames(sub.binders), ...given].filter(Boolean).join(" ");
+      const bodyLine = `${[declName, patNames(curLaw.binders), ...given].filter(Boolean).join(" ")} = grind (default_tactic, ${genCall})${limit}`;
+      return { lines: [...sub.lines, sigLine, ...unfoldLines, bodyLine, ""], binders: curLaw.binders };
+    }
+
+    const helperPrefix = declName === name ? `b2r_law_${slug}__` : `${declName}_`;
+    return emitLemmaDecl(declName, curLaw, ir, curOpened, closed, curAbove, curBaseHints, baseNames, limit, helperPrefix);
+  };
+
+  const emitted = emitForLaw(name, law, opened, above, baseHints, true);
+  const sameOrder = emitted.binders.length === law.binders.length &&
+    emitted.binders.every((b, i) => b === law.binders[i]);
   return [
-    `${name} : ${[...binders.map((b) => `(${b.name} : ${anttType(b.type, true)})`), ...[...law.hypotheses, law.conclusion].map((p) => emitAnttProp(p, ir, env))].join(" → ")}`,
-    ...(opened.length ? [`unfolding ${opened.map((d) => `specs.${d.anttName}`).join(" ")}`] : []),
-    ...rows.map(({ pattern, smaller }) =>
-      `${[name, pattern, names(binders.slice(on ? 1 : 0)), ...given].filter(Boolean).join(" ")} = ${prove(smaller.map((x) => `${name} ${x}`))}`),
-    "",
+    ...emitted.lines,
     `pub ${goal} {𝓁} : needs.${goal}-goal {𝓁}`,
-    `${goal} known = ${binders[0] === law.binders[0] ? name : `λ ${names(law.binders)}. ${name} ${names(binders)}`}`,
+    `${goal} known = ${sameOrder ? name : `λ ${names(law.binders)}. ${name} ${names(emitted.binders)}`}`,
     "",
   ];
 }
 
+/** When no recursion induces on a binder, split a small ADT binder whose domain limit checks a word/family length. */
+function lengthLimitSplitBinder(law: IrLaw, ir: IrModule): IrLaw["binders"][number] | undefined {
+  if (!law.limits?.length || !ir.limitDefByName?.size) return;
+  const usesLength = (name: string, seen = new Set<string>()): boolean => {
+    if (seen.has(name)) return false;
+    seen.add(name);
+    const def = ir.limitDefByName?.get(name);
+    if (!def) return false;
+    if (def.returnType.kind === "Nat") return true;
+    return [...def.calls].some((c) => usesLength(c, seen));
+  };
+  for (const lim of law.limits) {
+    if (lim.kind !== "Eq" || lim.lhs.kind !== "Call") continue;
+    if (!usesLength(lim.lhs.fn)) continue;
+    const lastArg = lim.lhs.args[lim.lhs.args.length - 1];
+    if (lastArg?.kind !== "Var") continue;
+    const binder = law.binders.find((b) => b.name === lastArg.name);
+    if (!binder || binder.type.kind !== "Adt") continue;
+    const adt = ir.adtByName.get(binder.type.name);
+    if (adt && adt.ctors.length > 0 && adt.ctors.length <= 8) return binder;
+  }
+}
+
 const lemmaName = (law: IrLaw) => `law-${moduleName(law)}`;
 
-function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningResult, { steps, closed }: SpecPlan): string {
+function emitProofsLibAntt(
+  ir: IrModule,
+  crateName: string,
+  plan: LawPlanningResult,
+  { steps, closed }: SpecPlan,
+  baseNames: ReadonlySet<string>,
+): string {
   const lines: string[] = [];
   const branches = new Map(ir.structural ? ir.defs.map((d) => [d, branchProof(d)]) : []);
   const split = [...branches.values()].some(Boolean);
@@ -1162,12 +1763,15 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
   lines.push("");
   if (ir.structural) {
     const bits = collectUsedPrims(ir).has("F32.bits");
+    const baseLemmas = emitBaseProofLemmas(ir, baseNames, closed);
     lines.push(`use Rattle.${crateName}.crate.needs as needs`, `use Rattle.${crateName}.specs as specs`);
     const helper = bits && floatBits(ir.support!.bits);
     if (helper) lines.push(...helper.proofImports);
     if (ir.laws.length) lines.push(...specImports(ir), "from RattleGenerated.Prelude use \u25cc\u2261\u25cc, \u25cc\u2262\u25cc, \u25cc\u228e\u25cc");
+    if (baseLemmas.lines.length > 0) lines.push("from std.Path use refl");
     if (steps.size) lines.push("", `pub ruleset default_tactic = (with_elements, ${[...steps].map((d) => `specs.${d.anttName}-step`).join(", ")})`);
     if (helper) lines.push("", helper.proof);
+    if (baseLemmas.lines.length > 0) lines.push("", ...baseLemmas.lines);
     lines.push("");
     // A hundred comparisons exceed grind's default four million steps.
     const wide = (d: IrDef) => mentions(d.body, (e) => e.kind === "If" && !!e.literal && literalChain(e).rows.length >= 32);
@@ -1179,28 +1783,54 @@ function emitProofsLibAntt(ir: IrModule, crateName: string, plan: LawPlanningRes
     for (const def of ir.defs) if (closed.has(def) && canReturn(def.body, ir)) {
       prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def], branches.get(def));
     }
-    const proved: { readonly name: string; readonly about: ReadonlySet<IrDef> }[] = [];
-    for (const law of ir.laws) {
+    const callGraph = buildCallGraphIndex(ir, baseNames);
+    const proved: { readonly name: string; readonly about: ReadonlySet<IrDef>; readonly quantified: boolean }[] = [];
+    for (const source of ir.laws) {
+      // All proof strategies, including private helpers, take the domain first.
+      // Keep the original law for witness lookup and the limits for induction.
+      const law = source.limits ? { ...source, hypotheses: [...source.limits, ...source.hypotheses] } : source;
       const about = calledDefs([law.hypotheses, law.conclusion], ir);
       const mentioned = new Set(about);
       // Iterating a set also visits what is added on the way.
       for (const def of mentioned) calledDefs(def.body, ir, mentioned);
-      const opened = [...mentioned].filter((d) => closed.has(d));
-      // A law about one of these functions can lead to another one, and so on.
-      const reached = new Set([...mentioned].filter((d) => d.recursive));
+      const fullOpened = [...mentioned].filter((d) => closed.has(d));
+      const baseHints = baseLemmas.forLaw(mentioned);
+      const opened = selectOpenedDefs(law, ir, fullOpened, closed, callGraph, baseHints.length);
+      // A law about one of these domain functions can lead to another one, and so on.
+      // Avoid cross-linking unrelated laws through ubiquitous Base helpers like String.eq.
+      const domainRec = [...mentioned].filter((d) => d.recursive && !baseNames.has(d.fullName));
+      const reached = new Set(domainRec.length > 0 ? domainRec : [...mentioned].filter((d) => d.recursive));
       const above = new Set<string>();
-      for (let more = true; more;) {
-        more = false;
-        for (const p of proved) if (!above.has(p.name) && [...p.about].some((d) => reached.has(d))) {
-          above.add(p.name);
-          p.about.forEach((d) => reached.add(d));
-          more = true;
+      // A recursive container can need a lemma about just its element
+      // operation (e.g. double Word.not). Use such Base-only lemmas as
+      // leaves: they must not connect unrelated domain functions.
+      if (domainRec.length > 0) {
+        for (const p of proved) {
+          if (!p.quantified) continue;
+          const defs = [...p.about];
+          if (defs.every((d) => baseNames.has(d.fullName)) &&
+              defs.some((d) => d.recursive && mentioned.has(d))) {
+            above.add(p.name);
+          }
         }
       }
-      const placed = plan.witnesses.find((p) => p.law === law);
+      for (let more = true; more;) {
+        more = false;
+        for (const p of proved) {
+          if (!p.quantified || above.has(p.name)) continue;
+          if ([...p.about].some((d) => reached.has(d))) {
+            above.add(p.name);
+            for (const d of p.about) {
+              if (!baseNames.has(d.fullName) && d.recursive) reached.add(d);
+            }
+            more = true;
+          }
+        }
+      }
+      const placed = plan.witnesses.find((p) => p.law === source);
       const goal = placed ? `kernel-${placed.rustName}-returns-clause-${clauseName(law)}` : `laws-${moduleName(law)}-returns`;
-      lines.push(...lawProof(law, ir, goal, opened, [...above], opened.some(wide) ? " steps 12800000" : ""));
-      proved.push({ name: lemmaName(law), about });
+      lines.push(...lawProof(law, ir, goal, opened, closed, [...above], baseHints, baseLemmas, callGraph, baseNames, opened.some(wide) ? " steps 12800000" : ""));
+      proved.push({ name: lemmaName(law), about, quantified: law.binders.length > 0 });
     }
   }
 
@@ -1512,8 +2142,9 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
     case "Ctor": {
       const adt = ir.adtByName.get(expr.adt)!;
       if (adt.empty) throw new Error(`Code that makes a value of the empty type ${expr.adt}`);
+      const turbo = expr.typeArgs?.length ? `::<${expr.typeArgs.map((t) => rustValueType(t, ir.ownedMode)).join(", ")}>` : "";
       if (adt.kind === "enum") {
-        if (expr.args.length === 0) return `${adt.shortName}::${expr.ctor}`;
+        if (expr.args.length === 0) return `${adt.shortName}${turbo}::${expr.ctor}`;
         const ctor = adt.ctors.find(c => c.shortName === expr.ctor);
         const flat = ctx.flat?.has(adt.shortName) ? ctx.flat : undefined;
         const args = expr.args.map((a, i) => {
@@ -1521,13 +2152,13 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           const field = ctor?.fields[i];
           return !flat && field && childField(adt, field, ir.trees) ? `Box::new(${bare(value, ir)})` : bare(value, ir);
         }).join(", ");
-        return `${adt.shortName}::${flat ? flat.maker(adt, expr.ctor) : expr.ctor}(${args})`;
+        return `${adt.shortName}${turbo}::${flat ? flat.maker(adt, expr.ctor) : expr.ctor}(${args})`;
       }
       const ctor = adt.ctors[0]!;
       const fields = ctor.fields
         .map((f, i) => `${f.rustName}: ${bare(emitRustExpr(expr.args[i]!, ctx, indent), ir)}`)
         .join(", ");
-      return `${adt.shortName} { ${fields} }`;
+      return `${adt.shortName}${turbo} { ${fields} }`;
     }
     case "Prim": {
       const a = expr.op === "String.append" ? [] : expr.args.map((x) => emitRustExpr(x, ctx, indent));
@@ -1665,7 +2296,8 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         const assign = tail.params.map((p, i) => `${pad}    ${p} = ${tail.temps[i]};`).join("\n");
         return `{\n${pad}    let (${tail.temps.join(", ")},) = (${argExprs.join(", ")},);\n${assign}\n${pad}    continue;\n${pad}}`;
       }
-      return `${ctx.bangs && expr.bang ? "crate::bang::" : ""}${def.rustName}(${argExprs.join(", ")})`;
+      const turbo = expr.typeArgs?.length ? `::<${expr.typeArgs.map((t) => rustValueType(t, ir.ownedMode)).join(", ")}>` : "";
+      return `${ctx.bangs && expr.bang ? "crate::bang::" : ""}${def.rustName}${turbo}(${argExprs.join(", ")})`;
     }
     case "If": {
       if (expr.literal) {
@@ -1877,8 +2509,11 @@ function lawStatements(ir: IrModule): Map<string, LawStatement> {
     const env = new Map(law.binders.map((b) => [b.name, b.name]));
     statements.set(law.shortName, {
       name: moduleName(law),
-      binders: law.binders.map((b) => ({ name: b.name, type: anttType(b.type, true) })),
-      hypotheses: law.hypotheses.map((h) => emitAnttProp(h, ir, env)),
+      binders: [
+        ...(law.typeParams ?? []).map((name) => ({ name, type: "Type 0" })),
+        ...law.binders.map((b) => ({ name: b.name, type: anttType(b.type, true) })),
+      ],
+      hypotheses: [...(law.limits ?? []), ...law.hypotheses].map((h) => emitAnttProp(h, ir, env)),
       conclusion: emitAnttProp(law.conclusion, ir, env),
     });
   }
@@ -1925,10 +2560,11 @@ function emitWitnessFn(plan: WitnessLawPlan, ir: IrModule): string {
 
   const env = new Map<string, string>();
   for (const b of plan.law.binders) env.set(b.name, b.name);
-  const quantPrefix = plan.law.binders
-    .map((b) => `(${b.name} : ${anttType(b.type, true)}) → `)
-    .join("");
-  const hyps = plan.law.hypotheses.map((h) => emitAnttProp(h, ir, env));
+  const quantPrefix = [
+    ...(plan.law.typeParams ?? []).map((p) => `(${p} : Type 0) → `),
+    ...plan.law.binders.map((b) => `(${b.name} : ${anttType(b.type, true)}) → `),
+  ].join("");
+  const hyps = [...(plan.law.limits ?? []), ...plan.law.hypotheses].map((h) => emitAnttProp(h, ir, env));
   const concl = emitAnttProp(plan.law.conclusion, ir, env);
   const prop = hyps.length === 0 ? concl : `${hyps.join(" → ")} → ${concl}`;
   lines.push(`pub fn ${plan.rustName}()`);
@@ -2047,7 +2683,10 @@ function renameExprVars(e: IrExpr, map: Map<string, string>): IrExpr {
 
 // That a derived clone equals its original rests on the same for each field,
 // which leads nowhere if the types contain each other. So write it out.
-function cloneImpl(adt: IrAdt, ir: IrModule): string[] {
+function cloneImpl(adt: IrAdt, ir: IrModule, flat?: FlatArrays): string[] {
+  const tps = adt.typeParams ?? [];
+  const tyParams = tps.length ? `<${tps.join(", ")}>` : "";
+  const implParams = tps.length ? `<${tps.map((p) => `${p}: Clone`).join(", ")}>` : "";
   const arms = adt.ctors.map((c) => {
     const names = c.fields.map((_, n) => `x${n}`);
     const copies = c.fields.map((f, n) =>
@@ -2057,31 +2696,87 @@ function cloneImpl(adt: IrAdt, ir: IrModule): string[] {
       : `${adt.shortName}::${c.shortName}${parts.length ? `(${parts.join(", ")})` : ""}`;
     return `            ${of(names)} => ${of(copies)},`;
   });
+  if (flat && (flat.has(adt.shortName) || flat.isCells(adt.shortName))) {
+    arms.push(`            ${adt.shortName}::Flat(x0) => ${adt.shortName}::Flat(x0.clone()),`);
+  }
   return [
-    `impl Clone for ${adt.shortName} {`, "    ghost { from Rattle.core.specs.Traits.Clone use always };",
+    `impl${implParams} Clone for ${adt.shortName}${tyParams} {`, "    ghost { from Rattle.core.specs.Traits.Clone use always };",
     "    ghost is_clone = { λ it clone. clone ≡ it };", "    ghost exact = { always };", "", "    #[total]",
-    `    fn clone(&self) -> ${adt.shortName} {`, "        match self {", ...arms, "        }", "    }", "}",
+    `    fn clone(&self) -> ${adt.shortName}${tyParams} {`, "        match self {", ...arms, "        }", "    }", "}",
   ];
 }
 
-// A derived clone states a relation on the fields. A caller that passes
-// the copy to another function needs equality of the whole record.
-function copiedRecords(ir: IrModule): ReadonlySet<string> {
-  const copied = new Set<string>();
-  for (const def of ir.defs) {
-    const records = new Map(def.params.flatMap((p) => p.type.kind === "Adt" && ir.trees?.owned.has(p.type.name) &&
-      ir.adtByName.get(p.type.name)?.kind === "struct" ? [[p.rustName, p.type.name] as const] : []));
-    if (!records.size) continue;
-    for (const e of treeClones(ir, def.params, def.body)?.keys() ?? []) {
-      const record = e.kind === "Var" && records.get(e.name);
-      if (record) copied.add(record);
+// A derived clone states a relation on fields/variants instead of direct
+// equality. Write an exact `impl Clone` (`clone ≡ it`, `exact = always`) when:
+//  - the type belongs to a mutually recursive cycle (derived exactness loops),
+//  - a non-recursive owned monomorphic ADT is cloned (a caller needs equality
+//    of the whole value rather than a fieldwise relation), or
+//  - an owned monomorphic ADT is cloned in or passed to a lexicographic
+//    recursive function (whose `-calls` termination goal needs `clone.result ≡ orig`).
+// Close transitively over owned monomorphic ADT fields so each written `clone`
+// proves `clone ≡ it` directly from exact clones of its fields.
+function exactClones(
+  ir: IrModule,
+  defClones?: ReadonlyMap<string, ReturnType<typeof treeClones>>,
+): ReadonlySet<string> {
+  const exact = new Set<string>(ir.trees?.cycles.keys() ?? []);
+  if (!ir.structural || !ir.trees) return exact;
+  const canWrite = (name: string): IrAdt | undefined => {
+    const adt = ir.adtByName.get(name);
+    if (!adt || adt.empty || adt.typeParams?.length || !ir.trees!.owned.has(name)) return;
+    return adt;
+  };
+  const add = (name: string): void => {
+    if (exact.has(name)) return;
+    const adt = canWrite(name);
+    if (!adt) return;
+    exact.add(name);
+    for (const ctor of adt.ctors) {
+      for (const f of ctor.fields) {
+        for (const dep of adtsInType(f.type)) add(dep);
+      }
+    }
+  };
+  for (const name of [...exact]) {
+    const adt = ir.adtByName.get(name);
+    if (!adt || adt.empty || adt.typeParams?.length) continue;
+    for (const ctor of adt.ctors) {
+      for (const f of ctor.fields) {
+        for (const dep of adtsInType(f.type)) {
+          if (!ir.trees.sizes.has(dep)) add(dep);
+        }
+      }
     }
   }
-  return copied;
+  for (const def of ir.defs) {
+    const clones = defClones?.get(def.shortName) ?? treeClones(ir, def.params, def.body);
+    if (!clones?.size) continue;
+    const lex = def.decreasing === "lexicographic";
+    for (const [, ty] of clones) {
+      if (ty?.kind !== "Adt") continue;
+      if (lex || !ir.trees.sizes.has(ty.name)) add(ty.name);
+    }
+    if (!lex) {
+      mentions(def.body, (e) => {
+        if (e.kind !== "Call" || ir.defByName.get(e.fn)?.decreasing !== "lexicographic") return false;
+        mentions(e.args, (arg) => {
+          const ty = clones.get(arg);
+          if (ty?.kind === "Adt") add(ty.name);
+          return false;
+        });
+        return false;
+      });
+    }
+  }
+  return exact;
 }
 
-function emitAdtRust(adt: IrAdt, ir: IrModule, copied: boolean, flat?: FlatArrays): string {
+function emitAdtRust(adt: IrAdt, ir: IrModule, exactClone: boolean, flat?: FlatArrays): string {
   const lines: string[] = [];
+  const tps = adt.typeParams ?? [];
+  const tyParams = tps.length ? `<${tps.join(", ")}>` : "";
+  const implParams = tps.length ? `<${tps.map((p) => `${p}: Model`).join(", ")}>` : "";
+  const specVal = tps.length ? `specs.${adt.shortName} ${tps.map((p) => `${p}::Value`).join(" ")}` : `specs.${adt.shortName}`;
   // Bend may drop any value; Rattle asks each type to say so.
   const drop = ir.structural ? ", Drop" : "";
   // A recursive drop ends because the value is finite; its size says so.
@@ -2097,11 +2792,10 @@ impl Model for ${adt.shortName} {
     ghost ${adt.shortName} = { λ never. specs.${adt.ctors[0]!.shortName} };
 }`;
   }
-  const cyclic = ir.trees?.cycles.has(adt.shortName) === true;
-  const derive = cyclic || copied ? `#[derive(Drop)]${total}` : ir.trees?.owned.has(adt.shortName) ? `#[derive(Clone${drop})]${total}` : "#[derive(Clone, Copy)]";
+  const derive = exactClone ? `#[derive(Drop)]${total}` : (ir.trees?.owned.has(adt.shortName) || tps.length > 0) ? `#[derive(Clone${drop})]${total}` : "#[derive(Clone, Copy)]";
   if (adt.kind === "enum") {
     lines.push(derive);
-    lines.push(`pub enum ${adt.shortName} {`);
+    lines.push(`pub enum ${adt.shortName}${tyParams} {`);
     for (const c of adt.ctors) {
       if (c.fields.length === 0) {
         lines.push(`    ${c.shortName},`);
@@ -2118,8 +2812,8 @@ impl Model for ${adt.shortName} {
     if (block) lines.push(`    Flat(Vec<${block}>),`);
     lines.push("}");
     lines.push("");
-    lines.push(`impl Model for ${adt.shortName} {`);
-    lines.push(`    ghost Value = { specs.${adt.shortName} };`);
+    lines.push(`impl${implParams} Model for ${adt.shortName}${tyParams} {`);
+    lines.push(`    ghost Value = { ${specVal} };`);
     for (const c of adt.ctors) {
       if (c.fields.length === 0) {
         lines.push(`    ghost ${c.shortName} = { specs.${c.shortName} };`);
@@ -2130,7 +2824,7 @@ impl Model for ${adt.shortName} {
     }
     if (adt.any) lines.push(`    ghost any = { specs.${adt.anyName} };`);
     lines.push("}");
-    if (cyclic) lines.push("", ...cloneImpl(adt, ir));
+    if (exactClone) lines.push("", ...cloneImpl(adt, ir, flat));
     if (flat && item) lines.push("", flat.operations(adt, item));
     if (flat && block) lines.push("", flat.cellOps(adt, block));
     return lines.join("\n");
@@ -2138,20 +2832,20 @@ impl Model for ${adt.shortName} {
 
   const ctor = adt.ctors[0]!;
   lines.push(derive);
-  lines.push(`pub struct ${adt.shortName} {`);
+  lines.push(`pub struct ${adt.shortName}${tyParams} {`);
   for (const f of ctor.fields) {
     lines.push(`    pub ${f.rustName}: ${rustValueType(f.type, false)},`);
   }
   lines.push("}");
   lines.push("");
-  lines.push(`impl Model for ${adt.shortName} {`);
-  lines.push(`    ghost Value = { specs.${adt.shortName} };`);
+  lines.push(`impl${implParams} Model for ${adt.shortName}${tyParams} {`);
+  lines.push(`    ghost Value = { ${specVal} };`);
   const lambdaParams = ctor.fields.map((f) => f.rustName).join(" ");
   lines.push(
     `    ghost ${adt.shortName} = { λ ${lambdaParams}. specs.${ctor.shortName} ${lambdaParams} };`,
   );
   lines.push("}");
-  if (copied) lines.push("", ...cloneImpl(adt, ir));
+  if (exactClone) lines.push("", ...cloneImpl(adt, ir, flat));
   return lines.join("\n");
 }
 
@@ -2276,9 +2970,10 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
     lines.push("");
   }
 
-  const copied = copiedRecords(ir);
+  const defClones = new Map(ir.defs.map((d) => [d.shortName, treeClones(ir, d.params, d.body)]));
+  const exact = exactClones(ir, defClones);
   for (const adt of ir.adts) {
-    lines.push(emitAdtRust(adt, ir, copied.has(adt.shortName), flat));
+    lines.push(emitAdtRust(adt, ir, exact.has(adt.shortName), flat));
     lines.push("");
   }
 
@@ -2313,12 +3008,52 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
   lines.push(...emitListGetHelpers(ir));
   if (collectUsedPrims(ir).has("F32.bits")) lines.push(floatBits(ir.support!.bits).rust);
 
+  const cloneParams = new Map<string, Set<string>>();
+  for (const d of ir.defs) {
+    const needed = new Set<string>();
+    if (d.typeParams?.length) {
+      for (const [, ty] of defClones.get(d.shortName) ?? []) {
+        if (ty) typeVarsInType(ty, needed);
+        else for (const tp of d.typeParams) needed.add(tp);
+      }
+    }
+    cloneParams.set(d.shortName, needed);
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const d of ir.defs) {
+      if (!d.typeParams?.length) continue;
+      const needed = cloneParams.get(d.shortName)!;
+      mentions(d.body, (e) => {
+        if (e.kind === "Call" && e.typeArgs?.length) {
+          const callee = ir.defByName.get(e.fn);
+          const calleeNeeds = callee && cloneParams.get(callee.shortName);
+          if (callee?.typeParams && calleeNeeds?.size) {
+            callee.typeParams.forEach((tp, i) => {
+              if (!calleeNeeds.has(tp)) return;
+              for (const v of typeVarsInType(e.typeArgs![i]!)) {
+                if (!needed.has(v)) {
+                  needed.add(v);
+                  changed = true;
+                }
+              }
+            });
+          }
+        }
+        return false;
+      });
+    }
+  }
+
   for (const def of ir.defs) {
     const owned = ir.ownedMode;
     const needsLt =
       !owned && hasBorrowedType(def.returnType) && def.params.some((p) => hasBorrowedType(p.type));
     const lt = needsLt ? "a" : null;
-    const ltDecl = lt ? "<'a>" : "";
+    const tps = def.typeParams ?? [];
+    const tpBounds = tps.map((p) => cloneParams.get(def.shortName)?.has(p) ? `${p}: Clone` : p);
+    const generics = [...(lt ? [`'${lt}`] : []), ...tpBounds];
+    const ltDecl = generics.length ? `<${generics.join(", ")}>` : "";
     const retRust = rustReturnType(def.returnType, owned, lt);
     const useLoop = Boolean(loops)
       && !hasBorrowedType(def.returnType)
@@ -2345,10 +3080,11 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
     lines.push(`${def.literal === undefined ? "pub " : ""}fn ${def.rustName}${ltDecl}(${paramList}) -> ${retRust}`);
 
     const resRef = returnModelRef(def.returnType, owned);
+    const specArgs = [...tps.map((p) => `${p}::Value`), ...def.params.map((p) => `(${paramModelRef(p.rustName, p.type, owned)})`)];
     const specCall =
-      def.params.length === 0
+      specArgs.length === 0
         ? `specs.${def.anttName}`
-        : `specs.${def.anttName} ${def.params.map((p) => `(${paramModelRef(p.rustName, p.type, owned)})`).join(" ")}`;
+        : `specs.${def.anttName} ${specArgs.join(" ")}`;
     const condition = conditions.get(def.shortName);
     if (condition) {
       lines.push(`    requires fits { ${specCall.replace(`specs.${def.anttName}`, `specs.${condition.anttName}`)} ≡ true }`);
@@ -2363,7 +3099,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
     }
 
     lines.push("{");
-    const clones = treeClones(ir, def.params, def.body);
+    const clones = defClones.get(def.shortName);
     const shared = !ir.structural && copiedArray(ir, clones);
     if (shared) throw new Bend2RattleUnsupportedError(def.shortName, `${shared} holds an array and is used twice, so each use would see what the other writes`);
     const ctx: RustCtx = {
@@ -2417,28 +3153,37 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
   if (ir.structural) lines.push("from RattleGenerated.Prelude use ℕ", "from RattleOwnership.References use RefValue");
   lines.push("");
   if (ir.structural) {
+    const exact = exactClones(ir);
     for (const [name, size] of ir.trees?.sizes ?? []) {
-      lines.push(`abbrev pub kernel-${name}-impl-Drop-drop-size : specs.${name} → ℕ`);
-      lines.push(`kernel-${name}-impl-Drop-drop-size = specs.${size}`);
-      const clone = ir.trees!.cycles.has(name) ? `kernel-impl-Clone-for-${name}-clone` : `kernel-${name}-impl-Clone-clone`;
-      lines.push(`abbrev pub ${clone}-size : RefValue specs.${name} → ℕ`);
-      lines.push(`${clone}-size self = specs.${size} self.now`);
+      const adt = ir.adtByName.get(name);
+      const tps = adt?.typeParams ?? [];
+      const tpSig = tps.length ? `${tps.map((p) => `(${p} : Type 0)`).join(" → ")} → ` : "";
+      const tpArgs = tps.length ? ` ${tps.join(" ")}` : "";
+      const specTy = tps.length ? `(specs.${name}${tpArgs})` : `specs.${name}`;
+      lines.push(`abbrev pub kernel-${name}-impl-Drop-drop-size : ${tpSig}${specTy} → ℕ`);
+      lines.push(`kernel-${name}-impl-Drop-drop-size${tpArgs} = specs.${size}${tpArgs}`);
+      const clone = exact.has(name) ? `kernel-impl-Clone-for-${name}-clone` : `kernel-${name}-impl-Clone-clone`;
+      lines.push(`abbrev pub ${clone}-size : ${tpSig}RefValue ${specTy} → ℕ`);
+      lines.push(`${clone}-size${tpArgs} self = specs.${size}${tpArgs} self.now`);
       lines.push("");
     }
   }
   for (const def of ir.defs) {
     if (!def.recursive) continue;
+    const tps = def.typeParams ?? [];
+    const tpPrefix = tps.length ? `${tps.join(" ")} ` : "";
     const params = def.params.map((p) => p.rustName).join(" ");
     const first = def.params[typeof def.decreasing === "number" ? def.decreasing : 0]!;
     let measure: string;
     if (def.decreasing === "lexicographic") {
-      measure = `specs.${def.anttName}-calls ${params}`;
+      measure = `specs.${def.anttName}-calls ${tpPrefix}${params}`;
     } else if (first.type.kind === "Nat") {
       measure = first.rustName;
     } else if (first.type.kind === "List") {
       measure = `length ${first.rustName}.now`;
     } else if (first.type.kind === "Adt" && ir.trees?.sizes.has(first.type.name)) {
-      measure = `specs.${ir.trees.sizes.get(first.type.name)} ${first.rustName}`;
+      const sizeTps = first.type.typeArgs?.length ? `${first.type.typeArgs.map((a) => anttTypeAtom(a, true)).join(" ")} ` : "";
+      measure = `specs.${ir.trees.sizes.get(first.type.name)} ${sizeTps}${first.rustName}`;
     } else {
       throw new Bend2RattleUnsupportedError(
         def.shortName,
@@ -2446,7 +3191,7 @@ function emitInvariantsAntt(ir: IrModule, crateName: string): string {
       );
     }
     lines.push(`abbrev pub kernel-${def.rustName}-size : given.kernel-${def.rustName}-size-type`);
-    lines.push(`kernel-${def.rustName}-size ${params} = ${measure}`);
+    lines.push(`kernel-${def.rustName}-size ${tpPrefix}${params} = ${measure}`);
     lines.push("");
   }
   return `${lines.join("\n").trimEnd()}\n`;
@@ -2484,7 +3229,7 @@ export function emitRattleCrate(
   files.push({ relPath: "BUILD.bazel", content: buildBazel });
   const specs = specPlan(ir);
   files.push({ relPath: "specs/Lib.antt", content: emitSpecsLibAntt(ir, specs) });
-  files.push({ relPath: "proofs/Lib.antt", content: emitProofsLibAntt(ir, opts.crateName, plan, specs) });
+  files.push({ relPath: "proofs/Lib.antt", content: emitProofsLibAntt(ir, opts.crateName, plan, specs, bundle.baseNames) });
   if (ir.defs.some((d) => d.recursive) || (ir.structural && ir.trees)) {
     files.push({
       relPath: "proofs/Invariants.antt",

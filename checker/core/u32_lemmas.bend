@@ -921,3 +921,54 @@ law char_from_to_u32:
 def char_from_to_u32(c):
   match c:
     case Chr{_}: {==}
+
+# --- One more decimal digit ---
+
+law bin_times_one:
+  for +b: B.Bin
+  {B.bin_to_nat(b) == Nat.mul(B.bin_to_nat(b), 1n) : Nat}
+def bin_times_one(b):
+  Equal.sym(Nat, Nat.mul(B.bin_to_nat(b), 1n), B.bin_to_nat(b), BL.nat_mul_one_r(B.bin_to_nat(b)))
+
+law bin_times_double:
+  for +b: B.Bin
+  for +k: Nat
+  for +c: B.Bin
+  for h: {B.bin_to_nat(c) == Nat.mul(B.bin_to_nat(b), k) : Nat}
+  {B.bin_to_nat(B.bin_shl1(c)) == Nat.mul(B.bin_to_nat(b), Nat.double(k)) : Nat}
+def bin_times_double(b, k, c, h):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_shl1(c)), Nat.double(B.bin_to_nat(c)), Nat.mul(B.bin_to_nat(b), Nat.double(k)),
+    BL.bin_to_nat_cons(False{}, c),
+    Equal.trans(Nat, Nat.double(B.bin_to_nat(c)), Nat.double(Nat.mul(B.bin_to_nat(b), k)), Nat.mul(B.bin_to_nat(b), Nat.double(k)),
+      Equal.cong(Nat, Nat, z => Nat.double(z), B.bin_to_nat(c), Nat.mul(B.bin_to_nat(b), k), h),
+      Equal.sym(Nat, Nat.mul(B.bin_to_nat(b), Nat.double(k)), Nat.double(Nat.mul(B.bin_to_nat(b), k)), BL.nat_mul_double_r(B.bin_to_nat(b), k))))
+
+law bin_times_ten:
+  for +b: B.Bin
+  {B.bin_to_nat(B.bin_mul10(b)) == Nat.mul(B.bin_to_nat(b), 10n) : Nat}
+def bin_times_ten(b):
+  +x = B.bin_to_nat(b)
+  +b2 = B.bin_shl1(b)
+  +b8 = B.bin_shl1(B.bin_shl1(b2))
+  Equal.trans(Nat, B.bin_to_nat(B.bin_add(b2, b8)), Nat.add(B.bin_to_nat(b2), B.bin_to_nat(b8)), Nat.mul(x, 10n),
+    BL.bin_to_nat_add(b2, b8),
+    Equal.trans(Nat, Nat.add(B.bin_to_nat(b2), B.bin_to_nat(b8)), Nat.add(Nat.mul(x, 2n), Nat.mul(x, 8n)), Nat.mul(x, 10n),
+      Equal.trans(Nat, Nat.add(B.bin_to_nat(b2), B.bin_to_nat(b8)), Nat.add(Nat.mul(x, 2n), B.bin_to_nat(b8)), Nat.add(Nat.mul(x, 2n), Nat.mul(x, 8n)),
+        Equal.cong(Nat, Nat, z => Nat.add(z, B.bin_to_nat(b8)), B.bin_to_nat(b2), Nat.mul(x, 2n), bin_times_double(b, 1n, b, bin_times_one(b))),
+        Equal.cong(Nat, Nat, z => Nat.add(Nat.mul(x, 2n), z), B.bin_to_nat(b8), Nat.mul(x, 8n), bin_times_double(b, 4n, B.bin_shl1(b2), bin_times_double(b, 2n, b2, bin_times_double(b, 1n, b, bin_times_one(b)))))),
+      Equal.sym(Nat, Nat.mul(x, 10n), Nat.add(Nat.mul(x, 2n), Nat.mul(x, 8n)), BL.nat_mul_dist_l(x, 2n, 8n))))
+
+law bin_one_more_digit:
+  for +b: B.Bin
+  for +c: U32
+  {B.bin_to_nat(B.bin_add(B.bin_mul10(b), B.bin_sub(B.u32_to_bin(c), B.u32_to_bin(48)))) == Nat.add(Nat.mul(B.bin_to_nat(b), 10n), Nat.sub(U32.to_nat(c), 48n)) : Nat}
+def bin_one_more_digit(b, c):
+  +d = B.bin_sub(B.u32_to_bin(c), B.u32_to_bin(48))
+  Equal.trans(Nat, B.bin_to_nat(B.bin_add(B.bin_mul10(b), d)), Nat.add(B.bin_to_nat(B.bin_mul10(b)), B.bin_to_nat(d)), Nat.add(Nat.mul(B.bin_to_nat(b), 10n), Nat.sub(U32.to_nat(c), 48n)),
+    BL.bin_to_nat_add(B.bin_mul10(b), d),
+    Equal.trans(Nat, Nat.add(B.bin_to_nat(B.bin_mul10(b)), B.bin_to_nat(d)), Nat.add(Nat.mul(B.bin_to_nat(b), 10n), B.bin_to_nat(d)), Nat.add(Nat.mul(B.bin_to_nat(b), 10n), Nat.sub(U32.to_nat(c), 48n)),
+      Equal.cong(Nat, Nat, z => Nat.add(z, B.bin_to_nat(d)), B.bin_to_nat(B.bin_mul10(b)), Nat.mul(B.bin_to_nat(b), 10n), bin_times_ten(b)),
+      Equal.cong(Nat, Nat, z => Nat.add(Nat.mul(B.bin_to_nat(b), 10n), z), B.bin_to_nat(d), Nat.sub(U32.to_nat(c), 48n),
+        Equal.trans(Nat, B.bin_to_nat(d), Nat.sub(B.bin_to_nat(B.u32_to_bin(c)), 48n), Nat.sub(U32.to_nat(c), 48n),
+          BL.bin_to_nat_sub(B.u32_to_bin(c), B.u32_to_bin(48)),
+          Equal.cong(Nat, Nat, z => Nat.sub(z, 48n), B.bin_to_nat(B.u32_to_bin(c)), U32.to_nat(c), Equal.sym(Nat, U32.to_nat(c), B.bin_to_nat(B.u32_to_bin(c)), u32_to_nat_bin(c)))))))

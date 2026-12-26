@@ -6,10 +6,11 @@ import { components } from "./graph.ts";
 import { shareArrays } from "./cells.ts";
 import { sequenceCalls, waitingCalls } from "./applications.ts";
 import { hoistGuardedOperands, mentions } from "./preconditions.ts";
-import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, takesApart, type TreeLayout } from "./recursive.ts";
+import { LawLimitBuilder } from "./law_limits.ts";
+import { childField, decreasingParameter, layoutAdts, checkTreeRecursion, splitWrappedRecursion, takesApart, type TreeLayout } from "./recursive.ts";
 import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit, LiteralPool } from "./string-literals.ts";
-import { freeVariables, isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, telescope, type StructuralCtor } from "./structural.ts";
+import { claimTypeParam, collectNames, freeVariables, isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, substitute, telescope, typeVar, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 export { Bend2RattleUnsupportedError };
 
@@ -25,7 +26,64 @@ export type IrType =
   | { kind: "String" }
   | { kind: "Maybe"; inner: IrType }
   | { kind: "List"; inner: IrType }
-  | { kind: "Adt"; name: string };
+  | { kind: "TypeVar"; name: string }
+  | { kind: "Adt"; name: string; typeArgs?: readonly IrType[] };
+
+export function typeMap(params: readonly string[] | undefined, args: readonly IrType[] | undefined): Map<string, IrType> {
+  const map = new Map<string, IrType>();
+  if (params && args) {
+    for (let i = 0; i < params.length && i < args.length; i++) map.set(params[i]!, args[i]!);
+  }
+  return map;
+}
+
+export function instantiateType(t: IrType, map: ReadonlyMap<string, IrType>): IrType {
+  if (map.size === 0) return t;
+  switch (t.kind) {
+    case "TypeVar":
+      return map.get(t.name) ?? t;
+    case "Maybe":
+      return { kind: "Maybe", inner: instantiateType(t.inner, map) };
+    case "List":
+      return { kind: "List", inner: instantiateType(t.inner, map) };
+    case "Adt":
+      return t.typeArgs?.length
+        ? { kind: "Adt", name: t.name, typeArgs: t.typeArgs.map((a) => instantiateType(a, map)) }
+        : t;
+    default:
+      return t;
+  }
+}
+
+export function typeVarsInType(t: IrType, out: Set<string> = new Set()): Set<string> {
+  switch (t.kind) {
+    case "TypeVar":
+      out.add(t.name);
+      return out;
+    case "Maybe":
+    case "List":
+      return typeVarsInType(t.inner, out);
+    case "Adt":
+      t.typeArgs?.forEach((a) => typeVarsInType(a, out));
+      return out;
+    default:
+      return out;
+  }
+}
+
+export function adtsInType(t: IrType, out: string[] = []): string[] {
+  switch (t.kind) {
+    case "Maybe":
+    case "List":
+      return adtsInType(t.inner, out);
+    case "Adt":
+      out.push(t.name);
+      t.typeArgs?.forEach((a) => adtsInType(a, out));
+      return out;
+    default:
+      return out;
+  }
+}
 
 /** Field types; a user ADT can own a tree in recursive mode. */
 export function isScalarType(t: IrType): boolean {
@@ -54,6 +112,8 @@ export interface IrAdt {
   shortName: string;
   kind: "enum" | "struct";
   ctors: IrAdtCtor[];
+  /** Type parameters when this ADT is polymorphic (e.g. `Queue<A>`). */
+  typeParams?: readonly string[];
   /** Made only by the host, which the target sees as a number. */
   handle?: boolean;
   /** No value exists. Contracts give every type a value all the same, so the one constructor is for the specs. */
@@ -73,8 +133,20 @@ export interface IrAdt {
   };
 }
 
-const sameType = (a: IrType, b: IrType): boolean =>
-  a.kind === b.kind && (a.kind !== "Adt" || (b.kind === "Adt" && a.name === b.name));
+const sameType = (a: IrType, b: IrType): boolean => {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "TypeVar" && b.kind === "TypeVar") return a.name === b.name;
+  if (a.kind === "Adt" && b.kind === "Adt") {
+    if (a.name !== b.name) return false;
+    const aa = a.typeArgs ?? [];
+    const ba = b.typeArgs ?? [];
+    return aa.length === ba.length && aa.every((t, i) => sameType(t, ba[i]!));
+  }
+  if ((a.kind === "Maybe" && b.kind === "Maybe") || (a.kind === "List" && b.kind === "List")) {
+    return sameType(a.inner, b.inner);
+  }
+  return true;
+};
 
 export interface IrParam {
   name: string;
@@ -133,13 +205,13 @@ export type IrExpr =
   | { kind: "ListLit"; items: IrExpr[] }
   | { kind: "ListNil"; elem: IrType }
   | { kind: "ListCons"; elem: IrType; head: IrExpr; tail: IrExpr }
-  | { kind: "Ctor"; adt: string; ctor: string; args: IrExpr[] }
+  | { kind: "Ctor"; adt: string; ctor: string; typeArgs?: readonly IrType[]; args: IrExpr[] }
   | { kind: "Prim"; op: IrPrimitiveOp; args: IrExpr[]; elem?: IrType }
   /**
    * For a lexicographic call, the original patterns through the first smaller argument.
    * `bang` for a source `f!(..)`. It asks for another place to run, and changes no answer.
    */
-  | { kind: "Call"; fn: string; args: IrExpr[]; patternArgs?: readonly string[]; bang?: true }
+  | { kind: "Call"; fn: string; typeArgs?: readonly IrType[]; args: IrExpr[]; patternArgs?: readonly string[]; bang?: true }
   /** `strict` for `Bool.pick`: evaluates both branches before choosing. */
   | { kind: "If"; resultType: IrType; cond: IrExpr; thenBranch: IrExpr; elseBranch: IrExpr; literal?: boolean; strict?: boolean }
   /**
@@ -170,6 +242,7 @@ export interface IrDef {
   shortName: string;
   rustName: string;
   anttName: string;
+  typeParams?: readonly string[];
   params: IrParam[];
   returnType: IrType;
   body: IrExpr;
@@ -264,19 +337,42 @@ function proofParts(def: IrDef, names: StructuralNames): IrDef[] {
 export type IrProp =
   /** `differs` for a law that says `{a != b : T}`. */
   | { kind: "Eq"; lhs: IrExpr; rhs: IrExpr; eqType: IrType; differs?: boolean }
-  | { kind: "Or"; left: IrProp; right: IrProp };
+  | { kind: "Or"; left: IrProp; right: IrProp }
+  | { kind: "And"; left: IrProp; right: IrProp }
+  | { kind: "Exists"; name: string; type: IrType; body: IrProp }
+  | { kind: "ForAll"; name: string; type: IrType; body: IrProp }
+  | { kind: "Implies"; premise: IrProp; body: IrProp }
+  | { kind: "False" }
+  | { kind: "True" }
+  | { kind: "PredCall"; name: string; args: IrExpr[] }
+  | { kind: "PredMatch"; scrutinee: IrExpr; arms: { pattern: IrPattern; body: IrProp }[] };
+
+export interface IrPredicate {
+  fullName: string;
+  shortName: string;
+  anttName: string;
+  params: IrParam[];
+  body: IrProp;
+  calls: Set<string>;
+  recursive: boolean;
+}
 
 export interface IrLawBinder {
   name: string;
   type: IrType;
 }
 
+export type IrLimit = Extract<IrProp, { kind: "Eq" }>;
+
 export interface IrLaw {
   fullName: string;
   shortName: string;
   clauseName?: string;
   rustName?: string;
+  typeParams?: readonly string[];
   binders: IrLawBinder[];
+  /** Domain limits added for U32, Char, Word(n), and compound types holding them. */
+  limits?: IrLimit[];
   hypotheses: IrProp[];
   conclusion: IrProp;
 }
@@ -321,7 +417,12 @@ export interface IrModule {
   specialized: readonly string[];
   /** Generic definitions that nothing uses at a type, so that there is none to translate them for. */
   uncalled?: readonly string[];
+  /** Spec-only Type 0 predicates referenced by laws. */
+  predicates?: IrPredicate[];
   laws: IrLaw[];
+  /** Domain-limit helpers emitted in specs/Lib.antt for structural laws. */
+  limitDefs?: readonly IrDef[];
+  limitDefByName?: ReadonlyMap<string, IrDef>;
   stringLiterals: Map<string, string>;
   usesListLastStr: boolean;
   usesListContainsStr: boolean;
@@ -508,7 +609,7 @@ function deferReturns(def: IrDef, resume: string, step: string, ctor: string): v
 
 export function extractIrModule(
   bundle: LoadedBendBundle,
-  options: { readonly recursive?: boolean; readonly structural?: boolean } = {},
+  options: { readonly recursive?: boolean; readonly structural?: boolean; readonly inlineLaws?: boolean } = {},
   relays: ReadonlySet<string> = new Set(),
   boxed = false,
 ): IrModule {
@@ -532,7 +633,7 @@ export function extractIrModule(
 
 function lowerModule(
   bundle: LoadedBendBundle,
-  options: { readonly recursive?: boolean; readonly structural?: boolean },
+  options: { readonly recursive?: boolean; readonly structural?: boolean; readonly inlineLaws?: boolean },
   relays: ReadonlySet<string>,
   boxed: boolean, closures: boolean,
 ): IrModule {
@@ -638,8 +739,10 @@ function lowerModule(
   };
 
   const rawDefs: [string, BendDef][] = [];
+  const propCandidates: [string, BendDef][] = [];
   const erasedTypeDefs: string[] = [];
   const uncalled: string[] = [];
+  const uncalledFull: string[] = [];
   const erasedTypeFullNames = new Set<string>();
 
   for (const name of orderedNames) {
@@ -648,7 +751,10 @@ function lowerModule(
     if (!tld || tld.$ !== "Def") continue;
     if (tld.x > 0) {
       // Only the instances of a template are definitions.
-      if (!book.tmps[name]) uncalled.push(stripPrefix(name, kernelNamespace));
+      if (!book.tmps[name]) {
+        uncalled.push(stripPrefix(name, kernelNamespace));
+        uncalledFull.push(name);
+      }
       continue;
     }
     if (tld.u && !structural) {
@@ -662,23 +768,68 @@ function lowerModule(
       throw new Bend2RattleUnsupportedError(name, "kernel definition has no body");
     }
     const loweredT = bend.term_lower(tld.T, 0);
-    // A type or a proof is nothing at run time, so no code there can use it.
+    // A type or an equality proof is nothing at run time, so no code there can use it.
     if (isTypeReturn(loweredT) || (structural && (isStatic(loweredT) || structural.isProof(splitAll(loweredT).ret)))) {
       erasedTypeDefs.push(stripPrefix(name, kernelNamespace));
       erasedTypeFullNames.add(name);
       continue;
     }
+    if (structural && structural.isProposition(splitAll(loweredT).ret)) {
+      propCandidates.push([name, tld]);
+      continue;
+    }
     rawDefs.push([name, tld]);
+  }
+  // Drop compound proposition helpers only when no kept runtime definition reaches them.
+  if (propCandidates.length > 0) {
+    const propByName = new Map(propCandidates);
+    const reachable = new Set<string>();
+    const queue = rawDefs.map(([name]) => name);
+    for (let idx = 0; idx < queue.length; idx++) {
+      const def = book.tlds[queue[idx]!];
+      if (def?.$ !== "Def" || !def.v) continue;
+      const refs = new Set<string>();
+      collectNames(bend.term_lower(def.v, 0), refs);
+      for (const ref of refs) {
+        if (reachable.has(ref)) continue;
+        reachable.add(ref);
+        if (propByName.has(ref) || book.tlds[ref]?.$ === "Def") queue.push(ref);
+      }
+    }
+    const keptProps = new Set(propCandidates.filter(([name]) => reachable.has(name)).map(([name]) => name));
+    for (const [name] of propCandidates) {
+      if (!keptProps.has(name)) {
+        erasedTypeDefs.push(stripPrefix(name, kernelNamespace));
+        erasedTypeFullNames.add(name);
+      }
+    }
+    if (keptProps.size > 0) {
+      const keep = new Map<string, BendDef>([...rawDefs, ...propCandidates.filter(([name]) => keptProps.has(name))]);
+      rawDefs.length = 0;
+      for (const name of orderedNames) {
+        const def = keep.get(name);
+        if (def) rawDefs.push([name, def]);
+      }
+    }
   }
 
   /** What `{a != b : T}` stands for: a function from the equation to Empty. */
   const differs = (type: LTerm) => type.$ === "All" && type.A.$ === "Eql" && type.B.$ === "ADT" && type.B.k === "Empty";
+  /** Substitute local `let` abbreviations before normalizing a law proposition. */
+  const unlet = (term: LTerm): LTerm => {
+    let cur = term;
+    while (cur.$ === "Let") {
+      const bindings = cur;
+      cur = freeVariables(bindings.f, (i) => bindings.v[bindings.i.indexOf(i)]);
+    }
+    return cur;
+  };
   /** The equations, or choices of two, that a proposition is made of. Nothing for any other type. */
   const conditions = (term: LTerm): LTerm[] | undefined => {
-    const type = structural!.normalize(term);
+    const type = structural!.normalize(unlet(term));
     if (type.$ === "Eql") return [type];
     if (type.$ === "All") {
-      const denied = { ...type, A: structural!.normalize(type.A), B: structural!.normalize(type.B) };
+      const denied = { ...type, A: structural!.normalize(unlet(type.A)), B: structural!.normalize(unlet(type.B)) };
       return differs(denied) ? [denied] : undefined;
     }
     if (type.$ !== "ADT") return;
@@ -690,7 +841,7 @@ function lowerModule(
     const [left, right] = type.k === "Sigma" ? type.x.slice(-2) : [];
     if (!left || right?.$ !== "Lam" || usesBinder(right.f, right.i)) return;
     // The items of a list can end in Unit, which says nothing.
-    const parts = [left, right.f].map((t) => structural!.normalize(t)).map((t) => (t.$ === "ADT" && t.k === "Unit" ? [] : conditions(t)));
+    const parts = [left, right.f].map((t) => structural!.normalize(unlet(t))).map((t) => (t.$ === "ADT" && t.k === "Unit" ? [] : conditions(t)));
     return parts.every((p) => p !== undefined) && parts.flat().length ? parts.flat() : undefined;
   };
   let levels = 2_000_000;
@@ -715,28 +866,125 @@ function lowerModule(
     const parts = conditions(binder.A);
     if (parts) return parts.reduceRight<LTerm>((B, A) => ({ ...binder, A, B }), rest);
     const record = provedFields(binder.A);
-    if (!record || inside.includes(record.ctor)) return { ...binder, B: rest };
-    const pair = record.ctor === "Tuple";
-    const value: LTerm = { $: "Ctr", k: record.ctor, x: record.fields.map((f) => (conditions(f.A) ? { $: "Rfl" } : { $: "Var", k: f.k, i: f.i })) };
-    bend.notes.set(value, () => binder.A);
-    const whole: LTerm = { $: "App", f: { $: "Lam", k: binder.k, i: binder.i, f: rest }, x: value };
-    return record.fields.reduceRight<LTerm>((B, f) => clause({ ...f, k: pair ? binder.k : `${binder.k}_${f.k}` }, B, pair ? inside : [...inside, record.ctor]), whole);
+    if (record && !inside.includes(record.ctor)) {
+      const pair = record.ctor === "Tuple";
+      const value: LTerm = { $: "Ctr", k: record.ctor, x: record.fields.map((f) => (conditions(f.A) ? { $: "Rfl" } : { $: "Var", k: f.k, i: f.i })) };
+      bend.notes.set(value, () => binder.A);
+      const whole: LTerm = { $: "App", f: { $: "Lam", k: binder.k, i: binder.i, f: rest }, x: value };
+      return record.fields.reduceRight<LTerm>((B, f) => clause({ ...f, k: pair ? binder.k : `${binder.k}_${f.k}` }, B, pair ? inside : [...inside, record.ctor]), whole);
+    }
+    if (structural!.isProposition(binder.A) || structural!.isPredicate(binder.A)) return { ...binder, A: spellOutEnd(binder.A, binder.k), B: rest };
+    return { ...binder, B: rest };
   };
-  const spellOut = (type: LTerm, name: string): LTerm => {
+  const spellOutEnd = (raw: LTerm, name: string): LTerm => {
+    const type = structural!.normalize(unlet(raw));
+    if (structural!.isPredicate(type)) return type;
+    if (type.$ === "Eql") return type;
+    if (type.$ === "ADT" && (type.k === "Empty" || type.k === "Unit")) return type;
+    if (type.$ === "All") {
+      const A = structural!.normalize(unlet(type.A));
+      const B = structural!.normalize(unlet(type.B));
+      const denied = { ...type, A, B };
+      if (differs(denied)) return denied;
+      if (structural!.isProposition(A)) {
+        return { ...type, A: spellOutEnd(A, name), B: spellOutEnd(B, name) };
+      }
+      if (structural!.isProposition(B) || (B.$ === "ADT" && B.k === "Empty")) {
+        return { ...type, B: spellOutEnd(B, name) };
+      }
+    }
+    if (type.$ === "ADT" && type.k === "Either") {
+      const [a, b] = type.x.slice(-2);
+      return { $: "App", f: { $: "App", f: { $: "Ref", k: "Or" }, x: spellOutEnd(a!, name) }, x: spellOutEnd(b!, name) };
+    }
+    if (type.$ === "ADT" && type.k === "Sigma") {
+      const [left, right] = type.x.slice(-2);
+      if (left && right?.$ === "Lam") {
+        if (!usesBinder(right.f, right.i) && structural!.isProposition(left)) {
+          const rhs = structural!.normalize(unlet(right.f));
+          if (rhs.$ === "ADT" && rhs.k === "Unit") return spellOutEnd(left, name);
+          return { ...type, x: [...type.x.slice(0, -2), spellOutEnd(left, name), { ...right, f: spellOutEnd(right.f, name) }] };
+        }
+        if (!structural!.isProposition(left)) {
+          return { ...type, x: [...type.x.slice(0, -2), left, { ...right, f: spellOutEnd(right.f, name) }] };
+        }
+      }
+    }
+    return type;
+  };
+  const spellOut = (raw: LTerm, name: string): LTerm => {
+    const type = unlet(raw);
     const parts = conditions(type);
     if (!parts && type.$ === "All") return clause(type, spellOut(type.B, name));
-    if (parts && parts.length > 1) throw new Bend2RattleUnsupportedError(name, "state each part of its conclusion as a law of its own");
-    const end = structural!.normalize(type);
-    if (!parts && end.$ === "ADT" && end.k === "Sigma") throw new Bend2RattleUnsupportedError(name, "it says that a value exists; say which one instead");
-    return parts?.[0] ?? type;
+    return spellOutEnd(type, name);
   };
-  const lawTypes = lawsNamespace === null ? [] : orderedNames.filter(isLawSymbol).flatMap((name) => {
+  const peelTypeParams = (raw: LTerm): { readonly typeParams: readonly string[]; readonly type: LTerm } => {
+    const typeParams: string[] = [];
+    const tpScope = structural!.names.typeParams();
+    const walk = (term: LTerm): LTerm => {
+      const t = unlet(term);
+      if (t.$ !== "All") return t;
+      const dom = structural!.normalize(unlet(t.A));
+      if (dom.$ === "Qnt") return walk(substitute(t.B, t.i, { $: "Qua", q: { $: "Many" } }));
+      if (dom.$ === "Typ") {
+        const tp = claimTypeParam(t.k, tpScope);
+        typeParams.push(tp);
+        return walk(substitute(t.B, t.i, typeVar(tp)));
+      }
+      return { ...t, B: walk(t.B) };
+    };
+    return { typeParams, type: walk(raw) };
+  };
+  const effectiveLawNs = lawsNamespace ?? (options.inlineLaws && structural ? kernelNamespace : null);
+  const inlineLawNames = options.inlineLaws && structural && lawsNamespace === null
+    ? orderedNames.filter((name) => {
+      if (!isKernelSymbol(name)) return false;
+      const tld = book.tlds[name];
+      if (tld?.$ !== "Def" || tld.l !== true) return false;
+      return structural.isProposition(bend.term_lower(tld.T, 0));
+    })
+    : [];
+  const selectedLaws = lawsNamespace === null ? inlineLawNames : orderedNames.filter(isLawSymbol);
+  const lawTypes = selectedLaws.flatMap((name) => {
     const tld = book.tlds[name];
     if (tld?.$ !== "Def") return [];
-    const type = bend.term_lower(tld.T, 0);
-    return [{ name, type: structural ? spellOut(type, `law ${stripPrefix(name, lawsNamespace)}`) : type }];
+    const rawType = bend.term_lower(tld.T, 0);
+    if (!structural) return [{ name, type: rawType, typeParams: [] }];
+    try {
+      const { typeParams, type } = peelTypeParams(rawType);
+      return [{ name, type: spellOut(type, `law ${stripPrefix(name, lawsNamespace ?? kernelNamespace)}`), typeParams }];
+    } catch (err) {
+      if (lawsNamespace === null && err instanceof Bend2RattleUnsupportedError) return [];
+      throw err;
+    }
   });
-  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays, closures, structural && lawTypes);
+  const collectPredBodies = (terms: readonly LTerm[]): { readonly name: string; readonly type: LTerm }[] => {
+    if (!structural) return [];
+    const seen = new Set<string>();
+    const extra: { readonly name: string; readonly type: LTerm }[] = [];
+    const visit = (node: unknown): void => {
+      if (Array.isArray(node)) { node.forEach(visit); return; }
+      if (typeof node !== "object" || node === null) return;
+      if ("$" in node && node.$ === "Ref" && "k" in node && typeof node.k === "string") {
+        const k = node.k;
+        if (!seen.has(k) && structural.isPredicateDef(k)) {
+          seen.add(k);
+          const def = book.tlds[k];
+          if (def?.$ === "Def" && def.v) {
+            const body = bend.term_lower(def.v, 0);
+            extra.push({ name: k, type: body });
+            visit(body);
+          }
+        }
+        return;
+      }
+      for (const v of Object.values(node)) visit(v);
+    };
+    terms.forEach(visit);
+    return extra;
+  };
+  const predScans = collectPredBodies(lawTypes.map((l) => l.type));
+  const prepared = prepareDefinitions(bundle, rawDefs, structural, relays, closures, structural ? [...lawTypes, ...predScans] : undefined);
   interface Rest {
     readonly resume: string;
     readonly suffix: string;
@@ -766,7 +1014,7 @@ function lowerModule(
   };
   const sigByFullName = new Map<
     string,
-    { shortName: string; rustName: string; anttName: string; params: IrParam[]; returnType: IrType }
+    { shortName: string; rustName: string; anttName: string; typeParams?: readonly string[]; params: IrParam[]; returnType: IrType }
   >();
   /** Positions of proofs and other erased arguments, which structural mode drops. */
   const proofs = new Map<string, readonly boolean[]>();
@@ -779,7 +1027,7 @@ function lowerModule(
   const controls = structural?.names.locals() ?? new Names();
   const nextParam = controls.claim("b2r_next");
   const answerParam = controls.claim("b2r_answer");
-  for (const { name: fullName, type: loweredT, frame, body } of prepared.definitions) {
+  for (const { name: fullName, type: loweredT, typeParams, frame, body } of prepared.definitions) {
     const shortName = structural?.names.sourceName(fullName) ?? stripPrefix(fullName, kernelNamespace);
     const { binders: source, ret } = splitAll(loweredT);
     const isProof = source.map((b) => {
@@ -794,7 +1042,7 @@ function lowerModule(
     if (structural) proofs.set(fullName, isProof);
     const binders = source.filter((_, n) => !isProof[n]);
     const params: IrParam[] = [];
-    const seenParamNames = structural?.names.locals([nextParam, answerParam]) ?? new Names();
+    const seenParamNames = structural?.names.locals([nextParam, answerParam, ...(typeParams ?? [])]) ?? new Names();
     for (const b of binders) {
       if (b.q === "None") {
         throw new Bend2RattleUnsupportedError(
@@ -818,6 +1066,7 @@ function lowerModule(
     sigByFullName.set(fullName, {
       shortName,
       ...targets.get(fullName)!,
+      ...(typeParams?.length && { typeParams }),
       params,
       returnType,
     });
@@ -894,7 +1143,7 @@ function lowerModule(
       case "NatLit": return { kind: "Nat" };
       case "U32Lit": return { kind: "U32" };
       case "F32Lit": return { kind: "F32" };
-      case "Ctor": return { kind: "Adt", name: expr.adt };
+      case "Ctor": return { kind: "Adt", name: expr.adt, ...(expr.typeArgs?.length && { typeArgs: expr.typeArgs }) };
       case "If":
       case "Impossible": return expr.resultType;
       case "Let": return inferType(expr.body);
@@ -952,7 +1201,7 @@ function lowerModule(
   // Bend puts no mark on a value whose type depends on another, but the target
   // does. Add or remove it where such a type meets one of the types it can be.
   const holds = (union: IrAdt | undefined, type: IrType) => union?.ctors.find((c) => sameType(c.fields[0]!.type, type));
-  const convert = (value: IrExpr, expected: IrType | undefined, ctx: string): IrExpr => {
+  const convert = (value: IrExpr, expected: IrType | undefined, ctx: string, callsOut: Set<string>): IrExpr => {
     const actual = expected && structural && inferType(value);
     if (!actual || !expected || sameType(actual, expected)) return value;
     const [into, from] = [structural!.unionOf(expected), structural!.unionOf(actual)];
@@ -960,20 +1209,62 @@ function lowerModule(
     if (into && put) return { kind: "Ctor", adt: into.shortName, ctor: put.shortName, args: [value] };
     const held = holds(from, expected);
     if (from && held) return openUnion(value, from, held, expected, ctx, (v) => v);
-    // A pair can carry two choices. Destructure it once, so neither
-    // projecting nor checking the fields repeats the original computation.
+    // Two instances of the same datatype can hold different representations of
+    // a dependent type. Rebuild each constructor once, converting its fields.
     if (actual.kind === "Adt" && expected.kind === "Adt") {
       const a = structural!.adtByName.get(actual.name);
       const b = structural!.adtByName.get(expected.name);
-      const src = a?.ctors[0], dest = b?.ctors[0];
-      if (a?.kind === "struct" && b?.kind === "struct" && a.fullName === b.fullName &&
-          src && dest && src.fullName === "Tuple" && dest.fullName === src.fullName && src.fields.length === dest.fields.length) {
-        const binds = src.fields.map(() => temporaryNames!.claim(`b2r_value${temporaries++}`));
-        const args = src.fields.map((f, i) => convert(typed({ kind: "Var", name: binds[i]! }, f.type), dest.fields[i]!.type, ctx));
-        return typed({ kind: "Match", scrutinee: value, arms: [{
-          pattern: { kind: "Ctor", adt: a.shortName, ctor: src.shortName, binds },
-          body: { kind: "Ctor", adt: b.shortName, ctor: dest.shortName, args },
-        }] }, expected);
+      if (a && b && a.fullName === b.fullName && !a.handle && !b.handle && !a.empty && !b.empty &&
+          a.ctors.length === b.ctors.length &&
+          a.ctors.every((src, j) => src.fullName === b.ctors[j]!.fullName && src.fields.length === b.ctors[j]!.fields.length)) {
+        const reaches = (root: IrAdt, target: string, seen = new Set<string>()): boolean => {
+          if (seen.has(root.shortName)) return false;
+          seen.add(root.shortName);
+          return root.ctors.some((c) => c.fields.some((f) => {
+            if (f.type.kind !== "Adt") return false;
+            if (f.type.name === target) return true;
+            const child = structural!.adtByName.get(f.type.name);
+            return child ? reaches(child, target, seen) : false;
+          }));
+        };
+        if (reaches(a, a.shortName)) {
+          const fn = `convert.${a.shortName}.to.${b.shortName}`;
+          callsOut.add(fn);
+          if (!structural!.conversions.has(fn)) {
+            const body: Extract<IrExpr, { kind: "Match" }> = { kind: "Match", scrutinee: { kind: "Var", name: "value" }, arms: [] };
+            const inner = new Set<string>();
+            const { rustName, anttName } = structural!.names.fn(fn, fn);
+            structural!.conversions.set(fn, {
+              fullName: fn, shortName: fn, rustName, anttName, body, calls: inner,
+              params: [{ name: "value", rustName: "value", quant: "Lone", type: actual }], returnType: expected, recursive: false,
+            });
+            try {
+              for (const [j, src] of a.ctors.entries()) {
+                const dest = b.ctors[j]!;
+                const binds = src.fields.map((_, n) => `field${n}`);
+                const args = src.fields.map((f, i) => convert(typed({ kind: "Var", name: binds[i]! }, f.type), dest.fields[i]!.type, ctx, inner));
+                body.arms.push({
+                  pattern: { kind: "Ctor", adt: a.shortName, ctor: src.shortName, binds },
+                  body: { kind: "Ctor", adt: b.shortName, ctor: dest.shortName, args },
+                });
+              }
+            } catch (e) {
+              structural!.conversions.delete(fn);
+              throw e;
+            }
+          }
+          return typed({ kind: "Call", fn, args: [value] }, expected);
+        }
+        const arms = a.ctors.map((src, j) => {
+          const dest = b.ctors[j]!;
+          const binds = src.fields.map(() => temporaryNames!.claim(`b2r_value${temporaries++}`));
+          const args = src.fields.map((f, i) => convert(typed({ kind: "Var", name: binds[i]! }, f.type), dest.fields[i]!.type, ctx, callsOut));
+          return {
+            pattern: { kind: "Ctor" as const, adt: a.shortName, ctor: src.shortName, binds },
+            body: { kind: "Ctor", adt: b.shortName, ctor: dest.shortName, args } satisfies IrExpr,
+          };
+        });
+        return typed({ kind: "Match", scrutinee: value, arms }, expected);
       }
     }
     // An expanded callee can be the first place a callback becomes visible.
@@ -983,6 +1274,9 @@ function lowerModule(
       throw new NeedsClosures(ctx, "a caller must wait for a callback");
     }
     const name = (t: IrType) => t.kind === "Adt" ? t.name : t.kind;
+    if (step && step.fullName === "IO.OP") {
+      throw new Bend2RattleUnsupportedError(ctx, `calls a callback or IO operation inside a generic function, producing an effect Step instead of ${name(expected)}; specialize the function to concrete types first`);
+    }
     throw new Bend2RattleUnsupportedError(ctx, `cannot convert ${name(actual)} to ${name(expected)}`);
   };
   const prim = (op: IrPrimitiveOp, ...args: IrExpr[]): IrExpr => ({ kind: "Prim", op, args });
@@ -1022,6 +1316,9 @@ function lowerModule(
     const name = rest.adt.shortName;
     const used = variableNames(body);
     const captured = [...env].filter(([n]) => used.has(n)).map(([name, type]) => ({ name, type }));
+    if (captured.some((c) => typeVarsInType(c.type).size > 0)) {
+      throw new Bend2RattleUnsupportedError(name, "closure inside a generic function cannot capture a generic value; specialize it to concrete types first");
+    }
     const state = structural!.claim(`${name}${rest.adt.ctors.length}`);
     rest.adt.ctors.push({ fullName: state, shortName: state, fields: captured.map((c) => ({ name: c.name, rustName: c.name, type: c.type })) });
     rest.arms.push({ pattern: { kind: "Ctor", adt: name, ctor: state, binds: captured.map((c) => c.name) }, body });
@@ -1162,7 +1459,9 @@ function lowerModule(
     }
     adt.kind = "enum";
     const value = capture(branches, lowerExpr(body, inner, ctx, "runtime", branches.calls, branches.step), scope);
-    return aliases.length ? { kind: "Let", bindings: aliases, body: value } : value;
+    const used = variableNames(value);
+    const kept = aliases.filter((a) => used.has(a.name));
+    return kept.length ? { kind: "Let", bindings: kept, body: value } : value;
   };
 
   // A tagged field can be a function at one index and data at another.
@@ -1179,6 +1478,7 @@ function lowerModule(
   // What several branches of an IO program go on with is a function of its own.
   // It takes the variables that it needs, and the answer if it uses that.
   const joins = new Map<number, { readonly fn: string; readonly captured: readonly IrExpr[]; readonly answer: IrType | undefined; readonly step: IrType }>();
+  const joinDefs = new Set<string>();
   const lowerJoin = (
     [type, rest, branches]: readonly LTerm[], env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
   ): IrExpr => {
@@ -1206,6 +1506,7 @@ function lowerModule(
     };
     defs.push(def);
     defByName.set(def.shortName, def);
+    joinDefs.add(def.shortName);
     joins.set(branches.i, {
       fn: def.shortName, captured: captured.map((c) => typed({ kind: "Var", name: c.name }, c.type)), answer: used.has(bind) ? answer : undefined, step,
     });
@@ -1248,18 +1549,19 @@ function lowerModule(
       throw new Bend2RattleUnsupportedError(ctx, `constructor ${term.k} has ${term.x.length} arguments, not ${ctor.erased.length}`);
     }
     const live = term.x.filter((_, n) => !ctor.erased[n]);
+    const tmap = type.kind === "Adt" && adt.typeParams?.length && type.typeArgs ? typeMap(adt.typeParams, type.typeArgs) : new Map<string, IrType>();
     if (adt.empty) {
-      const n = ctor.fields.findIndex((f) => isEmpty(f.type));
-      return emptyMatch(lowerExpr(live[n]!, env, ctx, mode, callsOut, ctor.fields[n]!.type), type, ctx);
+      const n = ctor.fields.findIndex((f) => isEmpty(instantiateType(f.type, tmap)));
+      return emptyMatch(lowerExpr(live[n]!, env, ctx, mode, callsOut, instantiateType(ctor.fields[n]!.type, tmap)), type, ctx);
     }
     const packed = structural!.packed.get(ctor)?.(term.x);
     const args = live.map((x, n) => {
-      const target = ctor.fields[n]!.type;
+      const target = instantiateType(ctor.fields[n]!.type, tmap);
       const source = packed?.[n] ?? target;
       const value = lowerExpr(x, env, ctx, mode, callsOut, source);
       return packed ? structural!.hide(value, source, target, callsOut, ctx) : value;
     });
-    return { kind: "Ctor", adt: adt.shortName, ctor: ctor.shortName, args };
+    return { kind: "Ctor", adt: adt.shortName, ctor: ctor.shortName, ...(type.kind === "Adt" && type.typeArgs?.length && { typeArgs: type.typeArgs }), args };
   };
 
   const lowerExpr = (
@@ -1271,7 +1573,7 @@ function lowerModule(
       const arity = head.$ === "Ref" ? proofs.get(head.k)?.length ?? NATIVE_OPERATIONS[head.k]?.args?.length : undefined;
       if (term.$ === "Lam" || term.$ === "Mat" || term.$ === "Efq" || (arity !== undefined && args.length < arity)) {
         const choice = functionChoice(adt, ctx);
-        if (choice) return convert(lowerExpr(term, env, ctx, mode, callsOut, choice.fields[0]!.type), expected, ctx);
+        if (choice) return convert(lowerExpr(term, env, ctx, mode, callsOut, choice.fields[0]!.type), expected, ctx, callsOut);
       }
     }
     if (closures && adt && adt.given && term.$ !== "Var" && term.$ !== "Let" && term.$ !== "Ann" && mode === "runtime") {
@@ -1279,7 +1581,7 @@ function lowerModule(
       if (head.$ !== "Ref" || head.k !== PROGRAM) return lowerClosure(term, adt, env, ctx);
     }
     try {
-      return structural?.shown(expected) ?? convert(lowerTerm(term, env, ctx, mode, callsOut, expected), expected, ctx);
+      return structural?.shown(expected) ?? convert(lowerTerm(term, env, ctx, mode, callsOut, expected), expected, ctx, callsOut);
     } catch (error) {
       if (!closures && adt && adt.given && mode === "runtime" && error instanceof Bend2RattleUnsupportedError) {
         throw new NeedsClosures(ctx, "stored function or IO program");
@@ -1530,7 +1832,12 @@ function lowerModule(
         const call = union && choice ? openUnion(value, union, choice, branches.step, ctx, invoke) : invoke(value);
         if (!given.io || tail) return call;
         if (next?.$ !== "Lam" || expected?.kind !== "Adt" || branches.step.kind !== "Adt") {
-          throw new Bend2RattleUnsupportedError(ctx, "stored IO call without a continuation");
+          throw new Bend2RattleUnsupportedError(
+            ctx,
+            mode === "law"
+              ? "cannot compare IO programs directly in a law (IO actions require a host continuation in Rattle); state the law on pure values or keep it in Bend only"
+              : "stored IO call without a continuation; sequence the IO action in a do block or return it directly",
+          );
         }
         const rest = restFor("Frames", expected, given.answer);
         const bind = structural!.names.generated(`bind ${rest.adt.shortName}`, `bind.${rest.suffix}`);
@@ -1762,7 +2069,12 @@ function lowerModule(
       if (type?.kind === "Adt" && structural?.unionOf(type)) {
         throw new Bend2RattleUnsupportedError(ctx, `cannot call a function inside the value-dependent type ${type.name} as a host callback`);
       }
-      throw new NeedsClosures(ctx, `higher-order/indirect call head '${head.$}' is unsupported`);
+      throw new NeedsClosures(
+        ctx,
+        head.$ === "Var"
+          ? "calls an abstract function parameter that was not specialized; instantiate the function or law at concrete functions"
+          : `calls an indirect function expression ('${head.$}') that cannot be specialized; bind it to a concrete function or defunctionalize it into a datatype`,
+      );
     }
 
     if (term.$ === "Lam") {
@@ -1785,8 +2097,14 @@ function lowerModule(
     if (!sig) {
       throw new Bend2RattleUnsupportedError(ctx, `unsupported function call '${fnName}' (arity ${args.length})`);
     }
+    const nTypes = sig.typeParams?.length ?? 0;
+    const typeArgs = nTypes ? args.slice(0, nTypes).map((a) => parseType(a, ctx)) : undefined;
+    const valueArgs = nTypes ? args.slice(nTypes) : args;
+    const tmap = typeMap(sig.typeParams, typeArgs);
+    const paramTypes = sig.params.map((p) => instantiateType(p.type, tmap));
+    const retType = instantiateType(sig.returnType, tmap);
     const isProof = proofs.get(fnName);
-    const live = args.filter((_, n) => !isProof?.[n]);
+    const live = valueArgs.filter((_, n) => !isProof?.[n]);
     if (live.length !== sig.params.length) {
       throw new Bend2RattleUnsupportedError(
         ctx,
@@ -1797,30 +2115,31 @@ function lowerModule(
     // the caller's precondition; there is no Empty value to pass on.
     if (structural && live.some((arg, n) => {
       const type = arg.$ === "Var" && variableTypes.get(arg.i);
-      return type && structural.unionOf(type) && isEmpty(sig.params[n]!.type);
+      return type && structural.unionOf(type) && isEmpty(paramTypes[n]!);
     })) {
-      const value = structural.inhabitant(sig.returnType);
-      if (value) return { kind: "Impossible", value, resultType: sig.returnType };
+      const value = structural.inhabitant(retType);
+      if (value) return { kind: "Impossible", value, resultType: retType };
     }
     callsOut.add(sig.shortName);
     const frame = frames.get(fnName);
     const call = (position = -1, child?: IrExpr) => typed({
       kind: "Call", fn: sig.shortName,
+      ...(typeArgs?.length && { typeArgs }),
       args: live.map((a, i) => i === position && child ? child : frame && i === live.length - 1 && a.$ === "Lam"
         ? lowerRest(frame, a, env, ctx, mode)
-        : lowerExpr(a, env, ctx, mode, callsOut, sig.params[i]!.type)),
+        : lowerExpr(a, env, ctx, mode, callsOut, paramTypes[i]!)),
       ...(bang && { bang: true }),
-    }, sig.returnType);
+    }, retType);
     // Open a tagged child outside the recursive call. Both termination
     // checks can then see the subterm bound by the pattern.
     if (structural && fnName === ctx) {
       for (const [i, arg] of live.entries()) {
         const type = arg.$ === "Var" && variableTypes.get(arg.i);
         const union = type && structural.unionOf(type);
-        const held = union && holds(union, sig.params[i]!.type);
+        const held = union && holds(union, paramTypes[i]!);
         if (union && held) {
           const value = lowerExpr(arg, env, ctx, mode, callsOut);
-          return openUnion(value, union, held, sig.returnType, ctx, (child) => call(i, child));
+          return openUnion(value, union, held, retType, ctx, (child) => call(i, child));
         }
       }
     }
@@ -2011,8 +2330,9 @@ function lowerModule(
             : branch(handler, [{ kind: "Nat" }], ([bind]) => ({ kind: "NatSucc", bind: bind! }));
         }
         const { adt, ctor } = structural!.ctor(type, ctorKey, ctx);
+        const tmap = type.kind === "Adt" && adt.typeParams?.length && type.typeArgs ? typeMap(adt.typeParams, type.typeArgs) : new Map<string, IrType>();
         let next = 0;
-        const fields = ctor.erased.map((gone) => (gone ? null : ctor.fields[next++]!.type));
+        const fields = ctor.erased.map((gone) => (gone ? null : instantiateType(ctor.fields[next++]!.type, tmap)));
         return branch(handler, fields, (binds) => ({ kind: "Ctor", adt: adt.shortName, ctor: ctor.shortName, binds }));
       });
       if (fallback.$ === "Lam") {
@@ -2121,13 +2441,14 @@ function lowerModule(
       shortName: sig.shortName,
       rustName: sig.rustName,
       anttName: sig.anttName,
+      ...(sig.typeParams?.length && { typeParams: sig.typeParams }),
       params: sig.params,
       returnType: sig.returnType,
       body,
       calls,
       recursive: false,
     };
-    if (structural) {
+    if (structural && !def.typeParams?.length) {
       for (const part of proofParts(def, structural.names)) {
         defs.push(part);
         defByName.set(part.shortName, part);
@@ -2135,6 +2456,7 @@ function lowerModule(
     }
     defs.push(def);
     defByName.set(def.shortName, def);
+    joinDefs.add(def.shortName);
   }
   const generated = (shortName: string, params: IrParam[], returnType: IrType, body: IrExpr, calls: Set<string>): IrDef => {
     const def = { fullName: shortName, shortName, ...structural!.names.fn(shortName, shortName), params, returnType, body, calls, recursive: false };
@@ -2167,6 +2489,14 @@ function lowerModule(
     returns.set(frame, ctor);
     return ctor;
   };
+  const isUnsafe = (def: IrDef): boolean => {
+    const tld = book.tlds[prepared.source(def.fullName)];
+    return tld?.$ === "Def" && tld.u === true;
+  };
+  const noDescent = (def: IrDef): string =>
+    isUnsafe(def)
+      ? "marked @unsafe in Bend; no parameter or lexicographic order decreases in every recursive call, so rewrite it to recurse on a smaller argument without @unsafe"
+      : "no parameter or lexicographic order decreases in every recursive call; rewrite the recursion on a strictly shrinking argument";
   const resuming = new Map<string, Rest>();
   if (closures && structural) {
     const outside = new Set<string>();
@@ -2180,7 +2510,7 @@ function lowerModule(
     for (const def of defs) {
       if (prepared.entries.has(def.fullName)) for (const p of def.params) input(p.type);
       if (def.calls.has(def.shortName) && decreasingParameter(def) === undefined) {
-        throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call; rewrite the recursion on a strictly shrinking argument");
+        throw new Bend2RattleUnsupportedError(def.shortName, noDescent(def));
       }
     }
     for (const rs of requests.values()) for (const r of rs) input(r.answer);
@@ -2253,7 +2583,8 @@ function lowerModule(
       const resume = resuming.get(name);
       if (!original || (!resume && !waiting.has(original.shortName))) continue;
       const result = results.get(original.shortName);
-      const suspended = resume || (result && structural.program(result));
+      const suspended = resume || (result && structural.program(result))
+        || (original.returnType.kind === "Adt" && structural.adtByName.get(original.returnType.name)?.fullName === "IO.OP");
       const step = frame?.step ?? (suspended ? original.returnType : result && structural.step({ $: "App", f: { $: "Ref", k: "IO" }, x: result }, name));
       if (step?.kind !== "Adt") throw new Bend2RattleUnsupportedError(name, "unknown callback step");
       def.returnType = step;
@@ -2403,16 +2734,62 @@ function lowerModule(
       }
     }
   }
+  // A join shared across branches before a recursive IO call can form a cycle
+  // with its caller. Defer entry to the join through a continue step.
+  if (structural && joinDefs.size) {
+    for (;;) {
+      const cycle = groups().find((group) => group.length > 1 && group.some((n) => joinDefs.has(n)));
+      if (!cycle) break;
+      const joinName = cycle.find((n) => joinDefs.has(n))!;
+      const joinDef = defByName.get(joinName)!;
+      if (joinDef.returnType.kind !== "Adt") break;
+      const step = joinDef.returnType;
+      const [first, ...others] = joinDef.params;
+      const valueParam = first ?? { name: "unit", rustName: "unit", type: { kind: "Nat" as const } };
+      continueAction ??= structural.names.generated("frame return", CONTINUE);
+      const action = { action: continueAction, label: `Continue${typeName(valueParam.type)}In`, params: [valueParam], answer: valueParam.type };
+      const scope = new Map(others.map((p) => [p.rustName, p.type]));
+      const callArgs: IrExpr[] = first
+        ? [answerParam, ...scope.keys()].map((name) => ({ kind: "Var", name }))
+        : [];
+      const rest = restFor("After", step, valueParam.type);
+      const state = capture(rest, { kind: "Call", fn: joinName, args: callArgs }, scope);
+      rest.calls.add(joinName);
+      const deferred = (args: readonly IrExpr[]): IrExpr =>
+        request(action, step, () => ({ ...state, args: first ? args.slice(1) : [] }), () => [first ? args[0]! : { kind: "NatLit", value: 0n }]);
+      for (const member of cycle) {
+        if (member === joinName) continue;
+        const def = defByName.get(member)!;
+        if (!def.calls.has(joinName)) continue;
+        const rewrite = (e: IrExpr): IrExpr => {
+          switch (e.kind) {
+            case "Let": return { ...e, body: rewrite(e.body) };
+            case "If": return { ...e, thenBranch: rewrite(e.thenBranch), elseBranch: rewrite(e.elseBranch) };
+            case "Match": return { ...e, arms: e.arms.map((a) => ({ ...a, body: rewrite(a.body) })) };
+            case "Call": return e.fn === joinName ? deferred(e.args) : e;
+            default: return e;
+          }
+        };
+        def.body = rewrite(def.body);
+        if (mentions(def.body, (e) => e.kind === "Call" && e.fn === joinName)) {
+          throw new Bend2RattleUnsupportedError(def.shortName, "IO join called inside another expression");
+        }
+        def.calls.delete(joinName);
+      }
+      if (!defByName.has(rest.resume)) entry(rest, rest);
+    }
+  }
   for (const def of structural?.conversions.values() ?? []) {
     if (seenRust.has(def.rustName) || seenAntt.has(def.anttName)) throw new Bend2RattleUnsupportedError(def.shortName, "conversion name collision");
     seenRust.add(def.rustName);
     seenAntt.add(def.anttName);
     defs.push(def);
     defByName.set(def.shortName, def);
+    joinDefs.add(def.shortName);
   }
 
   // A group of one recurses only if it calls itself.
-  const recursiveGroups = groups()
+  let recursiveGroups = groups()
     .filter((group) => group.length > 1 || defByName.get(group[0]!)!.calls.has(group[0]!));
   if ((frames.size || closures) && recursiveGroups.some((group) => group.length > 1)) {
     throw new Bend2RattleUnsupportedError("IO", "mutually recursive calls remain after returning through frames");
@@ -2420,23 +2797,189 @@ function lowerModule(
   for (const member of recursiveGroups.flat()) {
     const def = defByName.get(member)!;
     if (def.params.length === 0) {
-      throw new Bend2RattleUnsupportedError(member, "recursive functions must take their structurally decreasing argument first");
+      throw new Bend2RattleUnsupportedError(
+        member,
+        isUnsafe(def)
+          ? "marked @unsafe in Bend; it recurses with no argument that gets smaller on each call, so add a decreasing parameter (such as fuel or a datatype) without @unsafe"
+          : "recursive functions must take their structurally decreasing argument first",
+      );
     }
     def.recursive = true;
   }
 
+  const predicates: IrPredicate[] = [];
+  const predByFullName = new Map<string, IrPredicate>();
+  const lowerPredBody = (
+    term: LTerm,
+    env: Map<number, string>,
+    ctx: string,
+    callsOut: Set<string>,
+    predCalls: Set<string>,
+  ): IrProp => {
+    if (term.$ === "Ann") return lowerPredBody(term.x, env, ctx, callsOut, predCalls);
+    if (term.$ === "Let") {
+      const bindings = term;
+      return lowerPredBody(freeVariables(bindings.f, (i) => bindings.v[bindings.i.indexOf(i)]), env, ctx, callsOut, predCalls);
+    }
+    if (term.$ === "App") {
+      if (term.f.$ === "Lam") return lowerPredBody(substitute(term.f.f, term.f.i, term.x), env, ctx, callsOut, predCalls);
+      const { head, args } = unapply(term);
+      if (head.$ === "Mat") {
+        if (args.length < 1) throw new Bend2RattleUnsupportedError(ctx, "match without scrutinee");
+        const scrut = lowerExpr(args[0]!, env, ctx, "law", callsOut);
+        const type = typeOf(scrut, ctx);
+        const extra = args.slice(1);
+        const { branches, fallback } = flattenMatchChain(head);
+        const branch = (handler: LTerm, fields: readonly (IrType | null)[], build: (binds: string[]) => IrPattern) => {
+          const { binds, body } = peelLambdas(handler, fields.length);
+          const inner = new Map(env);
+          const live: string[] = [];
+          for (const [n, b] of binds.entries()) {
+            const field = fields[n];
+            if (!field) continue;
+            const name = localName(b.name, inner);
+            inner.set(b.i, name);
+            variableTypes.set(b.i, field);
+            live.push(name);
+          }
+          return { pattern: build(live), body: lowerPredBody(applyExtraArgs(body, extra), inner, ctx, callsOut, predCalls) };
+        };
+        const arms = branches.map(({ ctorKey, handler }) => {
+          if (type.kind === "Bool") return branch(handler, [], () => ({ kind: "Bool", value: ctorKey === "True" }));
+          if (type.kind === "Nat") {
+            return ctorKey === "Zero" ? branch(handler, [], () => ({ kind: "NatZero" }))
+              : branch(handler, [{ kind: "Nat" }], ([bind]) => ({ kind: "NatSucc", bind: bind! }));
+          }
+          const { adt, ctor } = structural!.ctor(type, ctorKey, ctx);
+          const tmap = type.kind === "Adt" && adt.typeParams?.length && type.typeArgs ? typeMap(adt.typeParams, type.typeArgs) : new Map<string, IrType>();
+          let next = 0;
+          const fields = ctor.erased.map((gone) => (gone ? null : instantiateType(ctor.fields[next++]!.type, tmap)));
+          return branch(handler, fields, (binds) => ({ kind: "Ctor", adt: adt.shortName, ctor: ctor.shortName, binds }));
+        });
+        if (fallback.$ === "Lam") {
+          const inner = new Map(env);
+          const bind = localName(fallback.k, inner);
+          inner.set(fallback.i, bind);
+          variableTypes.set(fallback.i, type);
+          arms.push({ pattern: { kind: "Wildcard", bind }, body: lowerPredBody(applyExtraArgs(fallback.f, extra), inner, ctx, callsOut, predCalls) });
+        } else if (fallback.$ !== "Efq") {
+          throw new Bend2RattleUnsupportedError(ctx, `unsupported predicate match fallback '${fallback.$}'`);
+        }
+        return { kind: "PredMatch", scrutinee: scrut, arms };
+      }
+    }
+    return lowerProp(term, env, ctx, callsOut, predCalls);
+  };
+  const lowerPredicate = (fullName: string, ctx: string): IrPredicate => {
+    const existing = predByFullName.get(fullName);
+    if (existing) return existing;
+    const tld = book.tlds[fullName];
+    if (tld?.$ !== "Def" || !tld.v || !structural) {
+      throw new Bend2RattleUnsupportedError(ctx, `cannot lower predicate '${fullName}'`);
+    }
+    const shortName = structural.names.sourceName(fullName);
+    const local = structural.names.local(fullName);
+    const anttName = structural.names.specs.name(JSON.stringify([fullName]), toAnttIdent(local));
+    const predType = bend.term_lower(tld.T, 0);
+    const { binders } = splitAll(predType);
+    const seenParamNames = structural.names.locals([nextParam, answerParam]);
+    const params: IrParam[] = binders.map((b, i) => ({
+      name: b.name,
+      rustName: seenParamNames.claim(b.name === "_" ? `arg${i}` : toSnakeIdent(b.name)),
+      quant: b.q,
+      type: parseType(b.typeTerm, `${shortName}(${b.name})`),
+    }));
+    const predCalls = new Set<string>();
+    const pred: IrPredicate = {
+      fullName,
+      shortName,
+      anttName,
+      params,
+      body: { kind: "True" },
+      calls: predCalls,
+      recursive: false,
+    };
+    predByFullName.set(fullName, pred);
+    const savedVarTypes = new Map(variableTypes);
+    const env = new Map<number, string>();
+    const paramVars: Extract<LTerm, { $: "Var" }>[] = params.map((p, i) => {
+      const id = (levels += 1000) + i;
+      env.set(id, p.rustName);
+      variableTypes.set(id, p.type);
+      return { $: "Var", k: p.rustName, i: id };
+    });
+    prepared.scope({ name: fullName, type: predType, body: predType });
+    const rawBody = prepared.normalize(paramVars.reduce<LTerm>((f, x) => ({ $: "App", f, x }), bend.term_lower(tld.v, 0)));
+    const runtimeCalls = new Set<string>();
+    pred.body = lowerPredBody(rawBody, env, shortName, runtimeCalls, predCalls);
+    variableTypes.clear();
+    for (const [k, v] of savedVarTypes) variableTypes.set(k, v);
+    pred.recursive = predCalls.has(shortName);
+    predicates.push(pred);
+    return pred;
+  };
   const sayable = (type: IrType, equation: boolean, ctx: string): void => {
     const missing = bundle.lawsProved ? undefined : structural?.lacks(type, equation);
     if (missing) throw new Bend2RattleUnsupportedError(ctx, `Rattle does not have ${missing}, so the law would say less there; prove it in Bend first`);
+  };
+  const limitBuilder = structural ? new LawLimitBuilder(bundle, structural) : undefined;
+  const nestedDomains: { binder: Extract<IrProp, { kind: "Exists" | "ForAll" }>; limits?: IrLimit[] }[] = [];
+  let lawTypeParams: readonly string[] = [];
+  const domain = (
+    term: LTerm, binder: IrLawBinder, env: Map<number, string>, ctx: string, calls: Set<string>, reusable: boolean,
+  ) => {
+    const added = limitBuilder?.binderLimits(term, binder.name, binder.type, (idxTerm, local, expectedType) => {
+      const merged = new Map(env);
+      for (const [lvl, expr] of local) if (expr.kind === "Var") merged.set(lvl, expr.name);
+      return lowerExpr(idxTerm, merged, `${ctx} index`, "law", calls, expectedType ?? { kind: "Nat" });
+    }, ctx) ?? [];
+    const checked = reusable ? limitBuilder?.checkedIndices(added) : undefined;
+    const widened = structural?.widens(term, ctx, checked);
+    if (widened) {
+      throw new Bend2RattleUnsupportedError(ctx,
+        `Rattle widens binder ${binder.name} by erasing ${widened}, so a true Bend law could become false there`);
+    }
+    sayable(binder.type, false, ctx);
+    return added;
   };
   const lowerProp = (
     term: LTerm,
     env: Map<number, string>,
     ctx: string,
     callsOut: Set<string>,
+    predCalls?: Set<string>,
   ): IrProp => {
-    if (term.$ === "Ann") return lowerProp(term.x, env, ctx, callsOut);
-    if (term.$ === "All" && differs(term)) return { ...lowerProp(term.A, env, ctx, callsOut), differs: true } as IrProp;
+    if (term.$ === "Ann") return lowerProp(term.x, env, ctx, callsOut, predCalls);
+    if ((term.$ === "ADT" || term.$ === "Ref") && term.k === "Empty") return { kind: "False" };
+    if ((term.$ === "ADT" || term.$ === "Ref") && term.k === "Unit") return { kind: "True" };
+    if (term.$ === "All") {
+      if (differs(term)) {
+        const eq = lowerProp(term.A, env, ctx, callsOut, predCalls);
+        if (eq.kind !== "Eq") throw new Bend2RattleUnsupportedError(ctx, "expected an equation before negation");
+        return { ...eq, differs: true };
+      }
+      if (structural?.isProposition(term.A) || structural?.isPredicate(term.A)) {
+        return {
+          kind: "Implies",
+          premise: lowerProp(term.A, env, ctx, callsOut, predCalls),
+          body: lowerProp(term.B, env, ctx, callsOut, predCalls),
+        };
+      }
+      if (structural && (structural.isProposition(term.B) || structural.isPredicate(term.B) || (term.B.$ === "ADT" && (term.B.k === "Empty" || term.B.k === "Unit")))) {
+        const bType = parseType(term.A, `${ctx} binder ${term.k}`);
+        const safeName = structural.names.locals([...env.values(), ...lawTypeParams]).claim(toAnttIdent(term.k));
+        const inner = new Map(env).set(term.i, safeName);
+        variableTypes.set(term.i, bType);
+        const binder: IrProp = {
+          kind: "ForAll",
+          name: safeName,
+          type: bType,
+          body: lowerProp(term.B, inner, ctx, callsOut, predCalls),
+        };
+        nestedDomains.push({ binder, limits: domain(term.A, binder, env, `${ctx} binder ${term.k}`, callsOut, term.q.$ === "Many") });
+        return binder;
+      }
+    }
     if (term.$ === "Eql") {
       const eqType = structural ? structural.resolve(term.T, ctx) : parseIrType(term.T, `${ctx} eq type`, kernelNamespace, knownAdts);
       sayable(eqType, true, ctx);
@@ -2449,77 +2992,150 @@ function lowerModule(
       if (head.$ === "Ref" && head.k === "Or" && args.length === 2) {
         return {
           kind: "Or",
-          left: lowerProp(args[0]!, env, ctx, callsOut),
-          right: lowerProp(args[1]!, env, ctx, callsOut),
+          left: lowerProp(args[0]!, env, ctx, callsOut, predCalls),
+          right: lowerProp(args[1]!, env, ctx, callsOut, predCalls),
         };
+      }
+      if (head.$ === "Ref" && head.k === "Pair" && args.length === 2) {
+        return {
+          kind: "And",
+          left: lowerProp(args[0]!, env, ctx, callsOut, predCalls),
+          right: lowerProp(args[1]!, env, ctx, callsOut, predCalls),
+        };
+      }
+      if (structural && head.$ === "Ref" && structural.isPredicateDef(head.k)) {
+        const pred = lowerPredicate(head.k, ctx);
+        if (args.length !== pred.params.length) {
+          throw new Bend2RattleUnsupportedError(ctx, `predicate '${pred.shortName}' arity mismatch (${args.length} vs ${pred.params.length})`);
+        }
+        predCalls?.add(pred.shortName);
+        const loweredArgs = args.map((a, i) => lowerExpr(a, env, ctx, "law", callsOut, pred.params[i]!.type));
+        return { kind: "PredCall", name: pred.shortName, args: loweredArgs };
+      }
+    }
+    if (term.$ === "ADT" && term.k === "Sigma") {
+      const [left, right] = term.x.slice(-2);
+      if (left && right?.$ === "Lam") {
+        if (!usesBinder(right.f, right.i) && (structural?.isProposition(left) || structural?.isPredicate(left))) {
+          return {
+            kind: "And",
+            left: lowerProp(left, env, ctx, callsOut, predCalls),
+            right: lowerProp(right.f, env, ctx, callsOut, predCalls),
+          };
+        }
+        if (!structural?.isProposition(left) && !structural?.isPredicate(left)) {
+          const wType = parseType(left, `${ctx} witness ${right.k}`);
+          const safeName = structural?.names.locals([...env.values(), ...lawTypeParams]).claim(toAnttIdent(right.k)) ?? toAnttIdent(right.k);
+          const inner = new Map(env).set(right.i, safeName);
+          variableTypes.set(right.i, wType);
+          const binder: IrProp = {
+            kind: "Exists",
+            name: safeName,
+            type: wType,
+            body: lowerProp(right.f, inner, ctx, callsOut, predCalls),
+          };
+          nestedDomains.push({ binder, limits: domain(left, binder, env, `${ctx} witness ${right.k}`, callsOut, false) });
+          return binder;
+        }
       }
     }
     throw new Bend2RattleUnsupportedError(ctx, `unsupported law proposition shape '${term.$}'`);
   };
 
   const laws: IrLaw[] = [];
-  if (lawsNamespace !== null) {
+  if (effectiveLawNs !== null) {
     const clauses = lawNames();
     const functions = lawNames();
-    for (const { name, type } of lawTypes) {
-      const shortName = stripPrefix(name, lawsNamespace);
-      const loweredT = prepared.normalize(type);
-      const env = new Map<number, string>();
-      const binders: IrLawBinder[] = [];
-      const hypotheses: IrProp[] = [];
-      const callsOut = new Set<string>();
+    for (const { name, type, typeParams } of lawTypes) {
+      const shortName = stripPrefix(name, effectiveLawNs);
+      const lowerOne = (): IrLaw => {
+        lawTypeParams = typeParams;
+        if (structural) prepared.scope({ name, type, body: type, ...(typeParams.length && { typeParams }) });
+        const loweredT = prepared.normalize(type);
+        const env = new Map<number, string>();
+        const binders: IrLawBinder[] = [];
+        const limits: IrLimit[] = [];
+        const hypotheses: IrProp[] = [];
+        const callsOut = new Set<string>();
 
-      let cur = loweredT;
-      while (cur.$ === "All" && !differs(cur)) {
-        if (
-          cur.A.$ === "Eql" || differs(cur.A) ||
-          (cur.A.$ === "App" &&
-            unapply(cur.A).head.$ === "Ref" &&
-            (unapply(cur.A).head as { k: string }).k === "Or")
-        ) {
-          hypotheses.push(lowerProp(cur.A, env, `law ${shortName} hyp ${cur.k}`, callsOut));
-        } else {
-          let bType: IrType;
-          try {
-            bType = parseType(cur.A, `law ${shortName} binder ${cur.k}`);
-          } catch (error) {
-            if (error instanceof Bend2RattleUnsupportedError) {
-              const tv = /\bno target type for '([A-Za-z_]\w*)\^-\d+'/.exec(error.message);
-              if (tv) {
-                throw new Bend2RattleUnsupportedError(
-                  `law ${shortName} binder ${cur.k}`,
-                  `polymorphic type '${tv[1]}' cannot be used in a law; state the law for concrete types instead (such as Nat or Bool)`,
-                );
+        let cur = loweredT;
+        while (cur.$ === "All" && !differs(cur)) {
+          const head = cur.A.$ === "App" ? unapply(cur.A).head : undefined;
+          // A family choosing only Unit or Empty still constrains its index.
+          // A linear or erased value cannot supply the extra index check.
+          const proposition = structural?.isProposition(cur.A);
+          const predicate = structural?.isPredicate(cur.A);
+          if (structural && predicate && !proposition && cur.q.$ !== "Many") {
+            const widened = structural.widens(cur.A, `law ${shortName} binder ${cur.k}`);
+            if (widened) throw new Bend2RattleUnsupportedError(`law ${shortName}`,
+              `Rattle widens binder ${cur.k} by erasing ${widened}, so a true Bend law could become false there`);
+          }
+          if (cur.A.$ === "Eql" || differs(cur.A) || (head?.$ === "Ref" && head.k === "Or") ||
+              proposition || predicate) {
+            try {
+              hypotheses.push(lowerProp(cur.A, env, `law ${shortName} hyp ${cur.k}`, callsOut));
+            } catch (e) {
+              if (e instanceof Bend2RattleUnsupportedError && e.message.includes("unsupported law proposition shape")) {
+                throw new Bend2RattleUnsupportedError(`law ${shortName}`, `cannot state condition ${cur.k === "_" ? "(anonymous)" : cur.k} in Rattle; rewrite it using equations, Or, &, exs, for-all, or a safe value-indexed predicate, or keep this law in Bend only`);
               }
+              throw e;
             }
-            throw error;
+          } else {
+            const context = `law ${shortName} binder ${cur.k}`;
+            let bType: IrType;
+            try {
+              bType = parseType(cur.A, context);
+            } catch (error) {
+              if (error instanceof Bend2RattleUnsupportedError) {
+                const tv = /\bno target type for '([A-Za-z_]\w*)\^-\d+'/.exec(error.message);
+                if (tv) {
+                  throw new Bend2RattleUnsupportedError(
+                    context,
+                    `polymorphic type '${tv[1]}' cannot be used in a law; state the law for concrete types instead (such as Nat or Bool)`,
+                  );
+                }
+              }
+              throw error;
+            }
+            const taken = [...env.values(), ...typeParams];
+            const safeName = (structural?.names.locals(taken) ?? new Names(taken)).claim(toAnttIdent(cur.k));
+            const binder = { name: safeName, type: bType };
+            limits.push(...domain(cur.A, binder, env, context, callsOut, cur.q.$ === "Many"));
+            binders.push(binder);
+            env.set(cur.i, safeName);
+            variableTypes.set(cur.i, bType);
           }
-          if (structural?.isProposition(cur.A)) {
-            throw new Bend2RattleUnsupportedError(`law ${shortName}`, `cannot state the condition ${cur.k}; use equations, and join them with Or or &`);
-          }
-          sayable(bType, false, `law ${shortName} binder ${cur.k}`);
-          const safeName = (structural?.names.locals(env.values()) ?? new Names(env.values())).claim(toAnttIdent(cur.k));
-          binders.push({ name: safeName, type: bType });
-          env.set(cur.i, safeName);
-          variableTypes.set(cur.i, bType);
+          cur = cur.B;
         }
-        cur = cur.B;
+        const conclusion = lowerProp(cur, env, `law ${shortName} conclusion`, callsOut);
+        if (structural && [...callsOut].some((fn) => !defByName.has(fn) && !literals?.defines(fn))) {
+          throw new Bend2RattleUnsupportedError(`law ${shortName}`, "it calls a function of a type that no function of the kernel takes; add a concrete helper in the kernel or use concrete types and instantiate the law at concrete functions");
+        }
+        return {
+          fullName: name,
+          shortName,
+          ...(structural && {
+            clauseName: clauses.claim(toAnttIdent(shortName)),
+            rustName: functions.claim(toSnakeIdent(shortName)),
+          }),
+          ...(typeParams.length > 0 && { typeParams }),
+          binders,
+          ...(limits.length > 0 && { limits }),
+          hypotheses,
+          conclusion,
+        };
+      };
+      if (lawsNamespace === null && options.inlineLaws) {
+        const before = nestedDomains.length;
+        try {
+          laws.push(lowerOne());
+        } catch (err) {
+          if (!(err instanceof Bend2RattleUnsupportedError)) throw err;
+          nestedDomains.length = before;
+        }
+      } else {
+        laws.push(lowerOne());
       }
-      const conclusion = lowerProp(cur, env, `law ${shortName} conclusion`, callsOut);
-      if (structural && [...callsOut].some((fn) => !defByName.has(fn) && !literals?.defines(fn))) {
-        throw new Bend2RattleUnsupportedError(`law ${shortName}`, "it calls a function of a type that no function of the kernel takes; add a concrete helper in the kernel or use concrete types");
-      }
-      laws.push({
-        fullName: name,
-        shortName,
-        ...(structural && {
-          clauseName: clauses.claim(toAnttIdent(shortName)),
-          rustName: functions.claim(toSnakeIdent(shortName)),
-        }),
-        binders,
-        hypotheses,
-        conclusion,
-      });
     }
   }
 
@@ -2543,8 +3159,10 @@ function lowerModule(
         adt.anyName = structural.names.specs.claim(`b2r_any_${adt.shortName}`);
       }
     }
-    for (const def of defs) {
-      if (!def.recursive) continue;
+    let splitAny = false;
+    for (let idx = 0; idx < defs.length; idx++) {
+      const def = defs[idx]!;
+      if (!def.recursive || def.decreasing !== undefined) continue;
       const order = decreasingParameter(def);
       const name = prepared.source(def.fullName);
       const settled = relays.has(name) || !prepared.folds(name);
@@ -2552,21 +3170,85 @@ function lowerModule(
         def.decreasing = order;
         continue;
       }
-      if (settled) throw new Bend2RattleUnsupportedError(def.shortName, "no parameter or lexicographic order decreases in every recursive call; rewrite the recursion on a strictly shrinking argument");
+      if (settled) {
+        const split = splitWrappedRecursion(def, adtByName, layout.trees, (ctor, params, body) => {
+          const workerName = structural.names.generated(`case ${def.shortName} ${ctor}`, `${def.shortName}.case.${ctor}`);
+          return {
+            fullName: workerName,
+            shortName: workerName,
+            ...structural.names.fn(workerName, workerName),
+            ...(def.typeParams?.length && { typeParams: def.typeParams }),
+            params,
+            returnType: def.returnType,
+            body,
+            calls: new Set(),
+            recursive: false,
+          };
+        });
+        if (split) {
+          splitAny = true;
+          for (const worker of split.workers) {
+            defs.splice(++idx, 0, worker);
+            defByName.set(worker.shortName, worker);
+          }
+          continue;
+        }
+        throw new Bend2RattleUnsupportedError(def.shortName, noDescent(def));
+      }
       // This function has others folded into it, but it only hands on what one
       // of them takes apart. That one has to stand for the recursion, so that
       // the definitions open one argument at a time. Start again.
       return lowerModule(bundle, options, new Set([...relays, name]), boxed, closures);
     }
+    if (splitAny) {
+      recursiveGroups = groups()
+        .filter((group) => group.length > 1 || defByName.get(group[0]!)!.calls.has(group[0]!));
+    }
   }
-  uncalled.push(...prepared.uncalled().map((name) => stripPrefix(name, kernelNamespace)));
+  const moreUncalled = prepared.uncalled();
+  uncalled.push(...moreUncalled.map((name) => stripPrefix(name, kernelNamespace)));
+  uncalledFull.push(...moreUncalled);
   if (structural && defs.length === 0 && uncalled.length > 0) {
-    throw new Bend2RattleUnsupportedError(uncalled.join(", "), "generic, and nothing uses it at a type; call it from a concrete function or specialize its types");
+    const hints = uncalledFull.slice(0, 3).map((fullName) => {
+      const short = stripPrefix(fullName, kernelNamespace);
+      const tld = book.tlds[fullName];
+      if (tld?.$ !== "Def") return `${short}(...)`;
+      const { binders } = splitAll(bend.term_lower(tld.T, 0));
+      const args = binders.map((b, i) => {
+        const tmpl = i < tld.x ? "~" : "";
+        if (b.typeTerm.$ === "Qnt") return `${tmpl}&2`;
+        if (b.typeTerm.$ === "Typ") return `${tmpl}Nat`;
+        if (structural.isFunction(b.typeTerm)) return `${tmpl}<${b.name}: ${bend.term_show(b.typeTerm)}>`;
+        return `${tmpl}${b.name}`;
+      });
+      return `${short}(${args.join(", ")})`;
+    });
+    const more = uncalledFull.length > 3 ? ", ..." : "";
+    throw new Bend2RattleUnsupportedError(
+      uncalled.join(", "),
+      `generic, and nothing uses it at a type; call it from a concrete function or specialize its types. You can add a concrete wrapper calling it (for example ${hints.join(", ")}${more})`,
+    );
   }
   const lost = [...prepared.lostMarks(), ...lostMarks].map((name) => {
     const source = prepared.source(name);
     return structural?.names.sourceName(source) ?? stripPrefix(source, kernelNamespace);
   });
+  const limitResult = structural && limitBuilder
+    ? limitBuilder.finalize([...laws, ...nestedDomains], structural.names.specs, [
+        ...defs.map((d) => d.anttName),
+        ...defs.flatMap((d) => d.params.map((p) => p.rustName)),
+        ...laws.flatMap((l) => l.binders.map((b) => b.name)),
+        ...laws.flatMap((l) => l.typeParams ?? []),
+        ...nestedDomains.map(({ binder }) => binder.name),
+      ])
+    : undefined;
+  // A witness must satisfy its domain. A universal only assumes it. Neither
+  // check can be hoisted past the binder that introduces the checked value.
+  for (const { binder, limits } of nestedDomains) {
+    if (limits) binder.body = limits.reduceRight<IrProp>((body, limit) => binder.kind === "Exists"
+      ? { kind: "And", left: limit, right: body }
+      : { kind: "Implies", premise: limit, body }, binder.body);
+  }
   const ir: IrModule = {
     adts: layout.adts,
     ...(lost.length > 0 && { lostMarks: [...new Set(lost)].sort() }),
@@ -2576,6 +3258,7 @@ function lowerModule(
       structural: true, renamed: structural.names.renamed, anttNames: new Set(defs.map((d) => d.anttName)),
       support: structural.names.support(defs.flatMap((d) => d.params.map((p) => p.rustName))),
     }),
+    ...(limitResult && limitResult.defs.length > 0 && { limitDefs: limitResult.defs, limitDefByName: limitResult.byName }),
     ...(continueAction && { continueAction }),
     ...(requests.size > 0 && { programs: [...requests].map(([step, r]) => ({ step, requests: r })) }),
     adtByName,
@@ -2584,6 +3267,7 @@ function lowerModule(
     defByName,
     erasedTypeDefs,
     specialized: prepared.finish(),
+    ...(predicates.length > 0 && { predicates: dependencyOrder(predicates) }),
     laws,
     stringLiterals,
     usesListLastStr,

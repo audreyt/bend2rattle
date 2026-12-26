@@ -6,16 +6,53 @@ import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
+import { formatProveResult, parseProveArgs, proveCrate } from "./prove.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
 import { compileWasm, wasmModule } from "./wasm.ts";
+import anttLock from "../antt.lock.json" with { type: "json" };
 import manifest from "../package.json" with { type: "json" };
 
-const usage = `usage: bend2rattle setup
-       bend2rattle --structural --kernel FILE.bend --out DIR [options]
+const usage = `usage: b2r setup [--antt]
+       b2r demo
+       b2r prove DIR [options]
+       b2r mathlib PROJECT --mathlib DIR --crate DIR [options]
+       b2r lean --kernel FILE.bend [--laws FILE.bend] [--proof PROOF.bend] --out FRESH_DIR [--check] [--json]
+       b2r --structural --kernel FILE.bend --out DIR [options]
+
+The bend2rattle package installs both b2r and its alias bend2rattle.
 
 setup downloads the Bend compiler that this version is made for, and checks it. Do this once.
+Add --antt to also fetch, verify and build the pinned AnTT prover (needs git and Rust ${anttLock.rust_toolchain},
+~51 MB in cache plus ~1.5 GB temporary build space, ~8 min on first build).
+After setup, run demo to see Bend check a transfer law's translation and reject a change. No Rattle needed.
 
+prove checks specs/Lib.antt and proves the laws in DIR with AnTT alone (macOS and Linux, ARM and x86-64).
+  --proof FILE|DIR        also check your own AnTT theorem file(s) against DIR/specs/Lib.antt
+  --kernel FILE.bend      re-emit from FILE.bend and verify DIR/specs/Lib.antt matches
+  --laws FILE.bend        with --kernel, also verify law statements in DIR/proofs/Lib.antt match
+  --native-ext EXT,...    native extensions (default: nat; char and string are off)
+  --no-native             disable all native extensions
+  --no-cache              recheck every dependency without the AnTT cache
+  --json                  print results as JSON
+
+mathlib checks a prepared local AnTT project and its imports without a cache.
+  --crate DIR [--kernel FILE [--laws FILE | --source-laws FILE]]   repeat per crate
+  --laws FILE             rebuild the spec and check standalone law proofs
+  --source-laws FILE      rebuild the spec only; do not prove the laws
+  --allow-axioms A,B      approve the project's exact axiom list (default: none)
+  --native-ext EXT,...    approve the project's exact native list (default: none)
+  See docs/mathlib.md for paths, source checks and limits.
+
+lean emits dependency-free Lean 4.37.1 (B2R.lean), runs elaboration and axiom checks, and publishes to a fresh directory.
+  --kernel FILE.bend      Bend kernel source file (required)
+  --laws FILE.bend        Bend laws file (without --proof, Lean proves laws independently)
+  --proof PROOF.bend      Bend proof file only (requires --laws; never Lean proofs)
+  --out FRESH_DIR         fresh output directory (or existing directory with --check)
+  --check                 compare --out against fresh emission byte for byte and recheck
+  --json                  print results as JSON
+
+Translation options:
   --structural            translate the whole language; without it, only a small part
   --read-back             have Bend prove that the result says the same, or write nothing
   --laws FILE.bend        translate these laws too
@@ -75,13 +112,13 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (!options.has(arg)) {
       if (!arg.startsWith("-")) {
-        throw new TypeError(`Unexpected positional argument: ${arg}. Pass input with --kernel FILE.bend --out DIR (run bend2rattle --help for usage).`);
+        throw new TypeError(`Unexpected positional argument: ${arg}. Pass input with --kernel FILE.bend --out DIR (run b2r --help for usage).`);
       }
-      throw new TypeError(`Unknown CLI option: ${arg}. Run bend2rattle --help to see supported options.`);
+      throw new TypeError(`Unknown CLI option: ${arg}. Run b2r --help to see supported options.`);
     }
     const value = argv[++i];
     if (!value || value.startsWith("--")) {
-      throw new TypeError(`Option ${arg} requires a value. Run bend2rattle --help for usage.`);
+      throw new TypeError(`Option ${arg} requires a value. Run b2r --help for usage.`);
     }
     map.set(arg, value);
   }
@@ -173,7 +210,7 @@ async function readBack(files: readonly OutputFile[], kernel: string, laws: stri
     for (const line of formatAttribution(report)) console.log(line);
     console.log(summary(report));
     return readdirSync(join(dir, "roundtrip")).sort().map((name) => {
-      const relPath = join("roundtrip", name);
+      const relPath = `roundtrip/${name}`;
       return { relPath, content: readFileSync(join(dir, relPath), "utf8") };
     });
   } finally {
@@ -270,10 +307,38 @@ if (import.meta.main) {
   const argv = process.argv.slice(2);
   if (argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);
   await (async () => {
+    if (argv[0] === "lean") {
+      process.exitCode = await (await import("./lean_cli.ts")).leanCli(argv.slice(1));
+      return;
+    }
     if (argv.length === 0 || argv.includes("-h") || argv.includes("--help")) return console.log(usage);
-    if (argv.length === 1) {
-      if (argv[0] === "setup") return await setup();
-      if (argv[0] === "--version" || argv[0] === "-V") return console.log(manifest.version);
+    if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-V")) return console.log(manifest.version);
+    if (argv[0] === "setup") {
+      if (argv.length === 1) return await setup();
+      if (argv.length === 2 && (argv[1] === "--antt" || argv[1] === "antt")) return await setup({ antt: true });
+      throw new TypeError(`Invalid setup arguments: ${argv.slice(1).join(" ")} (expected setup or setup --antt)`);
+    }
+    if (argv[0] === "mathlib") {
+      process.exitCode = await (await import("./mathlib.ts")).mathlibCli(argv.slice(1));
+      return;
+    }
+    if (argv[0] === "prove") {
+      let opts;
+      try {
+        opts = parseProveArgs(argv.slice(1));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exitCode = 2;
+        return;
+      }
+      const result = await proveCrate(opts);
+      console.log(opts.json ? JSON.stringify(result, null, 2) : formatProveResult(result));
+      process.exitCode = result.exitCode;
+      return;
+    }
+    if (argv[0] === "demo") {
+      if (argv.length !== 1) throw new TypeError("The demo takes no arguments. Run b2r demo.");
+      return await (await import("./demo.ts")).demo(runBend2Rattle);
     }
     const args = parseArgs(argv);
     const summary = await runBend2Rattle(args);
@@ -286,7 +351,7 @@ if (import.meta.main) {
       for (const { name, reason } of summary.wasm.leftOut) console.log(`NOT IN WASM ${name}: ${reason}`);
       for (const { fn, reason } of summary.wasm.kernels) console.log(reason ? `NOT ON THE GPU ${fn}: ${reason}` : `ON THE GPU ${fn}`);
     }
-    if (summary.uncalled) console.log(`LEFT OUT ${summary.uncalled.join(", ")}: generic, and nothing uses it at a type`);
+    if (summary.uncalled) console.log(`LEFT OUT ${summary.uncalled.join(", ")}: generic template, and nothing uses it at concrete types (add a wrapper calling it to include it)`);
   })().catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

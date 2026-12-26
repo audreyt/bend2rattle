@@ -4,7 +4,7 @@ import { subst } from "./book.ts";
 import { reject } from "./source.ts";
 import { io, live } from "./types.ts";
 
-export type Value = { text: string; type: string; wrapped?: string; erased?: boolean; empty?: boolean; cycle?: string; inline?: boolean };
+export type Value = { text: string; type: string; wrapped?: string; erased?: boolean; typeVar?: boolean; empty?: boolean; cycle?: string; inline?: boolean };
 export type Scope = Map<string, Value>;
 export const boundNames = (scope: Scope) => [...scope.values()].filter((v) => !v.inline).map((v) => v.text);
 export const app = (head: string, xs: string[]) => `${head}(${xs.join(", ")})`;
@@ -68,6 +68,17 @@ export function select(c: Catalog, d: Definition, xs: Expr[], used?: Set<string>
   return reduce(c, instance(c, d, xs.map((x) => x.head === "let" ? reduce(c, x) : x), used));
 }
 
+// The checked unpack model always produces WCon at width 32. Its fields
+// are not necessarily Bend's fields: the target canonicalizes NaNs.
+export function floatWord(c: Catalog, test: Expr) {
+  const [width, bits] = test.args;
+  if (c.models.get(test.head) !== "unpack" || test.args.length !== 2 ||
+      width?.head !== "32" || width.args.length || !bits ||
+      c.models.get(bits.head) !== "bits" || bits.args.length !== 1) return;
+  const x = bits.args[0]!;
+  if (!x.args.length) return { x, models: [test.head, bits.head] };
+}
+
 export function arms(spec: Specs, e: Expr) {
   const rows = e.args.slice(1).map((a) => ({ pattern: a.args[0]!, body: a.args[1]! }));
   const key = rows[0]?.pattern.head ?? reject("empty elim");
@@ -103,7 +114,21 @@ export function reduce(c: Catalog, e: Expr): Expr {
 export function cases(c: Catalog, clause: Clause): Clause[] {
   const { patterns } = clause;
   const body = reduce(c, clause.body);
-  if (body.head !== "elim") return [{ patterns, body }];
+  if (body.head !== "elim") {
+    // Applying a function selected by Bool.pick can put the case split
+    // inside an operand. Check both values of that input, not just the
+    // branch that reduces in the original expression.
+    const branch = body.args.find((arg) => arg.head === "elim" && arg.args[0]?.args.length === 0 &&
+      patterns.some((p) => p.head === arg.args[0]?.head && !p.args.length && !c.byCtor.has(p.head)));
+    if (branch && arms(c.specs, branch).type === "Bool") {
+      const name = branch.args[0]!.head;
+      return ["true", "false"].map((tag) => {
+        const env = new Map([[name, expr(tag)]]);
+        return { patterns: patterns.map((p) => replace(p, env)), body: replace(body, env, c.byCtor) };
+      });
+    }
+    return [{ patterns, body }];
+  }
   const test = body.args[0]!;
   const word = c.models.get(test.head) === "unpack" && test.args.length === 2 && test.args[0]?.head === "32" && !test.args[0].args.length;
   const x = word ? test.args[1]! : test;
@@ -183,26 +208,36 @@ export function bind(c: Catalog, p: Expr, t: string, scope: Scope, split = true)
   }));
 }
 
-export function obligation(c: Catalog, fn: Function, row: Clause) {
+export function obligation(c: Catalog, fn: Function, row: Clause): { scope: Scope; lhs: string; type: string; law: (name: string, rhs: string, left?: string, env?: Scope) => string } {
+  if (fn.caseWrap) {
+    const { parent, wrap } = fn.caseWrap;
+    return obligation(c, parent, { ...row, patterns: wrap(row.patterns) });
+  }
   const scope: Scope = new Map();
   const bindings = new Map(fn.fixed);
   const hidden = new Map<string, string>();
   const xs = [...fn.prefix];
   let n = 0;
+  const patternVars = new Set(row.patterns.flatMap(leaves).filter((v) => v !== "_" && !c.byCtor.has(v)));
   for (const p of fn.params) {
     const t = subst(p.type, bindings);
     let x = fn.fixed.get(p.name);
+    const anttTp = !x ? fn.typeParamOf?.get(p.name) : undefined;
     if (!x) {
-      if (live(p)) {
+      if (anttTp) {
+        x = anttTp;
+        scope.set(anttTp, { text: x, type: t, erased: p.erased, typeVar: true });
+      } else if (live(p)) {
         const pat = row.patterns[n++]!;
         x = bind(c, pat, t, scope);
-      }
-      else {
-        x = bind(c, expr(p.name), t, scope);
+      } else {
+        const fresh = patternVars.has(p.name) ? `static_${scope.size}` : p.name;
+        x = bind(c, expr(fresh), t, scope);
         hidden.set(x, p.erased ? "-" : "");
       }
     }
     bindings.set(p.name, x);
+    if (anttTp) bindings.set(anttTp, x);
     xs.push(x);
   }
   const result = subst(fn.result, bindings);

@@ -2,12 +2,14 @@ import { afterAll, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { compiler, type Book } from "../book.ts";
+import { compiler, Source, type Book } from "../book.ts";
+import { checkLawHeader, checkLawsProof } from "../crate.ts";
 import { roundtrip } from "../roundtrip.ts";
 import { checkLawsCore } from "./laws.ts";
+import { stripLeadingImportBase } from "./spec_common.ts";
 
 const REPO = resolve(dirname(import.meta.path), "../..");
-const CORE_BEND = join(dirname(import.meta.path), "laws_core.bend");
+const core = (name: string) => readFileSync(join(import.meta.dir, name), "utf8");
 const LOCK = join(REPO, "bend-compiler.lock.json");
 const CLI = join(REPO, "src/cli.ts");
 
@@ -77,15 +79,17 @@ function makeCrate(
 }
 
 // ===========================================================================
-// 1. Standalone trusted core (`laws_core.bend`)
+// 1. The trees of the trusted core, without a crate table
 // ===========================================================================
 
-test("laws_core.bend checks standalone with zero holes and zero @unsafe", async () => {
-  const src = readFileSync(CORE_BEND, "utf8");
+test("the trees of laws_core.bend have no hole and no @unsafe, and refuse a forged tree", async () => {
+  const src = core("laws_core.bend");
+  const path = join(scratch, "Trees.bend");
+  writeFileSync(path, `import Base\n${stripLeadingImportBase(core("syntax.bend"))}\n${core("contracts.bend").split("# --- An item and the specification ---")[0]}\n${src.split("# --- What src/laws.rt says ---")[0]}`);
   expect(src).not.toContain("@unsafe");
   expect(src).not.toContain("sorry");
   const book = forkBook(engine.base);
-  await engine.bend.book_load(book, CORE_BEND, "", new Map(engine.seen));
+  await engine.bend.book_load(book, path, "", new Map(engine.seen));
   engine.bend.book_valid(book, engine.base.order.length);
   expect(book.hols).toBe(0);
   for (const [k, d] of Object.entries(book.tlds)) {
@@ -97,12 +101,20 @@ test("laws_core.bend checks standalone with zero holes and zero @unsafe", async 
   const check = forkBook(book);
   const done = check.order.length;
   engine.bend.parse_book(check, "", `
-law forged_upn_rejected:
-  {term_reads(Ap{Nm{"up"}, Em{}, Nm{"n"}}, 0n) == False{} : Bool}
-def forged_upn_rejected(): {==}
+law one_blank_for_many:
+  {one_blank("up\\n    n  m", False{}) == show_to(Ap{Ap{Nm{"up"}, Nm{"n"}}, Nm{"m"}}, "") : String}
+def one_blank_for_many(): {==}
+
+law no_blank_is_not_one:
+  {String.eq(one_blank("upn", False{}), show_to(Ap{Nm{"up"}, Nm{"n"}}, "")) == False{} : Bool}
+def no_blank_is_not_one(): {==}
+
+law forged_comment_rejected:
+  {side_reads(Op{"//", Nm{"x"}, Nm{"y"}}) == False{} : Bool}
+def forged_comment_rejected(): {==}
 
 law forged_prec_rejected:
-  {term_reads(Op{"*", Sp{1n}, Op{"+", Sp{1n}, Nm{"x"}, Sp{1n}, Nu{"1"}}, Sp{1n}, Nu{"2"}}, 0n) == False{} : Bool}
+  {side_reads(Op{"*", Op{"+", Nm{"x"}, Nu{"1"}}, Nu{"2"}}) == False{} : Bool}
 def forged_prec_rejected(): {==}
 
 law hidden_cond_in_type_rejected:
@@ -114,15 +126,15 @@ law arrow_in_type_rejected:
 def arrow_in_type_rejected(): {==}
 
 law character_read:
-  {term_reads(Ap{Nm{"SCon"}, Sp{1n}, Nu{"97"}}, 0n) == True{} : Bool}
+  {side_reads(Ap{Nm{"SCon"}, Nu{"97"}}) == True{} : Bool}
 def character_read(): {==}
 
 law character_above_32_bits_rejected:
-  {term_reads(Ap{Nm{"SCon"}, Sp{1n}, Nu{"4294967393"}}, 0n) == False{} : Bool}
+  {side_reads(Ap{Nm{"SCon"}, Nu{"4294967393"}}) == False{} : Bool}
 def character_above_32_bits_rejected(): {==}
 
 law computed_character_rejected:
-  {term_reads(Ap{Nm{"specs.SCon"}, Sp{1n}, Pa{Op{"*", Sp{1n}, Nu{"99999"}, Sp{1n}, Nu{"99999"}}}}, 0n) == False{} : Bool}
+  {side_reads(Ap{Nm{"specs.SCon"}, Pa{Op{"*", Nu{"99999"}, Nu{"99999"}}}}) == False{} : Bool}
 def computed_character_rejected(): {==}
 
 law plus_only_marks_a_container:
@@ -131,6 +143,43 @@ def plus_only_marks_a_container(): {==}
 `, "", {});
   engine.bend.book_valid(check, done);
 });
+
+test("Bend refuses a tree of another law, also if the text of the file agrees with it", async () => {
+  const { kernel, laws, crate } = getExample("lists");
+  const workDir = join(scratch, "forged-tree");
+  mkdirSync(workDir);
+  const honest = await checkLawsCore(engine, kernel, laws, crate, { workDir });
+  expect(honest.errors).toEqual([]);
+  const proof = readFileSync(honest.proofFile!, "utf8");
+  const ask = async (text: string) => {
+    const path = join(workDir, "Asked.bend");
+    writeFileSync(path, text);
+    await new Source(engine, kernel, laws).checkFile(path);
+  };
+  await ask(proof);
+  const asked = (name: string, part: string, answer: boolean) => `def asked_${name}() -> {part_ok(${part}, "lists") == ${answer ? "True" : "False"}{} : Bool}:\n  {==}\n`;
+  await ask([proof,
+    asked("specs", 'Specs{"lists", [["count", "sort"]]}', true),
+    asked("specs_of_another_crate", 'Specs{"other", [["count"]]}', false),
+    asked("another_name", 'Specs{"lists", [["count as sort"]]}', false),
+    asked("more_than_a_name", 'Specs{"lists", [["count\\n}; axiom x"]]}', false),
+    asked("a_module", 'Uses{ImpUse{"RattleIeee.Float", "b2r_float"}}', true),
+    asked("another_module", 'Uses{ImpUse{"RattleIeee.Float", "b2r_compare"}}', false),
+    asked("a_line_that_is_no_note", 'Note{"axiom x : false"}', false),
+    asked("a_note_with_another_line", 'Note{"// a note\\naxiom x"}', false),
+    asked("another_item", 'Has{KLine{"use core::marker::Model;"}}', false),
+    `def asked_a_law_twice() -> {parts_ok(List.append(&2, Part, laws_rt(), laws_rt()), "lists") == False{} : Bool}:\n  {==}\n`,
+    `def asked_no_law() -> {law_text(laws_in(laws_rt()), "no_law") == "" : String}:\n  {==}\n`,
+  ].join("\n"));
+  // reverse (reverse xs) ≡ xs, and then reverse xs ≡ xs.
+  const [tree, text] = ['Ap{Nm{"reverse"}, Pa{Ap{Nm{"reverse"}, Nm{"xs"}}}}', "reverse (reverse xs) ≡ xs"];
+  const otherTree = proof.replace(tree, 'Ap{Nm{"reverse"}, Nm{"xs"}}');
+  expect(otherTree).not.toBe(proof);
+  await expect(ask(otherTree)).rejects.toThrow(/text_rt_reverse_twice/);
+  const both = otherTree.replace(text, "reverse xs ≡ xs");
+  expect(both).not.toBe(otherTree);
+  await expect(ask(both)).rejects.toThrow(/laws_rt_text_|from_rattle_reverse_twice/);
+}, 60_000);
 
 // ===========================================================================
 // 2. All 5 examples (148/148 laws, zero fallback, zero errors)
@@ -152,7 +201,7 @@ for (const [ex, count] of [
     expect(res.checked.length).toBe(count);
     expect(res.proofFile && existsSync(res.proofFile)).toBe(true);
     const proof = readFileSync(res.proofFile!, "utf8");
-    expect(proof).toContain("import ./laws_core.bend as C");
+    expect(proof).toContain(core("laws_core.bend").split("# --- What src/laws.rt says ---")[1]!);
     for (const name of res.checked) {
       expect(proof).toContain(`law text_rt_${name}:`);
       expect(proof).toContain(`law reads_rt_${name}:`);
@@ -172,6 +221,12 @@ for (const [ex, count] of [
 }
 
 for (const [shape, kernelBody, claim, by] of [
+  ["a space after the brace", "def keep(n: Nat) -> Nat:\n  n",
+    "for +n: Nat\n  { K.keep(n) == n : Nat}", "core"],
+  ["a space after the brace of a condition", "def keep(n: Nat) -> Nat:\n  n",
+    "for +n: Nat\n  for h: { K.keep(n) != 0n : Nat}\n  { n != 0n : Nat}", "core"],
+  ["a space before the closing brace", "def keep(n: Nat) -> Nat:\n  n",
+    "for +n: Nat\n  {K.keep(n) == n : Nat }", "core"],
   ["linear containers", "def wrap(xs: List<Nat>) -> Maybe<List<Nat>>:\n  Some{xs}",
     "for xs: List<Nat>\n  {K.wrap(xs) == Some{xs} : Maybe<List<Nat>>}", "core"],
   ["a linear list inside a record", "type Bag is Type:\n  Bag{items: List<Nat>}\n\ndef keep(b: Bag) -> Bag:\n  b",
@@ -362,7 +417,7 @@ test("refuses red/laws/let-capture next to honest version", async () => {
   const honest = makeCrate("red-let-honest", {
     kernel, spec, kernelRt, manifest,
     laws: "import Base\nimport ./kernel.bend as K\n\nlaw all_zero:\n  for n: Nat\n  {K.magic() == 0n : Nat}\n",
-    lawsRt: "ghost {\n    from Rattle.x.specs use magic\n};\n\n#[total]\npub fn all_zero()\n    ensures {\n        (n : ℕ) → specs.magic ≡ 0\n    }\n{}\n",
+    lawsRt: "ghost {\n    from Rattle.x.specs use\n        magic\n};\n\n#[total]\npub fn all_zero()\n    ensures {\n        (n : ℕ) → specs.magic ≡ 0\n    }\n{}\n",
   });
   const hRes = await checkLawsCore(engine, honest.kernel, honest.laws, honest.dir);
   expect(hRes.errors).toEqual([]);
@@ -371,7 +426,7 @@ test("refuses red/laws/let-capture next to honest version", async () => {
   const bad = makeCrate("red-let-bad", {
     kernel, spec, kernelRt, manifest,
     laws: "import Base\nimport ./kernel.bend as K\n\nlaw all_zero:\n  for n: Nat\n  {n == 0n : Nat}\n",
-    lawsRt: "ghost {\n    from Rattle.x.specs use magic\n};\n\n#[total]\npub fn all_zero()\n    ensures {\n        (n : ℕ) → (let magic = n in specs.magic) ≡ 0\n    }\n{}\n",
+    lawsRt: "ghost {\n    from Rattle.x.specs use\n        magic\n};\n\n#[total]\npub fn all_zero()\n    ensures {\n        (n : ℕ) → (let magic = n in specs.magic) ≡ 0\n    }\n{}\n",
   });
   const bRes = await checkLawsCore(engine, bad.kernel, bad.laws, bad.dir);
   expect(bRes.errors.length).toBeGreaterThan(0);
@@ -380,7 +435,7 @@ test("refuses red/laws/let-capture next to honest version", async () => {
 
 test("refuses red/laws/unchecked-law-adt next to honest version", async () => {
   const laws = "import Base\nimport ./kernel.bend as K\n\ntype Tag is Data:\n  A{}\n  B{}\n\nlaw tag_id:\n  for t: Tag\n  {K.id(0n) == 0n : Nat}\n";
-  const lawsRt = "ghost {\n    from Rattle.x.specs use Tag, id\n};\n\n#[total]\npub fn tag_id()\n    ensures {\n        (t : Tag) → id 0 ≡ 0\n    }\n{}\n";
+  const lawsRt = "ghost {\n    from Rattle.x.specs use\n        Tag, id\n};\n\n#[total]\npub fn tag_id()\n    ensures {\n        (t : Tag) → id 0 ≡ 0\n    }\n{}\n";
   const honest = makeCrate("red-adt-honest", {
     kernel: idKernel, kernelRt: idKernelRt, laws, lawsRt, manifest: idManifest("tag_id"),
     spec: `pub data Tag : Type 0 where\n  A : Tag\n  B : Tag\n${idSpec}`,
@@ -392,7 +447,7 @@ test("refuses red/laws/unchecked-law-adt next to honest version", async () => {
   const bad = makeCrate("red-adt-bad", {
     kernel: idKernel, kernelRt: idKernelRt, manifest: idManifest("bogus"),
     laws: "import Base\nimport ./kernel.bend as K\n\ntype Tag is Data:\n  A{}\n  B{}\n\nlaw bogus:\n  for t: Tag\n  {K.id(0n) == 1n : Nat}\n",
-    lawsRt: "ghost {\n    from Rattle.x.specs use Tag, id\n};\n\n#[total]\npub fn bogus()\n    ensures {\n        (t : Tag) → id 0 ≡ 1\n    }\n{}\n",
+    lawsRt: "ghost {\n    from Rattle.x.specs use\n        Tag, id\n};\n\n#[total]\npub fn bogus()\n    ensures {\n        (t : Tag) → id 0 ≡ 1\n    }\n{}\n",
     spec: `pub data Tag : Type 0 where\n  MkTag : Tag → Tag\n${idSpec}`,
   });
   const bRes = await checkLawsCore(engine, bad.kernel, bad.laws, bad.dir);
@@ -409,7 +464,7 @@ test("refuses red/laws/type-name-collision next to honest version", async () => 
     runtime_defs: [{ bend_name: "keep", rust_name: "keep", antt_name: "keep" }],
     laws: [{ name: "all_same", placement: "laws_module", rattle_fn: "laws::all_same" }],
   };
-  const lawsRt = "ghost {\n    from Rattle.x.specs use Choice\n};\n\n#[total]\npub fn all_same()\n    ensures {\n        (x y : Choice) → x ≡ y\n    }\n{}\n";
+  const lawsRt = "ghost {\n    from Rattle.x.specs use\n        Choice\n};\n\n#[total]\npub fn all_same()\n    ensures {\n        (x y : Choice) → x ≡ y\n    }\n{}\n";
   const honest = makeCrate("red-coll-honest", {
     kernel, spec, kernelRt, manifest, lawsRt,
     laws: "import Base\nimport ./kernel.bend as K\n\nlaw all_same:\n  for x: K.Choice\n  for y: K.Choice\n  {x == y : K.Choice}\n",
@@ -440,7 +495,7 @@ test("refuses red/laws/erased-field-collapse when unproved next to honest Nat la
   const honest = makeCrate("red-erased-honest", {
     kernel, spec, kernelRt, manifest: manifest("get_same"),
     laws: "import Base\nimport ./kernel.bend as K\n\nlaw get_same:\n  for a: K.Box\n  {K.get_n(a) == K.get_n(a) : Nat}\n",
-    lawsRt: "ghost {\n    from Rattle.x.specs use Box, get_n\n};\n\n#[total]\npub fn get_same()\n    ensures {\n        (a : Box) → get_n a ≡ get_n a\n    }\n{}\n",
+    lawsRt: "ghost {\n    from Rattle.x.specs use\n        Box, get_n\n};\n\n#[total]\npub fn get_same()\n    ensures {\n        (a : Box) → get_n a ≡ get_n a\n    }\n{}\n",
   });
   const hRes = await checkLawsCore(engine, honest.kernel, honest.laws, honest.dir);
   expect(hRes.errors).toEqual([]);
@@ -450,7 +505,7 @@ test("refuses red/laws/erased-field-collapse when unproved next to honest Nat la
   const bad = makeCrate("red-erased-bad", {
     kernel, spec, kernelRt, manifest: manifest("box_ext"),
     laws: "import Base\nimport ./kernel.bend as K\n\nlaw box_ext:\n  for a: K.Box\n  for b: K.Box\n  for same: {K.get_n(a) == K.get_n(b) : Nat}\n  {a == b : K.Box}\n",
-    lawsRt: "ghost {\n    from Rattle.x.specs use Box, get_n\n};\n\n#[total]\npub fn box_ext()\n    ensures {\n        (a b : Box) → get_n a ≡ get_n b → a ≡ b\n    }\n{}\n",
+    lawsRt: "ghost {\n    from Rattle.x.specs use\n        Box, get_n\n};\n\n#[total]\npub fn box_ext()\n    ensures {\n        (a b : Box) → get_n a ≡ get_n b → a ≡ b\n    }\n{}\n",
   });
   const bRes = await checkLawsCore(engine, bad.kernel, bad.laws, bad.dir);
   expect(bRes.checked).toEqual([]);
@@ -505,7 +560,7 @@ test("refuses red/laws/nan-law-contradiction when unproved", async () => {
 
 test("refuses red/laws/import-alias-scope, lib-commented-mod, laws-block-comment, #[cfg], requires, wrong crate", async () => {
   const honestLaws = "import Base\nimport ./kernel.bend as K\n\nlaw id_self:\n  for n: Nat\n  {K.id(n) == K.id(n) : Nat}\n";
-  const honestRt = "ghost {\n    from Rattle.x.specs use id\n};\n\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n";
+  const honestRt = "ghost {\n    from Rattle.x.specs use\n        id\n};\n\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n";
   const honest = makeCrate("red-lex-honest", {
     kernel: idKernel, spec: idSpec, kernelRt: idKernelRt, manifest: idManifest("id_self"),
     laws: honestLaws, lawsRt: honestRt,
@@ -519,19 +574,19 @@ test("refuses red/laws/import-alias-scope, lib-commented-mod, laws-block-comment
       lawsRt: "mod decoy {\n    ghost { from Rattle.x.specs use id };\n}\nmod real {\n    ghost { from Rattle.x.specs use zero as id };\n    #[total]\n    pub fn id_self()\n        ensures { (n : ℕ) → id n ≡ id n }\n    {}\n}\npub use real::id_self;\n",
     }],
     ["import-alias-scope (top-level as)", {
-      lawsRt: "ghost {\n    from Rattle.x.specs use id as other\n};\n\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → other n ≡ other n\n    }\n{}\n",
+      lawsRt: "ghost {\n    from Rattle.x.specs use\n        id as other\n};\n\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → other n ≡ other n\n    }\n{}\n",
     }],
     ["lib-commented-mod", {
       libRt: "pub mod kernel;\n// pub mod laws;\n",
     }],
     ["laws-block-comment", {
-      lawsRt: `ghost {\n    from Rattle.x.specs use id\n};\n\n/*\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n*/\n`,
+      lawsRt: `ghost {\n    from Rattle.x.specs use\n        id\n};\n\n/*\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n*/\n`,
     }],
     ["laws #[cfg(any())]", {
-      lawsRt: `ghost {\n    from Rattle.x.specs use id\n};\n\n#[cfg(any())]\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n`,
+      lawsRt: `ghost {\n    from Rattle.x.specs use\n        id\n};\n\n#[cfg(any())]\n#[total]\npub fn id_self()\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n`,
     }],
     ["requires clause on law", {
-      lawsRt: `ghost {\n    from Rattle.x.specs use id\n};\n\n#[total]\npub fn id_self()\n    requires { true ≡ false }\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n`,
+      lawsRt: `ghost {\n    from Rattle.x.specs use\n        id\n};\n\n#[total]\npub fn id_self()\n    requires { true ≡ false }\n    ensures {\n        (n : ℕ) → id n ≡ id n\n    }\n{}\n`,
     }],
     ["wrong crate name in import", {
       lawsRt: honestRt.replace("Rattle.x.specs", "Rattle.other.specs"),
@@ -742,6 +797,31 @@ law kept:
     expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread.length, to).toBeGreaterThan(0);
   }
 }, 120_000);
+
+test("both concrete proof headers must keep the original law's bound variable", async () => {
+  const header = "law keep_x:\n  for +x: Nat\n  for +y: Nat\n  {K.id(x) == x : Nat}\n";
+  const at = writeLaws("bound_header", "def id(n: Nat) -> Nat:\n  n\n", header);
+  const honest = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+  expect(honest.errors).toEqual([]);
+  expect(honest.checked).toEqual(["keep_x"]);
+  const file = honest.proofFile!;
+  const proof = readFileSync(file, "utf8");
+  const source = new Source(engine, at.kernel, at.laws);
+  await source.load(file);
+  for (const direction of ["from", "to"]) {
+    const start = proof.indexOf(`law real_${direction}_rattle_keep_x:`);
+    expect(start).toBeGreaterThan(0);
+    // Both equalities compute to true. Only the one about x was stated.
+    const changed = proof.slice(0, start) + proof.slice(start)
+      .replace("{K.id(x) == x : Nat}", "{K.id(y) == y : Nat}")
+      .replace(direction === "from" ? "proved, x, y)" : "given(x, y)", direction === "from" ? "proved, y, x)" : "given(y, x)");
+    expect(changed).not.toBe(proof);
+    const path = join(dirname(file), `Changed_${direction}.bend`);
+    writeFileSync(path, changed);
+    const book = await source.checkFile(path);
+    expect(() => checkLawHeader(source, book, "keep_x", header, new Map())).toThrow("core law keep_x does not match L.keep_x in LAWS.bend");
+  }
+});
 
 test("laws with header comments, space before colon, or CRLF are never silently skipped", async () => {
   const cases = [
@@ -957,3 +1037,361 @@ law c:
   writeFileSync(join(crateB, "src/laws.rt"), rtB.replace("id n ≡ n", "id n ≡ 0"));
   expect((await roundtrip(engine, kernel, crateB, { laws: lawsB })).unread.length).toBeGreaterThan(0);
 }, 60_000);
+
+test("undefined operations in a law cannot make two different laws vacuously equivalent", async () => {
+  const at = writeLaws("bad_op_hyp", "def f(n: Nat) -> Nat:\n  n\n", `law div_law:
+  for +n: Nat
+  for h: {Nat.div(n, 2n) == 0n : Nat}
+  {K.f(n) == n : Nat}
+`);
+  const workDir = join(scratch, "bad-op-work");
+  const honest = await checkLawsCore(engine, at.kernel, at.laws, at.crate, { workDir });
+  expect(honest.errors).toEqual([]);
+  const proof = readFileSync(honest.proofFile!, "utf8");
+  const fakeRt = "        (n : ℕ) → (n / 0) ≡ 1 → f n ≡ 999";
+  const forged = proof
+    .replace(
+      /def laws_rt_0\(\) -> List<&2, Part>:[\s\S]*?def laws_rt_text_0\(\)/,
+      `def laws_rt_0() -> List<&2, Part>:\n  [\n    Uses{ImpFrom{"RattleGenerated.Prelude", ["◌/◌"]}},\n    Specs{"bad_op_hyp", [["f"]]},\n    Has{KLaw{[], "div_law", None{}, ["", "${fakeRt}", "    "]}}\n  ]\n\ndef laws_rt_text_0()`,
+    )
+    .replace(
+      /def laws_rt_text_0\(\) -> \{show_parts\(laws_rt_0\(\)\) == \[[\s\S]*?\] : List<&2, String>\}:\n  \{==\}/,
+      `def laws_rt_text_0() -> {show_parts(laws_rt_0()) == [\n    "ghost { from RattleGenerated.Prelude use ◌/◌ };",\n    "ghost {",\n    "    from Rattle.bad_op_hyp.specs use",\n    "        f",\n    "};",\n    "",\n    "#[total]",\n    "pub fn div_law()",\n    "    ensures {",\n    "${fakeRt}",\n    "    }",\n    "{}",\n    ""\n  ] : List<&2, String>}:\n  {==}`,
+    )
+    .replace(
+      /def rt_div_law\(\) -> RtLaw:\n  .*\n/,
+      'def rt_div_law() -> RtLaw:\n  RtLaw{"div_law", None{}, LFor{["n"], "ℕ", LCond{CEq{Pa{Op{"/", Nm{"n"}, Nu{"0"}}}, Nu{"1"}}, LClaim{CEq{Ap{Nm{"f"}, Nm{"n"}}, Nu{"999"}}}}}}\n',
+    )
+    .replace(/fn_Nat_div\(ops, xs\)/g, "bad(ops)")
+    .replace(/def from_rattle_div_law\(ops, proved\):[\s\S]*?law to_rattle_div_law:/, "def from_rattle_div_law(ops, proved, n, h):\n  match h:\n\nlaw to_rattle_div_law:")
+    .replace(/def to_rattle_div_law\(ops, given\):[\s\S]*?law real_from_rattle_div_law:/, "def to_rattle_div_law(ops, given, n, h):\n  match h:\n\nlaw real_from_rattle_div_law:")
+    .replace(/def real_from_rattle_div_law\(proved, n, h\):[\s\S]*?law real_to_rattle_div_law:/, "def real_from_rattle_div_law(proved, n, h):\n  {==}\n\nlaw real_to_rattle_div_law:")
+    .replace(/def real_to_rattle_div_law\(given\):[\s\S]*$/, "def real_to_rattle_div_law(given, n, h):\n  match h:\n");
+  expect(forged).not.toBe(proof);
+  const path = join(workDir, "ForgedBadOp.bend");
+  writeFileSync(path, forged);
+  await expect(new Source(engine, at.kernel, at.laws).checkFile(path), "vacuous bad(ops) hypothesis must fail").rejects.toThrow(/from_rattle_div_law|to_rattle_div_law/);
+
+  // Also test bad(ops) in the conclusion paired with a false Bend law (0 == 1).
+  // Previously both directions reduced to Empty <-> {0n == 1n : Nat}, which Bend proved!
+  const at2 = writeLaws("bad_op_concl", "def f(n: Nat) -> Nat:\n  n\n", `law bad_false:\n  {K.f(0n) == 1n : Nat}\n`);
+  const workDir2 = join(scratch, "bad-op-concl-work");
+  const honest2 = await checkLawsCore(engine, at2.kernel, at2.laws, at2.crate, { workDir: workDir2 });
+  expect(honest2.errors).toEqual([]);
+  const proof2 = readFileSync(honest2.proofFile!, "utf8");
+  const fakeRt2 = "        (0 / 1) ≡ 0";
+  const forged2 = proof2
+    .replace(
+      /def laws_rt_0\(\) -> List<&2, Part>:[\s\S]*?def laws_rt_text_0\(\)/,
+      `def laws_rt_0() -> List<&2, Part>:\n  [\n    Uses{ImpFrom{"RattleGenerated.Prelude", ["◌/◌"]}},\n    Has{KLaw{[], "bad_false", None{}, ["", "${fakeRt2}", "    "]}}\n  ]\n\ndef laws_rt_text_0()`,
+    )
+    .replace(
+      /def laws_rt_text_0\(\) -> \{show_parts\(laws_rt_0\(\)\) == \[[\s\S]*?\] : List<&2, String>\}:\n  \{==\}/,
+      `def laws_rt_text_0() -> {show_parts(laws_rt_0()) == [\n    "ghost { from RattleGenerated.Prelude use ◌/◌ };",\n    "#[total]",\n    "pub fn bad_false()",\n    "    ensures {",\n    "${fakeRt2}",\n    "    }",\n    "{}",\n    ""\n  ] : List<&2, String>}:\n  {==}`,
+    )
+    .replace(
+      /def rt_bad_false\(\) -> RtLaw:\n  .*\n/,
+      'def rt_bad_false() -> RtLaw:\n  RtLaw{"bad_false", None{}, LClaim{CEq{Pa{Op{"/", Nu{"0"}, Nu{"1"}}}, Nu{"0"}}}}\n',
+    )
+    .replace(/def from_rattle_bad_false\(ops, proved\):[\s\S]*?law to_rattle_bad_false:/, "def from_rattle_bad_false(ops, proved):\n  match proved:\n\nlaw to_rattle_bad_false:")
+    .replace(/def to_rattle_bad_false\(ops, given\):[\s\S]*?law real_from_rattle_bad_false:/, "def to_rattle_bad_false(ops, given):\n  match given:\n\nlaw real_from_rattle_bad_false:")
+    .replace(/def real_from_rattle_bad_false\(proved\):[\s\S]*?law real_to_rattle_bad_false:/, "def real_from_rattle_bad_false(proved):\n  match proved:\n\nlaw real_to_rattle_bad_false:")
+    .replace(/def real_to_rattle_bad_false\(given\):[\s\S]*$/, "def real_to_rattle_bad_false(given):\n  match given:\n");
+  expect(forged2).not.toBe(proof2);
+  const path2 = join(workDir2, "ForgedBadConcl.bend");
+  writeFileSync(path2, forged2);
+  await expect(new Source(engine, at2.kernel, at2.laws).checkFile(path2), "bad(ops) conclusion paired with false Bend law must fail").rejects.toThrow(/from_rattle_bad_false|to_rattle_bad_false/);
+}, 60_000);
+
+test("refuses nested unchecked law ADTs at depth 2+ and forged LawsCore.bend data declarations", async () => {
+  const laws = [
+    "import Base",
+    "import ./kernel.bend as K",
+    "",
+    "type Inner is Data:",
+    "  A{}",
+    "  B{}",
+    "",
+    "type Outer is Data:",
+    "  Wrap{v: Inner}",
+    "",
+    "type Top is Data:",
+    "  MkTop{o: Outer}",
+    "",
+    "law bogus_nested:",
+    "  for t: Top",
+    "  {K.id(0n) == 1n : Nat}",
+    "",
+  ].join("\n");
+  const lawsRt = [
+    "ghost {",
+    "    from Rattle.x.specs use",
+    "        Top, id",
+    "};",
+    "",
+    "#[total]",
+    "pub fn bogus_nested()",
+    "    ensures {",
+    "        (t : Top) → id 0 ≡ 1",
+    "    }",
+    "{}",
+    "",
+  ].join("\n");
+  // Honest version passes.
+  const honest = makeCrate("nested-adt-honest", {
+    kernel: idKernel, kernelRt: idKernelRt, laws, lawsRt, manifest: idManifest("bogus_nested"),
+    spec: [
+      "pub data Inner : Type 0 where",
+      "  A : Inner",
+      "  B : Inner",
+      "pub data Outer : Type 0 where",
+      "  Wrap : Inner → Outer",
+      "pub data Top : Type 0 where",
+      "  MkTop : Outer → Top",
+      idSpec,
+    ].join("\n"),
+  });
+  const hRes = await checkLawsCore(engine, honest.kernel, honest.laws, honest.dir);
+  expect(hRes.errors).toEqual([]);
+  expect(hRes.checked).toEqual(["bogus_nested"]);
+
+  // Nested bad ADT: Inner has `A : Inner -> Inner` (uninhabited in AnTT, inhabited in Bend).
+  // Previously checkLawAgainstBook only checked 1 level deep and confirmed this false law as core!
+  const bad = makeCrate("nested-adt-bad", {
+    kernel: idKernel, kernelRt: idKernelRt, laws, lawsRt, manifest: idManifest("bogus_nested"),
+    spec: [
+      "pub data Inner : Type 0 where",
+      "  A : Inner → Inner",
+      "pub data Outer : Type 0 where",
+      "  Wrap : Inner → Outer",
+      "pub data Top : Type 0 where",
+      "  MkTop : Outer → Top",
+      idSpec,
+    ].join("\n"),
+  });
+  const bRes = await checkLawsCore(engine, bad.kernel, bad.laws, bad.dir);
+  expect(bRes.checked).toEqual([]);
+  expect(bRes.errors.length).toBeGreaterThan(0);
+
+  // Also test direct LawsCore.bend forgeries against spec_parts_ok and data_iso:
+  const proof = readFileSync(hRes.proofFile!, "utf8");
+  const workDir = dirname(hRes.proofFile!);
+  const src = new Source(engine, honest.kernel, honest.laws);
+  // 1) Hiding a `pub data` line inside SOther is rejected by spec_parts_closed.
+  const hiddenData = proof.replace(
+    'SData{DataDecl{"Inner", [CtorDecl{"A", [], "Inner"}, CtorDecl{"B", [], "Inner"}]}}',
+    'SOther{"pub data Inner : Type 0 where"},\n    SOther{"  A : Inner"},\n    SOther{"  B : Inner"}',
+  );
+  expect(hiddenData).not.toBe(proof);
+  const pHidden = join(workDir, "ForgedHiddenData.bend");
+  writeFileSync(pHidden, hiddenData);
+  await expect(src.checkFile(pHidden), "pub data hidden in SOther must fail").rejects.toThrow(/spec_parts_closed/);
+
+  // 2) Smuggling T_Inner as a proof record (`is_pr = True{}`) is rejected by field_name_ok in data_iso_T_Outer.
+  const smuggledPr = proof
+    .replace("def is_pr(t: Ty) -> Bool:\n  False{}", "def is_pr(t: Ty) -> Bool:\n  match t:\n    case T_Inner{}: True{}\n    case _: False{}")
+    .replace(/law data_iso_T_Inner:[\s\S]*?def data_iso_T_Inner\(\):\n  Tuple\{iso_T_Inner_step, in_fold_T_Inner\}\n/, "");
+  expect(smuggledPr).not.toBe(proof);
+  const pSmuggle = join(workDir, "ForgedPrSmuggle.bend");
+  writeFileSync(pSmuggle, smuggledPr);
+  await expect(src.checkFile(pSmuggle), "smuggled is_pr in ADT field must fail").rejects.toThrow(/data_iso_T_Outer/);
+
+  // 3) Dummy-typed theorems (`def laws_rt_closed() -> Nat: 0n`, `def reads_rt_*() -> Nat: 0n`) must be refused.
+  const dummyThm = proof
+    .replace(
+      /def laws_rt_closed\(\) -> \{parts_ok\(laws_rt\(\), "x"\) == True\{\} : Bool\}:\n  \{==\}/,
+      "def laws_rt_closed() -> Nat:\n  0n",
+    );
+  expect(dummyThm).not.toBe(proof);
+  const pDummy = join(workDir, "ForgedDummyThm.bend");
+  writeFileSync(pDummy, dummyThm);
+  const dummyBook = await src.checkFile(pDummy);
+  expect(() => checkLawsProof(src, dummyBook, ["bogus_nested"], true, false, new Map())).toThrow(/laws_rt_closed/);
+
+  const dummyLaw = proof.replace(
+    /law reads_rt_bogus_nested:[\s\S]*?def reads_rt_bogus_nested\(\):\n  \{==\}/,
+    "def reads_rt_bogus_nested() -> Nat:\n  0n",
+  );
+  expect(dummyLaw).not.toBe(proof);
+  const pDummyLaw = join(workDir, "ForgedDummyLaw.bend");
+  writeFileSync(pDummyLaw, dummyLaw);
+  const dummyLawBook = await src.checkFile(pDummyLaw);
+  expect(() => checkLawsProof(src, dummyLawBook, ["bogus_nested"], true, false, new Map())).toThrow(/reads_rt_bogus_nested/);
+}, 60_000);
+
+test("checks laws when LAWS.bend imports the kernel under an alias other than K", async () => {
+  const dir = mkdtempSync(join(scratch, "alias-"));
+  const kernel = join(dir, "rows.bend");
+  const laws = join(dir, "LAWS.bend");
+  const crate = join(dir, "crate");
+  writeFileSync(kernel, `import Base
+
+type Row is Data:
+  Row{lo: Nat, hi: Nat}
+
+def lo(r: Row) -> Nat:
+  match r:
+    case Row{a, b}: a
+
+def hi(r: Row) -> Nat:
+  match r:
+    case Row{a, b}: b
+
+def width(r: Row) -> Nat:
+  match r:
+    case Row{a, b}: Nat.sub(b, a)
+
+def bump(r: Row) -> Row:
+  match r:
+    case Row{a, b}: Row{Nat.add(a, 1n), Nat.add(b, 1n)}
+
+def keep(xs: List<Row>) -> List<Row>:
+  xs
+
+def dup(+r: Row) -> Row & Row:
+  (r, r)
+`);
+  writeFileSync(laws, `import Base
+import ./rows.bend as R
+
+def Ordered(r: R.Row) -> Type:
+  {Nat.is_lt(R.lo(r), R.hi(r)) == True{} : Bool}
+
+type Span is Data:
+  Span{start: Nat, stop: Nat, -ok: Ordered(R.Row{start, stop})}
+
+def span_row(s: Span) -> R.Row:
+  match s:
+    case Span{a, b, ok}: R.Row{a, b}
+
+law bump_lo:
+  for r: R.Row
+  {R.lo(R.bump(r)) == Nat.add(R.lo(r), 1n) : Nat}
+
+law bump_lit:
+  {R.bump(R.Row{1n, 2n}) == R.Row{2n, 3n} : R.Row}
+
+law keep_rows:
+  for xs: List<R.Row>
+  {R.keep(xs) == xs : List<R.Row>}
+
+law dup_row:
+  for r: R.Row
+  {R.dup(r) == Tuple{r, r} : R.Row & R.Row}
+
+law span_has_width:
+  for s: Span
+  {R.width(span_row(s)) != 0n : Nat}
+`);
+  translate("rows", kernel, laws, crate);
+  const core = await checkLawsCore(engine, kernel, laws, crate);
+  expect(core.errors).toEqual([]);
+  expect(core.fallback).toEqual([]);
+  expect(core.checked.toSorted()).toEqual(["bump_lit", "bump_lo", "dup_row", "keep_rows", "span_has_width"]);
+  const report = await roundtrip(engine, kernel, crate, { laws });
+  expect(report.unread).toEqual([]);
+  expect(report.outside).toEqual([]);
+  expect(report.lawsCheckedBy).toEqual({
+    bump_lit: "core",
+    bump_lo: "core",
+    dup_row: "core",
+    keep_rows: "core",
+    span_has_width: "core",
+  });
+
+  const rtPath = join(crate, "src/laws.rt");
+  const honest = readFileSync(rtPath, "utf8");
+  expect(honest).toContain("bump (MkRow 1 2) ≡ MkRow 2 3");
+  writeFileSync(rtPath, honest.replace("bump (MkRow 1 2) ≡ MkRow 2 3", "bump (MkRow 1 2) ≡ MkRow 2 4"));
+  const badCore = await checkLawsCore(engine, kernel, laws, crate);
+  expect(badCore.errors.length).toBeGreaterThan(0);
+  const badAll = await roundtrip(engine, kernel, crate, { laws });
+  expect(badAll.unread.length).toBeGreaterThan(0);
+}, 60_000);
+
+test("a long law with a kernel alias must match the end of the checked Rattle item", async () => {
+  const n = "n".repeat(340);
+  const claim = `(${n} : ℕ) → id ${n} ≡ ${n}`;
+  const { kernel, laws, dir } = makeCrate("long_alias", {
+    kernel: idKernel, spec: idSpec, kernelRt: idKernelRt, manifest: idManifest("long_alias"),
+    laws: `import Base\nimport ./kernel.bend as R\n\nlaw long_alias:\n  for +${n}: Nat\n  {R.id(${n}) == ${n} : Nat}\n`,
+    lawsRt: `ghost {\n    from Rattle.x.specs use\n        id\n};\n\n#[total]\npub fn long_alias()\n    ensures {\n        ${claim}\n    }\n{}\n`,
+  });
+  const honest = await checkLawsCore(engine, kernel, laws, dir);
+  expect(honest.errors).toEqual([]);
+  expect(honest.checked).toEqual(["long_alias"]);
+  if (!honest.proofFile) throw new Error("Missing long law proof");
+  const proof = readFileSync(honest.proofFile, "utf8");
+  expect(proof).toContain("str_eq_to_eq(show_rt(rt_long_alias()), law_text(");
+  expect(proof).toContain("str_eq_to_eq(show_bend(bend_long_alias()),");
+
+  // Change both the file item and its printed lines, but not the law tree.
+  const changed = proof.replaceAll(claim, claim.replace(`≡ ${n}`, "≡ 1"));
+  expect(changed).not.toBe(proof);
+  const path = join(dirname(honest.proofFile), "ChangedItem.bend");
+  writeFileSync(path, changed);
+  await expect(new Source(engine, kernel, laws).checkFile(path)).rejects.toThrow(/text_rt_long_alias/);
+});
+
+test("checks long example laws past 1,400 expanded characters in the core", async () => {
+  const dir = mkdtempSync(join(scratch, "long-law-"));
+  const kernel = join(dir, "kernel.bend");
+  const laws = join(dir, "LAWS.bend");
+  const crate = join(dir, "crate");
+  writeFileSync(kernel, `import Base
+
+type Item is Data:
+  Item{id: Nat, tag: String}
+
+def count(xs: List<Item>) -> Nat:
+  match xs:
+    case Nil{}: 0n
+    case Con{x, r}: Nat.add(1n, count(r))
+
+def keep(xs: List<Item>) -> List<Item>:
+  xs
+
+def echo(s: String) -> String:
+  s
+`);
+  const items = Array.from({ length: 40 }, (_, i) => `K.Item{${i}n, "item_${String(i).padStart(2, "0")}"}`).join(", ");
+  writeFileSync(laws, `import Base
+import ./kernel.bend as K
+
+law long_count:
+  {K.count([${items}]) == 40n : Nat}
+
+law long_keep:
+  {K.keep([${items}]) == [${items}] : List<K.Item>}
+`);
+  translate("longex", kernel, laws, crate);
+  const rtText = readFileSync(join(crate, "src/laws.rt"), "utf8");
+  expect(rtText.length).toBeGreaterThan(50_000);
+
+  const report = await roundtrip(engine, kernel, crate, { laws });
+  expect(report.unread).toEqual([]);
+  expect(report.outside).toEqual([]);
+  expect(report.lawsCheckedBy).toEqual({
+    long_count: "core",
+    long_keep: "core",
+  });
+
+  // Mutate near the very end of the long example; the core must refuse it.
+  const rtPath = join(crate, "src/laws.rt");
+  expect(rtText).toContain("≡ 40");
+  writeFileSync(rtPath, rtText.replace("≡ 40", "≡ 41"));
+  const badAll = await roundtrip(engine, kernel, crate, { laws });
+  expect(badAll.unread.map((p) => p.name)).toEqual(["law long_count"]);
+  expect(badAll.lawsCheckedBy).toEqual({ long_keep: "core" });
+
+  // Also check a law whose Bend text itself exceeds 5,000 characters via a long string literal.
+  const longStr = "abcdefghij".repeat(250);
+  const textLaws = join(dir, "TEXT_LAWS.bend");
+  const textCrate = join(dir, "text-crate");
+  writeFileSync(textLaws, `import Base\nimport ./kernel.bend as K\n\nlaw long_text:\n  {K.echo("${longStr}") == "${longStr}" : String}\n`);
+  translate("longtxt", kernel, textLaws, textCrate);
+  const textCore = await checkLawsCore(engine, kernel, textLaws, textCrate);
+  expect(textCore.errors).toEqual([]);
+  expect(textCore.fallback).toEqual([]);
+  expect(textCore.checked).toEqual(["long_text"]);
+}, 120_000);

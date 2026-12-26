@@ -136,6 +136,18 @@ rule out a constructor called `FooHandle` in a function called `start_it`. We fo
 written for the purpose. Main never had it, 4d16588 fixes it, and `checker/core/guards.test.ts` has
 the program.
 
+On 2026-12-25, at commit d2dcbb4 (with contracts, `src/laws.rt`, and law ADTs moved into the Bend
+core and a 4 GB per-program memory limit), we repeated seed 1 over the same 1,372 programs in
+chunks of up to 200 programs across 4 workers with a 60-second limit. The read-back confirmed 1,040
+programs (374 core, 666 reader; 37 outside, 295 unread including 24 stopped at 4 GB and 26 timed
+out) and tested 9,761 changes: 9,544 refused, 27 too slow, 2 stopped at 4 GB, and 188 accepted (184
+unique). AnTT proved 159 of the 184 unique changes equivalent by `refl` (116 of 125 functions, all
+30 of 30 texts across their callers, and 13 of 29 preconditions). We read all 25 remaining: 15
+preconditions change `false` to `true` (ruling out less), 9 (8 functions and 1 precondition) sit in
+unreachable branches for `Empty` or impossible indexed-family inputs, and 1 (`closure_slab_drop.bend`)
+hands the same `U32 -> U32` function to a foreign effect in another array shape. None changes what
+any program does.
+
 ## Packages from BendHub
 
 How does it do with programs that we did not pick? On 2026-12-24 we took the newest version of each

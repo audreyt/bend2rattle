@@ -9,31 +9,30 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
 const REPO = resolve(import.meta.dir, "..");
-const SPECS = ["syntax", "meaning", "bin", "ranges", "guards", "f32"].map((f) => `checker/core/${f}.bend`);
+const SPECS = ["syntax", "meaning", "bin_spec", "ranges", "guards", "contracts", "f32"].map((f) => `checker/core/${f}.bend`);
 const BEND = [...SPECS, "checker/core/laws_core.bend"];
-const TYPESCRIPT = ["checker/contracts.ts", "checker/book.ts"];
-// checkLawAgainstBook in checker/core/laws.ts compares the types in a law with the original module.
-const FOR_LAWS = [...TYPESCRIPT, "checker/catalog.ts"];
+const TYPESCRIPT = ["checker/crate.ts", "checker/book.ts"];
 
 const read = (path: string) => readFileSync(join(REPO, path), "utf8");
-const lines = (path: string) => read(path).split("\n").length - 1;
+/** Bend proves the laws of this file, so only what they say has to be trusted, and not bin.bend. */
+const STATED = "checker/core/bin_spec.bend";
+const withoutProofs = (text: string) => text.replace(/^def \w+\([^\n]*\):\n(?: {2}.*\n)+/gm, "");
+const lines = (path: string) => (path === STATED ? withoutProofs(read(path)) : read(path)).split("\n").length - 1;
 const sum = (paths: string[]) => paths.reduce((n, p) => n + lines(p), 0);
 const show = (n: number) => n.toLocaleString("en-US");
 
 function withImports(roots: string[]): string[] {
   const seen = new Set(roots);
   for (const path of seen) {
+    if (path === STATED) continue;
     const imports = path.endsWith(".ts") ? /\bfrom "(\.[^"]+)"/g : /^import (\.\S+)/gm;
-    for (const [, to] of read(path).matchAll(imports)) seen.add(relative(REPO, resolve(REPO, dirname(path), to!)));
+    for (const [, to] of read(path).replace(/^import type .*$/gm, "").matchAll(imports)) seen.add(relative(REPO, resolve(REPO, dirname(path), to!)));
   }
   return [...seen];
 }
 
 const bend = withImports(BEND);
 const typescript = withImports(TYPESCRIPT);
-const forLaws = withImports(FOR_LAWS).filter((f) => !typescript.includes(f));
-const lawCheck = /^function checkLawAgainstBook\([\s\S]*?^\}\n/m.exec(read("checker/core/laws.ts"))![0].split("\n").length - 1;
-const lawLines = sum(forLaws) + lawCheck;
 const inCore = (name: string) => lines(`checker/core/${name}`);
 
 /** Each number that a document states: where it is, and what it has to be. The last group is the number. */
@@ -48,14 +47,12 @@ const documents: Record<string, Rule[]> = {
     [/that is ([\d,]+) files with [\d,]+ lines/g, () => typescript.length],
     [/that is [\d,]+ files with ([\d,]+) lines/g, () => sum(typescript)],
     [/\(([\d,]+) lines with their imports\)/g, () => sum(typescript)],
-    [/For laws, add ([\d,]+) lines/g, () => lawLines],
   ],
   "README.md": [
     [/`(?:checker\/core\/)?(\w+\.bend)`\s([\d,]+)\s+lines/g, inCore],
     [/you trust the \*\*([\d,]+)-line Bend core\*\*/g, () => sum(bend)],
     [/—\s([\d,]+) lines for specs —/g, () => sum(SPECS)],
     [/([\d,]+) lines of TypeScript with all that they import/g, () => sum(typescript)],
-    [/and ([\d,]+) more for laws/g, () => lawLines],
   ],
 };
 
@@ -84,13 +81,10 @@ if (mode === undefined) {
     for (const f of files) console.log(`${show(lines(f)).padStart(6)}  ${f}`);
     console.log(`${show(sum(files)).padStart(6)}  ${kind}, ${files.length} files\n`);
   }
-  for (const f of forLaws) console.log(`${show(lines(f)).padStart(6)}  ${f}`);
-  console.log(`${show(lawCheck).padStart(6)}  checkLawAgainstBook in checker/core/laws.ts`);
-  console.log(`${show(lawLines).padStart(6)}  more TypeScript, only for laws\n`);
-  console.log(`${show(sum([...bend, ...typescript]) + lawLines).padStart(6)}  in all, and the table that each proof file has`);
+  console.log(`${show(sum([...bend, ...typescript])).padStart(6)}  in all, and the table that each proof file has`);
 } else if (mode === "--check" || mode === "--write") {
   for (const w of wrong) console.error(mode === "--write" ? `changed: ${w}` : w);
-  console.log(`TRUSTED_LINES bend=${sum(bend)} typescript=${sum(typescript)} for_laws=${lawLines} files=${bend.length + typescript.length} wrong=${wrong.length}`);
+  console.log(`TRUSTED_LINES bend=${sum(bend)} typescript=${sum(typescript)} files=${bend.length + typescript.length} wrong=${wrong.length}`);
   if (wrong.length && mode === "--check") process.exit(1);
 } else {
   console.error("usage: bun scripts/trusted-lines.ts [--check|--write]");

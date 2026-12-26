@@ -153,10 +153,15 @@ def str_list_eq(a: List<&2, String>, b: List<&2, String>) -> Bool:
     case Nil{} Nil{}: True{}
     case x <> r y <> q: Bool.and(String.eq(x, y), str_list_eq(r, q))
     case _ _: False{}
-def no_dups(xs: List<&2, String>) -> Bool:
+# Generated names often differ only at the end. Reversing each name once
+# preserves equality and puts the distinguishing suffix first.
+def distinct_sorted(xs: List<&2, String>) -> Bool:
   match xs:
-    case Nil{}: True{}
-    case +x <> +r: Bool.and(Bool.not(str_in(x, r)), no_dups(r))
+    case x <> +y <> r: Bool.and(Bool.not(String.eq(x, y)), distinct_sorted(y <> r))
+    case _: True{}
+def no_dups(xs: List<&2, String>) -> Bool:
+  keys = List.foldr(&2, String, List<&2, String>, x => r => String.reverse(x) <> r, xs, Nil{})
+  distinct_sorted(List.sort(~String, ~String.is_le, keys))
 def all_str_in(xs: List<&2, String>, +ys: List<&2, String>) -> Bool:
   match xs:
     case Nil{}: True{}
@@ -254,9 +259,18 @@ def imported_names(imps: List<&2, Imp>) -> List<&2, String>:
     case Nil{}: Nil{}
     case ImpFrom{_, items} <> r: List.append(&2, String, items, imported_names(r))
     case ImpUse{_, alias} <> r: alias <> imported_names(r)
+def needs_import(s: String) -> Bool:
+  match s:
+    case "bit_and": True{}
+    case "bit_or": True{}
+    case "bit_xor": True{}
+    case "zero": True{}
+    case "suc": True{}
+    case "text_eq": True{}
+    case _: False{}
 def expr_ops_ok(t: T, +imp_names: List<&2, String>) -> Bool:
   match t:
-    case Nm{+s}: Bool.pick(Bool, str_in(s, ["bit_and", "bit_or", "bit_xor", "zero", "suc", "text_eq"]), str_in(s, imp_names), True{})
+    case Nm{+s}: Bool.pick(Bool, needs_import(s), str_in(s, imp_names), True{})
     case Nu{_}: True{}
     case Ap{f, x}: Bool.and(expr_ops_ok(f, imp_names), expr_ops_ok(x, imp_names))
     case ApNl{f, x}: Bool.and(expr_ops_ok(f, imp_names), expr_ops_ok(x, imp_names))
@@ -331,20 +345,34 @@ def str_helpers_ok(+sf: SpecFile) -> Bool:
 
 # --- Exact AnTT readability check (lexical rules, precedence, associativity) ---
 
+# Match the ASCII literals directly instead of ordering 32-bit words for each bound.
+def decimal_digit(c: Char) -> Bool:
+  match c:
+    case '0': True{}
+    case '1': True{}
+    case '2': True{}
+    case '3': True{}
+    case '4': True{}
+    case '5': True{}
+    case '6': True{}
+    case '7': True{}
+    case '8': True{}
+    case '9': True{}
+    case _: False{}
 def all_digits(s: String) -> Bool:
   match s:
     case SNil{}: True{}
-    case SCon{c, r}: Bool.and(Char.is_digit(c), all_digits(r))
+    case SCon{c, r}: Bool.and(decimal_digit(c), all_digits(r))
 def is_number(s: String) -> Bool:
   match s:
     case SNil{}: False{}
-    case SCon{+c, +r}: Bool.and(Char.is_digit(c), Bool.and(all_digits(r), Bool.or(Bool.not(Char.is_eq(c, '0')), String.eq(r, ""))))
-# A comparison of two characters takes Bend 32 steps, so look each one up at once.
+    case SCon{'0', r}: String.eq(r, "")
+    case SCon{c, r}: Bool.and(decimal_digit(c), all_digits(r))
 type NameChar is Data:
   Letter{}
   Joint{}
   Other{}
-def name_char(c: Char) -> NameChar:
+def alpha_char(c: Char) -> NameChar:
   match c:
     case 'a': Letter{}
     case 'b': Letter{}
@@ -398,21 +426,14 @@ def name_char(c: Char) -> NameChar:
     case 'X': Letter{}
     case 'Y': Letter{}
     case 'Z': Letter{}
-    case '0': Letter{}
-    case '1': Letter{}
-    case '2': Letter{}
-    case '3': Letter{}
-    case '4': Letter{}
-    case '5': Letter{}
-    case '6': Letter{}
-    case '7': Letter{}
-    case '8': Letter{}
-    case '9': Letter{}
+    case _: Other{}
+def name_char(c: Char) -> NameChar:
+  match c:
     case '_': Letter{}
     case '-': Joint{}
     case '.': Joint{}
-    case _: Other{}
-def name_rest(k: NameChar, joint: Bool, rest: Bool -> Bool) -> Bool:
+    case +x: Bool.pick(NameChar, decimal_digit(x), Letter{}, alpha_char(x))
+def name_step(k: NameChar, joint: Bool, rest: Bool -> Bool) -> Bool:
   match k joint:
     case Letter{} _: rest(False{})
     case Joint{} False{}: rest(True{})
@@ -420,11 +441,16 @@ def name_rest(k: NameChar, joint: Bool, rest: Bool -> Bool) -> Bool:
 def is_name_rest(s: String, +joint: Bool) -> Bool:
   match s:
     case SNil{}: Bool.not(joint)
-    case SCon{c, r}: name_rest(name_char(c), joint, j => is_name_rest(r, j))
+    case SCon{c, r}: name_step(name_char(c), joint, j => is_name_rest(r, j))
+# The first character must be a letter. Only the rest may contain
+# digits, underscores or joints.
 def is_name(s: String) -> Bool:
   match s:
     case SNil{}: False{}
-    case SCon{+c, +r}: Bool.and(Char.is_alpha(c), Bool.and(is_name_rest(r, False{}), Bool.not(str_in(SCon{c, r}, ["let", "in", "elim"]))))
+    case "let": False{}
+    case "in": False{}
+    case "elim": False{}
+    case SCon{c, r}: name_step(alpha_char(c), True{}, j => is_name_rest(r, j))
 def is_type(+s: String) -> Bool:
   Bool.or(str_in(s, ["ℕ", "List ℕ"]), is_name(s))
 def level(+o: String) -> Nat:

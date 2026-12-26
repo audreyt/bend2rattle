@@ -21,6 +21,7 @@ export interface GpuKernel {
     readonly node: number;
     readonly heap: boolean;
     readonly heapOut: boolean;
+    readonly shadow: boolean;
   };
   /** It computes with F32, whose last digit may differ on a GPU. */
   readonly approximate: boolean;
@@ -48,12 +49,15 @@ function kernel(ir: IrModule, fn: string): GpuKernel {
   // Room for the stack of a fork that is one call below the first frame; a deeper one takes more nodes.
   const node = Math.max(root.answer, HDR + widest + Math.max(0, ...forks.map((f) => f.answers + frames.get(f.frame)!)));
   const ret = Math.max(1, ...entries.map((e) => e.answer), ...[...plan.defs.values()].filter((p) => p.pauses).map((p) => plan.layout.width(p.def.returnType)));
-  const { heap } = plan.layout;
-  const heapOut = heap && (def.params.some((p) => plan.layout.hasArray(p.type)) || plan.layout.hasArray(def.returnType));
+  const { heap, arrays, nodes } = plan.layout;
+  const heapOut = heap && (def.params.some((p) => plan.layout.hasArray(p.type)) || plan.layout.hasHeap(def.returnType));
   return {
     fn,
-    wgsl: shader({ fn, heap, loops: segments.hasLoops, task, node, ret, frames, entries, segments: segments.segs, functions }),
-    layout: { args: root.args, answer: root.answer, task, node, heap, heapOut },
+    wgsl: shader({
+      fn, heap, arrays, nodes, loops: segments.hasLoops, approximate: plan.approximate, elementary: plan.elementary,
+      natDiv: plan.natDiv, task, node, ret, frames, entries, segments: segments.segs, functions,
+    }),
+    layout: { args: root.args, answer: root.answer, task, node, heap, heapOut, shadow: arrays },
     approximate: plan.approximate,
   };
 }

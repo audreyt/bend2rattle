@@ -312,11 +312,34 @@ def rg_ctors(cs: List<&2, CtorDecl>) -> Bool:
 def rg_data(d: DataDecl) -> Bool:
   DataDecl{_, cs} = d
   rg_ctors(cs)
-def rg_signatures(ds: List<&2, Rd>, +sf: SpecFile) -> Bool:
-  match ds:
-    case Nil{}: True{}
-    case Rd{+name, _} <> r:
-      Bool.and(rg_all_say(Maybe.default(&2, List<&2, String>, def_sig(sf, name), Nil{}), List.append(&2, Rg, rg_needs(name), [rg_gives(name)])), rg_signatures(r, sf))
-def ranges_ok(+sf: SpecFile, +ds: List<&2, Rd>) -> Bool:
+def rg_is_helper(+d: DefDecl) -> Bool:
+  Bool.or(is_str_eq_def(d), is_str_empty_def(d))
+def rg_def_decl(+d: DefDecl) -> Bool:
+  match d:
+    case DefDecl{_, +name, sig, eqs}:
+      Bool.or(rg_is_helper(d),
+        Bool.and(rg_all_say(sig, List.append(&2, Rg, rg_needs(name), [rg_gives(name)])), rg_eqs(eqs, rg_needs(name))))
+def ranges_ok(+sf: SpecFile) -> Bool:
   Bool.and(List.all(&2, DataDecl, d => rg_data(d), file_datas(sf)),
-    Bool.and(rg_signatures(ds, sf), List.all(&2, Rd, d => rg_def(d), ds)))
+    List.all(&2, DefDecl, d => rg_def_decl(d), file_defs(sf)))
+
+# --- F32 ---
+def find_rd(ds: List<&2, Rd>, +name: String) -> Maybe<&2, List<&2, Eq>>:
+  match ds:
+    case Nil{}: None{}
+    case Rd{n, eqs} <> r: Bool.pick(Maybe<&2, List<&2, Eq>>, String.eq(n, name), Some{eqs}, find_rd(r, name))
+def rg_f32_eqs(m: Maybe<&2, List<&2, Eq>>, +name: String, target: List<&2, Eq>) -> Bool:
+  match m:
+    case None{}: False{}
+    case Some{+raw}: Bool.and(str_list_eq(show_eqs(f32_eqs(raw), ""), show_eqs(target, "")), rg_eqs(raw, rg_needs(name)))
+def rg_f32_decl(+d: DefDecl, ds: List<&2, Rd>) -> Bool:
+  match d:
+    case DefDecl{_, +name, sig, eqs}:
+      Bool.or(rg_is_helper(d),
+        Bool.and(rg_all_say(sig, List.append(&2, Rg, rg_needs(name), [rg_gives(name)])), rg_f32_eqs(find_rd(ds, name), name, eqs)))
+def rg_f32_defs(defs: List<&2, DefDecl>, +ds: List<&2, Rd>) -> Bool:
+  match defs:
+    case Nil{}: True{}
+    case d <> r: Bool.and(rg_f32_decl(d, ds), rg_f32_defs(r, ds))
+def ranges_f32_ok(+sf: SpecFile, +ds: List<&2, Rd>) -> Bool:
+  Bool.and(List.all(&2, DataDecl, d => rg_data(d), file_datas(sf)), rg_f32_defs(file_defs(sf), ds))

@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { Bend2RattleUnsupportedError, extractIrModule } from "./ir.ts";
+import { linkFixture } from "./link-fixture.test.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
 import { runBend2Rattle } from "./cli.ts";
 import { commitOutputFiles } from "./out.ts";
@@ -21,8 +22,18 @@ function withTempDir<T>(fn: (dir: string) => Promise<T> | T): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-test-"));
   return Promise.resolve()
     .then(() => fn(dir))
-    .finally(() => {
-      rmSync(dir, { recursive: true, force: true });
+    .finally(async () => {
+      // Windows on Arm can keep an exited x64 image mapped for several
+      // seconds. Retry only removal of this test's own scratch directory.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return rmSync(dir, { recursive: true, force: true });
+        } catch (error) {
+          if (process.platform !== "win32" || attempt >= 6 || !(error instanceof Error) ||
+              !("code" in error) || error.code !== "EPERM") throw error;
+          await Bun.sleep(100 * 2 ** attempt);
+        }
+      }
     });
 }
 
@@ -320,6 +331,9 @@ describe("Bend2Rattle compiler", () => {
       await runBend2Rattle({ compilerLock: COMPILER_LOCK, kernel, laws, out: join(dir, "out"), crateName: "tiny",
         allowUnprovedLaws: true, check: false, structural: true, readBack: true });
       expect(readFileSync(join(dir, "out/roundtrip/Back.bend"), "utf8")).toContain("{L.add_two(n) == ");
+      const manifest = JSON.parse(readFileSync(join(dir, "out/bend2rattle.manifest.json"), "utf8"));
+      expect(Object.keys(manifest.inputs).sort()).toEqual(["laws/LAWS.bend", "src/kernel.bend", "src/part.bend"]);
+      expect(Object.keys(manifest.generated_files)).toContain("roundtrip/Back.bend");
     });
   });
 
@@ -657,12 +671,14 @@ describe("Bend2Rattle compiler", () => {
     for (const args of [[], ["-h"], ["--help"]]) {
       const r = runCli(args);
       expect(r.exitCode, `args=${args.join(" ")}`).toBe(0);
-      expect(r.stdout.toString()).toContain("usage: bend2rattle");
+      expect(r.stdout.toString()).toMatch(/^usage: b2r setup\b/);
+      expect(r.stdout.toString()).toContain("alias bend2rattle");
     }
     expect(runCli(["-V"]).exitCode).toBe(0);
     const pos = runCli(["foo.bend"]);
     expect(pos.exitCode).toBe(1);
     expect(pos.stderr.toString()).toContain("--kernel FILE.bend --out DIR");
+    expect(pos.stderr.toString()).toContain("b2r --help");
 
     await withTempDir(async (dir) => {
       const kTransfer = join(dir, "transfer.bend");
@@ -757,7 +773,7 @@ describe("Bend2Rattle compiler", () => {
       const secretPath = join(outside, "secret.txt");
       writeFileSync(secretPath, "do not touch\n");
       const extraLink = join(mine, "src", "link.rs");
-      symlinkSync(secretPath, extraLink);
+      linkFixture(secretPath, extraLink);
 
       const r1 = runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", mine]);
       expect(r1.exitCode, r1.stderr.toString()).toBe(0);
@@ -798,10 +814,11 @@ describe("Bend2Rattle compiler", () => {
       // 6. Symlink at target path or parent subdir is refused without touching target outside --out.
       const symOut = join(dir, "sym_out");
       mkdirSync(symOut, { recursive: true });
-      symlinkSync(outside, join(symOut, "src"));
+      linkFixture(secretPath, join(symOut, "src"), "dir");
       const rSymDir = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", symOut]);
       expect(rSymDir.exitCode).toBe(1);
       expect(rSymDir.stderr.toString()).toContain("symlink");
+      expect(rSymDir.stderr.toString()).toContain("through symlink at src.");
       expect(existsSync(join(outside, "kernel.rt"))).toBe(false);
       expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
 
@@ -809,12 +826,13 @@ describe("Bend2Rattle compiler", () => {
       const symStale = join(dir, "sym_stale");
       expect(runCli(["--structural", "--kernel", kPath, "--laws", lPath, "--laws-module", "--allow-unproved-laws", "--crate-name", "t", "--out", symStale]).exitCode).toBe(0);
       rmSync(join(symStale, "src", "laws.rt"));
-      symlinkSync(secretPath, join(symStale, "src", "laws.rt"));
+      linkFixture(secretPath, join(symStale, "src", "laws.rt"));
       const rSymStale = runCli(["--structural", "--kernel", kPath, "--crate-name", "t", "--out", symStale]);
       expect(rSymStale.exitCode, rSymStale.stderr.toString()).toBe(0);
       expect(lstatSync(join(symStale, "src", "laws.rt")).isSymbolicLink()).toBe(true);
       expect(readFileSync(secretPath, "utf8")).toBe("do not touch\n");
       expect(rSymStale.stdout.toString()).toContain("KEPT src/laws.rt");
+      expect(rSymStale.stdout.toString()).toContain("symlink at src/laws.rt (not removed)");
 
       // 7. A 0.1.0 directory (manifest without generated_files) removes stale 0.1.0 src/laws.rt and keeps user files.
       const legacy = join(dir, "legacy010");

@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { compiler, Source } from "../book.ts";
 import { checkEffectsCore } from "./effects_core.ts";
+import { MAX_CORE_SPEC_BYTES } from "./spec_common.ts";
+import { roundtrip } from "../roundtrip.ts";
 
 const REPO = resolve(import.meta.dir, "../..");
 const engine = await compiler();
@@ -487,3 +489,90 @@ def probe(x: Nat) -> IO(Nat):
     await expect(src.checkFile(badAstPath)).rejects.toThrow(/file_text/);
   });
 });
+
+test("verifies IO kernels with Chinese characters, emoji, and five-digit U32 literals in the core", async () => {
+  const kernel = `import Base
+
+def greeting() -> String:
+  "中文。😀"
+
+def is_big(x: U32) -> Bool:
+  U32.is_eq(x, 65537)
+
+def main() -> IO(Unit):
+  do IO<Unit>:
+    IO.print(greeting())
+    IO.print(Bool.show(is_big(65537)))
+`;
+  await withInlineCrate("cjk_and_big_u32", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked).toContain("greeting");
+    expect(honest.checked).toContain("is_big");
+    expect(honest.checked).toContain("main");
+
+    for (const [label, from, to] of [
+      ["off-by-1 in Chinese period codepoint", "12290", "12291"],
+      ["off-by-1 in five-digit U32 constant", "65537", "65538"],
+    ] as const) {
+      expect(honestSpec, label).toContain(from);
+      writeFileSync(specPath, honestSpec.replace(from, to), "utf8");
+      const bad = await checkEffectsCore(engine, kernelPath, crateDir);
+      expect(bad.errors.length, `${label} must be refused`).toBeGreaterThan(0);
+    }
+  });
+}, 30_000);
+
+test("deferWholeFile skips only the direct effects proof; roundtrip validates the file and source", async () => {
+  const kernel = `import Base
+
+def main(x: U32) -> IO(Unit):
+  IO.print(U32.show(U32.add(x, 1)))
+`;
+  await withInlineCrate("defer_whole_file", kernel, async (crateDir, kernelPath) => {
+    const res = await checkEffectsCore(engine, kernelPath, crateDir, { deferWholeFile: true });
+    expect(res.errors).toEqual([]);
+    expect(res.fallback.length).toBeGreaterThan(0);
+    expect(res.wholeFileChecked).toBe(false);
+    // Without deferWholeFile, direct callers still check the whole file in syntax.bend.
+    const direct = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(direct.errors).toEqual([]);
+    expect(direct.wholeFileChecked).toBe(true);
+
+    const honest = await roundtrip(engine, kernelPath, crateDir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.checkedBy?.main).toBe("reader");
+
+    // The equation reader never uses this helper. Only the whole-file proof
+    // checks its definition against the required text comparison.
+    const path = join(crateDir, "specs/Lib.antt");
+    const text = readFileSync(path, "utf8");
+    const forged = text.replace("= text_eq a b", "= text_eq a a");
+    expect(forged).not.toBe(text);
+    writeFileSync(path, forged);
+    const invalid = await roundtrip(engine, kernelPath, crateDir);
+    expect(invalid.confirmed).toBe(0);
+    expect(invalid.unread).toContainEqual({ name: "whole-file", reason: expect.stringContaining("file_str_helpers_ok") });
+
+    // Crossing the semantic core cutoff must not suppress exact text
+    // validation. parseSpecs ignores extra blank lines and the final LF.
+    const padded = text.trimEnd().replace("\n\n", "\n".repeat(MAX_CORE_SPEC_BYTES + 1));
+    expect(padded.length).toBeGreaterThan(MAX_CORE_SPEC_BYTES);
+    writeFileSync(path, padded);
+    const oversized = await roundtrip(engine, kernelPath, crateDir);
+    expect(oversized.confirmed).toBe(0);
+    expect(oversized.unread.some((p) => p.reason.includes("line normalization mismatch"))).toBe(true);
+
+    writeFileSync(path, text);
+    writeFileSync(kernelPath, kernel.replace("U32.add(x, 1)", "U32.add(x, 2)"));
+    const different = await roundtrip(engine, kernelPath, crateDir);
+    expect(different.unread.some((p) => p.reason.includes("Bend rejected back_main"))).toBe(true);
+  });
+}, 30_000);

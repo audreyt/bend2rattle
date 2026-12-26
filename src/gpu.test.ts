@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gpuKernels } from "./gpu.ts";
 import { planKernel } from "./gpu_plan.ts";
-import { canonical } from "./gpu_prims.ts";
+import { canonical, primitive } from "./gpu_prims.ts";
 import { prune } from "./gpu_terms.ts";
 import { extractIrModule, type IrExpr } from "./ir.ts";
 import { loadVerifiedBendBundle } from "./loader.ts";
+import { runtimeName } from "./names.ts";
 
 const compilerLockPath = join(import.meta.dir, "../bend-compiler.lock.json");
 
@@ -45,14 +46,14 @@ describe("the kernels of a module", () => {
       "def keep(b: Both, s: Stats, n: Nat) -> Both:\n  b\n" +
       marked({ gmark: "(+n: Nat) -> U32:\n  gmark(n)", launch: "() -> Array<U32>:\n  launch(2n, 0, Array.new(U32, 2n, 0))", keep: "(b: Both, s: Stats, n: Nat) -> Both:\n  keep(b, s, n)" }));
     const layouts = new Map(gpuKernels(ir).kernels.map((k) => [k.fn, k.layout]));
-    // A type with two constructors has a tag and the fields of the wider one; an array is where it starts and how long it is.
-    expect(layouts.get("keep")).toMatchObject({ args: 5 + 3 + 1, answer: 5, task: 6 + 9, heap: false });
-    expect(layouts.get("gmark")).toMatchObject({ args: 1, answer: 1, task: 7, heap: false });
-    expect(layouts.get("launch")).toMatchObject({ args: 4, answer: 2, task: 10, heap: true });
+    // A type with two constructors has a tag and the fields of the wider one; a Nat is two words; an array is where it starts and how long it is.
+    expect(layouts.get("keep")).toMatchObject({ args: 5 + 3 + 2, answer: 5, task: 6 + 10, heap: false });
+    expect(layouts.get("gmark")).toMatchObject({ args: 2, answer: 1, task: 8, heap: false });
+    expect(layouts.get("launch")).toMatchObject({ args: 5, answer: 2, task: 11, heap: true });
     for (const { node, answer } of layouts.values()) expect(node).toBeGreaterThanOrEqual(Math.max(answer, 10));
   });
 
-  test("binds the heap and its shadow only for a kernel with arrays", async () => {
+  test("binds the heap and shadow for arrays but not for scalar values", async () => {
     const { kernels } = gpuKernels(await translate(`${gmark}${launch}` +
       marked({ gmark: "(+n: Nat) -> U32:\n  gmark(n)", launch: "() -> Array<U32>:\n  launch(2n, 0, Array.new(U32, 2n, 0))" })));
     for (const k of kernels) {
@@ -63,34 +64,121 @@ describe("the kernels of a module", () => {
     }
   });
 
+  test("carries both words in a list of Nat but refuses two-word array items", async () => {
+    const ir = await translate(`def total(xs: List<&2, Nat>, acc: Nat) -> Nat:
+  match xs:
+    case Nil{}: acc
+    case x <> rest: total(rest, Nat.add(acc, x))
+
+def sum_list(xs: List<&2, Nat>) -> Nat:
+  total!(xs, 0n)
+
+def keep(a: Array<Nat>) -> Array<Nat>:
+  a
+
+def copy_array(a: Array<Nat>) -> Array<Nat>:
+  keep!(a)`);
+    const { kernels, refused } = gpuKernels(ir);
+    expect(kernels.map((k) => k.fn)).toEqual(["total"]);
+    expect(kernels[0]?.layout).toMatchObject({ args: 3, answer: 2, heap: true, heapOut: false, shadow: false });
+    expect(kernels[0]?.wgsl).toMatch(/n_add\(\w+, \w+, \w+, \w+\)/);
+    expect(refused).toEqual([{ fn: "keep", reason: expect.stringContaining("wider than one word") }]);
+  });
+
+  test("emits the high word of a Nat divisor and guards overflow", async () => {
+    const { kernels, refused } = gpuKernels(await translate(
+      "def quotient(n: Nat, d: Nat) -> Nat:\n  Nat.div(Nat.mul(n, 3n), d)\n" +
+      marked({ quotient: "(n: Nat, d: Nat) -> Nat:\n  quotient(n, d)" })));
+    expect(refused).toEqual([]);
+    const [kernel] = kernels;
+    expect(kernel?.layout).toMatchObject({ args: 4, answer: 2, heap: false });
+    expect(kernel?.wgsl).toContain("fn n_divmod(");
+    expect(kernel?.wgsl).toMatch(/n_div\([^,\n]+, [^,\n]+, a\d+, a\d+\)/);
+    expect(kernel?.wgsl).toContain("if (hi < hi0) { fail(1u); }");
+  });
+
   test("says that a kernel rounds only when it computes with F32", async () => {
-    const { kernels } = gpuKernels(await translate("def half(x: F32) -> F32:\n  F32.mul(x, 0.5)\ndef bits(x: F32) -> U32:\n  F32.bits(x)\n" +
-      marked({ half: "(x: F32) -> F32:\n  half(x)", bits: "(x: F32) -> U32:\n  bits(x)" })));
-    expect(new Map(kernels.map((k) => [k.fn, k.approximate]))).toEqual(new Map([["half", true], ["bits", false]]));
+    const { kernels } = gpuKernels(await translate("def half(x: F32) -> F32:\n  F32.mul(x, 0.5)\ndef wave(x: F32) -> F32:\n  F32.sin(x)\ndef bits(x: F32) -> U32:\n  F32.bits(x)\n" +
+      marked({ half: "(x: F32) -> F32:\n  half(x)", wave: "(x: F32) -> F32:\n  wave(x)", bits: "(x: F32) -> U32:\n  bits(x)" })));
+    expect(new Map(kernels.map((k) => [k.fn, k.approximate]))).toEqual(new Map([["half", true], ["wave", true], ["bits", false]]));
+    expect(kernels.find((k) => k.fn === "wave")!.wgsl).toContain("fn f_sin(");
+    expect(kernels.find((k) => k.fn === "half")!.wgsl).not.toContain("fn f_sin(");
   });
 
   test("refuses what a GPU cannot do, and names it", async () => {
-    const ir = await translate("type Expr is Data:\n  Lit{v: U32}\n  Neg{a: Expr}\n" +
-      "def eval(e: Expr) -> U32:\n  match e:\n    case Lit{v}:\n      v\n    case Neg{a}:\n      U32.sub(0, eval(a))\n" +
-      "def wave(x: F32) -> F32:\n  F32.sin(x)\n" +
-      "def old.fin(r: Array<U32> & U32) -> U32:\n  (b, x) = r\n  x\ndef old(buf: Array<U32>) -> U32:\n  old.fin(Array.atomic.add(buf, 0, 1))\n" +
+    const ir = await translate("def old.fin(r: Array<U32> & U32) -> U32:\n  (b, x) = r\n  x\ndef old(buf: Array<U32>) -> U32:\n  old.fin(Array.atomic.add(buf, 0, 1))\n" +
       "def bump(buf: Array<U32>) -> Array<U32>:\n  Array.set.fin(U32, Array.atomic.add(buf, 0, 1))\n" +
       "def trade(buf: Array<U32>) -> Array<U32> & U32:\n  Array.atomic.cas(buf, 0, 1, 2)\n" +
       "def left(a: Array<U32>) -> U32:\n  match a:\n    case ALeaf{x}:\n      x\n    case ANode{xs, ys}:\n      left(xs)\n" +
       "def nest(a: Array<Array<U32>>) -> Array<Array<U32>>:\n  a\n" +
-      marked({ eval: "(e: Expr) -> U32:\n  eval(e)", wave: "(x: F32) -> F32:\n  wave(x)", old: "(buf: Array<U32>) -> U32:\n  old(buf)",
+      marked({ old: "(buf: Array<U32>) -> U32:\n  old(buf)",
         bump: "(buf: Array<U32>) -> Array<U32>:\n  bump(buf)", trade: "(buf: Array<U32>) -> Array<U32> & U32:\n  trade(buf)",
         left: "(a: Array<U32>) -> U32:\n  left(a)", nest: "(a: Array<Array<U32>>) -> Array<Array<U32>>:\n  nest(a)" }));
     const { kernels, refused } = gpuKernels(ir);
     expect(kernels.map((k) => k.fn)).toEqual(["bump"]);
     const reasons = new Map(refused.map((r) => [r.fn, r.reason]));
-    expect(reasons.get("eval")).toContain("recursive type Expr");
-    expect(reasons.get("wave")).toContain("F32.sin");
     expect(reasons.get("old")).toBe("it uses the old value of an atomic");
     expect(reasons.get("trade")).toContain("Array.atomic.cas");
     expect(reasons.get("left")).toContain("halves");
     expect(reasons.get("nest")).toContain("wider than one word");
-    expect(refused).toHaveLength(6);
+    expect(refused).toHaveLength(4);
+  });
+
+  test("reads the tree tag on every turn of a resumable tail loop", async () => {
+    const ir = await translate(`type Tree is Data:
+  Leaf{value: Nat}
+  Branch{left: Tree, right: Tree}
+
+def first(t: Tree) -> Nat:
+  match t:
+    case Leaf{v}: v
+    case Branch{l, _}: first(l)
+
+def probe(t: Tree) -> Nat:
+  first!(t)`);
+    const { kernels, refused } = gpuKernels(ir);
+    expect(refused).toEqual([]);
+    const [kernel] = kernels;
+    expect(kernel?.layout).toMatchObject({ args: 1, answer: 2, heap: true, heapOut: false, shadow: false });
+    const loop = kernel?.wgsl.split("ran_loop = true;")[1]?.split("fn run()")[0];
+    expect(loop).toMatch(/loop \{\s*let (\w+) = heap_get\(\w+\);\s*if \(\1 == 0u\)/);
+    expect(kernel?.wgsl).not.toMatch(/loc_have|f_fma_exact/);
+  });
+
+  test("runs recursive types in the GPU heap, including mutual cycles and arrays of recursive values", async () => {
+    const ir = await translate("type Expr is Data:\n  Lit{v: U32}\n  Neg{a: Expr}\n" +
+      "type Even is Data:\n  EZ{}\n  ES{o: Odd}\n" +
+      "type Odd is Data:\n  OS{e: Even}\n" +
+      "def eval(e: Expr) -> U32:\n  match e:\n    case Lit{v}:\n      v\n    case Neg{a}:\n      U32.sub(0, eval(a))\n" +
+      "def mk_expr(v: U32) -> Expr:\n  Neg{Lit{v}}\n" +
+      "def bump_even(e: Even) -> Even:\n  ES{OS{e}}\n" +
+      "def put_expr(a: Array<Expr>, v: U32) -> Array<Expr>:\n  Array.set(Expr, a, 0, Lit{v})\n" +
+      marked({ eval: "(e: Expr) -> U32:\n  eval(e)", mk_expr: "(v: U32) -> Expr:\n  mk_expr(v)",
+        bump_even: "(e: Even) -> Even:\n  bump_even(e)", put_expr: "(a: Array<Expr>, v: U32) -> Array<Expr>:\n  put_expr(a, v)" }));
+    const { kernels, refused } = gpuKernels(ir);
+    expect(refused).toEqual([]);
+    const layouts = new Map(kernels.map((k) => [k.fn, k.layout]));
+    expect(layouts.get("eval")).toMatchObject({ args: 1, answer: 1, heap: true, heapOut: false, shadow: false });
+    expect(layouts.get("mk_expr")).toMatchObject({ args: 1, answer: 1, heap: true, heapOut: true, shadow: false });
+    expect(layouts.get("bump_even")).toMatchObject({ args: 1, answer: 1, heap: true, heapOut: true, shadow: false });
+    expect(layouts.get("put_expr")).toMatchObject({ args: 3, answer: 2, heap: true, heapOut: true, shadow: true });
+  });
+
+  test("runs dependent unions and known closures on the GPU, and refuses unknown host functions", async () => {
+    const ir = await translate("def Pick(b: Bool) -> Data:\n  match b:\n    case True{}:\n      U32\n    case False{}:\n      Bool\n" +
+      "def read_pick(b: Bool, v: Pick(b)) -> U32:\n  match b:\n    case True{}:\n      v\n    case False{}:\n      Bool.to_u32(v)\n" +
+      "def addk(a: U32, b: U32) -> U32:\n  U32.add(a, b)\n" +
+      "def run_fs(fs: List<&1, U32 -> U32>, x: U32) -> U32:\n  match fs:\n    case Nil{}:\n      x\n    case f <> r:\n      run_fs(r, f(x))\n" +
+      "def use_pick(x: U32) -> U32:\n  read_pick!(True{}, x)\n" +
+      "def use_fs(k: U32, x: U32) -> U32:\n  run_fs!([addk(k), y => U32.mul(y, 3)], x)\n");
+    const { kernels, refused } = gpuKernels(ir);
+    expect(refused).toEqual([]);
+    expect(kernels.map((k) => k.fn).sort()).toEqual(["read_pick", "run_fs"]);
+    // An unknown function parameter with no known closures is still refused.
+    const unknown = await translate("def ext(fs: List<&1, U32 -> U32>, x: U32) -> U32:\n  match fs:\n    case Nil{}:\n      x\n    case f <> r:\n      ext(r, f(x))\n" +
+      "def go(fs: List<&1, U32 -> U32>, x: U32) -> U32:\n  ext!(fs, x)\n");
+    expect(gpuKernels(unknown).kernels).toEqual([]);
+    expect(gpuKernels(unknown).refused[0]!.reason).toContain("function");
   });
 
   test("refuses a `!` whose call is gone, and a module that is not structural", async () => {
@@ -242,9 +330,19 @@ describe("the parts of a kernel", () => {
       .toEqual([0x7fc00000, 0x7fc00000, 0x7fc00000, 0x7f800000, 0xff800000, 0x3f800000]);
   });
 
+  test("only the private bit constructor can turn a word into a canonical F32", () => {
+    expect(primitive(runtimeName("F32.of_bits"), ["bits"])).toBe("f_fix(bits)");
+    expect(() => primitive("F32.of_bits", ["bits"])).toThrow("it uses F32.of_bits, which a GPU does not round as Bend does");
+    expect(() => primitive("constructor", [])).toThrow("it uses constructor, which is not an operation on words");
+  });
+
   test("gates FMA refinement on a runtime probe from uniform words", async () => {
     const { kernels } = gpuKernels(await translate("def root(x: F32) -> F32:\n  F32.sqrt(x)\n" + marked({ root: "(x: F32) -> F32:\n  root(x)" })));
     const { wgsl } = kernels[0]!;
+    expect(wgsl.match(/struct Params \{ ([^\n]+) \}/)?.[1]?.split(", ").map((field) => field.split(":")[0])).toEqual([
+      "want", "taskCap", "nodeCap", "heapCap", "stepCap", "slice", "stopYield", "work", "zero0", "zero1", "zero2", "zero3",
+    ]);
+    expect(wgsl.match(/fn f_fix\(/g)).toHaveLength(1);
     expect(wgsl).toContain("f_exact = f_fma_exact();");
     expect(wgsl).toContain("^ P.zero0)");
     expect(wgsl).toContain("(f_exact |");

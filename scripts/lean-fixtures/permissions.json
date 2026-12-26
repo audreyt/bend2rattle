@@ -1,0 +1,8 @@
+{
+  "functionNames": {"decide":"fn_decide"},
+  "lawNames": {
+    "no_send_without_approval":"law_no_send_without_approval",
+    "wait_stays_put":"law_wait_stays_put",
+    "approved_send":"law_approved_send"
+  }
+}

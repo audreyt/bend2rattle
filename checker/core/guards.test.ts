@@ -677,3 +677,27 @@ def add_one(a: Nat, b: Nat) -> Nat:
     expect(rPiggy.unread).toEqual([{ name: "add_one_fits", reason: "it asks for more than the function needs: ltb" }]);
   });
 }, 120_000);
+
+test("a guard cannot shadow true, false, or cond with let", async () => {
+  await withCrate(`def no() -> Bool:
+  False{}
+
+def bad_cond(c: Bool, a: Bool, b: Bool) -> Bool:
+  False{}
+
+def add(a: Nat, b: Nat) -> Nat:
+  Nat.add(a, b)
+`, async (_crate, kernel, spec) => {
+    const fns = ["k_no", "bad_cond", "add"];
+    await bendSays(kernel, spec, fns, ["add_fits"], true, []);
+    for (const [label, body] of [
+      ["let shadows true with false", "(let true = false in true)"],
+      ["let shadows true with helper", "(let true = k_no in true)"],
+      ["let shadows cond with helper", "(let cond = bad_cond in (cond true true true))"],
+    ] as const) {
+      const changed = spec.replace(/add_fits a b = .*/, `add_fits a b = ${body}`);
+      expect(changed, label).not.toBe(spec);
+      await bendSays(kernel, changed, fns, ["add_fits"], false, []);
+    }
+  });
+}, 120_000);

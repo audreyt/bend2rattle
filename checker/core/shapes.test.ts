@@ -159,7 +159,6 @@ def main() -> IO(Unit):
   },
   {
     name: "a numeral of five digits",
-    reason: "large numeral (10049 in main)",
     kernel: `def main() -> IO(Unit):
   IO.die(Unit, 7, SCon{Chr{10049}, SNil{}})
 `,

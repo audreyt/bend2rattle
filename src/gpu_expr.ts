@@ -1,10 +1,10 @@
 // An expression as WGSL statements. Its value is a list of words, each a name or a
 // literal, so a constructor and a match on one constructor cost nothing.
 import type { IrExpr } from "./ir.ts";
-import { MAX_PARAMS, refuse } from "./gpu_layout.ts";
+import { IMM_BIT, MAX_PARAMS, refuse } from "./gpu_layout.ts";
 import type { Plan } from "./gpu_plan.ts";
-import { canonical, primitive } from "./gpu_prims.ts";
-import type { Call } from "./gpu_terms.ts";
+import { canonical, primitive, primWidth } from "./gpu_prims.ts";
+import { free, type Call } from "./gpu_terms.ts";
 
 export type Words = readonly string[];
 export type Env = ReadonlyMap<string, Words>;
@@ -72,18 +72,37 @@ export class Body {
       case "U32Lit": return [`${e.value >>> 0}u`];
       case "F32Lit": return [`${canonical(e.bits)}u`];
       case "NatLit":
-        if (e.value <= 0xffffffffn) return [`${e.value}u`];
+        if (e.value <= 0xffffffffffffffffn) return [`${e.value & 0xffffffffn}u`, `${e.value >> 32n}u`];
         this.out.push("fail(1u);");
-        return ["0u"];
+        return ["0u", "0u"];
       case "Impossible":
         this.out.push("fail(7u);");
         return zeros(layout.width(e.resultType));
       case "Ctor": {
+        if (layout.isRecursive(e.adt)) {
+          const shape = layout.rec(e.adt);
+          const ctor = shape.ctors.find((c) => c.shortName === e.ctor) ?? refuse(`it has the unknown constructor ${e.ctor}`);
+          const words = e.args.flatMap((a) => this.expr(a, env));
+          if (ctor.payload === 0) return [`${(IMM_BIT | ctor.index) >>> 0}u`];
+          const ptr = this.temp(`heap_room(${ctor.nodeWords}u)`);
+          this.out.push("if (!dead) {");
+          if (shape.tagged) this.out.push(`atomicStore(&heap[${ptr}], ${ctor.index}u);`);
+          const base = shape.tagged ? 1 : 0;
+          words.forEach((w, i) => this.out.push(`atomicStore(&heap[${ptr} + ${base + i}u], ${w});`));
+          this.out.push("}");
+          return [ptr];
+        }
         const { tag, width } = layout.ctor(e.adt, e.ctor);
         const words = [...(tag === undefined ? [] : [`${tag}u`]), ...e.args.flatMap((a) => this.expr(a, env))];
         return [...words, ...zeros(width - words.length)];
       }
-      case "Prim": return [this.temp(primitive(e.op, e.args.map((a) => this.one(a, env))))];
+      case "Prim": {
+        const args = e.args.flatMap((a) => this.expr(a, env));
+        if (e.op === "U32.to_nat") return [args[0]!, "0u"];
+        if (e.op === "U32.from_nat") return [args[0]!];
+        const out = this.temp(primitive(e.op, args));
+        return primWidth(e.op) === 2 ? [`${out}.x`, `${out}.y`] : [out];
+      }
       case "Call": return this.call(e, env);
       case "If": {
         if (e.strict) {
@@ -103,7 +122,10 @@ export class Body {
         for (const b of e.bindings) scope = bound(scope, b.name, this.expr(b.value, e.parallel ? env : scope));
         return this.expr(e.body, scope);
       }
-      case "Match": return this.choose(this.cases(e.arms, this.expr(e.scrutinee, env)), env);
+      case "Match": {
+        const scrut = this.expr(e.scrutinee, env);
+        return this.choose(this.matchCases(e.arms, scrut), env);
+      }
       default: return refuse(`it has a ${e.kind}, which has no fixed size`);
     }
   }
@@ -113,7 +135,7 @@ export class Body {
     const args = e.args.flatMap((a) => this.expr(a, env));
     const op = this.plan.op(def);
     if (op === "max" || op === "min") return [this.temp(`${op}(${args.join(", ")})`)];
-    if (op) return this.array(op, args as [string, string, ...string[]]);
+    if (op) return this.array(op, args);
     const callee = this.plan.defs.get(e.fn)!;
     if (callee.pauses) throw new Error(`${e.fn} needs a stack, and was not given a name`);
     const passed = args.length > MAX_PARAMS ? `array<u32, ${args.length}>(${args.join(", ")})` : args.join(", ");
@@ -130,11 +152,12 @@ export class Body {
   }
 
   /** An array is [where it starts, the logarithm of its length]; Base returns it with each answer. */
-  private array(op: string, a: readonly [string, string, ...string[]]): Words {
+  private array(op: string, a: Words): Words {
     const [start, log] = a;
+    if (start === undefined || log === undefined) refuse(`it lacks the two words needed for Array.${op}`);
     const all = a.join(", ");
     switch (op) {
-      case "new": return [this.temp(`arr_new(${all})`), start];
+      case "new": return [this.temp(`arr_new64(${all})`), start];
       case "size": return [start, log, this.temp(`u_shl(1u, ${log})`)];
       case "get": return [start, log, this.temp(`arr_get(${all})`)];
       case "swap": return [start, log, this.temp(`arr_swap(${all})`)];
@@ -149,8 +172,60 @@ export class Body {
     }
   }
 
+  /** For a tagged recursive ADT match, read the tag once before branching. */
+  private matchTag(arms: readonly Arm[], words: Words): string | undefined {
+    const first = arms.find((a) => a.pattern.kind === "Ctor");
+    if (!first || first.pattern.kind !== "Ctor" || !this.plan.layout.isRecursive(first.pattern.adt)) return undefined;
+    const shape = this.plan.layout.rec(first.pattern.adt);
+    if (!shape.tagged) return undefined;
+    const head = words[0] ?? "0u";
+    if (!shape.hasNullary) return this.temp(`heap_get(${head})`);
+    const tag = this.names.next("t");
+    this.out.push(`var ${tag}: u32;`, `if ((${head} & ${IMM_BIT}u) != 0u) { ${tag} = ${head} & 0x7fffffffu; } else { ${tag} = heap_get(${head}); }`);
+    return tag;
+  }
+
+  /** Flatten nested Nat 0n / 1n+p matches into flat comparisons without repeated 64-bit borrows. */
+  private natChain(arms: readonly Arm[], words: Words): Case[] | undefined {
+    const split = (list: readonly Arm[]) => {
+      if (list.length !== 2) return undefined;
+      const zero = list.find((a) => a.pattern.kind === "NatZero");
+      const rest = list.find((a) => a.pattern.kind !== "NatZero");
+      if (!zero || !rest || (rest.pattern.kind !== "NatSucc" && (rest.pattern.kind !== "Wildcard" || rest.pattern.bind !== undefined))) return undefined;
+      return { zero, rest };
+    };
+    const first = split(arms);
+    if (!first) return undefined;
+    const exact: IrExpr[] = [first.zero.body];
+    let tail = first.rest;
+    while (tail.pattern.kind === "NatSucc") {
+      const name = tail.pattern.bind;
+      const body = tail.body;
+      if (body.kind !== "Match" || body.scrutinee.kind !== "Var" || body.scrutinee.name !== name) break;
+      const next = split(body.arms);
+      if (!next || free(next.zero.body).has(name)) break;
+      const nextBind = next.rest.pattern.kind === "NatSucc" ? next.rest.pattern.bind : undefined;
+      if (nextBind !== name && free(next.rest.body).has(name)) break;
+      exact.push(next.zero.body);
+      tail = next.rest;
+    }
+    if (exact.length < 2) return undefined;
+    const [head, hi] = [words[0] ?? "0u", words[1] ?? "0u"];
+    const k = exact.length;
+    const tailBind = tail.pattern.kind === "NatSucc" && free(tail.body).has(tail.pattern.bind)
+      ? [[tail.pattern.bind, [`u_sub(${head}, ${k}u)`, `u_sub(${hi}, u32(${head} < ${k}u))`]] as const] : [];
+    return [
+      ...exact.map((body, i) => ({ test: `${hi} == 0u && ${head} == ${i}u`, binds: [], body })),
+      { test: undefined, binds: tailBind, body: tail.body },
+    ];
+  }
+
+  protected matchCases(arms: readonly Arm[], words: Words, readTag = true): Case[] {
+    return this.natChain(arms, words) ?? this.cases(arms, words, readTag ? this.matchTag(arms, words) : undefined);
+  }
+
   /** The ways through the arms of a match on `words`. The last needs no test when the arms cover the type. */
-  protected cases(arms: readonly Arm[], words: Words): Case[] {
+  private cases(arms: readonly Arm[], words: Words, recTag?: string): Case[] {
     const { layout } = this.plan;
     const cases: Case[] = [];
     let all = 0;
@@ -158,9 +233,26 @@ export class Body {
     for (const { pattern: p, body } of arms) {
       if (p.kind === "Wildcard") return [...cases, { test: undefined, binds: p.bind ? [[p.bind, words]] : [], body }];
       if (p.kind === "Bool") cases.push({ test: `${head} == ${p.value ? 1 : 0}u`, binds: [], body });
-      else if (p.kind === "NatZero") cases.push({ test: `${head} == 0u`, binds: [], body });
-      else if (p.kind === "NatSucc") cases.push({ test: `${head} != 0u`, binds: [[p.bind, [`u_sub(${head}, 1u)`]]], body });
-      else if (p.kind === "Ctor") {
+      else if (p.kind === "NatZero") cases.push({ test: `(${head} | ${words[1] ?? "0u"}) == 0u`, binds: [], body });
+      else if (p.kind === "NatSucc") {
+        const hi = words[1] ?? "0u";
+        const binds = free(body).has(p.bind) ? [[p.bind, [`u_sub(${head}, 1u)`, `u_sub(${hi}, u32(${head} == 0u))`]] as const] : [];
+        cases.push({ test: `(${head} | ${hi}) != 0u`, binds, body });
+      } else if (p.kind === "Ctor" && layout.isRecursive(p.adt)) {
+        const shape = layout.rec(p.adt);
+        const ctor = shape.ctors.find((c) => c.shortName === p.ctor) ?? refuse(`it has the unknown constructor ${p.ctor}`);
+        const test = shape.tagged ? `${recTag ?? "0u"} == ${ctor.index}u`
+          : ctor.payload === 0 ? `${head} == ${(IMM_BIT | ctor.index) >>> 0}u`
+          : shape.hasNullary ? `(${head} & ${IMM_BIT}u) == 0u` : undefined;
+        const used = free(body);
+        const binds = p.binds.flatMap((name, i) => {
+          if (!used.has(name)) return [];
+          const f = ctor.fields[i]!;
+          return [[name, Array.from({ length: f.width }, (_, k) => `heap_get(${head} + ${f.at + k}u)`)] as const];
+        });
+        cases.push({ test, binds, body });
+        all = shape.ctors.length;
+      } else if (p.kind === "Ctor") {
         const { tag, fields } = layout.ctor(p.adt, p.ctor);
         const binds = p.binds.map((name, i) => [name, words.slice(fields[i]!.at, fields[i]!.at + fields[i]!.width)] as const);
         cases.push({ test: tag === undefined ? undefined : `${head} == ${tag}u`, binds, body });
@@ -215,7 +307,9 @@ export class Body {
     const { layout, ir } = this.plan;
     switch (e.kind) {
       case "Var": return this.expr(e, env).length;
-      case "Ctor": return layout.ctor(e.adt, e.ctor).width;
+      case "NatLit": return 2;
+      case "Prim": return primWidth(e.op);
+      case "Ctor": return layout.isRecursive(e.adt) ? 1 : layout.ctor(e.adt, e.ctor).width;
       case "Call": return layout.width(ir.defByName.get(e.fn)!.returnType);
       case "If": case "Impossible": return layout.width(e.resultType);
       case "Let": {
@@ -224,7 +318,7 @@ export class Body {
         return this.width(e.body, scope);
       }
       case "Match": {
-        const cases = this.cases(e.arms, zeros(this.width(e.scrutinee, env)));
+        const cases = this.matchCases(e.arms, zeros(this.width(e.scrutinee, env)), false);
         const taken = cases.find((c) => c.body.kind !== "Impossible") ?? cases[0]!;
         return this.width(taken.body, taken.binds.reduce((scope, [name, words]) => bound(scope, name, words), env));
       }

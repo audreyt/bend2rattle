@@ -1,0 +1,6 @@
+name = "b2r"
+version = "0.1.0"
+defaultTargets = ["B2R"]
+
+[[lean_lib]]
+name = "B2R"

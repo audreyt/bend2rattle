@@ -56,4 +56,5 @@ bash scripts/closures.sh "$mode"
 bash scripts/dependent.sh "$mode"
 bash scripts/certificates.sh
 bash scripts/bootstrap.sh "$mode"
+bun scripts/guards-verify.ts --if-available
 bun scripts/antt-eval.ts --if-available

@@ -1,7 +1,8 @@
 import { expr, type Definition, type Expr } from "./antt.ts";
+import { typeLevel } from "./catalog.ts";
 import { app, select, type Scope } from "./clauses.ts";
 import { infer } from "./primitives.ts";
-import type { Reader } from "./reader.ts";
+import { basicWitness, isClosed, type Reader } from "./reader.ts";
 import { reject } from "./source.ts";
 import { args, arrow, io, label, specialize } from "./types.ts";
 
@@ -43,7 +44,15 @@ export function action(reader: Reader, h: string, xs: Expr[], scope: Scope): [st
   const sig = reader.c.source.signature(d.T);
   const fixed = new Map<string, string>();
   let suffix = h.slice(prefix.length);
-  for (const p of sig.params.filter((p) => p.erased)) {
+  const fnTypes = [...reader.c.functions.values()].flatMap((fn) => fn.params.flatMap((q) => [q.type, ...args(q.type)]));
+  const eqTypes = [...new Set([...[...scope.values()].flatMap((v) => [v.type, ...args(v.type)]), ...fnTypes].filter((t) => t.startsWith("{")))];
+  for (const p of sig.params.filter((p) => p.erased && typeLevel(p.type))) {
+    if (suffix.startsWith("EqProof") && eqTypes.length) {
+      const t = eqTypes.length === 1 ? eqTypes[0]! : eqTypes.slice(0, 4).reduce((a, b) => reader.choose(a, b));
+      fixed.set(p.name, t);
+      suffix = suffix.slice("EqProof".length);
+      continue;
+    }
     const known = [...reader.c.byTarget.values(), ...[...scope.values()].flatMap((v) => args(v.type))];
     const choices = [...known, ...reader.c.byName.keys()].filter((t) => suffix.startsWith(reader.c.label(t)));
     for (const a of ["Nat", "U32", "Bool", "String", "Unit", ...known]) {
@@ -58,8 +67,23 @@ export function action(reader: Reader, h: string, xs: Expr[], scope: Scope): [st
   if (!emit?.startsWith("Emit") || !new RegExp(`^${emit.slice(4)}\\d*$`).test(suffix)) reject(`unknown action ${h}`);
   const specialized = specialize(sig, fixed);
   const answer = io(specialized.result) ?? reject(`not IO: ${key}`);
+  const calls = reader.c.calls.get(key) ?? [];
+  const pickHidden = (p: typeof specialized.params[number], pos: number) => {
+    const inScope = [...scope.values()].find((v) => v.type === p.type)?.text;
+    const closed = [...new Set(calls.map((ca) => ca[pos]).filter((a) => a && isClosed(a)).map((a) => reader.c.source.show(a!)))];
+    const fromCalls = closed.length === 1 ? closed[0]! : closed.length > 1 && closed.length <= 4 ? closed.reduce((a, b) => reader.choose(a, b)) : undefined;
+    if (inScope && fromCalls && inScope !== fromCalls) return reader.choose(fromCalls, inScope);
+    return inScope ?? fromCalls ?? basicWitness(p.type, reader.choose);
+  };
   let i = 0;
-  const values = specialized.params.map((p) => fixed.get(p.name) ?? reader.read(xs[i++] ?? reject(`missing argument of ${key}`), p.type, scope));
+  const values = specialized.params.map((p, pos) => {
+    if (fixed.has(p.name)) return fixed.get(p.name)!;
+    if (p.erased || typeLevel(p.type)) {
+      if (p.proof) return [...scope.values()].find((v) => v.type === p.type)?.text ?? "{==}";
+      return pickHidden(p, pos) ?? reject(`missing argument of ${key}`);
+    }
+    return reader.read(xs[i++] ?? reject(`missing argument of ${key}`), p.type, scope);
+  });
   if (i !== xs.length) reject(`extra argument of ${key}`);
   return [app(reader.c.source.name(key), values), answer];
 }

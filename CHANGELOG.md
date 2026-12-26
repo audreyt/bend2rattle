@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.3.0 (2026-12-26)
+
+The package is still `bend2rattle`. Use `b2r` at the command line. Both names
+run the same executable. `b2r demo` shows a transfer law that survives a
+translation and a deliberate change that does not.
+
+### What is being checked?
+
+* `b2r prove` checks the translated specification and attempts the laws in
+  AnTT without the Rattle compiler. With `--kernel` and `--laws` it compares
+  against fresh source. A refutation is different from a tactic finding no proof.
+  You can supply additional AnTT theorems with `--proof`.
+* `b2r mathlib` checks a local AnTT project, including the dependency modules
+  it uses. It checks the actual imported specifications and requires explicit
+  approval of the project's axioms and native extensions. `--source-laws`
+  brings in definitions needed to reproduce the specification; it does not
+  prove those laws.
+* `b2r lean` checks a generated Lean 4.37.1 library and reports the axioms
+  used by its theorems. The library imports only `Std`. A separate Mathlib
+  client uses its transfer theorem to prove conservation for a batch.
+  Start with `Nat`, `Bool`, pairs and monomorphic data types. Lists,
+  strings, machine words, floats and IO are not supported by this backend.
+* A transfer that does nothing still preserves the total. A separate
+  finite comparison with Bend catches this error in the Lean example.
+  It can find discrepancies, not establish universal equivalence.
+* None of these commands verifies an executable. `--read-back` independently checks
+  the translation, not the truth of a law. Rattle's machine-code check is a
+  separate step on x86-64 Linux.
+
+### Translation and portability
+
+* Structural laws can use generic types, conjunctions, implications and
+  witnesses. The translator now carries bounds for inputs such as `U32`
+  and the width of `Word(n)` into proofs. Read-back checks those conditions.
+* Read-back distinguishes escaped constructors from real names starting
+  with `Mk`, handles reserved binder names and checks specialized law helpers
+  with the typed reader. Regenerate into a fresh directory when upgrading:
+  the manifest can now include more constructor mappings.
+* Windows 11 can run setup, translation, read-back and the demo. The pinned
+  AnTT prover and its Mathlib workflow still require macOS or Linux.
+* Rattle on x86-64 Linux proved the contracts of 785 test libraries, plus
+  the transfer and permissions examples. The writer now provides exact
+  copy evidence for recursive calls that need it and avoids confusing
+  equation variables with constructors such as `Approved`.
+* The guard pass reads back its own 58 functions and 405 equations in the
+  Bend core. The checker bounds expanded literals separately from file size.
+
 ## 0.2.0 (2026-12-26)
 
 WebAssembly and WebGPU, and repairs of mistakes in 0.1.0. **If you use 0.1.0, read the next part first.**

@@ -102,7 +102,7 @@ function select(bundle: LoadedBendBundle, ir: IrModule) {
     if (tld.$ !== "Def" || !fullName.startsWith(prefix) || name.includes(":") || bundle.baseNames.has(fullName) || bundle.libraryNames.has(fullName)) continue;
     // A type, a proof or a generic definition is not there by its own name.
     const def = ir.defByName.get(name);
-    if (!def) continue;
+    if (!def || def.typeParams?.length) continue;
     const { proofs, arity } = hostCall(bundle, tld);
     const seen = new Set<string>();
     const reason = [...def.params.map((p) => p.type), def.returnType].map((t) => obstacle(t, ir, seen)).find((r) => r !== undefined)

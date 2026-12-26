@@ -56,7 +56,7 @@ export async function withGpu(attempt, kernels, { approximate = false, maxBuffer
           here(kernel, reason ?? "it computes with F32, and the caller did not allow approximate answers");
           return 0;
         },
-        unfit: (kernel) => here(kernel, "an argument has a Nat above 2^32-1 or an array with unequal halves"),
+        unfit: (kernel) => here(kernel, "an argument contains a host function or an array with unequal halves, or does not fit in the GPU heap"),
         bang(kernel, args, heap, reply) {
           if (current < answers.length) return reply(answers[current]);
           throw new Asked(kernel, args, heap);

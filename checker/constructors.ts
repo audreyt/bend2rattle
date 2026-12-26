@@ -1,10 +1,54 @@
-import type { Expr } from "./antt.ts";
-import { app, boundNames, arms, bind, ctor, type Scope } from "./clauses.ts";
-import { subst } from "./book.ts";
+import { expr, type Expr } from "./antt.ts";
+import { app, boundNames, arms, bind, ctor, replace, type Scope } from "./clauses.ts";
+import { subst, type Source, type Term } from "./book.ts";
 import { infer } from "./primitives.ts";
-import type { Reader } from "./reader.ts";
+import { basicWitness, isClosed, type Reader } from "./reader.ts";
 import { reject } from "./source.ts";
 import { args } from "./types.ts";
+
+const ctorCache = new WeakMap<Source, Map<string, string[][]>>();
+function closedCtorArgs(source: Source, key: string, pos: number): string[] {
+  let table = ctorCache.get(source);
+  if (!table) {
+    const found = new Map<string, string[][]>();
+    const visit = (node: Term): void => {
+      if (node.$ === "Ctr") {
+        const name = source.name(node.k);
+        const cols = found.get(name) ?? [];
+        for (const [j, arg] of node.x.entries()) {
+          // term_key excludes cyclic source-location metadata.
+          if (isClosed(JSON.parse(source.bend.term_key(arg)))) {
+            const s = source.show(arg);
+            const col = cols[j] ?? (cols[j] = []);
+            if (!col.includes(s)) col.push(s);
+          }
+        }
+        found.set(name, cols);
+      }
+      switch (node.$) {
+        case "Ctr": case "ADT": node.x.forEach(visit); break;
+        case "Let": node.v.forEach(visit); visit(node.f); break;
+        case "Lam": visit(node.f); break;
+        case "All": visit(node.A); visit(node.B); break;
+        case "App": visit(node.f); visit(node.x); break;
+        case "Mat": visit(node.h); visit(node.m); break;
+        case "Eql": visit(node.a); visit(node.b); visit(node.T); break;
+        case "Ann": visit(node.x); visit(node.T); break;
+        case "Rwt": visit(node.e); visit(node.p); visit(node.f); break;
+        case "Min": visit(node.a); visit(node.b); break;
+        case "Typ": visit(node.g); break;
+        case "Ref": case "Var": case "Qnt": case "Qua": case "Lit": case "Rfl": case "Efq": break;
+      }
+    };
+    for (const [k, d] of Object.entries(source.book.tlds)) {
+      if (!/^[KL]:/.test(k) || d.$ !== "Def" || !d.v) continue;
+      visit(source.bend.term_lower(d.v));
+    }
+    table = found;
+    ctorCache.set(source, table);
+  }
+  return table.get(key)?.[pos] ?? [];
+}
 
 export function construct(reader: Reader, e: Expr, type: string, scope: Scope) {
   const { head: h, args: xs } = e;
@@ -12,13 +56,36 @@ export function construct(reader: Reader, e: Expr, type: string, scope: Scope) {
   const v = c.variant(c.normalize(type, boundNames(scope)), h);
   if (v.fields.filter((f) => !f.erased && !f.proof).length !== xs.length) reject(`wrong fields of ${h}`);
   const fields = new Map<string, string>();
+  const livePos = new Map<number, number>();
+  let liveCount = 0;
+  for (let idx = 0; idx < v.fields.length; idx++) {
+    if (!v.fields[idx]!.erased && !v.fields[idx]!.proof) livePos.set(idx, liveCount++);
+  }
   let i = 0;
-  return ctor(v.key, v.fields.map((field) => {
+  return ctor(v.key, v.fields.map((field, fieldIdx) => {
     const t = subst(field.type, fields);
     const pack = field.erased && t === "Type" && xs[0]?.head.startsWith("hide_") ? reader.c.specs.defs.get(xs[0].head) : undefined;
+    const inferFromLive = () => {
+      if (!field.erased || !/^(?:Type|Data|Kind\()/.test(t)) return;
+      for (let k = fieldIdx + 1; k < v.fields.length; k++) {
+        if (v.fields[k]!.type === field.name && livePos.has(k)) {
+          let argExpr = xs[livePos.get(k)!]!;
+          if (c.byCtor.get(argExpr.head) === "Hidden" && argExpr.args.length === 1) argExpr = argExpr.args[0]!;
+          const got = infer(c, argExpr, scope);
+          if (got) return got;
+        }
+      }
+    };
+    const pickClosed = () => {
+      const closed = closedCtorArgs(c.source, v.key, fieldIdx);
+      if (closed.length === 1) return closed[0]!;
+      if (closed.length > 1 && closed.length <= 4) return closed.reduce((a, b) => reader.choose(a, b));
+      return basicWitness(t, reader.choose);
+    };
     const arg = pack && pack.types.at(-1) === "ListHidden" ? args(c.byTarget.get(pack.types[0]!) ?? "").at(-1) ?? reject("unknown hidden element")
       : field.proof || field.erased ? [...scope.values()].find((v) => v.type === t)?.text ??
-      (field.proof ? "{==}" : reject(`no hidden ${t} for ${h}`)) : reader.read(xs[i++]!, t, scope);
+        (field.proof || t.startsWith("{") ? "{==}" : inferFromLive() ?? pickClosed() ?? reject(`no hidden ${t} for ${h}`))
+      : reader.read(xs[i++]!, t, scope);
     fields.set(field.name, arg);
     return arg;
   }));
@@ -46,8 +113,22 @@ export function elim(reader: Reader, e: Expr, t: string, scope: Scope): string {
     const v = reader.c.variant(domain, pattern.head);
     const inner = new Map(scope);
     if (v.fields.some((f) => f.proof || f.erased)) reject(`hidden field in elim on ${domain}`);
-    const fields = pattern.args.map((a, i) => bind(reader.c, a, v.fields[i]!.type, inner, false));
-    return [v.key, ...fields, reader.read(body, t, inner)];
+    const rename = new Map<string, Expr>();
+    const taken = new Set<string>([...inner.keys(), ...[...inner.values()].map((u) => u.text), ...pattern.args.map((a) => a.head)]);
+    let freshIdx = 0;
+    const pats = pattern.args.map((a) => {
+      if (!a.args.length && a.head !== "_" && !reader.c.byCtor.has(a.head) && inner.has(a.head)) {
+        let fresh = `el_${freshIdx++}`;
+        while (taken.has(fresh)) fresh = `el_${freshIdx++}`;
+        taken.add(fresh);
+        rename.set(a.head, expr(fresh));
+        return expr(fresh);
+      }
+      return a;
+    });
+    const armBody = rename.size ? replace(body, rename, reader.c.byCtor) : body;
+    const fields = pats.map((a, i) => bind(reader.c, a, v.fields[i]!.type, inner, false));
+    return [v.key, ...fields, reader.read(armBody, t, inner)];
   });
   const result = cases.reduceRight((tail, [key, ...xs]) => `\\{${key}: ${xs.join(" => ")}; ${tail}}`, "\\{}");
   return `({${result} : (${domain}) -> (${t})})(${reader.read(x, domain, scope)})`;

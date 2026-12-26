@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { bendURL } from "../../checker/bend-paths.ts";
 import { defaultLock, resolveCompilerCache, sha256Hex } from "../../src/loader.ts";
 
 interface Definition {
@@ -54,7 +55,7 @@ async function generate(write: boolean): Promise<void> {
       mkdirSync(dirname(join(scratch, file)), { recursive: true });
       writeFileSync(join(scratch, file), bytes);
     }
-    const checker = await import(pathToFileURL(join(CACHE, "bend2/bend.ts")).href) as Checker;
+    const checker = await import(bendURL(join(CACHE, "bend2/bend.ts"))) as Checker;
     const book = checker.book_nil();
     const seen = new Map<string, string | null>();
     try {

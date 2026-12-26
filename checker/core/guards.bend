@@ -45,6 +45,10 @@ def sb_look(env: List<&2, Sb>, +s: String) -> T:
   match env:
     case Nil{}: Nm{s}
     case Sb{v, t} <> r: Bool.pick(T, String.eq(v, s), t, sb_look(r, s))
+def sb_has(env: List<&2, Sb>, +s: String) -> Bool:
+  match env:
+    case Nil{}: False{}
+    case Sb{v, _} <> r: Bool.or(String.eq(v, s), sb_has(r, s))
 def sb_bind(vs: List<&2, String>, xs: List<&2, T>, +hole: T, env: List<&2, Sb>) -> List<&2, Sb>:
   match vs xs:
     case Nil{} _: env
@@ -90,9 +94,9 @@ def choice(f: T) -> Bool:
 def does(+f: T, +x: T, +env: List<&2, Sb>, +acc: List<&2, Did>) -> List<&2, Did>:
   match f:
     case Nm{+s}:
-      Does{plain(Ap{Nm{s}, x}, env, Here{})} <> Bool.pick(List<&2, Did>, String.eq(s, "suc"), Does{Op{"+", plain(x, env, Here{}), Nu{"1"}}} <> acc, acc)
+      Does{plain(Ap{Nm{s}, x}, env, Here{})} <> Bool.pick(List<&2, Did>, Bool.and(Bool.not(sb_has(env, s)), String.eq(s, "suc")), Does{Op{"+", plain(x, env, Here{}), Nu{"1"}}} <> acc, acc)
     case Ap{Ap{Nm{+s}, +c}, +a}:
-      Bool.pick(Did, String.eq(s, "cond"), Picks{plain(c, env, Here{}), a, x, env}, Does{plain(Ap{Ap{Ap{Nm{s}, c}, a}, x}, env, Here{})}) <> acc
+      Bool.pick(Did, Bool.and(Bool.not(sb_has(env, s)), String.eq(s, "cond")), Picks{plain(c, env, Here{}), a, x, env}, Does{plain(Ap{Ap{Ap{Nm{s}, c}, a}, x}, env, Here{})}) <> acc
     case +g: Does{plain(Ap{g, x}, env, Here{})} <> acc
 def pick_did(b: Bool, t: Unit -> List<&2, Did>, f: Unit -> List<&2, Did>) -> List<&2, Did>:
   match b:
@@ -275,12 +279,12 @@ def met(t: T, +did: List<&2, Did>, +guards: List<&2, String>) -> Bool:
     case +g: call_met(g, did, guards)
 def asks(t: T, +env: List<&2, Sb>, look: Look, +did: List<&2, Did>, +guards: List<&2, String>) -> Bool:
   match t look:
-    case Nm{+s} Here{}: Bool.or(str_in(s, ["true", "false"]), met(sb_look(env, s), did, guards))
+    case Nm{+s} Here{}: Bool.or(Bool.and(Bool.not(sb_has(env, s)), str_in(s, ["true", "false"])), met(sb_look(env, s), did, guards))
     case Le{v, _, x, u} Here{}: asks(u, Sb{v, plain(x, env, Here{})} <> env, Here{}, did, guards)
     case Op{o, x, y} Here{}: Bool.and(String.eq(o, "&&"), Bool.and(asks(x, env, Here{}, did, guards), asks(y, env, Here{}, did, guards)))
     case Ap{Ap{Ap{Nm{+f}, +c}, +a}, +b} Here{}:
       +pc = plain(c, env, Here{})
-      Bool.pick(Bool, String.eq(f, "cond"),
+      Bool.pick(Bool, Bool.and(Bool.not(sb_has(env, f)), String.eq(f, "cond")),
         Bool.and(asks(a, env, Here{}, picked(did, pc, True{}), guards), asks(b, env, Here{}, picked(did, pc, False{}), guards)),
         met(plain(Ap{Ap{Ap{Nm{f}, c}, a}, b}, env, Here{}), did, guards))
     case Ap{f, x} Here{}: met(plain(Ap{f, x}, env, Here{}), did, guards)

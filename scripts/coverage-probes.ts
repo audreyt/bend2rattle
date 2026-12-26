@@ -140,6 +140,19 @@ def side(x: Shape) -> Nat:
   "foreign effect": { "clock.js": "io_eff(CID(Clock.now), () => 7);\n" },
   "shared across requests": { "view.js": "io_eff(CID(view), () => 0);\n" },
   "import of another file": { "other.bend": "import Base\n\ndef f(n: Nat) -> Nat:\n  Nat.max(n, 1n)\n" },
+  "opened library call inside U32 and closure": {
+    "helper.bend": `import Base
+type Box<-n: Nat> is Data:
+  Box{x: Nat}
+def get(-n: Nat, b: Box<n>) -> Nat:
+  match b:
+    case Box{x}: x
+def bits(-n: Nat, w: Word(n)) -> Word(n):
+  w
+def apply(f: Box<1n> -> Nat, b: Box<1n>) -> Nat:
+  f(b)
+`,
+  },
   "a program in several files": {
     "lib/shapes.bend": `import Base
 import ../units.bend as Units
@@ -285,6 +298,7 @@ export interface Probe {
   readonly group: string;
   readonly name: string;
   readonly source: string | null;
+  readonly laws?: string;
   readonly files?: Readonly<Record<string, string>>;
 }
 
@@ -2036,4 +2050,183 @@ def probe(n: Nat) -> Nat:
       "a\\u{7f}\\u{200b}b"
     case False{}:
       "\\u{1}\\u{2028}!"`,
+  "constructor-wrapped subterm recursion": `type Field is Data:
+  Field{k: String, v: Val}
+type Val is Data:
+  Num{n: Nat}
+  Arr{xs: List<&2, Val>}
+  Obj{kvs: List<&2, Field>}
+def probe(v: Val, acc: Nat) -> Nat:
+  match v:
+    case Num{n}:
+      Nat.add(n, acc)
+    case Arr{Nil{}}:
+      acc
+    case Arr{Con{h, t}}:
+      probe(Arr{t}, probe(h, acc))
+    case Obj{Nil{}}:
+      acc
+    case Obj{Con{Field{_, val}, t}}:
+      probe(Obj{t}, probe(val, acc))`,
+  "helper returning a conjunction of proofs": `def BD(b: Bool, A: Type, B: Type) -> Type:
+  match b:
+    case True{}: A
+    case False{}: B
+def both(p: Bool, q: Bool, e: {True{} == Bool.and(p, q) : Bool}) -> {True{} == p : Bool} & {True{} == q : Bool}:
+  match p:
+    case True{}: ({==}, e)
+    case False{}: %e : BD(_, Unit, {True{} == False{} : Bool} & {True{} == q : Bool}); Unit{}
+def probe(p: Bool, q: Bool) -> Bool:
+  Bool.and(p, q)`,
+  "opened library call inside U32 and closure": `import ./helper.bend as H
+def from_bits(w: Word(32n)) -> U32:
+  U32{H.bits(32n, w)}
+def probe(b: H.Box<1n>, pick: Bool, x: U32) -> Nat:
+  match x:
+    case U32{w}:
+      f = Bool.pick(H.Box<1n> -> Nat, pick, y => H.get(1n, y), y => Nat.add(H.get(1n, y), 1n))
+      Nat.add(H.apply(f, b), U32.to_nat(from_bits(w)))`,
+  "dependent union inside a container": `type S is Data:
+  SNat{}
+  SOpt{s: S}
+def M(s: S) -> Data:
+  match s:
+    case SNat{}: Nat
+    case SOpt{i}: Maybe<&2, M(i)>
+def id_m(-A: Data, x: A) -> A:
+  x
+def probe(s: S) -> Maybe<&2, M(s)>:
+  match s:
+    case SNat{}: Some{1n}
+    case SOpt{i}: id_m(Maybe<&2, Maybe<&2, M(i)>>, Some{probe(i)})`,
+  "lexicographic constructor-wrapped recursion": `type S is Data:
+  SNat{}
+  SWrap{s: S}
+  SList{e: S}
+def M(s: S) -> Data:
+  match s:
+    case SNat{}: Nat
+    case SWrap{i}: M(i)
+    case SList{e}: List<&2, M(e)>
+def enc(s: S, x: M(s)) -> Nat:
+  match s x:
+    case SNat{} n: n
+    case SWrap{i} v: enc(i, v)
+    case SList{e} Nil{}: 0n
+    case SList{+e} Con{h, t}: Nat.add(enc(e, h), enc(SList{e}, t))
+def probe(+n: Nat) -> Nat:
+  enc(SList{SWrap{SNat{}}}, [n, 1n+n])`,
+  "nested closure beside a linear array": `def loop(n: Nat, r: Array<U32> & U32, k: Array<U32> -> U32 -> Array<U32> & U32) -> Array<U32> & U32:
+  match n:
+    case 0n:
+      (a, v) = r
+      k(a, v)
+    case 1n+p:
+      loop(p, r, k)
+def probe(+n: Nat, a: Array<U32>, +i: U32) -> Array<U32> & U32:
+  match n:
+    case 0n:
+      (a, i)
+    case 1n+p:
+      match p:
+        case 0n:
+          (a, i)
+        case 1n+q:
+          loop(q, Array.get(U32, a, i), b => +x =>
+            loop(q, Array.get(U32, b, x), c => y => probe(q, c, (x + y : U32))))`,
+  "branches joined before a recursive IO call": `def check(b: Bool) -> IO(Bool):
+  match b:
+    case True{}: IO.pure(Bool, True{})
+    case False{}:
+      do IO<Bool>:
+        IO.print("x")
+        IO.pure(Bool, False{})
+def probe(n: Nat, +b: Bool) -> IO(Nat):
+  match n:
+    case 0n: IO.pure(Nat, 0n)
+    case 1n+p:
+      do IO<Nat>:
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        _ : Bool <- check(b)
+        probe(p, b)`,
 }).map(([name, source]) => withFiles({ group: "program", name, source }));
+
+/** Small kernel + LAWS.bend libraries exercising law shapes and generic laws. */
+export const lawProbes: readonly Probe[] = Object.entries({
+  "law with a local let": {
+    source: `def bump(n: Nat) -> Nat:
+  1n+n`,
+    laws: `law bump_let:
+  for +n: Nat
+  m = K.bump(n)
+  {K.bump(m) == 2n+n : Nat}`,
+  },
+  "law with conjunction and existential witness": {
+    source: `def next(n: Nat) -> Nat:
+  1n+n`,
+    laws: `law both:
+  for +n: Nat
+  {n == n : Nat} & {K.next(n) == 1n+n : Nat}
+law some:
+  for +n: Nat
+  exs m: Nat
+  {K.next(n) == m : Nat} & {m == 1n+n : Nat}`,
+  },
+  "law with quantified hypothesis and negation": {
+    source: `def next(n: Nat) -> Nat:
+  1n+n`,
+    laws: `law qhyp:
+  for +n: Nat
+  for h: @m: Nat -> {Nat.add(m, n) == m : Nat}
+  {K.next(n) == 1n : Nat}
+law neg:
+  for +n: Nat
+  for h: ({K.next(n) == 0n : Nat} -> Empty) -> Empty
+  {n == 0n : Nat}`,
+  },
+  "parametric generic ADT, functions, and universally quantified type law": {
+    source: `type Boxed<a, -A: Kind(a)> is Kind(a):
+  Boxed{items: List<a, A>}
+def empty(a, -A: Kind(a)) -> Boxed<a, A>:
+  Boxed{Nil{}}
+def push(a, -A: Kind(a), b: Boxed<a, A>, x: A) -> Boxed<a, A>:
+  match b:
+    case Boxed{xs}: Boxed{x <> xs}
+def to_list(a, -A: Kind(a), b: Boxed<a, A>) -> List<a, A>:
+  match b:
+    case Boxed{xs}: List.append(a, A, xs, Nil{})`,
+    laws: `law push_empty:
+  for -a: Quant
+  for -A: Kind(a)
+  for x: A
+  {K.to_list(a, A, K.push(a, A, K.empty(a, A), x)) == x <> Nil{} : List<a, A>}`,
+  },
+  "law with recursive Type-level predicate": {
+    source: `def sum(xs: List<&2, Nat>) -> Nat:
+  match xs:
+    case Nil{}: 0n
+    case Con{h, t}: Nat.add(h, sum(t))
+def all_zero(xs: List<&2, Nat>) -> Type:
+  match xs:
+    case Nil{}: Unit
+    case Con{h, t}: {h == 0n : Nat} & all_zero(t)`,
+    laws: `law sum_zero:
+  for xs: List<&2, Nat>
+  for ok: K.all_zero(xs)
+  {K.sum(xs) == 0n : Nat}
+law nil_zero:
+  K.all_zero(Nil{})`,
+  },
+}).map(([name, { source, laws }]) => withFiles({ group: "law", name, source, laws }));

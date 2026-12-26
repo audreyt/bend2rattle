@@ -60,7 +60,7 @@ export function plainRust(kernel: string): string {
     .replace(/\bMaybeNan::<f(?:32|64)>::new\(/g, "(")
     .replace(/\bMaybeNan::<f64>::from\(/g, "f64::from(")
     .replace(/\bMaybeNan<f32>/g, "f32")
-    .replace(/^impl Model for \w+ \{\n(?:    ghost .*\n)+\}\n/gm, "");
+    .replace(/^impl(?:<[^>]+>)? Model for \w+(?:<[^>]+>)? \{\n(?:    ghost .*\n)+\}\n/gm, "");
   out = stripBalanced(out, /^[ \t]*ghost[ \t]*\{/gm, true);
   out = out
     .replace(/^[ \t]*ghost .+\n/gm, "")

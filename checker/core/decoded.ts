@@ -29,6 +29,46 @@ function skipString(s: string, i: number): number {
   return s.length;
 }
 
+/** Fixed template arguments come from the instance, not the enclosing proof.
+ * A lambda inside one can bind the same name as a pattern outside it. */
+function* templateRanges(text: string): Generator<[number, number]> {
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '"') {
+      i = skipString(text, i) - 1;
+    } else if (text[i] === "(" && (depth || text[i - 1] === "~")) {
+      if (depth === 0) start = i - 1;
+      depth++;
+    } else if (text[i] === ")" && depth > 0) {
+      depth--;
+      if (depth === 0) yield [start, i + 1];
+    }
+  }
+}
+
+export function insideTilde(text: string, offset: number): boolean {
+  if (!text.includes("~(")) return false;
+  for (const [start, end] of templateRanges(text)) {
+    if (offset < start) return false;
+    if (offset < end) return true;
+  }
+  return false;
+}
+
+export function substVar(text: string, name: string, rep: string): string {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const variable = new RegExp(`\\b${esc}\\b(?!\\{)`, "g");
+  if (!text.includes("~(")) return text.replace(variable, rep);
+  let result = "";
+  let from = 0;
+  for (const [start, end] of templateRanges(text)) {
+    result += text.slice(from, start).replace(variable, rep) + text.slice(start, end);
+    from = end;
+  }
+  return result + text.slice(from).replace(variable, rep);
+}
+
 /** The arguments of the call whose bracket opens at `open`, as ranges. */
 function argumentRanges(s: string, open: number): [number, number][] {
   const out: [number, number][] = [];

@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { bendURL } from "../checker/bend-paths.ts";
 import { bits32 } from "./words.ts";
 import { LITERAL_PART } from "./string-literals.ts";
 import { runtimeName } from "./names.ts";
@@ -153,7 +153,7 @@ const GLOBAL: ReadonlySet<string> = new Set(["Ref", "ADT", "Ctr", "Mat"]);
  * of a template names the instance, and a body comes as it was checked.
  */
 export async function importBend(compilerDir: string, structural = false): Promise<BendModule> {
-  const bend = (await import(pathToFileURL(join(compilerDir, "bend2/bend.ts")).href)) as BendModule;
+  const bend = (await import(bendURL(join(compilerDir, "bend2/bend.ts")))) as BendModule;
   const checked = new WeakMap<object, LTerm>();
   const notes = new WeakMap<LTerm, () => LTerm>();
   const books = new WeakMap<object, Origin>();
@@ -283,7 +283,7 @@ export async function importBend(compilerDir: string, structural = false): Promi
         tlds: table(book.tlds, (tld) => (tld.$ === "ADT" ? { ...tld, c: tld.c.map(ctr) } : tld)),
       };
     },
-    term_lower: (term, scope = 0) => plain(checked.get(term as object) ?? bend.term_lower(term, scope), scope, origins.get(term as object) ?? unknown) as LTerm,
+    term_lower: (term, scope = 0) => plain((scope === 0 ? checked.get(term as object) : undefined) ?? bend.term_lower(term, scope), scope, origins.get(term as object) ?? unknown) as LTerm,
   };
 }
 
@@ -376,7 +376,7 @@ export function compilerCache(lockPath: string, overrideDir?: string): {
 export function resolveCompilerCache(lockPath: string, overrideDir?: string): ReturnType<typeof compilerCache> {
   const cache = compilerCache(lockPath, overrideDir);
   if (!overrideDir && !existsSync(cache.compilerDir)) {
-    throw new Error(`The Bend ${cache.lock.version} compiler is not installed. Run \`bend2rattle setup\`, or \`bun run setup\` in a checkout`);
+    throw new Error(`The Bend ${cache.lock.version} compiler is not installed. Run \`b2r setup\`, or \`bun run setup\` in a checkout`);
   }
   verifyCompilerTree(cache.compilerDir, cache.lock);
   return cache;
@@ -457,7 +457,7 @@ function packageFile(path: string): string | undefined {
     throw new Error(`Package ${name} is not in ${store}. Check the program with Bend once to download it.`);
   }
   const files = readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((entry) => !entry.isDirectory()).map((entry) => relative(dir, join(entry.parentPath, entry.name))).sort();
+    .filter((entry) => !entry.isDirectory()).map((entry) => relative(dir, join(entry.parentPath, entry.name)).split(sep).join("/")).sort();
   const digest = sha256Hex(files.map((f) => `${sha256Hex(readFileSync(join(dir, f)))} ${f}\n`).join(""));
   if (!digest.startsWith(hash.slice(2))) throw new Error(`Package ${name} in ${store} is not what was published`);
   return join(dir, file);

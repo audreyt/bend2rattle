@@ -1,6 +1,81 @@
 # What the bootstrap checks
 
-## Bend proofs
+## Self-hosted pass in the CLI: guards and call counts
+
+The command that users run executes one real translator pass written and proved
+in Bend: overflow/impossibility guard derivation (`_fits` preconditions) and
+recursive call-count derivation (`-calls`).
+
+- **Implementation:** [src/guards/preconditions.bend](../src/guards/preconditions.bend)
+  (642 lines, 54 total definitions) replaces the former TypeScript derivation
+  logic. It uses Okasaki red-black trees for `needed` (`NatTree`) and
+  hash-bucketed `taken` names (`StrSet`), with tail-recursive traversals over
+  definitions and flat expression sequences, bindings, and match arms. Pinned
+  Bend 2.0.41 compiles it to
+  [src/guards/preconditions.mjs](../src/guards/preconditions.mjs), which is
+  committed and shipped in the npm package so users need no build step.
+  [src/preconditions.ts](../src/preconditions.ts) also uses the Bend pass to
+  identify operands that Rust evaluates before a conditional primitive. It
+  binds them before that primitive so the spec and the guard agree.
+- **Universal proofs for every input:** [src/guards/LAWS.bend](../src/guards/LAWS.bend)
+  and [src/guards/PROOF.bend](../src/guards/PROOF.bend) prove eight laws over
+  all well-formed input modules, environments, fuel bounds, and semantic
+  interpretations. The build checks for holes, `@unsafe`, and foreign definitions.
+  The proofs use a list-based reference model and show that the balanced-tree,
+  tail-recursive implementation returns the same answer:
+  1. `needed_closed`: `compute_needed` reaches a closed fixed point over direct
+     `Nat.add` / `Nat.mul` / `Impossible` sites and transitive calls.
+  2. `unneeded_always_safe`: any definition omitted from `compute_needed` never
+     overflows `2^64` or reaches `Impossible`.
+  3. `fits_exact`: evaluating the derived `_fits` guard equals an independent
+     safety oracle (`exec_safe`) on every input — proving both soundness (no
+     missed overflow or impossible branch) and non-vacuity (never falsely
+     rejects a safe input and never checks untaken `If` or `Match` branches).
+  4. `call_count_exact` and `call_count_positive`: `count_expr` counts recursive
+     calls along the taken path. `call_count_body` adds the current call, so
+     its result is always at least `1`.
+  5. `fresh_fits_name_disjoint`, `derive_names_disjoint`, and
+     `derive_names_unique`: every generated `_fits` name avoids all existing
+     module names and all other generated guard names.
+- **Self-translation and AnTT check:** `bun run verify:local` runs
+  [scripts/guards-verify.ts](../scripts/guards-verify.ts), which:
+  1. runs `bun scripts/build-guards.ts --check` to re-verify `PROOF.bend` and
+     confirm `src/guards/preconditions.mjs` is byte-identical to fresh Bend
+     2.0.41 output;
+  2. translates `src/guards/preconditions.bend` itself with
+     `b2r --structural --read-back` (and `--check`), requiring the Bend
+     `core` checker to confirm every function and equation (`reader=0`,
+     `outside=0`, `unread=0`);
+  3. when pinned AnTT is installed, checks the unchanged generated
+     `specs/Lib.antt` in AnTT. It requires 17 closed equalities against
+     `preconditions.mjs` to hold by `refl` and three mutated copies to fail.
+
+### What you still have to trust
+
+The theorems cover the Bend model, not the whole translator. You still trust:
+
+- **The IR bridge:** [src/guards/codec.ts](../src/guards/codec.ts) converts IR
+  expressions to Bend data, nests dependent sequential bindings, rejects
+  unknown expression kinds and decodes the result. The bridge also relies on
+  [operand hoisting](../src/preconditions.ts) and the shared
+  [expression traversal](../src/mentions.ts).
+- **The remaining TypeScript translator passes:** Bend loading
+  (`src/loader.ts`), specialization (`src/specialize.ts`), IR lowering and
+  structural/recursive/array/template passes (`src/ir.ts`, `src/structural.ts`,
+  `src/recursive.ts`, `src/templates.ts`, `src/cells.ts`,
+  `src/applications.ts`), name allocation (`src/names.ts`), Rattle/AnTT
+  emission (`src/emit_rattle.ts`), and WebAssembly/WebGPU backends
+  (`src/wasm.ts`, `src/gpu.ts`). With `--read-back`, per-crate errors in IR
+  lowering and `specs/Lib.antt` emission are checked by `checker/core/` (see
+  [roundtrip.md](roundtrip.md)).
+- **Bend 2.0.41 and its JavaScript runtime:** checks `PROOF.bend` and compiles
+  `preconditions.bend` to `preconditions.mjs`.
+- **External verifiers and host toolchains:** Rattle, AnTT, Bun, and `rustc`.
+
+The `boot/` sections below remain separate fixed-point demonstrations for a
+small emitter and a line-oriented source compiler that the CLI does not call.
+
+## Subset `boot/` Bend proofs
 
 Read [the laws](../boot/LAWS.bend) alongside [the implementation](../boot/backend.bend)
 and [the proofs](../boot/PROOF.bend). For `Both`, `EitherBit` and `Invert`,

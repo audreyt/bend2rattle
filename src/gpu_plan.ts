@@ -4,7 +4,7 @@
 import type { IrDef, IrExpr, IrModule, IrType } from "./ir.ts";
 import { components } from "./graph.ts";
 import { Layout, refuse } from "./gpu_layout.ts";
-import { primitive, rounds } from "./gpu_prims.ts";
+import { checkPrimitive, rounds, usesElementary } from "./gpu_prims.ts";
 import { baseOp, free, onlyLast, parts, prune, some, walk, type Let } from "./gpu_terms.ts";
 import { runtimeName } from "./names.ts";
 
@@ -30,6 +30,8 @@ export interface Plan {
   readonly root: Planned;
   readonly defs: ReadonlyMap<string, Planned>;
   readonly approximate: boolean;
+  readonly elementary: boolean;
+  readonly natDiv: boolean;
   /** The operation of Base that a definition is, if the kernel does it by itself. */
   op(def: IrDef): string | undefined;
   /** Whether a call in it needs a stack, so that the lane has to leave the segment. */
@@ -91,18 +93,28 @@ function checkAtomics(plan: Plan): void {
 function reach(ir: IrModule, layout: Layout, root: IrDef, op: Plan["op"]) {
   const defs = new Map<string, Planned>();
   let approximate = false;
+  let elementary = false;
+  let natDiv = false;
   const check = (e: IrExpr): void => {
     if (e.kind in UNSIZED) refuse(`it has a ${UNSIZED[e.kind]}, which has no fixed size`);
     if (e.kind === "Prim") {
-      primitive(e.op, e.args.map(() => "0u"));
+      checkPrimitive(e.op);
       approximate ||= rounds(e.op);
+      elementary ||= usesElementary(e.op);
+      natDiv ||= e.op === "Nat.div" || e.op === "Nat.mod";
     } else if (e.kind === "Ctor") {
       if (layout.isArray(e.adt)) refuse("it builds an array from its halves");
-      layout.ctor(e.adt, e.ctor);
+      if (layout.isRecursive(e.adt)) {
+        if (!layout.rec(e.adt).ctors.some((c) => c.shortName === e.ctor)) refuse(`it has the unknown constructor ${e.ctor}`);
+      } else layout.ctor(e.adt, e.ctor);
     } else if (e.kind === "Match") {
       for (const { pattern } of e.arms) {
         if (pattern.kind === "Ctor" && layout.isArray(pattern.adt)) refuse("it takes an array apart into its halves");
-        if (pattern.kind === "Ctor") layout.ctor(pattern.adt, pattern.ctor);
+        if (pattern.kind === "Ctor") {
+          if (layout.isRecursive(pattern.adt)) {
+            if (!layout.rec(pattern.adt).ctors.some((c) => c.shortName === pattern.ctor)) refuse(`it has the unknown constructor ${pattern.ctor}`);
+          } else layout.ctor(pattern.adt, pattern.ctor);
+        }
       }
     } else if (e.kind === "Call") {
       visit(ir.defByName.get(e.fn) ?? refuse(`it calls ${e.fn}, which this module does not define`));
@@ -121,7 +133,7 @@ function reach(ir: IrModule, layout: Layout, root: IrDef, op: Plan["op"]) {
     walk(planned.body, check);
   };
   visit(root);
-  return { defs, approximate: () => approximate };
+  return { defs, approximate: () => approximate, elementary: () => elementary, natDiv: () => natDiv };
 }
 
 /**
@@ -251,7 +263,7 @@ export function planKernel(ir: IrModule, fn: string): Plan {
   const op = (def: IrDef) => baseOp(def, isArray);
   const root = ir.defByName.get(fn) ?? refuse("this module does not define it");
   if (op(root)) refuse("it is one operation of Base, which is no kernel by itself");
-  const { defs, approximate } = reach(ir, layout, root, op);
+  const { defs, approximate, elementary, natDiv } = reach(ir, layout, root, op);
   sort(defs, op, ir, layout);
   const memo = new WeakMap<IrExpr, boolean>();
   const suspends = (e: IrExpr): boolean => {
@@ -262,7 +274,7 @@ export function planKernel(ir: IrModule, fn: string): Plan {
     }
     return known;
   };
-  const plan: Plan = { ir, layout, root: defs.get(root.shortName)!, defs, approximate: approximate(), op, suspends };
+  const plan: Plan = { ir, layout, root: defs.get(root.shortName)!, defs, approximate: approximate(), elementary: elementary(), natDiv: natDiv(), op, suspends };
   checkAtomics(plan);
   let count = 0;
   for (const p of defs.values()) if (p.pauses && !p.loopSeg) p.body = named(p.body, suspends, () => runtimeName(`b2r_gpu${count++}`));

@@ -75,30 +75,85 @@ await seen.squares(10);    // reports {call: "tree", where: "gpu", dispatches: 2
 
 The `!` has to be in a function that you call. One in `main` counts only there.
 
-**The answer is the same, or the call runs in WebAssembly.** A GPU does less than Bend, so each kernel
-looks for what it cannot do, throws its answer away, and `report` says why. That happens if
+**`!` requests the GPU; it does not guarantee that the call runs there.** Check `report` to see
+where the call ran. The module discards a failed GPU result and runs the call in WebAssembly if
 
 * there is no WebGPU, the device is lost, or the GPU does not answer in time. In the last two cases the
   module gives up the device, computes the answer in WebAssembly, and opens a fresh device on the next
   call; see [Long runs and timeouts](#long-runs-and-timeouts). Right after a browser starts, Chrome on
   Linux can say once that there is no adapter; `gpu-host.js` asks a second time by itself. Modules
   imported into the same page share one device, and drop buffers that a later run does not need;
-* a type has no fixed size, such as a list or a tree, or a value is a function. The translator knows this
-  beforehand, and prints `NOT ON THE GPU` with the reason;
-* a `Nat` goes above 2^32-1. WGSL has no larger numbers;
-* the recursion, the tasks or the arrays need more room than a kernel has. Buffers grow automatically up
-  to `maxBuffer` bytes (default 512 MiB, clamped to what the adapter allows), and a kernel remembers a size
-  it needed for the next call;
-* it computes with `F32`. Without `approximate: true` those calls stay in WebAssembly and give Bend's
-  exact answer. With `approximate: true` they run on the GPU; see [Floating point](#floating-point-approximate-true)
-  for what matches Bend there and what may still differ;
+* it needs a host function, an order-dependent atomic (`Array.atomic.fadd`, `exch`, `cas`, or reading
+  an atomic's old value), or a task frame larger than the 1,024-word lane stack. Array items must fit in
+  one word and cannot contain arrays. For example, `Array<Nat>` and `Array<Array<U32>>` do not fit.
+  The translator prints `NOT ON THE GPU` with the reason for calls it can rule out in advance;
+* a `Nat` overflows `2^64 - 1`. The GPU uses two 32-bit words, low word first. WebAssembly also
+  checks for overflow and throws if it cannot compute the result;
+* the recursion, the tasks, the arrays, or recursive heap nodes need more room than a kernel has.
+  Buffers grow automatically up to `maxBuffer` bytes (default 512 MiB, clamped to what the adapter
+  allows), and a kernel remembers a size it needed for the next call;
+* it computes with `F32` and you did not set `approximate: true`. If you opt in, the result may
+  differ from WebAssembly; see [Floating point](#floating-point-approximate-true);
 * two tasks use one item of an array, and one of them writes it. See below.
+
+The GPU can handle lists, trees, strings, mutually recursive types, arrays of recursive values,
+dependent unions and known closures. Each recursive value travels as a one-word index into the
+GPU heap. Constructors without payloads, such as `Nil{}`, need no heap space. A host function
+passed in place of a known closure still causes a fallback.
 
 Each `a b = f(x) g(y)` makes two tasks, until there are 16,384. From there on each task runs its calls one
 after the other. So a call that splits its work evenly gains the most.
 
 A function can have more than one `!`. When it comes to one, it stops, and starts again from the beginning
 once the answer is there. Bend's functions are pure, so this changes nothing but the time.
+
+### A list sum that crosses 32 bits
+
+Save this as `sum_list.bend`:
+
+```python
+import Base
+
+def total(xs: List<&2, Nat>, acc: Nat) -> Nat:
+  match xs:
+    case Nil{}: acc
+    case x <> rest: total(rest, Nat.add(acc, x))
+
+def sum_list(xs: List<&2, Nat>) -> Nat:
+  total!(xs, 0n)
+
+def keep(a: Array<Nat>) -> Array<Nat>:
+  a
+
+def copy_array(a: Array<Nat>) -> Array<Nat>:
+  keep!(a)
+```
+
+```sh
+bun src/cli.ts --structural --wasm --kernel sum_list.bend --out out/sum_list
+```
+
+The translator should report `NOT ON THE GPU` for `keep`, not `total`. A list node has room
+for both words of a `Nat`. An array slot has room for just one. In a JavaScript module served
+alongside `out/`, compare the two calls:
+
+```js
+import wasm, { onGpu } from "./out/sum_list/wasm/index.js";
+
+const values = [4294967295, 2];
+const xs = values.reduceRight((tail, head) => ({ $: "Con", head, tail }), { $: "Nil" });
+const run = onGpu({ report: console.log });
+console.log(wasm.sum_list(xs), await run.sum_list(xs)); // 4294967297 4294967297
+console.log(await run.copy_array(values));              // [4294967295, 2]
+```
+
+Look for `where: "gpu"` on `total` or a reason for falling back. `keep` should report
+`where: "wasm"` because its items are wider than one word. Equal answers alone do not show
+that the GPU ran. To check just the two translation decisions without a browser or GPU:
+
+```sh
+bun test ./src/gpu.test.ts --timeout 5000 -t "both words in a list"
+```
 
 ### Arrays that tasks share
 
@@ -141,7 +196,8 @@ page waiting forever. Kernels avoid long dispatches and bound every wait:
   the shared GPU device open for later calls. Once a call has fallen back to synchronous WebAssembly, the
   signal cannot interrupt it.
 
-Measured in headless Chrome on SwiftShader (`google` / `swiftshader`, `isFallbackAdapter: true`):
+Earlier measurements in headless Chrome on SwiftShader (`google` / `swiftshader`, `isFallbackAdapter: true`),
+before the change to two-word `Nat`:
 
 * **`queens(15, 15, 4000)`:** longest submit dropped from 4,500 ms to 205 ms, and total time from
   4,527.6 ms (29 dispatches) to 2,013.1 ms (42 dispatches).
@@ -153,16 +209,16 @@ Measured in headless Chrome on SwiftShader (`google` / `swiftshader`, `isFallbac
   `histogram(16, 8, 8)` (385), `mandelbrot(8, 51)` (45), `nbody(10, 300)` (21), `queens(13, 13, 2000)`
   (27), `terrain(8, 5)` (17) and `stencil3d` (33) kept the same dispatch counts.
 
-Real GPU timings on Apple Metal and NVIDIA are not measured on this machine.
-
 ### Floating point (`approximate: true`)
 
 Without `approximate: true`, any kernel that computes with `F32` runs in WebAssembly and gives Bend's exact
-answer. Only `F32.bits` and `F32.of_bits` run on the GPU without it, because they move bits without rounding.
+answer. `F32.bits` and the translator's private operation for constructing an `F32` from bits do
+not need this option. They preserve non-NaN bits and map every NaN to `0x7fc00000`.
 
 With `approximate: true`, kernels that use `+`, `-`, `*`, `/`, `sqrt`, `neg`, `abs`, `floor`, `ceil`,
-`trunc`, comparisons, `F32.to_u32`, `U32.to_f32` and `F32.from_nat` run on the GPU. Elementary functions
-such as `F32.sin` still run in WebAssembly.
+`trunc`, comparisons, `F32.to_u32`, `U32.to_f32`, `F32.from_nat`, and elementary functions (`exp`,
+`log`, `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `atan2`,
+`pow`, `mod`) run on the GPU.
 
 What a caller can rely on with `approximate: true`:
 
@@ -185,10 +241,12 @@ What a caller cannot rely on with `approximate: true`:
   `sqrt` and comparisons flush subnormals to `0.0` (so `0.0 == 2^-149` is `true`). On Apple Metal and
   SwiftShader on x86-64, `ceil` flushes subnormals to `0.0` as well (so `ceil(2^-149)` becomes `0.0`
   instead of `1.0`).
+* **Elementary functions.** The kernel handles special cases such as `log(0)` and negative bases
+  in `pow`, but the last digits can differ from WebAssembly. This can change a later comparison.
 * **Untested GPU drivers.** AMD, Intel and phones were not tried. WGSL permits looser float rounding than
-  IEEE 754; if bit-exact answers on every input including subnormals are required, omit `approximate: true`.
+  IEEE 754. For bit-exact results, including subnormals and elementary functions, omit `approximate: true`.
 
-Measured on NVIDIA RTX 5090 (both the FMA fast path and the forced integer path) and on SwiftShader on
+Earlier tests of division and square root on NVIDIA RTX 5090 (both the FMA fast path and the forced integer path) and on SwiftShader on
 x86-64 (automatic integer path): **0 differences** across all 16,777,216 normal `sqrt` mantissas, all
 8,388,608 normal `1 / x` reciprocals, 8,280,398 random normal `/` pairs (4,139,950 on SwiftShader),
 2,000,000 closest-to-midpoint `/` pairs (1,000,000 on SwiftShader), and 1,048,576 extreme-exponent `sqrt`
@@ -212,7 +270,7 @@ SwiftShader reports `vendor: "google"`, `architecture: "swiftshader"`, `isFallba
 
 ### What was measured where
 
-All runs below matched Bend's C and WebAssembly answers (`different=0` on all 68 programs in Bend's
+These results predate the recursive heap and two-word `Nat`. All runs below matched Bend's C and WebAssembly answers (`different=0` on all 68 programs in Bend's
 repository with `!`: 21 on GPU, 3 on GPU with `approximate: true`, 37 in WebAssembly, 7 not compared; 0
 normal-number differences in `stress-f32.ts`). AMD, Intel and phones were not tried.
 
@@ -222,6 +280,32 @@ normal-number differences in `stress-f32.ts`). AMD, Intel and phones were not tr
 | NVIDIA GB10 (`nvidia`) | Linux ARM64 | `bfs` 926, `editdist` 739, `gameoflife` 1,079, `histogram` 5,532, `mandelbrot` 38.5 | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32` (`queens` big skipped after driver reset) |
 | NVIDIA RTX 5090 (`nvidia` / `blackwell`) | Linux x86-64 | `bfs` 329, `editdist` 276, `gameoflife` 710, `histogram` 4,719, `mandelbrot` 25.0, `terrain` 344, `nbody` 51.9, `raytrace` 1,630 | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32`, exhaustive F32 sweeps, 49/49 benchmark sizes on one page |
 | SwiftShader (`google` / `swiftshader`, fallback) | Linux x86-64 | — (CPU emulation) | `verify:gpu`, 68 programs, `stress-gpu`, `stress-f32`, exhaustive F32 sweeps (`fma` rounds twice -> integer path) |
+
+### When a GPU helps
+
+A GPU helps most when a kernel splits evenly into thousands of tasks that spend their time in flat
+arithmetic (`U32` or `F32`) across a small number of dispatches.
+
+Lists, trees and strings can cost more to move than to process. Nodes with fields take space in
+the shared heap. Following pointers scatters reads, and lanes can take different branches at each
+node. A small list sum like the example above checks the data format, not speed.
+
+The original recursive GPU prototype reported these results for five Bend benchmarks on an Apple M5 Max
+(`apple` / `metal-3` in headless
+Chrome WebGPU, WebAssembly in Chrome V8, and Bend 2.0.41 compiled with `clang` on one CPU thread, warm
+median of 5 runs after 1 warm-up; every answer matches bit-for-bit):
+
+| Program | Shape of work | Metal GPU | WebAssembly (V8) | Bend (1 thread) | GPU vs Wasm | GPU vs 1T Bend |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `mandelbrot` (`18, 51`) | 262,144 pixels, flat math, 0 heap nodes (57 dispatches) | 20.0 ms | 4,456.0 ms | 4,337.5 ms | 223× faster | 217× faster |
+| `nbody` (`17, 300`, `approx`) | 131,072 bodies × 300 F32 steps, 0 heap nodes (29 dispatches) | 50.4 ms | 4,506.2 ms | 4,433.0 ms | 89× faster | 88× faster |
+| `symreg` (`size=14, pts=64`) | 16,384 `Expr` ASTs evaluated over 64 points (29 dispatches) | 267.0 ms | 586.1 ms | 101.1 ms | 2.2× faster | 2.6× slower |
+| `tree-bitonic` (`d=14`) | 16,384-leaf `Tree` bitonic sort, small nodes (1,150 dispatches) | 67.2 ms | 36.8 ms | 9.7 ms | 1.8× slower | 6.9× slower |
+| `tree-radix` (`d=14`) | 16,384-key 24-bit `Trie` + `Arr` merge (547 dispatches) | 48.0 ms | 21.3 ms | 11.3 ms | 2.3× slower | 4.2× slower |
+
+In those runs `symreg` beat WebAssembly but not native Bend. Both tree sorts took longer on the
+GPU than on either CPU implementation. Measure your workload and check `report` before comparing
+times. The table is not a measurement of the current build.
 
 ## What is left out
 
@@ -254,7 +338,7 @@ This builds the [778 small modules](verification.md#reference-results) as WebAss
 24,571 answers with Bend. Of these modules, 586 go through `index.js`. The other 192 print their answers
 from inside, mostly because JavaScript cannot call them.
 
-The kernels for a GPU are WGSL that this translator writes, and no proof covers them either. `bun run
+**No theorem covers the generated WGSL or the result returned by a GPU.** `bun run
 verify:gpu` runs them in Chrome, with a GPU that Chrome computes on the CPU, and compares each answer with
 WebAssembly. So it says nothing about speed, or about the driver of a real GPU.
 

@@ -1,26 +1,222 @@
-# One-tree trusted core for verifying `src/laws.rt` against `LAWS.bend`.
-#
-# One syntax tree on each side prints the exact text (`show_rt`, `show_bend`),
-# proves the text parses back as that same tree (`rt_reads`, `bend_reads`),
-# and defines the proposition (`says_rt`, `says_bend`) parameterized by an
-# abstract function table `ops: Ops` so true-by-computing laws cannot collapse.
+# Laws (spliced after syntax.bend): src/laws.rt against LAWS.bend.
+# One tree on each side prints the exact text and reads back as itself, and gives the
+# proposition over an abstract table `ops: Ops`, so that a law which is true by
+# computing cannot stand for another one.
 
-import Base
+# --- src/laws.rt: claims over the terms of syntax.bend. A run of blanks counts as one. ---
 
-# ---------------------------------------------------------------------------
-# 1. Token-free whitespace, string helpers, and proof-carrying pair
-# ---------------------------------------------------------------------------
+type Cl is Data:
+  CEq{l: T, r: T}
+  CNe{l: T, r: T}
+  COr{a: Cl, b: Cl}
+  CPa{c: Cl}
+type Law is Data:
+  LClaim{c: Cl}
+  LFor{vs: List<&2, String>, ty: String, rest: Law}
+  LCond{c: Cl, rest: Law}
+type RtLaw is Data:
+  RtLaw{name: String, label: Maybe<&2, String>, body: Law}
+
+def cat(xs: List<&2, String>) -> String:
+  String.concat(xs)
+def show_cl(c: Cl) -> String:
+  match c:
+    case CEq{l, r}: show_to(l, String.append(" ≡ ", show_to(r, "")))
+    case CNe{l, r}: show_to(l, String.append(" ≢ ", show_to(r, "")))
+    case COr{a, b}: cat([show_cl(a), " ⊎ ", show_cl(b)])
+    case CPa{u}: cat(["(", show_cl(u), ")"])
+def show_law(l: Law) -> String:
+  match l:
+    case LClaim{c}: show_cl(c)
+    case LFor{vs, ty, rest}: cat(["(", String.join(vs, " "), " : ", ty, ") → ", show_law(rest)])
+    case LCond{c, rest}: cat([show_cl(c), " → ", show_law(rest)])
+def show_label(l: Maybe<&2, String>) -> String:
+  match l:
+    case None{}: ""
+    case Some{s}: String.append(s, " ")
+def show_rt(r: RtLaw) -> String:
+  RtLaw{name, label, body} = r
+  cat(["#[total] pub fn ", name, "() ensures ", show_label(label), "{ ", show_law(body), " } {} "])
+def one_blank(s: String, +after: Bool) -> String:
+  match s after:
+    case SNil{} _: ""
+    case SCon{' ', r} True{}: one_blank(r, True{})
+    case SCon{' ', r} False{}: SCon{' ', one_blank(r, True{})}
+    case SCon{'\n', r} True{}: one_blank(r, True{})
+    case SCon{'\n', r} False{}: SCon{' ', one_blank(r, True{})}
+    case SCon{c, r} _: SCon{c, one_blank(r, False{})}
+
+# A character of a text is below 2^32: the crate table keeps only 32 bits of it.
+def is_char_code(t: T) -> Bool:
+  match t:
+    case Pa{u}: is_char_code(u)
+    case Nu{s}: Nat.is_le(String.length(s), 9n)
+    case _: False{}
+def is_scon(f: T) -> Bool:
+  match f:
+    case Pa{u}: is_scon(u)
+    case Nm{s}: str_in(s, ["SCon", "specs.SCon"])
+    case _: False{}
+def chars_fit(t: T) -> Bool:
+  match t:
+    case Ap{+f, +x}: Bool.and(Bool.or(Bool.not(is_scon(f)), is_char_code(x)), Bool.and(chars_fit(f), chars_fit(x)))
+    case Pa{u}: chars_fit(u)
+    case Op{_, x, y}: Bool.and(chars_fit(x), chars_fit(y))
+    case Nm{_}: True{}
+    case Nu{_}: True{}
+    case _: False{}
+def side_reads(+t: T) -> Bool:
+  Bool.and(chars_fit(t), reads(t, Level{1n}, False{}, False{}))
+def claim_reads(c: Cl, +alone: Bool) -> Bool:
+  match c:
+    case CEq{l, r}: Bool.and(side_reads(l), side_reads(r))
+    case CNe{l, r}: Bool.and(side_reads(l), side_reads(r))
+    case COr{a, b}: Bool.and(alone, Bool.and(claim_reads(a, False{}), claim_reads(b, False{})))
+    case CPa{u}: claim_reads(u, True{})
+def are_names(+xs: List<&2, String>) -> Bool:
+  Bool.and(Bool.not(List.is_empty(&2, String, xs)), List.all(&2, String, x => is_name(x), xs))
+def law_reads(l: Law) -> Bool:
+  match l:
+    case LClaim{c}: claim_reads(c, True{})
+    case LFor{+vs, ty, rest}: Bool.and(are_names(vs), Bool.and(is_type(ty), law_reads(rest)))
+    case LCond{c, rest}: Bool.and(claim_reads(c, True{}), law_reads(rest))
+def is_rt_law(r: RtLaw) -> Bool:
+  RtLaw{name, label, body} = r
+  Bool.and(Bool.and(is_name(name), Maybe.default(&2, Bool, Maybe.map(&2, String, Bool, s => is_name(s), label), True{})), law_reads(body))
+
+# --- All of src/laws.rt: notes, imports and laws (after the items of contracts.bend) ---
+# A name that a law uses has to mean what it means in the specification of this crate. So
+# only that one is imported, with no other name for anything, and the pinned modules.
+
+type Part is Data:
+  Note{s: String}
+  Uses{imp: Imp}
+  Specs{crate: String, rows: List<&2, List<&2, String>>}
+  Has{k: KItem}
+def show_rows(rs: List<&2, List<&2, String>>) -> List<&2, String>:
+  match rs:
+    case Nil{}: ["};", ""]
+    case r <> Nil{}: String.append("        ", String.join(r, ", ")) <> ["};", ""]
+    case r <> q: cat(["        ", String.join(r, ", "), ","]) <> show_rows(q)
+def show_part(p: Part) -> List<&2, String>:
+  match p:
+    case Note{s}: [s]
+    case Uses{imp}: [cat(["ghost { ", show_imp(imp), " };"])]
+    case Specs{crate, rows}: "ghost {" <> cat(["    from Rattle.", crate, ".specs use"]) <> show_rows(rows)
+    case Has{k}: show_kitem(k)
+def show_parts(ps: List<&2, Part>) -> List<&2, String>:
+  match ps:
+    case Nil{}: []
+    case p <> r: List.append(&2, String, show_part(p), show_parts(r))
+def part_ok(p: Part, +crate: String) -> Bool:
+  match p:
+    case Note{+s}: Bool.or(String.eq(s, ""), is_note(s))
+    case Uses{imp}: imp_is_pinned(imp)
+    case Specs{c, rows}: Bool.and(String.eq(c, crate), List.all(&2, List<&2, String>, r => all_names(r), rows))
+    case Has{KLaw{note, rust, label, claim}}: law_ok(note, rust, label, claim)
+    case Has{_}: False{}
+def laws_in(ps: List<&2, Part>) -> List<&2, KItem>:
+  match ps:
+    case Nil{}: []
+    case Has{k} <> r: k <> laws_in(r)
+    case _ <> r: laws_in(r)
+def all_parts_ok(ps: List<&2, Part>, +crate: String) -> Bool:
+  match ps:
+    case Nil{}: True{}
+    case p <> r: Bool.and(part_ok(p, crate), all_parts_ok(r, crate))
+def parts_ok(+ps: List<&2, Part>, crate: String) -> Bool:
+  Bool.and(no_dups(rust_names(laws_in(ps))), all_parts_ok(ps, crate))
+# The text of a law in a file, with one blank for many.
+def law_text(ks: List<&2, KItem>, +name: String) -> String:
+  match ks:
+    case Nil{}: ""
+    case KLaw{_, +rust, label, claim} <> r:
+      Bool.pick(String, String.eq(rust, name), one_blank(unlines(show_kitem(KLaw{[], rust, label, claim})), False{}), law_text(r, name))
+    case _ <> r: law_text(r, name)
+
+# --- specs/Lib.antt: imports and `pub data` blocks, with other lines checked not to hide either ---
+
+type SpecPart is Data:
+  SImp{imp: Imp}
+  SData{d: DataDecl}
+  SMut{ds: List<&2, DataDecl>}
+  SOther{line: String}
+def show_spec_part(p: SpecPart) -> List<&2, String>:
+  match p:
+    case SImp{imp}: [show_imp(imp)]
+    case SData{d}: show_data(d, "")
+    case SMut{ds}: "mutual" <> show_mut_datas(ds, True{})
+    case SOther{line}: [line]
+def show_spec_parts(ps: List<&2, SpecPart>) -> List<&2, String>:
+  match ps:
+    case Nil{}: []
+    case p <> r: List.append(&2, String, show_spec_part(p), show_spec_parts(r))
+def trim_sp(s: String) -> String:
+  match s:
+    case SCon{' ', r}: trim_sp(r)
+    case _: s
+def plain_spec_chars(s: String, +dash: Bool) -> Bool:
+  match s:
+    case SNil{}: True{}
+    case SCon{c, r}:
+      match c:
+        case '\n': False{}
+        case '\r': False{}
+        case '\t': False{}
+        case '{': False{}
+        case '}': False{}
+        case '-': Bool.pick(Bool, dash, False{}, plain_spec_chars(r, True{}))
+        case _: plain_spec_chars(r, False{})
+def is_reserved_go(t: String) -> Bool:
+  match t:
+    case SCon{'d', r}: String.starts_with(r, "ata ")
+    case SCon{'a', r}: String.starts_with(r, "xiom ")
+    case SCon{'m', +r}: Bool.or(String.eq(r, "utual"), Bool.or(String.starts_with(r, "utual "), String.starts_with(r, "odule ")))
+    case SCon{'f', r}: String.starts_with(r, "rom ")
+    case SCon{'u', r}: String.starts_with(r, "se ")
+    case SCon{'i', r}: String.starts_with(r, "mport ")
+    case SCon{'o', r}: String.starts_with(r, "pen ")
+    case SCon{'p', +r}:
+      Bool.and(String.starts_with(r, "ub "),
+        Bool.or(String.starts_with(trim_sp(String.drop(r, 3n)), "data "),
+                String.starts_with(trim_sp(String.drop(r, 3n)), "axiom ")))
+    case _: False{}
+def is_reserved_spec_line(s: String) -> Bool:
+  is_reserved_go(trim_sp(s))
+def spec_part_ok(p: SpecPart) -> Bool:
+  match p:
+    case SImp{imp}: imp_is_pinned(imp)
+    case SData{_}: True{}
+    case SMut{_}: True{}
+    case SOther{+line}: Bool.and(plain_spec_chars(line, False{}), Bool.not(is_reserved_spec_line(line)))
+def spec_part_datas(ps: List<&2, SpecPart>) -> List<&2, DataDecl>:
+  match ps:
+    case Nil{}: Nil{}
+    case SData{d} <> r: d <> spec_part_datas(r)
+    case SMut{ds} <> r: List.append(&2, DataDecl, ds, spec_part_datas(r))
+    case _ <> r: spec_part_datas(r)
+def all_spec_parts_ok(ps: List<&2, SpecPart>) -> Bool:
+  match ps:
+    case Nil{}: True{}
+    case p <> r: Bool.and(spec_part_ok(p), all_spec_parts_ok(r))
+def ctor_decl_ok(c: CtorDecl) -> Bool:
+  CtorDecl{cn, fs, res} = c
+  Bool.and(is_name(cn), Bool.and(is_name(res), List.all(&2, String, f => is_type(f), fs)))
+def data_decl_ok(d: DataDecl) -> Bool:
+  DataDecl{+name, +cs} = d
+  Bool.and(is_name(name), Bool.and(data_return_ok(DataDecl{name, cs}), List.all(&2, CtorDecl, c => ctor_decl_ok(c), cs)))
+def spec_parts_ok(+ps: List<&2, SpecPart>) -> Bool:
+  +ds = spec_part_datas(ps)
+  Bool.and(all_spec_parts_ok(ps),
+    Bool.and(List.all(&2, DataDecl, d => data_decl_ok(d), ds),
+      no_dups("Bool" <> "ℕ" <> List.append(&2, String, all_data_names(ds), "true" <> "false" <> all_ctor_names(ds)))))
+
+# --- LAWS.bend: a tree with each blank of the text ---
 
 type Sep is Data:
   Em{}
   Sp{n: Nat}
   Nl{n: Nat}
-
-def cat(xs: List<&2, String>) -> String:
-  match xs:
-    case Nil{}: ""
-    case x <> r: String.append(x, cat(r))
-
 def spaces(n: Nat) -> String:
   match n:
     case 0n: ""
@@ -31,89 +227,6 @@ def show_sep(s: Sep) -> String:
     case Em{}: ""
     case Sp{n}: spaces(n)
     case Nl{n}: String.append("\n", spaces(n))
-
-def sep_words(xs: List<&2, String>) -> String:
-  match xs:
-    case Nil{}: ""
-    case x <> Nil{}: x
-    case x <> r: cat([x, " ", sep_words(r)])
-
-def digits(s: String, acc: Nat) -> Nat:
-  match s:
-    case SNil{}: acc
-    case SCon{Chr{c}, r}: digits(r, Nat.add(Nat.mul(acc, 10n), Nat.sub(U32.to_nat(c), 48n)))
-
-# Proof-carrying pair for records with an erased invariant (e.g. Booking).
-type EPair<-A: Type, -B: Type> is Type:
-  EPair{-wit: A, val: B}
-
-def epair(-A: Type, -B: Type) -> Type:
-  EPair<A, B>
-
-def epair_val(-A: Type, -B: Type, p: EPair<A, B>) -> B:
-  match p:
-    case EPair{w, v}: v
-
-# ---------------------------------------------------------------------------
-# 2. Syntax tree and exact printer for `src/laws.rt`
-# ---------------------------------------------------------------------------
-
-type T is Data:
-  Nm{s: String}
-  Nu{s: String}
-  Ap{f: T, sep: Sep, x: T}
-  Pa{t: T}
-  Op{o: String, s1: Sep, x: T, s2: Sep, y: T}
-
-def show_t(t: T) -> String:
-  match t:
-    case Nm{s}: s
-    case Nu{s}: s
-    case Ap{f, sep, x}: cat([show_t(f), show_sep(sep), show_t(x)])
-    case Pa{u}: cat(["(", show_t(u), ")"])
-    case Op{o, s1, x, s2, y}: cat([show_t(x), show_sep(s1), o, show_sep(s2), show_t(y)])
-
-type Cl is Data:
-  CEq{l: T, s1: Sep, s2: Sep, r: T}
-  CNe{l: T, s1: Sep, s2: Sep, r: T}
-  COr{a: Cl, s1: Sep, s2: Sep, b: Cl}
-  CPa{c: Cl}
-
-def show_cl(c: Cl) -> String:
-  match c:
-    case CEq{l, s1, s2, r}: cat([show_t(l), show_sep(s1), "≡", show_sep(s2), show_t(r)])
-    case CNe{l, s1, s2, r}: cat([show_t(l), show_sep(s1), "≢", show_sep(s2), show_t(r)])
-    case COr{a, s1, s2, b}: cat([show_cl(a), show_sep(s1), "⊎", show_sep(s2), show_cl(b)])
-    case CPa{u}: cat(["(", show_cl(u), ")"])
-
-type Law is Data:
-  LClaim{c: Cl}
-  LFor{vs: List<&2, String>, ty: String, s_arrow: Sep, rest: Law}
-  LCond{c: Cl, s1: Sep, s2: Sep, rest: Law}
-
-def show_law(l: Law) -> String:
-  match l:
-    case LClaim{c}: show_cl(c)
-    case LFor{vs, ty, sa, rest}: cat(["(", sep_words(vs), " : ", ty, ") →", show_sep(sa), show_law(rest)])
-    case LCond{c, s1, s2, rest}: cat([show_cl(c), show_sep(s1), "→", show_sep(s2), show_law(rest)])
-
-type RtLaw is Data:
-  RtLaw{name: String, s1: Sep, s2: Sep, label: Maybe<&2, String>, lead: Sep, body: Law, trail: Sep, s3: Sep}
-
-def show_label(l: Maybe<&2, String>) -> String:
-  match l:
-    case None{}: ""
-    case Some{s}: cat([s, " "])
-
-def show_rt(r: RtLaw) -> String:
-  match r:
-    case RtLaw{name, s1, s2, label, lead, body, trail, s3}:
-      cat(["#[total]", show_sep(s1), "pub fn ", name, "()", show_sep(s2), "ensures ", show_label(label), "{", show_sep(lead), show_law(body), show_sep(trail), "}", show_sep(s3), "{}"])
-
-# ---------------------------------------------------------------------------
-# 3. Syntax tree and exact printer for `LAWS.bend`
-# ---------------------------------------------------------------------------
-
 type BQ is Data:
   BQ0{}
   BQ1{}
@@ -160,8 +273,8 @@ def show_bt(t: BT) -> String:
     case BTMore{pre, x, rest}: cat([show_sep(pre), show_bt(x), ",", show_bt(rest)])
 
 type BProp is Data:
-  BPEq{l: BT, s1: Sep, s2: Sep, r: BT, s3: Sep, s4: Sep, ty: String}
-  BPNe{l: BT, s1: Sep, s2: Sep, r: BT, s3: Sep, s4: Sep, ty: String}
+  BPEq{s0: Sep, l: BT, s1: Sep, s2: Sep, r: BT, s3: Sep, s4: Sep, ty: String, s5: Sep}
+  BPNe{s0: Sep, l: BT, s1: Sep, s2: Sep, r: BT, s3: Sep, s4: Sep, ty: String, s5: Sep}
   BPAnd{a: BProp, s1: Sep, s2: Sep, b: BProp}
   BPOrBar{a: BProp, s1: Sep, s2: Sep, b: BProp}
   BPOrCall{a: BProp, s1: Sep, b: BProp}
@@ -169,10 +282,10 @@ type BProp is Data:
 
 def show_bprop(p: BProp) -> String:
   match p:
-    case BPEq{l, s1, s2, r, s3, s4, ty}:
-      cat(["{", show_bt(l), show_sep(s1), "==", show_sep(s2), show_bt(r), show_sep(s3), ":", show_sep(s4), ty, "}"])
-    case BPNe{l, s1, s2, r, s3, s4, ty}:
-      cat(["{", show_bt(l), show_sep(s1), "!=", show_sep(s2), show_bt(r), show_sep(s3), ":", show_sep(s4), ty, "}"])
+    case BPEq{s0, l, s1, s2, r, s3, s4, ty, s5}:
+      cat(["{", show_sep(s0), show_bt(l), show_sep(s1), "==", show_sep(s2), show_bt(r), show_sep(s3), ":", show_sep(s4), ty, show_sep(s5), "}"])
+    case BPNe{s0, l, s1, s2, r, s3, s4, ty, s5}:
+      cat(["{", show_sep(s0), show_bt(l), show_sep(s1), "!=", show_sep(s2), show_bt(r), show_sep(s3), ":", show_sep(s4), ty, show_sep(s5), "}"])
     case BPAnd{a, s1, s2, b}: cat([show_bprop(a), show_sep(s1), "&", show_sep(s2), show_bprop(b)])
     case BPOrBar{a, s1, s2, b}: cat([show_bprop(a), show_sep(s1), "|", show_sep(s2), show_bprop(b)])
     case BPOrCall{a, s1, b}: cat(["Or(", show_bprop(a), ",", show_sep(s1), show_bprop(b), ")"])
@@ -196,33 +309,8 @@ def show_bend(b: BendLaw) -> String:
   match b:
     case BendLaw{name, body}: cat(["law ", name, ":\n", show_blaw(body)])
 
-# ---------------------------------------------------------------------------
-# 4. Parseability: printed text reads back as the exact same syntax tree
-# ---------------------------------------------------------------------------
-
-def str_in(+s: String, xs: List<&2, String>) -> Bool:
-  match xs:
-    case Nil{}: False{}
-    case x <> r: Bool.or(String.eq(s, x), str_in(s, r))
-
 def is_id_char(+c: Char) -> Bool:
   Bool.or(Char.is_alpha(c), Bool.or(Char.is_digit(c), Char.is_eq(c, Chr{95})))
-
-def is_ident_go(s: String) -> Bool:
-  match s:
-    case SNil{}: True{}
-    case SCon{c, r}: Bool.and(is_id_char(c), is_ident_go(r))
-
-def all_digits(s: String) -> Bool:
-  match s:
-    case SNil{}: True{}
-    case SCon{c, r}: Bool.and(Char.is_digit(c), all_digits(r))
-
-def is_number(s: String) -> Bool:
-  match s:
-    case SNil{}: False{}
-    case SCon{+c, +r}:
-      Bool.and(Char.is_digit(c), Bool.and(all_digits(r), Bool.or(Bool.not(Char.is_eq(c, '0')), String.eq(r, ""))))
 
 def is_bend_rest(s: String, +dot: Bool) -> Bool:
   match s:
@@ -235,96 +323,29 @@ def is_bend_name(s: String) -> Bool:
     case SNil{}: False{}
     case SCon{c, r}: Bool.and(Char.is_alpha(c), is_bend_rest(r, False{}))
 
-def is_name(s: String) -> Bool:
-  match s:
-    case SNil{}: False{}
-    case SCon{+c, +r}:
-      Bool.and(Char.is_alpha(c), Bool.and(is_ident_go(r), Bool.not(str_in(SCon{c, r}, ["let", "in", "elim"]))))
-
-def is_rt_ref(+s: String) -> Bool:
-  Bool.and(is_bend_name(s), Bool.not(str_in(s, ["let", "in", "elim"])))
-
-def are_names_go(xs: List<&2, String>) -> Bool:
-  match xs:
-    case Nil{}: True{}
-    case x <> r: Bool.and(is_name(x), are_names_go(r))
-
-def are_names(xs: List<&2, String>) -> Bool:
-  match xs:
-    case Nil{}: False{}
-    case x <> r: Bool.and(is_name(x), are_names_go(r))
-
 def is_gap(s: Sep) -> Bool:
   match s:
     case Em{}: False{}
     case Sp{n}: Nat.is_gt(n, 0n)
     case Nl{_}: True{}
 
-# AnTT operator precedence (0 = not an operator). Only `∷` and `^` group right.
-def level(+o: String) -> Nat:
-  Bool.pick(Nat, String.eq(o, "||"), 1n,
-  Bool.pick(Nat, String.eq(o, "&&"), 2n,
-  Bool.pick(Nat, str_in(o, ["+", "-"]), 3n,
-  Bool.pick(Nat, String.eq(o, "∷"), 4n,
-  Bool.pick(Nat, str_in(o, ["*", "/", "%"]), 5n,
-  Bool.pick(Nat, String.eq(o, "^"), 6n, 0n))))))
-
-def left_level(+o: String) -> Nat:
-  Bool.pick(Nat, str_in(o, ["∷", "^"]), 1n+level(o), level(o))
-
-def right_level(+o: String) -> Nat:
-  Bool.pick(Nat, str_in(o, ["∷", "^"]), level(o), 1n+level(o))
-
-# A character of a text is below 2^32: the crate table keeps only 32 bits of it.
-def is_char_code(t: T) -> Bool:
+def pat_reads(t: T, +at: Nat) -> Bool:
   match t:
-    case Pa{u}: is_char_code(u)
-    case Nu{s}: Nat.is_le(String.length(s), 9n)
+    case Nm{s}: is_name(s)
+    case Pa{u}: pat_reads(u, 0n)
+    case Ap{f, x}: Bool.and(Nat.is_le(at, 7n), Bool.and(pat_reads(f, 7n), pat_reads(x, 8n)))
     case _: False{}
 
-def char_fits(f: T, x: T) -> Bool:
-  match f:
-    case Pa{u}: char_fits(u, x)
-    case Nm{s}: Bool.or(Bool.not(str_in(s, ["SCon", "specs.SCon"])), is_char_code(x))
-    case _: True{}
+def lim_eq_reads(e: Eq) -> Bool:
+  Eq{lhs, rhs} = e
+  Bool.and(pat_reads(lhs, 7n), side_reads(rhs))
 
-def term_reads(t: T, +at: Nat) -> Bool:
-  match t:
-    case Nm{+s}: Bool.or(is_rt_ref(s), String.eq(s, "[]"))
-    case Nu{s}: is_number(s)
-    case Pa{u}: term_reads(u, 0n)
-    case Ap{+f, sep, +x}:
-      Bool.and(Bool.and(char_fits(f, x), Bool.and(is_gap(sep), Nat.is_le(at, 7n))), Bool.and(term_reads(f, 7n), term_reads(x, 8n)))
-    case Op{+o, s1, x, s2, y}:
-      Bool.and(Bool.and(is_gap(s1), is_gap(s2)),
-      Bool.and(Bool.and(Nat.is_gt(level(o), 0n), Nat.is_le(at, level(o))),
-      Bool.and(term_reads(x, left_level(o)), term_reads(y, right_level(o)))))
-
-def claim_reads(c: Cl, +alone: Bool) -> Bool:
-  match c:
-    case CEq{l, s1, s2, r}: Bool.and(Bool.and(is_gap(s1), is_gap(s2)), Bool.and(term_reads(l, 1n), term_reads(r, 1n)))
-    case CNe{l, s1, s2, r}: Bool.and(Bool.and(is_gap(s1), is_gap(s2)), Bool.and(term_reads(l, 1n), term_reads(r, 1n)))
-    case COr{a, s1, s2, b}:
-      Bool.and(Bool.and(alone, Bool.and(is_gap(s1), is_gap(s2))), Bool.and(claim_reads(a, False{}), claim_reads(b, False{})))
-    case CPa{u}: claim_reads(u, True{})
-
-def law_reads(l: Law) -> Bool:
-  match l:
-    case LClaim{c}: claim_reads(c, True{})
-    case LFor{vs, +ty, sa, rest}:
-      Bool.and(Bool.and(are_names(vs), Bool.or(String.eq(ty, "ℕ"), is_rt_ref(ty))), Bool.and(is_gap(sa), law_reads(rest)))
-    case LCond{c, s1, s2, rest}:
-      Bool.and(Bool.and(is_gap(s1), is_gap(s2)), Bool.and(claim_reads(c, True{}), law_reads(rest)))
-
-def label_reads(l: Maybe<&2, String>) -> Bool:
-  match l:
-    case None{}: True{}
-    case Some{s}: is_name(s)
-
-def rt_reads(r: RtLaw) -> Bool:
-  match r:
-    case RtLaw{name, s1, s2, label, _, body, _, _}:
-      Bool.and(Bool.and(is_name(name), Bool.and(label_reads(label), Bool.and(is_gap(s1), is_gap(s2)))), law_reads(body))
+# The same lines that the file proof printed, not a second copy of an equation.
+def spec_line(lines: List<&2, String>, n: Nat) -> String:
+  match lines n:
+    case Nil{} _: ""
+    case s <> _ 0n: s
+    case _ <> rest 1n+p: spec_line(rest, p)
 
 def are_bend_names(xs: List<&2, String>) -> Bool:
   match xs:
@@ -398,9 +419,9 @@ def is_operand(p: BProp) -> Bool:
 
 def bprop_reads(p: BProp) -> Bool:
   match p:
-    case BPEq{+l, _, _, +r, _, _, ty}:
+    case BPEq{_, +l, _, _, +r, _, _, ty, _}:
       Bool.and(is_bend_type(ty), Bool.and(Bool.and(Bool.not(are_items(l)), bt_reads(l)), Bool.and(Bool.not(are_items(r)), bt_reads(r))))
-    case BPNe{+l, _, _, +r, _, _, ty}:
+    case BPNe{_, +l, _, _, +r, _, _, ty, _}:
       Bool.and(is_bend_type(ty), Bool.and(Bool.and(Bool.not(are_items(l)), bt_reads(l)), Bool.and(Bool.not(are_items(r)), bt_reads(r))))
     case BPAnd{+a, _, _, b}: Bool.and(is_operand(a), Bool.and(bprop_reads(a), bprop_reads(b)))
     case BPOrBar{+a, _, _, b}: Bool.and(is_operand(a), Bool.and(bprop_reads(a), bprop_reads(b)))
@@ -411,360 +432,382 @@ def bprop_reads(p: BProp) -> Bool:
 def blaw_reads(b: BLaw) -> Bool:
   match b:
     case BLawEnd{lead, prop}: Bool.and(is_gap(lead), bprop_reads(prop))
-    case BLawForVal{_, name, ty, rest}: Bool.and(Bool.and(is_name(name), is_bend_type(ty)), blaw_reads(rest))
-    case BLawForProp{_, name, prop, rest}: Bool.and(Bool.and(is_name(name), bprop_reads(prop)), blaw_reads(rest))
+    case BLawForVal{_, name, ty, rest}: Bool.and(Bool.and(is_bend_name(name), is_bend_type(ty)), blaw_reads(rest))
+    case BLawForProp{_, name, prop, rest}: Bool.and(Bool.and(is_bend_name(name), bprop_reads(prop)), blaw_reads(rest))
 
-def bend_reads(b: BendLaw) -> Bool:
+def is_bend_law(b: BendLaw) -> Bool:
   match b:
-    case BendLaw{name, body}: Bool.and(is_name(name), blaw_reads(body))
+    case BendLaw{name, body}: Bool.and(is_bend_name(name), blaw_reads(body))
 
-# ---------------------------------------------------------------------------
-# 5. Parametric meaning of both trees over an abstract `ops: Ops`
-# ---------------------------------------------------------------------------
+# --- Values. The crate table that follows says what Ops, Ty and El are. ---
 
 type Val<-Ty: Data, -El: Ty -> Type> is Data:
   Val{t: Ty, -v: El(t)}
 
 type Bind<-Ty: Data, -El: Ty -> Type> is Data:
   Bind{k: String, v: Val<Ty, El>}
-
-type BRes<-Ty: Data, -El: Ty -> Type> is Data:
-  BOne{v: Val<Ty, El>}
-  BArgs{vs: List<&2, Val<Ty, El>>}
-
-def guard_ok(ok: Bool, T: Type) -> Type:
+def bad_prop(loose: Bool) -> Type:
+  match loose:
+    case True{}: Unit
+    case False{}: Empty
+def guard_prop(ok: Bool, loose: Bool, T: Type) -> Type:
   match ok:
     case True{}: T
-    case False{}: Empty
+    case False{}: bad_prop(loose)
 
 def look_env(-Ty: Data, -El: Ty -> Type, env: List<&2, Bind<Ty, El>>, +s: String) -> Maybe<&2, Val<Ty, El>>:
   match env:
     case Nil{}: None{}
     case Bind{k, v} <> r: Bool.pick(Maybe<&2, Val<Ty, El>>, String.eq(k, s), Some{v}, look_env(Ty, El, r, s))
+# Proof-carrying pair for records with an erased invariant (e.g. Booking).
+type EPair<-A: Type, -B: Type> is Type:
+  EPair{-wit: A, val: B}
 
-# ---- AnTT (`src/laws.rt`) semantics ----
+def epair(-A: Type, -B: Type) -> Type:
+  EPair<A, B>
 
-def eval_name_res(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~call_name: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> (Val<Ty, El(ops)> -> Type) -> Type,
-  +ops: Ops, m: Maybe<&2, Val<Ty, El(ops)>>, +s: String, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type
-) -> Type:
+def epair_val(-A: Type, -B: Type, p: EPair<A, B>) -> B:
+  match p:
+    case EPair{w, v}: v
+
+type LV<-A: Data, -N: Data> is Data:
+  LBad{}
+  LNum{-n: N}
+  LBoo{-b: Bool}
+  LVal{v: A}
+
+# --- What src/laws.rt says ---
+
+def digits(s: String, acc: Nat) -> Nat:
+  match s:
+    case SNil{}: acc
+    case SCon{Chr{c}, r}: digits(r, Nat.add(Nat.mul(acc, 10n), Nat.sub(U32.to_nat(c), 48n)))
+def eval_name(+ops: Ops, m: Maybe<&2, Val<Ty, El(ops)>>, +s: String, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type) -> Type:
+  match m xs:
+    case Some{v} Nil{}: k(v)
+    case Some{_} _: k(bad(ops))
+    case None{} +xs: call_name(ops, s, xs, k)
+def eval_rt(+ops: Ops, t: T, +env: List<&2, Bind<Ty, El(ops)>>, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type) -> Type:
+  match t xs:
+    case Nm{+s} +xs: eval_name(ops, look_env(Ty, El(ops), env, s), s, xs, k)
+    case Nu{s} Nil{}: k(mk_num(ops, digits(s, 0n)))
+    case Ap{f, x} +xs: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, f, env, vx <> xs, k))
+    case Pa{u} +xs: eval_rt(ops, u, env, xs, k)
+    case Op{o, x, y} Nil{}: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, y, env, Nil{}, vy => k(op_val(ops, o, vx, vy))))
+    case _ _: k(bad(ops))
+def eval_lit(+ops: Ops, t: T, +xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:
+  match t xs:
+    case Nm{s} xs: name_val(ops, s, xs)
+    case Nu{s} Nil{}: mk_num(ops, digits(s, 0n))
+    case Ap{f, x} xs: eval_lit(ops, f, eval_lit(ops, x, Nil{}) <> xs)
+    case Pa{u} xs: eval_lit(ops, u, xs)
+    case Op{o, x, y} Nil{}: op_val(ops, o, eval_lit(ops, x, Nil{}), eval_lit(ops, y, Nil{}))
+    case _ _: bad(ops)
+def says_cl(+ops: Ops, +loose: Bool, c: Cl, +env: List<&2, Bind<Ty, El(ops)>>) -> Type:
+  match c:
+    case CPa{u}: says_cl(ops, loose, u, env)
+    case COr{a, b}: Or(says_cl(ops, loose, a, env), says_cl(ops, loose, b, env))
+    case CEq{l, r}: eval_rt(ops, l, env, Nil{}, vl => eval_rt(ops, r, env, Nil{}, vr => same_val(ops, loose, vl, vr)))
+    case CNe{l, r}: eval_rt(ops, l, env, Nil{}, vl => eval_rt(ops, r, env, Nil{}, vr => diff_val(ops, loose, vl, vr)))
+def bind_vars(+ops: Ops, vs: List<&2, String>, +ty: Ty, +env: List<&2, Bind<Ty, El(ops)>>, k: List<&2, Bind<Ty, El(ops)>> -> Type) -> Type:
+  match vs:
+    case Nil{}: k(env)
+    case v <> more: @x: El(ops, ty) -> bind_vars(ops, more, ty, Bind{v, Val{ty, x}} <> env, k)
+
+type CQ is Data:
+  CUser{}
+  CErased{}
+  CLimit{}
+
+type LBind<-Ty: Data, -El: Ty -> Type> is Data:
+  LBind{k: String, v: LV<Val<Ty, El>, B.Bin>}
+
+def look_lv(-Ty: Data, -El: Ty -> Type, env: List<&2, LBind<Ty, El>>, +s: String) -> Maybe<&2, LV<Val<Ty, El>, B.Bin>>:
+  match env:
+    case Nil{}: None{}
+    case LBind{k, v} <> r: Bool.pick(Maybe<&2, LV<Val<Ty, El>, B.Bin>>, String.eq(k, s), Some{v}, look_lv(Ty, El, r, s))
+
+def env_lv(-ops: Ops, env: List<&2, Bind<Ty, El(ops)>>) -> List<&2, LBind<Ty, El(ops)>>:
+  match env:
+    case Nil{}: Nil{}
+    case Bind{k, v} <> r: LBind{k, val_lv(ops, v)} <> env_lv(ops, r)
+
+def lim_op(-Ty: Data, -El: Ty -> Type, +o: String, x: LV<Val<Ty, El>, B.Bin>, y: LV<Val<Ty, El>, B.Bin>) -> LV<Val<Ty, El>, B.Bin>:
+  match x y:
+    case LBoo{a} LBoo{b}:
+      Bool.pick(LV<Val<Ty, El>, B.Bin>, String.eq(o, "&&"), LBoo{Bool.and(a, b)},
+      Bool.pick(LV<Val<Ty, El>, B.Bin>, String.eq(o, "||"), LBoo{Bool.or(a, b)}, LBad{}))
+    case LNum{a} LNum{b}:
+      Bool.pick(LV<Val<Ty, El>, B.Bin>, String.eq(o, "+"), LNum{B.bin_add(a, b)},
+      Bool.pick(LV<Val<Ty, El>, B.Bin>, String.eq(o, "-"), LNum{B.bin_sub(a, b)},
+      Bool.pick(LV<Val<Ty, El>, B.Bin>, String.eq(o, "*"), LNum{B.bin_mul(a, b)}, LBad{})))
+    case _ _: LBad{}
+
+def lim_prim(
+  -ops: Ops, +s: String, +xs: List<&2, LV<Val<Ty, El(ops)>, B.Bin>>
+) -> LV<Val<Ty, El(ops)>, B.Bin>:
+  match xs:
+    case Nil{}:
+      Bool.pick(LV<Val<Ty, El(ops)>, B.Bin>, String.eq(s, "true"), LBoo{True{}},
+      Bool.pick(LV<Val<Ty, El(ops)>, B.Bin>, String.eq(s, "false"), LBoo{False{}}, lim_call(ops, s, Nil{})))
+    case Con{LBoo{a}, Nil{}}:
+      Bool.pick(LV<Val<Ty, El(ops)>, B.Bin>, String.eq(s, "not"), LBoo{Bool.not(a)}, lim_call(ops, s, [LBoo{a}]))
+    case Con{LNum{a}, Con{LNum{b}, Nil{}}}:
+      Bool.pick(LV<Val<Ty, El(ops)>, B.Bin>, String.eq(s, "leb"), LBoo{B.bin_is_le(a, b)},
+      Bool.pick(LV<Val<Ty, El(ops)>, B.Bin>, String.eq(s, "ltb"), LBoo{B.bin_is_lt(a, b)},
+      Bool.pick(LV<Val<Ty, El(ops)>, B.Bin>, String.eq(s, "eqb"), LBoo{B.bin_is_eq(a, b)},
+        lim_call(ops, s, [LNum{a}, LNum{b}]))))
+    case rest: lim_call(ops, s, rest)
+
+def eval_lim_res(
+  -ops: Ops, m: Maybe<&2, LV<Val<Ty, El(ops)>, B.Bin>>, +s: String, +xs: List<&2, LV<Val<Ty, El(ops)>, B.Bin>>
+) -> LV<Val<Ty, El(ops)>, B.Bin>:
   match m:
     case Some{v}:
       match xs:
-        case Nil{}: k(v)
-        case _: k(bad(ops))
-    case None{}: call_name(ops, s, xs, k)
+        case Nil{}: v
+        case _: LBad{}
+    case None{}: lim_prim(ops, s, xs)
 
-def eval_rt(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>,
-  ~call_name: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> (Val<Ty, El(ops)> -> Type) -> Type,
-  ~op_val: @+ops: Ops -> @+o: String -> @+x: Val<Ty, El(ops)> -> @+y: Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  +ops: Ops, t: T, +env: List<&2, Bind<Ty, El(ops)>>, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type
-) -> Type:
+def eval_lim(
+  -ops: Ops, t: T, +env: List<&2, LBind<Ty, El(ops)>>, +xs: List<&2, LV<Val<Ty, El(ops)>, B.Bin>>
+) -> LV<Val<Ty, El(ops)>, B.Bin>:
   match t:
-    case Nm{+s}: eval_name_res(~Ops, ~Ty, ~El, ~bad, ~call_name, ops, look_env(Ty, El(ops), env, s), s, xs, k)
+    case Nm{+s}: eval_lim_res(ops, look_lv(Ty, El(ops), env, s), s, xs)
     case Nu{s}:
       match xs:
-        case Nil{}: k(mk_num(ops, digits(s, 0n)))
-        case _: k(bad(ops))
-    case Ap{f, _, x}:
-      eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, x, env, Nil{},
-        vx => eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, f, env, vx <> xs, k))
-    case Pa{u}: eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, u, env, xs, k)
-    case Op{o, _, x, _, y}:
+        case Nil{}: LNum{B.dec_to_bin(s)}
+        case _: LBad{}
+    case Pa{u}: eval_lim(ops, u, env, xs)
+    case Ap{f, x}:
+      eval_lim(ops, f, env,
+        eval_lim(ops, x, env, Nil{}) <> xs)
+    case Op{o, x, y}:
       match xs:
         case Nil{}:
-          eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, x, env, Nil{},
-            vx => eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, y, env, Nil{},
-              vy => k(op_val(ops, o, vx, vy))))
-        case _: k(bad(ops))
+          lim_op(Ty, El(ops), o,
+            eval_lim(ops, x, env, Nil{}),
+            eval_lim(ops, y, env, Nil{}))
+        case _: LBad{}
+    case _: LBad{}
 
-def eval_lit(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>,
-  ~name_val: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~op_val: @+ops: Ops -> @+o: String -> @+x: Val<Ty, El(ops)> -> @+y: Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  +ops: Ops, t: T, +xs: List<&2, Val<Ty, El(ops)>>
-) -> Val<Ty, El(ops)>:
+def is_some_lv(-Ty: Data, -El: Ty -> Type, m: Maybe<&2, LV<Val<Ty, El>, B.Bin>>) -> Bool:
+  match m:
+    case Some{_}: True{}
+    case None{}: False{}
+
+def has_bound_var(-Ty: Data, -El: Ty -> Type, t: T, +env: List<&2, LBind<Ty, El>>) -> Bool:
   match t:
-    case Nm{s}: name_val(ops, s, xs)
-    case Nu{s}:
-      match xs:
-        case Nil{}: mk_num(ops, digits(s, 0n))
-        case _: bad(ops)
-    case Ap{f, _, x}:
-      eval_lit(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~name_val, ~op_val, ops, f,
-        eval_lit(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~name_val, ~op_val, ops, x, Nil{}) <> xs)
-    case Pa{u}: eval_lit(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~name_val, ~op_val, ops, u, xs)
-    case Op{o, _, x, _, y}:
-      match xs:
-        case Nil{}:
-          op_val(ops, o,
-            eval_lit(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~name_val, ~op_val, ops, x, Nil{}),
-            eval_lit(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~name_val, ~op_val, ops, y, Nil{}))
-        case _: bad(ops)
+    case Nm{s}: is_some_lv(Ty, El, look_lv(Ty, El, env, s))
+    case Nu{_}: False{}
+    case Pa{u}: has_bound_var(Ty, El, u, env)
+    case Ap{f, x}: Bool.or(has_bound_var(Ty, El, f, env), has_bound_var(Ty, El, x, env))
+    case Op{_, x, y}: Bool.or(has_bound_var(Ty, El, x, env), has_bound_var(Ty, El, y, env))
+    case _: False{}
 
-def says_cl(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>,
-  ~same: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~diff: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~call_name: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> (Val<Ty, El(ops)> -> Type) -> Type,
-  ~op_val: @+ops: Ops -> @+o: String -> @+x: Val<Ty, El(ops)> -> @+y: Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  +ops: Ops, c: Cl, +env: List<&2, Bind<Ty, El(ops)>>
+def lim_eq_ty(-Ty: Data, -El: Ty -> Type, loose: Bool, u: LV<Val<Ty, El>, B.Bin>, v: LV<Val<Ty, El>, B.Bin>) -> Type:
+  match u v:
+    case LBoo{a} LBoo{b}: {a == b : Bool}
+    case LNum{a} LNum{b}: {a == b : B.Bin}
+    case _ _: bad_prop(loose)
+
+def says_lim_cl(
+  -ops: Ops, +loose: Bool, c: Cl, +env: List<&2, Bind<Ty, El(ops)>>
 ) -> Type:
   match c:
-    case CPa{u}: says_cl(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~same, ~diff, ~call_name, ~op_val, ops, u, env)
-    case COr{a, _, _, b}:
-      Or(says_cl(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~same, ~diff, ~call_name, ~op_val, ops, a, env),
-         says_cl(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~same, ~diff, ~call_name, ~op_val, ops, b, env))
-    case CEq{l, _, _, r}:
-      eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, l, env, Nil{},
-        vl => eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, r, env, Nil{}, vr => same(ops, vl, vr)))
-    case CNe{l, _, _, r}:
-      eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, l, env, Nil{},
-        vl => eval_rt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~call_name, ~op_val, ops, r, env, Nil{}, vr => diff(ops, vl, vr)))
+    case CPa{u}: says_lim_cl(ops, loose, u, env)
+    case CEq{+l, r}:
+      +lenv = env_lv(ops, env)
+      guard_prop(has_bound_var(Ty, El(ops), l, lenv), loose,
+        lim_eq_ty(Ty, El(ops), loose,
+          eval_lim(ops, l, lenv, Nil{}),
+          eval_lim(ops, r, lenv, Nil{})))
+    case _: bad_prop(loose)
 
-def bind_rt_vars(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type,
-  +ops: Ops, vs: List<&2, String>, +ty: Ty, +env: List<&2, Bind<Ty, El(ops)>>, k: List<&2, Bind<Ty, El(ops)>> -> Type
-) -> Type:
-  match vs:
-    case Nil{}: k(env)
-    case +v <> more:
-      guard_ok(is_name(v), @x: El(ops, ty) -> bind_rt_vars(~Ops, ~Ty, ~El, ops, more, ty, Bind{v, Val{ty, x}} <> env, k))
-
-def cond_arrow(qs: List<&2, Bool>, -A: Type, k: List<&2, Bool> -> Type) -> Type:
+def cond_arrow(qs: List<&2, CQ>, -U: Type, -L: Type, k: List<&2, CQ> -> Type) -> Type:
   match qs:
-    case Nil{}: @h: A -> k(Nil{})
-    case False{} <> more: @h: A -> k(more)
-    case True{} <> more: @-h: A -> k(more)
+    case Nil{}: @h: U -> k(Nil{})
+    case CUser{} <> more: @h: U -> k(more)
+    case CErased{} <> more: @-h: U -> k(more)
+    case CLimit{} <> more: @-h: L -> k(more)
 
-def says_law(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~is_bad: Ty -> Bool, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>, ~rt_ty: @+s: String -> Ty,
-  ~same: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~diff: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~call_name: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> (Val<Ty, El(ops)> -> Type) -> Type,
-  ~op_val: @+ops: Ops -> @+o: String -> @+x: Val<Ty, El(ops)> -> @+y: Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  +ops: Ops, l: Law, +env: List<&2, Bind<Ty, El(ops)>>, qs: List<&2, Bool>
-) -> Type:
+def rt_ty_ok(+ty: String) -> Bool:
+  +t = rt_type_of(ty)
+  +n = ty_name(t)
+  Bool.and(Bool.not(is_bad(t)), Bool.and(Bool.not(is_pr(t)), Bool.or(String.eq(ty, n), String.eq(ty, String.append("specs.", n)))))
+def says_law(+ops: Ops, +loose: Bool, l: Law, +env: List<&2, Bind<Ty, El(ops)>>, qs: List<&2, CQ>) -> Type:
   match l:
-    case LClaim{c}: says_cl(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~same, ~diff, ~call_name, ~op_val, ops, c, env)
-    case LFor{vs, +ty, _, rest}:
-      guard_ok(Bool.not(is_bad(rt_ty(ty))),
-        bind_rt_vars(~Ops, ~Ty, ~El, ops, vs, rt_ty(ty), env,
-          env2 => says_law(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~rt_ty, ~same, ~diff, ~call_name, ~op_val, ops, rest, env2, qs)))
-    case LCond{c, _, _, rest}:
-      cond_arrow(qs,
-        says_cl(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~same, ~diff, ~call_name, ~op_val, ops, c, env),
-        qs2 => says_law(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~rt_ty, ~same, ~diff, ~call_name, ~op_val, ops, rest, env, qs2))
+    case LClaim{c}: says_cl(ops, loose, c, env)
+    case LFor{vs, +ty, rest}: guard_prop(rt_ty_ok(ty), loose, bind_vars(ops, vs, rt_type_of(ty), env, e => says_law(ops, loose, rest, e, qs)))
+    case LCond{+c, rest}:
+      cond_arrow(qs, says_cl(ops, Bool.not(loose), c, env), says_lim_cl(ops, Bool.not(loose), c, env),
+        q => says_law(ops, loose, rest, env, q))
+def says_rt(+ops: Ops, r: RtLaw, qs: List<&2, CQ>, loose: Bool) -> Type:
+  RtLaw{_, _, body} = r
+  says_law(ops, loose, body, Nil{}, qs)
 
-def says_rt(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~is_bad: Ty -> Bool, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>, ~rt_ty: @+s: String -> Ty,
-  ~same: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~diff: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~call_name: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> (Val<Ty, El(ops)> -> Type) -> Type,
-  ~op_val: @+ops: Ops -> @+o: String -> @+x: Val<Ty, El(ops)> -> @+y: Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  +ops: Ops, r: RtLaw, qs: List<&2, Bool>
-) -> Type:
-  match r:
-    case RtLaw{_, _, _, _, _, body, _, _}:
-      says_law(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~rt_ty, ~same, ~diff, ~call_name, ~op_val, ops, body, Nil{}, qs)
+# --- What LAWS.bend says ---
 
-# ---- Bend (`LAWS.bend`) semantics ----
-
-def as_one(~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>, -ops: Ops, r: BRes<Ty, El(ops)>) -> Val<Ty, El(ops)>:
-  match r:
-    case BOne{v}: v
-    case BArgs{_}: bad(ops)
-
-def as_args(-Ty: Data, -El: Ty -> Type, r: BRes<Ty, El>) -> List<&2, Val<Ty, El>>:
-  match r:
-    case BArgs{vs}: vs
-    case BOne{_}: Nil{}
-
+def one_val(-ops: Ops, vs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:
+  match vs:
+    case Con{v, Nil{}}: v
+    case _: bad(ops)
 def tpl_key(ts: List<&2, String>) -> String:
   match ts:
     case Nil{}: ""
     case t <> r: cat(["~", t, tpl_key(r)])
-
-def look_bvar(~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>, -ops: Ops, m: Maybe<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:
-  match m:
-    case Some{v}: v
-    case None{}: bad(ops)
-
-def eval_bt(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>, ~bend_succ: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_str: @-ops: Ops -> String -> Val<Ty, El(ops)>,
-  ~bend_cons: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_list: @-ops: Ops -> List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_ctr: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_call: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  +ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>
-) -> BRes<Ty, El(ops)>:
+# A term gives one value, and a list of arguments gives the value of each.
+def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>) -> List<&2, Val<Ty, El(ops)>>:
   match t:
-    case BVar{s}: BOne{look_bvar(~Ops, ~Ty, ~El, ~bad, ops, look_env(Ty, El(ops), env, s))}
-    case BNat{s}: BOne{mk_num(ops, digits(s, 0n))}
-    case BStr{s}: BOne{bend_str(ops, s)}
-    case BSucc{x}:
-      BOne{bend_succ(ops, as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, x, env)))}
-    case BCons{h, _, _, tl}:
-      BOne{bend_cons(ops,
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, h, env)),
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, tl, env)))}
-    case BCon{name, args}:
-      BOne{bend_ctr(ops, name, as_args(Ty, El(ops), eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, args, env)))}
-    case BCall{name, tpls, args}:
-      BOne{bend_call(ops, cat([name, tpl_key(tpls)]), as_args(Ty, El(ops), eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, args, env)))}
-    case BList{items}:
-      BOne{bend_list(ops, as_args(Ty, El(ops), eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, items, env)))}
-    case BTNil{}: BArgs{Nil{}}
-    case BTOne{_, x}:
-      BArgs{[as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, x, env))]}
-    case BTMore{_, x, rest}:
-      BArgs{
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, x, env))
-        <> as_args(Ty, El(ops), eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, rest, env))}
-
-def says_bprop(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>, ~bend_succ: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_ty: @+s: String -> Ty,
-  ~same_at: @-ops: Ops -> Ty -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~diff_at: @-ops: Ops -> Ty -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~bend_str: @-ops: Ops -> String -> Val<Ty, El(ops)>,
-  ~bend_cons: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_list: @-ops: Ops -> List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_ctr: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_call: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_pred: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Type,
-  +ops: Ops, p: BProp, +env: List<&2, Bind<Ty, El(ops)>>
-) -> Type:
+    case BVar{+s}: [Maybe.default(&2, Val<Ty, El(ops)>, look_env(Ty, El(ops), env, s), bad(ops))]
+    case BNat{s}: [mk_num(ops, digits(s, 0n))]
+    case BStr{s}: [bend_str(ops, s)]
+    case BSucc{x}: [bend_succ(ops, one_val(ops, eval_bt(ops, x, env)))]
+    case BCons{h, _, _, tl}: [bend_cons(ops, one_val(ops, eval_bt(ops, h, env)), one_val(ops, eval_bt(ops, tl, env)))]
+    case BCon{name, args}: [bend_ctr(ops, name, eval_bt(ops, args, env))]
+    case BCall{name, tpls, args}: [bend_call(ops, String.append(name, tpl_key(tpls)), eval_bt(ops, args, env))]
+    case BList{items}: [bend_list(ops, eval_bt(ops, items, env))]
+    case BTNil{}: Nil{}
+    case BTOne{_, x}: [one_val(ops, eval_bt(ops, x, env))]
+    case BTMore{_, x, rest}: one_val(ops, eval_bt(ops, x, env)) <> eval_bt(ops, rest, env)
+def says_bprop(+ops: Ops, +loose: Bool, p: BProp, +env: List<&2, Bind<Ty, El(ops)>>) -> Type:
   match p:
-    case BPEq{l, _, _, r, _, _, +ty}:
-      same_at(ops, bend_ty(ty),
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, l, env)),
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, r, env)))
-    case BPNe{l, _, _, r, _, _, +ty}:
-      diff_at(ops, bend_ty(ty),
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, l, env)),
-        as_one(~Ops, ~Ty, ~El, ~bad, ops, eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, r, env)))
-    case BPAnd{a, _, _, b}:
-      Pair(says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, a, env),
-           says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, b, env))
-    case BPOrBar{a, _, _, b}:
-      Or(says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, a, env),
-         says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, b, env))
-    case BPOrCall{a, _, b}:
-      Or(says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, a, env),
-         says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, b, env))
-    case BPPred{name, args}:
-      bend_pred(ops, name, as_args(Ty, El(ops), eval_bt(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ops, args, env)))
-
-def for_bend_ty_q(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type,
-  +ops: Ops, q: BQ, +ty: Ty, +v: String, +env: List<&2, Bind<Ty, El(ops)>>, k: List<&2, Bind<Ty, El(ops)>> -> Type
-) -> Type:
+    case BPEq{_, l, _, _, r, _, _, +ty, _}: same_val_at(ops, loose, bend_type_of(ty), one_val(ops, eval_bt(ops, l, env)), one_val(ops, eval_bt(ops, r, env)))
+    case BPNe{_, l, _, _, r, _, _, +ty, _}: diff_val_at(ops, loose, bend_type_of(ty), one_val(ops, eval_bt(ops, l, env)), one_val(ops, eval_bt(ops, r, env)))
+    case BPAnd{a, _, _, b}: Pair(says_bprop(ops, loose, a, env), says_bprop(ops, loose, b, env))
+    case BPOrBar{a, _, _, b}: Or(says_bprop(ops, loose, a, env), says_bprop(ops, loose, b, env))
+    case BPOrCall{a, _, b}: Or(says_bprop(ops, loose, a, env), says_bprop(ops, loose, b, env))
+    case BPPred{name, args}: bend_pred(ops, loose, name, eval_bt(ops, args, env))
+def for_val(+ops: Ops, q: BQ, +ty: Ty, k: Val<Ty, El(ops)> -> Type) -> Type:
   match q:
-    case BQ0{}: @-x: El(ops, ty) -> k(Bind{v, Val{ty, x}} <> env)
-    case _: @x: El(ops, ty) -> k(Bind{v, Val{ty, x}} <> env)
-
-def for_bend_prop_q(q: BQ, -A: Type, -B: Type) -> Type:
+    case BQ0{}: @-x: El(ops, ty) -> k(Val{ty, x})
+    case _: @x: El(ops, ty) -> k(Val{ty, x})
+def for_prop(q: BQ, -A: Type, -B: Type) -> Type:
   match q:
     case BQ0{}: @-h: A -> B
     case _: @h: A -> B
-
-def says_blaw(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~is_bad: Ty -> Bool, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>, ~bend_succ: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_ty: @+s: String -> Ty,
-  ~same_at: @-ops: Ops -> Ty -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~diff_at: @-ops: Ops -> Ty -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~bend_str: @-ops: Ops -> String -> Val<Ty, El(ops)>,
-  ~bend_cons: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_list: @-ops: Ops -> List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_ctr: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_call: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_pred: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Type,
-  +ops: Ops, b: BLaw, +env: List<&2, Bind<Ty, El(ops)>>
-) -> Type:
+def says_blaw(+ops: Ops, +loose: Bool, b: BLaw, +env: List<&2, Bind<Ty, El(ops)>>) -> Type:
   match b:
-    case BLawEnd{_, prop}:
-      says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, prop, env)
-    case BLawForVal{q, +name, +ty, rest}:
-      guard_ok(Bool.and(Bool.not(is_bad(bend_ty(ty))), is_name(name)),
-        for_bend_ty_q(~Ops, ~Ty, ~El, ops, q, bend_ty(ty), name, env,
-          env2 => says_blaw(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, rest, env2)))
-    case BLawForProp{q, name, prop, rest}:
-      guard_ok(is_name(name),
-        for_bend_prop_q(q,
-          says_bprop(~Ops, ~Ty, ~El, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, prop, env),
-          says_blaw(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, rest, env)))
+    case BLawEnd{_, prop}: says_bprop(ops, loose, prop, env)
+    case BLawForVal{q, name, +ty, rest}: guard_prop(Bool.not(is_bad(bend_type_of(ty))), loose, for_val(ops, q, bend_type_of(ty), v => says_blaw(ops, loose, rest, Bind{name, v} <> env)))
+    case BLawForProp{q, _, prop, rest}: for_prop(q, says_bprop(ops, Bool.not(loose), prop, env), says_blaw(ops, loose, rest, env))
+def says_bend(+ops: Ops, b: BendLaw, loose: Bool) -> Type:
+  BendLaw{_, body} = b
+  says_blaw(ops, loose, body, Nil{})
 
-def says_bend(
-  ~Ops: Data, ~Ty: Data, ~El: Ops -> Ty -> Type, ~is_bad: Ty -> Bool, ~bad: @-ops: Ops -> Val<Ty, El(ops)>,
-  ~mk_num: @-ops: Ops -> Nat -> Val<Ty, El(ops)>, ~bend_succ: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_ty: @+s: String -> Ty,
-  ~same_at: @-ops: Ops -> Ty -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~diff_at: @-ops: Ops -> Ty -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Type,
-  ~bend_str: @-ops: Ops -> String -> Val<Ty, El(ops)>,
-  ~bend_cons: @-ops: Ops -> Val<Ty, El(ops)> -> Val<Ty, El(ops)> -> Val<Ty, El(ops)>,
-  ~bend_list: @-ops: Ops -> List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_ctr: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_call: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Val<Ty, El(ops)>,
-  ~bend_pred: @+ops: Ops -> @+s: String -> @+xs: List<&2, Val<Ty, El(ops)>> -> Type,
-  +ops: Ops, b: BendLaw
-) -> Type:
+# --- ADT correspondence: each non-builtin Ty matches its `pub data` in specs/Lib.antt ---
+
+type Boxed<-A: Type> is Data:
+  Boxed{-val: A}
+type AlgNil is Data:
+  AlgNil{}
+type AlgCons<-A: Type, -B: Data> is Data:
+  AlgCons{-head: A, tail: B}
+def ap_box(-A: Type, -B: Type, bf: Boxed<@-a: A -> B>, ba: Boxed<A>) -> Boxed<B>:
+  match bf ba:
+    case Boxed{f} Boxed{a}: Boxed{f(a)}
+def bind_box(-R: Type, b: Boxed<R>, k: @-r: R -> Type) -> Type:
   match b:
-    case BendLaw{_, body}:
-      says_blaw(~Ops, ~Ty, ~El, ~is_bad, ~bad, ~mk_num, ~bend_succ, ~bend_ty, ~same_at, ~diff_at, ~bend_str, ~bend_cons, ~bend_list, ~bend_ctr, ~bend_call, ~bend_pred, ops, body, Nil{})
-
-# ---------------------------------------------------------------------------
-# 6. Built-in arithmetic lemmas for concrete instantiation at `real_ops()`
-# ---------------------------------------------------------------------------
-
-law succ:
-  for n: Nat
-  {Nat.add(n, 1n) == 1n+n : Nat}
-def succ(n):
-  match n:
-    case 0n: {==}
-    case 1n+p:
-      %succ(p) : {1n+Nat.add(p, 1n) == 1n+_ : Nat}
-      {==}
-
-law ge_eq_le:
-  for a: Nat
-  for b: Nat
-  {Nat.is_ge(a, b) == Nat.is_le(b, a) : Bool}
-def ge_eq_le(a, b):
+    case Boxed{r}: k(r)
+def field_ty_go(+ops: Ops, is_rec: Bool, R: Type, +ty: Ty) -> Type:
+  match is_rec:
+    case True{}: R
+    case False{}: El(ops, ty)
+def ctor_alg(+ops: Ops, +dname: String, R: Type, fs: List<&2, String>) -> Type:
+  match fs:
+    case Nil{}: R
+    case +f <> rest:
+      @-x: field_ty_go(ops, String.eq(f, dname), R, rt_type_of(f)) -> ctor_alg(ops, dname, R, rest)
+def data_algs(+ops: Ops, +dname: String, R: Type, cs: List<&2, CtorDecl>) -> Data:
+  match cs:
+    case Nil{}: AlgNil
+    case CtorDecl{_, fs, _} <> rest:
+      AlgCons<ctor_alg(ops, dname, R, fs), data_algs(ops, dname, R, rest)>
+def ctor_step_go(+ops: Ops, +dname: String, +ty: Ty, R: Type,
+  -f: @x: El(ops, ty) -> Boxed<R>,
+  +fn: String, rest: List<&2, String>,
+  is_rec: Bool,
+  -a: @-x: field_ty_go(ops, is_rec, R, rt_type_of(fn)) -> ctor_alg(ops, dname, R, rest),
+  -c: @-x: field_ty_go(ops, is_rec, El(ops, ty), rt_type_of(fn)) -> ctor_alg(ops, dname, El(ops, ty), rest)) -> Type:
+  match is_rec a c:
+    case True{} a c:
+      @x: El(ops, ty) -> bind_box(R, f(x), r => ctor_step(ops, dname, ty, R, f, rest, a(r), c(x)))
+    case False{} a c:
+      @x: El(ops, rt_type_of(fn)) -> ctor_step(ops, dname, ty, R, f, rest, a(x), c(x))
+def ctor_step(+ops: Ops, +dname: String, +ty: Ty, R: Type,
+  -f: @x: El(ops, ty) -> Boxed<R>,
+  fs: List<&2, String>,
+  -a: ctor_alg(ops, dname, R, fs),
+  -c: ctor_alg(ops, dname, El(ops, ty), fs)) -> Type:
+  match fs a c:
+    case Nil{} a c: {f(c) == Boxed{a} : Boxed<R>}
+    case +fn <> rest a c:
+      ctor_step_go(ops, dname, ty, R, f, fn, rest, String.eq(fn, dname), a, c)
+def ctors_step(+ops: Ops, +dname: String, +ty: Ty, R: Type,
+  -f: @x: El(ops, ty) -> Boxed<R>,
+  cs: List<&2, CtorDecl>,
+  algs: data_algs(ops, dname, R, cs),
+  ins: data_algs(ops, dname, El(ops, ty), cs)) -> Type:
+  match cs algs ins:
+    case Nil{} _ _: Unit
+    case CtorDecl{_, fs, _} <> rest AlgCons{a, as} AlgCons{c, cs_in}:
+      Pair(ctor_step(ops, dname, ty, R, f, fs, a, c), ctors_step(ops, dname, ty, R, f, rest, as, cs_in))
+def data_ctors_of(m: Maybe<&2, DataDecl>) -> List<&2, CtorDecl>:
+  match m:
+    case None{}: Nil{}
+    case Some{DataDecl{_, cs}}: cs
+def field_name_ok(+dname: String, +f: String) -> Bool:
+  +t = rt_type_of(f)
+  Bool.or(String.eq(f, dname), Bool.and(Bool.not(is_bad(t)), Bool.and(Bool.not(is_pr(t)), String.eq(f, ty_name(t)))))
+def ctor_fields_ok(+dname: String, fs: List<&2, String>) -> Bool:
+  match fs:
+    case Nil{}: True{}
+    case f <> r: Bool.and(field_name_ok(dname, f), ctor_fields_ok(dname, r))
+def ctors_fields_ok(+dname: String, cs: List<&2, CtorDecl>) -> Bool:
+  match cs:
+    case Nil{}: True{}
+    case CtorDecl{_, fs, res} <> r: Bool.and(String.eq(res, dname), Bool.and(ctor_fields_ok(dname, fs), ctors_fields_ok(dname, r)))
+def data_iso_go(+ops: Ops, m: Maybe<&2, DataDecl>, +dname: String, +ty: Ty,
+  -fold: @-R: Type -> data_algs(ops, dname, R, data_ctors_of(m)) -> @x: El(ops, ty) -> Boxed<R>,
+  ins: data_algs(ops, dname, El(ops, ty), data_ctors_of(m))) -> Type:
+  match m fold ins:
+    case None{} _ _: Empty
+    case Some{DataDecl{_, +cs}} fold ins:
+      guard_prop(Bool.and(Bool.not(is_bad(ty)), ctors_fields_ok(dname, cs)), False{},
+        Pair(
+          @-R: Type -> @algs: data_algs(ops, dname, R, cs) -> ctors_step(ops, dname, ty, R, fold(R, algs), cs, algs, ins),
+          @x: El(ops, ty) -> {fold(El(ops, ty), ins, x) == Boxed{x} : Boxed<El(ops, ty)>}))
+def data_iso(+ops: Ops, ds: List<&2, DataDecl>, +dname: String, +ty: Ty,
+  -fold: @-R: Type -> data_algs(ops, dname, R, data_ctors_of(find_data_go(ds, dname))) -> @x: El(ops, ty) -> Boxed<R>,
+  ins: data_algs(ops, dname, El(ops, ty), data_ctors_of(find_data_go(ds, dname)))) -> Type:
+  data_iso_go(ops, find_data_go(ds, dname), dname, ty, fold, ins)
+def data_pr_ok_go(+ops: Ops, m: Maybe<&2, DataDecl>, +dname: String, +ty: Ty,
+  -fold: @-R: Type -> data_algs(ops, dname, R, data_ctors_of(m)) -> @x: El(ops, ty) -> Boxed<R>) -> Type:
+  match m fold:
+    case Some{DataDecl{_, Con{CtorDecl{_, +fs, +res}, Nil{}}}} _:
+      guard_prop(Bool.and(Bool.not(is_bad(ty)), Bool.and(is_pr(ty), Bool.and(String.eq(res, dname), ctor_fields_ok(dname, fs)))), False{}, Unit)
+    case _ _: Empty
+def data_pr_ok(+ops: Ops, ds: List<&2, DataDecl>, +dname: String, +ty: Ty,
+  -fold: @-R: Type -> data_algs(ops, dname, R, data_ctors_of(find_data_go(ds, dname))) -> @x: El(ops, ty) -> Boxed<R>) -> Type:
+  data_pr_ok_go(ops, find_data_go(ds, dname), dname, ty, fold)
+def data_is_text_go(m: Maybe<&2, DataDecl>) -> Bool:
+  match m:
+    case Some{DataDecl{_, Con{CtorDecl{"SNil", Nil{}, "Text"}, Con{CtorDecl{"SCon", Con{"ℕ", Con{"Text", Nil{}}}, "Text"}, Nil{}}}}}: True{}
+    case _: False{}
+def data_is_text(ds: List<&2, DataDecl>) -> Bool:
+  data_is_text_go(find_data_go(ds, "Text"))
+def ctors_field_lists(cs: List<&2, CtorDecl>) -> List<&2, List<&2, String>>:
+  match cs:
+    case Nil{}: Nil{}
+    case CtorDecl{_, fs, _} <> r: fs <> ctors_field_lists(r)
+def str_lists_eq(a: List<&2, List<&2, String>>, b: List<&2, List<&2, String>>) -> Bool:
   match a b:
-    case 0n 0n: {==}
-    case 0n 1n+q: {==}
-    case 1n+p 0n: {==}
-    case 1n+p 1n+q: ge_eq_le(p, q)
-
-law cast_ge_to_le:
-  for +a: Nat
-  for +b: Nat
-  for -c: Bool
-  for e: {Nat.is_ge(a, b) == c : Bool}
-  {Nat.is_le(b, a) == c : Bool}
-def cast_ge_to_le(a, b, c, e):
-  %ge_eq_le(a, b) : {_ == c : Bool}
-  e
-
-law cast_le_to_ge:
-  for +a: Nat
-  for +b: Nat
-  for -c: Bool
-  for e: {Nat.is_le(b, a) == c : Bool}
-  {Nat.is_ge(a, b) == c : Bool}
-def cast_le_to_ge(a, b, c, e):
-  %Equal.sym(Bool, Nat.is_ge(a, b), Nat.is_le(b, a), ge_eq_le(a, b)) : {_ == c : Bool}
-  e
+    case Nil{} Nil{}: True{}
+    case x <> r y <> q: Bool.and(str_list_eq(x, y), str_lists_eq(r, q))
+    case _ _: False{}
+def data_erased_go(m: Maybe<&2, DataDecl>, +dname: String, want: List<&2, List<&2, String>>) -> Bool:
+  match m:
+    case Some{DataDecl{_, +cs}}: Bool.and(ctors_fields_ok(dname, cs), str_lists_eq(ctors_field_lists(cs), want))
+    case None{}: False{}
+def data_erased_ok(ds: List<&2, DataDecl>, +ty: Ty, +dname: String, want: List<&2, List<&2, String>>) -> Bool:
+  Bool.and(String.eq(ty_name(ty), dname), data_erased_go(find_data_go(ds, dname), dname, want))

@@ -5,7 +5,7 @@
 **Branch:** main
 
 ## OVERVIEW
-bend2rattle 0.2.0 (CC0-1.0, Audrey Tang): translator from Bend programs to Rattle plus an independent Bend-side certificate and roundtrip verifier. ESM, Bun >=1.4.4 (`packageManager: bun@1.4.4`), devDependency `@types/bun` only; `bin` `bend2rattle` -> `src/cli.ts`.
+bend2rattle 0.3.0 (CC0-1.0, Audrey Tang): translator from Bend programs to Rattle plus an independent Bend-side certificate and roundtrip verifier. ESM, Bun >=1.4.4 (`packageManager: bun@1.4.4`), devDependency `@types/bun` only; `b2r` and its compatibility alias `bend2rattle` both invoke `src/cli.ts`.
 
 ## STRUCTURE
 ```
@@ -25,6 +25,7 @@ bend2rattle/
 | Task | Location | Notes |
 |------|----------|-------|
 | CLI flags, modes, `setup` | `src/cli.ts` | `runBend2Rattle`; `bun src/cli.ts setup` |
+| Native Lean | `src/lean_cli.ts`, `src/lean.ts`, `src/lean_check.ts`, `checker/lean_audit.ts` | See `docs/lean.md`. The audit is a finite cross-check, not proof of equivalence. |
 | Bend -> IR extraction | `src/ir.ts` | `extractIrModule` |
 | Verified compiler loading | `src/loader.ts` | `loadVerifiedBendBundle`, `verifyCompilerTree`, `defaultLock` |
 | Rattle / wasm emission | `src/emit_rattle.ts`, `src/wasm.ts` | `emitRattleCrate`, `emitWasmKernel`, `wasmModule`, `compileWasm` |
@@ -57,9 +58,9 @@ Refs are unmeasured: no LSP/ast-grep in this run.
 ## CONVENTIONS
 - `src/` never statically imports `checker/`; only `src/cli.ts` dynamic-imports `checker/` for `--read-back`. `checker/` never imports `src/` except dynamic fixture imports in `checker/roundtrip.test.ts`. Only `checker/roundtrip.ts` imports `checker/core/*`.
 - Scripts import `../src/`; only `scripts/readback.ts` and `scripts/readback-mutation.ts` import `../checker/`.
-- Published surface (`package.json` `files`): `src`, `checker`, `bend-compiler.lock.json`, `CHANGELOG.md`, `NOTICE` (tests excluded). `examples`, `scripts`, `docs`, `antt.lock.json` are not published.
+- Published surface (`package.json` `files`): `src`, `checker`, `bend-compiler.lock.json`, `antt.lock.json`, `CHANGELOG.md`, `NOTICE` (tests and `AGENTS.md` excluded). `examples`, `scripts`, `docs` are not published.
 - `bun run test` = `build:example` + `bun test ./src ./examples/press`; `./checker` tests are a separate `bun test ./checker`. `scripts/` tests (wasm, gpu, gpu-host) run only via `verify:wasm` / `verify:gpu`.
-- CI `.github/workflows/check.yml` (Ubuntu 24.04, 35 min timeout): install, setup, setup:antt, check, `package.sh out/package`, verify:local, wasm target, verify:wasm, verify:gpu (`CHROME: google-chrome`). `release.yml` is `workflow_dispatch`, main-only: packs on three runners (ubuntu-24.04, ubuntu-24.04-arm, macos-15), then drafts the GitHub release and stages the npm package; both wait for manual approval.
+- CI `.github/workflows/check.yml` (Ubuntu 24.04, 60 min timeout): install, setup, setup:antt, pinned Lean 4.37.1, check, `package.sh out/package`, verify:local, verify:lean, wasm target, verify:wasm, verify:gpu (`CHROME: google-chrome`). `release.yml` is `workflow_dispatch`, main-only: packs on three runners (ubuntu-24.04, ubuntu-24.04-arm, macos-15), then drafts the GitHub release and stages the npm package; both wait for manual approval.
 
 ## ANTI-PATTERNS (THIS PROJECT)
 - Never "fix" intentional negative fixtures (closures, dependent, recursive, prefix).
@@ -80,6 +81,7 @@ bun run test                       # build:example && bun test ./src ./examples/
 bun test ./checker                 # separate from bun run test
 bun run check                      # bun check --no-script
 bun run verify:local               # bash scripts/verify.sh --rust (no RATTLE_ROOT)
+bun run verify:lean                # Lean + Lake 4.37.1; includes negative controls
 RATTLE_ROOT=/abs/rattle bash scripts/verify.sh   # verify: needs build/rattle
 bun examples/press/build.ts --check            # or bun run prove:example; --write regenerates
 bash scripts/transfer.sh --rust    # transfer example; prepares its own output

@@ -39,11 +39,13 @@ describe("structural mode", () => {
     expect(kernel).toContain("ConNat(u64, Box<ListNat>)");
   });
 
-  test("leaves out a generic function that nothing uses at a type, and says so", async () => {
-    const same = "def same(-A: Type, x: A) -> A:\n  x\ndef twice(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))";
-    const { ir } = await translate(`${same}\ndef probe(n: Nat) -> Nat:\n  n`);
-    expect([ir.defs.map((d) => d.shortName), ir.uncalled]).toEqual([["probe"], ["twice", "same"]]);
-    await expect(translate(same)).rejects.toThrow("nothing uses it at a type");
+  test("translates an unused parametric function generically and leaves out an uncalled template", async () => {
+    const same = "def same(-A: Type, x: A) -> A:\n  x";
+    const twice = "def twice(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))";
+    const { ir } = await translate(`${same}\n${twice}\ndef probe(n: Nat) -> Nat:\n  n`);
+    expect([ir.defs.map((d) => d.shortName).sort(), ir.uncalled]).toEqual([["probe", "same"], ["twice"]]);
+    expect(ir.defByName.get("same")?.typeParams).toEqual(["A"]);
+    await expect(translate(twice)).rejects.toThrow("nothing uses it at a type");
   });
 
   test("gives constructors the same names when laws are in a file of their own", async () => {
@@ -377,9 +379,9 @@ describe("structural mode", () => {
       "law back:\n  for +ys: List<&2, Nat>\n  for +xs: List<&2, Nat>\n  for same: {ys == Nil{} : List<&2, Nat>}\n  {K.join(xs, ys) == xs : List<&2, Nat>}");
     const proofs = content("proofs/Lib.antt");
     expect(proofs).toContain("law-nothing specs.NilNat = grind (default_tactic)\n");
-    expect(proofs).toContain("law-nothing (specs.ConNat xs_part xs_part_2) = grind (default_tactic, law-nothing xs_part_2)\n");
+    expect(proofs).toContain("law-nothing (specs.ConNat b2r_arg0 b2r_arg1) = grind (default_tactic, law-nothing b2r_arg1)\n");
     // The list that join takes apart comes first, and the law above can help.
-    expect(proofs).toContain("law-back (specs.ConNat xs_part xs_part_2) ys given = first_of (grind (default_tactic, law-back xs_part_2), grind (default_tactic, law-back xs_part_2, law-nothing))\n");
+    expect(proofs).toContain("law-back (specs.ConNat b2r_arg1 b2r_arg2) b2r_arg0 given = first_of (grind (default_tactic, law-back b2r_arg2), grind (default_tactic, law-back b2r_arg2, law-nothing))\n");
     expect(proofs).toContain("known = λ ys xs. law-back xs ys\n");
   });
 
@@ -418,9 +420,10 @@ describe("structural mode", () => {
 
   test("refuses a law that it cannot state", async () => {
     const law = (text: string) => translate("def next(n: Nat) -> Nat:\n  1n+n", text);
-    await expect(law("law all:\n  for n: Nat\n  for every: @m: Nat -> {Nat.add(m, n) == m : Nat}\n  {n == 0n : Nat}")).rejects.toThrow("condition every");
-    await expect(law("law both:\n  for n: Nat\n  {n == n : Nat} & {K.next(n) == 1n+n : Nat}")).rejects.toThrow("a law of its own");
-    await expect(law("law some:\n  for n: Nat\n  exs m: Nat\n  {K.next(n) == m : Nat}")).rejects.toThrow("a value exists");
+    await expect(law(
+      "@unsafe def bad(n: Nat) -> Type:\n  match n:\n    case 0n: {0n == 0n : Nat}\n    case 1n+p: bad(1n+p)\n" +
+      "law rec:\n  for n: Nat\n  for h: bad(n)\n  {n == n : Nat}",
+    )).rejects.toThrow("condition h");
     await expect(law("law any:\n  for f: Nat -> Nat\n  for n: Nat\n  {f(n) == f(n) : Nat}")).rejects.toThrow("every value of");
   });
 
@@ -450,6 +453,58 @@ def use(n: Nat) -> Nat:
     await expect(law(point)).rejects.toThrow("every NaN");
     await expect(law(point, "@unsafe def less(p):\n  less(p)")).rejects.toThrow("every NaN");
     expect((await law(point, "def less(p):\n  {==}")).manifest.laws).toHaveLength(1);
+  });
+
+  test("refuses a law that widens an indexed family, dependent type, or Ford-constrained binder", async () => {
+    await expect(translate(
+      "def add0(w: Word(8n)) -> Word(8n):\n  Word.add(8n, w, Word.zero(8n))",
+      "law w8:\n  for w: Word(8n)\n  {K.add0(w) == w : Word(8n)}",
+    )).rejects.toThrow("the indexed family Word");
+    await expect(translate(
+      "type Ty is Data:\n  TN{}\n  TB{}\ntype Expr<-t: Ty> is Data:\n  Num{n: Nat, eq: {TN{} == t : Ty}}\n  Bit{b: Bool, eq: {TB{} == t : Ty}}\ndef id(-t: Ty, e: Expr<t>) -> Expr<t>:\n  e",
+      "law typed:\n  for -t: K.Ty\n  for e: K.Expr<t>\n  {K.id(t, e) == e : K.Expr<t>}",
+    )).rejects.toThrow("the erased constraint on");
+    await expect(translate(
+      "def Ok(b: Bool) -> Type:\n  match b:\n    case True{}:\n      Unit\n    case False{}:\n      Empty\ndef keep(b: Bool) -> Bool:\n  b",
+      "law dep:\n  for b: Bool\n  for m: K.Ok(b)\n  {K.keep(b) == True{} : Bool}",
+    )).rejects.toThrow("the dependent type Ok");
+  });
+
+  test("a reusable binder still needs an index check for every dependent field", async () => {
+    await expect(translate(
+      `def Payload(b: Bool) -> Data:
+  match b:
+    case True{}: Nat
+    case False{}: Bool
+type Request is Data:
+  Req{bits: Word(3n), code: U32, b: Bool, value: Payload(b)}
+def keep(r: Request) -> Request: r`,
+      "law keep_request:\n  for +r: K.Request\n  {K.keep(r) == r : K.Request}",
+    )).rejects.toThrow("the dependent type Payload");
+  });
+
+  test("extracts inline propositional laws only when inlineLaws is requested, skipping unsupported ones", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "b2r-inline-laws-"));
+    try {
+      const kernelPath = join(dir, "kernel.bend");
+      writeFileSync(
+        kernelPath,
+        "import Base\n\n" +
+        "def inc(n: Nat) -> Nat:\n  Nat.add(1n, n)\n\n" +
+        "law inc_zero:\n  {inc(0n) == 1n : Nat}\n\n" +
+        "def inc_zero():\n  {==}\n\n" +
+        "def keep8(w: Word(8n)) -> Word(8n):\n  w\n\n" +
+        "law w8:\n  for w: Word(8n)\n  {keep8(w) == w : Word(8n)}\n\n" +
+        "def w8(w):\n  {==}\n",
+      );
+      const bundle = await loadVerifiedBendBundle({ compilerLockPath, kernelPath, structural: true });
+      const plain = extractIrModule(bundle, { structural: true });
+      expect(plain.laws).toHaveLength(0);
+      const withInline = extractIrModule(bundle, { structural: true, inlineLaws: true });
+      expect(withInline.laws.map((l) => l.shortName)).toEqual(["inc_zero"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("names laws consistently in contracts, modules and proofs", async () => {
@@ -604,5 +659,323 @@ def use(n: Nat) -> Nat:
       "@unsafe\ndef mtree(t: MTree, +acc: U32) -> U32:\n  match t:\n    case MTNode{+v, ks}:\n      mfor(ks, U32.max(v, acc))\n" +
       "@unsafe\ndef mfor(f: MForest, +acc: U32) -> U32:\n  match f:\n    case MFNil{}: acc\n    case MFCon{h, ts}:\n      +a1 = mtree(h, acc)\n      mfor(ts, a1)");
     expect(manifest.runtime_defs.some((d) => d.bend_name.includes(" runtime"))).toBe(false);
+  });
+
+  test("explains why an @unsafe non-terminating function is refused and what to do", async () => {
+    await expect(translate("@unsafe def loop(x: Nat) -> Nat:\n  loop(x)"))
+      .rejects.toThrow("marked @unsafe in Bend");
+    await expect(translate("@unsafe def boom() -> Empty:\n  boom()"))
+      .rejects.toThrow("marked @unsafe in Bend");
+  });
+
+  test("splits a constructor-wrapped recursive call into mutual structural recursion", async () => {
+    const { ir, specs, content } = await translate(
+      "type Val is Data:\n  Num{n: Nat}\n  Arr{xs: List<&2, Val>}\n" +
+      "def sum(v: Val, acc: Nat) -> Nat:\n  match v:\n    case Num{n}:\n      Nat.add(n, acc)\n" +
+      "    case Arr{Nil{}}:\n      acc\n" +
+      "    case Arr{Con{h, t}}:\n      sum(Arr{t}, sum(h, acc))");
+    expect(ir.recursiveGroups.some((g) => g.length > 1)).toBe(true);
+    expect(specs).toContain("mutual\n  pub sum_case_Arr");
+    expect(content("proofs/Invariants.antt")).toContain("specs.b2r_size_Val");
+    expect(content("proofs/Invariants.antt")).toContain("specs.b2r_size_ListVal");
+  });
+
+  test("skips a helper returning a conjunction of proofs", async () => {
+    const { ir } = await translate(
+      "def BD(b: Bool, A: Type, B: Type) -> Type:\n  match b:\n    case True{}: A\n    case False{}: B\n" +
+      "def both(p: Bool, q: Bool, e: {True{} == Bool.and(p, q) : Bool}) -> {True{} == p : Bool} & {True{} == q : Bool}:\n" +
+      "  match p:\n    case True{}: ({==}, e)\n    case False{}: %e : BD(_, Unit, {True{} == False{} : Bool} & {True{} == q : Bool}); Unit{}\n" +
+      "def probe(p: Bool, q: Bool) -> Bool:\n  Bool.and(p, q)");
+    expect(ir.defs.map((d) => d.shortName)).toEqual(["probe"]);
+  });
+
+  test("does not re-open an already-opened library call inside U32 or a closure", async () => {
+    const helper = "import Base\ntype Box<-n: Nat> is Data:\n  Box{x: Nat}\n" +
+      "def get(-n: Nat, b: Box<n>) -> Nat:\n  match b:\n    case Box{x}: x\n" +
+      "def bits(-n: Nat, w: Word(n)) -> Word(n):\n  w\n" +
+      "def apply(f: Box<1n> -> Nat, b: Box<1n>) -> Nat:\n  f(b)\n";
+    const { ir } = await translate(
+      "import ./helper.bend as H\n" +
+      "def from_bits(w: Word(32n)) -> U32:\n  U32{H.bits(32n, w)}\n" +
+      "def via_closure(b: H.Box<1n>, pick: Bool) -> Nat:\n" +
+      "  f = Bool.pick(H.Box<1n> -> Nat, pick, x => H.get(1n, x), x => Nat.add(H.get(1n, x), 1n))\n" +
+      "  H.apply(f, b)",
+      undefined, { "helper.bend": helper });
+    expect(ir.defs.map((d) => d.shortName)).toContain("from_bits");
+    expect(ir.defs.map((d) => d.shortName)).toContain("via_closure");
+  });
+
+  test("converts same-ADT containers whose elements enter or leave a dependent union", async () => {
+    const { ir, specs } = await translate(
+      "type S is Data:\n  SNat{}\n  SOpt{s: S}\n" +
+      "def M(s: S) -> Data:\n  match s:\n    case SNat{}: Nat\n    case SOpt{i}: Maybe<&2, M(i)>\n" +
+      "def id_m(-A: Data, x: A) -> A:\n  x\n" +
+      "def read(s: S) -> Maybe<&2, M(s)>:\n  match s:\n    case SNat{}: Some{1n}\n    case SOpt{i}: id_m(Maybe<&2, Maybe<&2, M(i)>>, Some{read(i)})");
+    expect(ir.defs.map((d) => d.shortName)).toContain("read");
+    expect(specs).toContain("pub read");
+  });
+
+  test("splits lexicographic constructor-wrapped recursion into mutual workers", async () => {
+    const { ir, kernel, specs, content } = await translate(
+      "type S is Data:\n  SNat{}\n  SWrap{s: S}\n  SList{e: S}\n" +
+      "def M(s: S) -> Data:\n  match s:\n    case SNat{}: Nat\n    case SWrap{i}: M(i)\n    case SList{e}: List<&2, M(e)>\n" +
+      "def enc(s: S, x: M(s)) -> Nat:\n  match s x:\n    case SNat{} n: n\n" +
+      "    case SWrap{i} v: enc(i, v)\n" +
+      "    case SList{e} Nil{}: 0n\n" +
+      "    case SList{+e} Con{h, t}: Nat.add(enc(e, h), enc(SList{e}, t))");
+    expect(ir.recursiveGroups.some((g) => g.length > 1)).toBe(true);
+    expect(specs).toContain("enc-calls");
+    expect(kernel).toContain("#[derive(Drop)]\n#[total]\npub enum S {");
+    expect(kernel).toContain("impl Clone for S {\n    ghost { from Rattle.core.specs.Traits.Clone use always };\n    ghost is_clone = { λ it clone. clone ≡ it };\n    ghost exact = { always };");
+    expect(kernel).toContain("S::SWrap(x0) => S::SWrap(Box::new(S::clone(x0))),");
+    expect(kernel).toContain("S::SList(x0) => S::SList(Box::new(S::clone(x0))),");
+    const inv = content("proofs/Invariants.antt");
+    expect(inv).toContain("specs.enc-calls");
+    expect(inv).toContain("kernel-impl-Clone-for-S-clone-size self = specs.b2r_size_S self.now");
+    expect(inv).not.toContain("kernel-S-impl-Clone-clone-size");
+  });
+
+  test("emits exact Clone evidence and matching invariants for cloned lexicographic and non-recursive owned ADTs", async () => {
+    // 1. Direct lexicographic recursion cloning a recursive enum (no constructor wrapping).
+    const directLex = await translate(
+      "type Tag is Data:\n  BaseTag{}\n  WrapTag{t: Tag}\n" +
+      "def walk(+t: Tag, n: Nat) -> Nat:\n  match t n:\n    case BaseTag{} k: k\n" +
+      "    case WrapTag{i} 0n: walk(i, 1n)\n" +
+      "    case WrapTag{i} 1n+p: Nat.add(walk(i, 0n), walk(WrapTag{i}, p))");
+    expect(directLex.kernel).toContain("#[derive(Drop)]\n#[total]\npub enum Tag {");
+    expect(directLex.kernel).toContain("impl Clone for Tag {");
+    expect(directLex.content("proofs/Invariants.antt")).toContain("kernel-impl-Clone-for-Tag-clone-size");
+    expect(directLex.content("proofs/Invariants.antt")).not.toContain("kernel-Tag-impl-Clone-clone-size");
+
+    // 2. Cloned non-recursive owned enum (local binding, not just parameter) + transitive owned field.
+    const nonRecEnum = await translate(
+      "type Holder is Data:\n  NoItems{}\n  HasItems{items: List<&2, Nat>}\n" +
+      "def count(h: Holder) -> Nat:\n  match h:\n    case NoItems{}: 0n\n    case HasItems{xs}: List.length(&2, Nat, xs)\n" +
+      "def probe(xs: List<&2, Nat>) -> Nat:\n  +h = {HasItems{xs} : Holder}\n  Nat.add(count(h), count(h))");
+    expect(nonRecEnum.kernel).toContain("#[derive(Drop)]\npub enum Holder {");
+    expect(nonRecEnum.kernel).toContain("impl Clone for Holder {");
+    expect(nonRecEnum.kernel).toContain("impl Clone for ListNat {");
+    expect(nonRecEnum.content("proofs/Invariants.antt")).toContain("kernel-impl-Clone-for-ListNat-clone-size");
+    expect(nonRecEnum.content("proofs/Invariants.antt")).not.toContain("kernel-ListNat-impl-Clone-clone-size");
+
+    // 3. Parametric generic ADT keeps derived Clone rather than claiming exact equality over arbitrary A: Clone.
+    const generic = await translate(
+      "type Boxed<-A: Data> is Data:\n  Boxed{val: A}\n" +
+      "def dup(-A: Data, +b: Boxed<A>) -> Boxed<A> & Boxed<A>:\n  (b, b)");
+    expect(generic.kernel).toContain("#[derive(Clone, Drop)]\npub struct Boxed<A> {");
+    expect(generic.kernel).not.toContain("impl<A: Clone> Clone for Boxed<A>");
+  });
+
+  test("drops unused dispatcher aliases when building a nested closure", async () => {
+    const { ir } = await translate(
+      "def loop(n: Nat, r: Array<U32> & U32, k: Array<U32> -> U32 -> Array<U32> & U32) -> Array<U32> & U32:\n" +
+      "  match n:\n    case 0n: (a, v) = r; k(a, v)\n    case 1n+p: loop(p, r, k)\n" +
+      "def step(+n: Nat, a: Array<U32>, +i: U32) -> Array<U32> & U32:\n" +
+      "  match n:\n    case 0n: (a, i)\n    case 1n+p:\n" +
+      "      loop(p, Array.get(U32, a, i), b => +x =>\n" +
+      "        loop(p, Array.get(U32, b, x), c => y => step(p, c, (x + y : U32))))");
+    expect(ir.shared).toBeUndefined();
+    expect(ir.defs.map((d) => d.shortName)).toContain("step");
+  });
+
+  test("joins branches before a recursive IO call without exponential expansion", async () => {
+    const check = "def check(b: Bool) -> IO(Bool):\n  match b:\n    case True{}: IO.pure(Bool, True{})\n    case False{}: do IO<Bool>: IO.print(\"x\"); IO.pure(Bool, False{})\n";
+    const steps = Array.from({ length: 14 }, () => "        _ : Bool <- check(b)").join("\n");
+    const { ir } = await translate(
+      `${check}def walk(n: Nat, +b: Bool) -> IO(Nat):\n  match n:\n    case 0n: IO.pure(Nat, 0n)\n    case 1n+p:\n      do IO<Nat>:\n${steps}\n        walk(p, b)`);
+    expect(ir.defs.map((d) => d.shortName)).toContain("walk");
+  });
+
+  test("substitutes local let bindings in law statements", async () => {
+    const { ir, specs, module } = await translate(
+      "def bump(n: Nat) -> Nat:\n  1n+n",
+      "law bump_let:\n  for +n: Nat\n  m = K.bump(n)\n  {K.bump(m) == 2n+n : Nat}");
+    expect(ir.laws).toHaveLength(1);
+    expect(module().files.find((f) => f.relPath === "src/laws.rt")?.content).toContain("bump (bump n)");
+    expect(specs).toContain("pub bump");
+  });
+
+  test("states conjunction and existential laws in Rattle and AnTT", async () => {
+    const { ir, module } = await translate(
+      "def next(n: Nat) -> Nat:\n  1n+n",
+      "law both:\n  for +n: Nat\n  {n == n : Nat} & {K.next(n) == 1n+n : Nat}\n" +
+      "law some:\n  for +n: Nat\n  exs m: Nat\n  {K.next(n) == m : Nat} & {m == 1n+n : Nat}");
+    expect(ir.laws).toHaveLength(2);
+    const laws = module().files.find((f) => f.relPath === "src/laws.rt")!.content;
+    expect(laws).toContain("n ≡ n × next n ≡ (n + 1)");
+    expect(laws).toContain("(m : ℕ) × (next n ≡ m × m ≡ (n + 1))");
+  });
+
+  test("states quantified hypotheses and negated propositions in laws", async () => {
+    const { ir, module } = await translate(
+      "def next(n: Nat) -> Nat:\n  1n+n",
+      "law qhyp:\n  for +n: Nat\n  for h: @m: Nat -> {Nat.add(m, n) == m : Nat}\n  {n == 0n : Nat}\n" +
+      "law neg:\n  for +n: Nat\n  for h: ({n == 0n : Nat} -> Empty) -> Empty\n  {n == 0n : Nat}");
+    expect(ir.laws).toHaveLength(2);
+    const laws = module().files.find((f) => f.relPath === "src/laws.rt")!.content;
+    expect(laws).toContain("((m : ℕ) → (m + n) ≡ m) →");
+    expect(laws).toContain("(n ≢ 0 → ⊥) →");
+  });
+
+  test("translates parametric generic ADTs, functions, and universally quantified type laws", async () => {
+    const { ir, specs, module } = await translate(
+      "type Boxed<a, -A: Kind(a)> is Kind(a):\n  Boxed{items: List<a, A>}\n" +
+      "def empty(a, -A: Kind(a)) -> Boxed<a, A>:\n  Boxed{Nil{}}\n" +
+      "def push(a, -A: Kind(a), b: Boxed<a, A>, x: A) -> Boxed<a, A>:\n  match b:\n    case Boxed{xs}: Boxed{x <> xs}\n" +
+      "def to_list(a, -A: Kind(a), b: Boxed<a, A>) -> List<a, A>:\n  match b:\n    case Boxed{xs}: List.append(a, A, xs, Nil{})",
+      "law push_empty:\n  for -a: Quant\n  for -A: Kind(a)\n  for x: A\n  {K.to_list(a, A, K.push(a, A, K.empty(a, A), x)) == x <> Nil{} : List<a, A>}");
+    expect(ir.adts.some((a) => a.shortName === "Boxed" && a.typeParams?.length === 1)).toBe(true);
+    expect(ir.defs.some((d) => d.shortName === "push" && d.typeParams?.length === 1)).toBe(true);
+    expect(ir.laws).toHaveLength(1);
+    expect(ir.laws[0]!.typeParams).toEqual(["A"]);
+    expect(specs).toContain("pub data Boxed (A : Type 0) : Type 0 where");
+    expect(specs).toContain("push : (A : Type 0) →");
+    const files = module().files;
+    expect(files.find((f) => f.relPath === "src/laws.rt")!.content).toContain("(A : Type 0) →");
+    expect(files.find((f) => f.relPath === "src/kernel.rt")!.content).toContain("pub struct Boxed<A>");
+  });
+
+  test("translates recursive Type-level predicates used in laws into AnTT specs", async () => {
+    const { ir, specs, module } = await translate(
+      "def sum(xs: List<&2, Nat>) -> Nat:\n  match xs:\n    case Nil{}: 0n\n    case Con{h, t}: Nat.add(h, sum(t))\n" +
+      "def all_zero(xs: List<&2, Nat>) -> Type:\n  match xs:\n    case Nil{}: Unit\n    case Con{h, t}: {h == 0n : Nat} & all_zero(t)",
+      "law sum_zero:\n  for xs: List<&2, Nat>\n  for ok: K.all_zero(xs)\n  {K.sum(xs) == 0n : Nat}\n" +
+      "law nil_zero:\n  K.all_zero(Nil{})");
+    expect(ir.predicates?.map((p) => p.shortName)).toContain("all_zero");
+    expect(ir.laws).toHaveLength(2);
+    expect(specs).toContain("unfoldable pub all_zero : ListNat → Type 0");
+    expect(specs).toContain("Unit");
+    const laws = module().files.find((f) => f.relPath === "src/laws.rt")!.content;
+    expect(laws).toContain("all_zero xs →");
+    expect(laws).toContain("all_zero NilNat");
+  });
+
+  test("gives actionable refusal messages for uncalled templates and unsupported higher-order or IO shapes", async () => {
+    await expect(translate("def twice(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))"))
+      .rejects.toThrow("add a concrete wrapper calling it (for example twice(");
+    await expect(translate("@unsafe def boom() -> Empty:\n  boom()"))
+      .rejects.toThrow("add a decreasing parameter");
+    await expect(translate(
+      "def id_io(x: Nat) -> IO(Nat):\n  IO.pure(Nat, x)",
+      "law io_eq:\n  for f: Nat -> IO(Nat)\n  for x: Nat\n  {f(x) == f(x) : IO(Nat)}\ndef io_eq(f, x):\n  {==}",
+    )).rejects.toThrow("state the law on pure values");
+    await expect(translate(
+      "def use_fn(x: Nat) -> Nat:\n  x",
+      "law ho:\n  for f: Nat -> Nat\n  {f(0n) == f(0n) : Nat}\ndef ho(f):\n  {==}",
+    )).rejects.toThrow("instantiate the law at concrete functions");
+  });
+
+  test("does not eagerly open uncalled @unsafe or proof-taking generic helpers", async () => {
+    const { ir } = await translate(
+      "def from_empty(-A: Type, e: Empty) -> A:\n  Empty.absurd(A, e)\n" +
+      "@unsafe\ndef join_arr(-A: Type, a: Array<A>, b: Array<A>) -> Array<A>:\n  Array.join(A, a, b)\n" +
+      "def keep(n: Nat) -> Nat:\n  1n+n");
+    expect(ir.defs.map((d) => d.shortName)).toEqual(["keep"]);
+    expect(ir.uncalled).toEqual(["from_empty", "join_arr"]);
+  });
+
+  test("does not inline an already-opened recursive closure helper inside a closure body", async () => {
+    const { ir } = await translate(
+      "@unsafe def loop(n: Nat, f: Nat -> Nat) -> Nat:\n" +
+      "  match n:\n    case 0n:\n      f(0n)\n    case 1n+p:\n      loop(p, x => loop(x, f))\n" +
+      "def probe(n: Nat) -> Nat:\n  loop(n, x => x)");
+    expect(ir.defs.map((d) => d.shortName).sort()).toEqual([
+      "apply.FnNatToNat", "loop", "probe", "resume.AfterFnNatToNatInNat",
+    ]);
+  });
+
+  test("keeps a proposition-returning helper callable when a runtime definition calls it", async () => {
+    const { ir } = await translate(
+      "def decide(n: Nat) -> Or(Unit, {n == 0n : Nat}):\n" +
+      "  match n:\n    case 0n:\n      Inr{{==}}\n    case 1n+p:\n      Inl{Unit{}}\n" +
+      "def pick(-n: Nat, r: Or(Unit, {n == 0n : Nat})) -> Nat:\n" +
+      "  match r:\n    case Inl{_}: 1n\n    case Inr{_}: 0n\n" +
+      "def probe(+n: Nat) -> Nat:\n" +
+      "  pick(n, decide(n))");
+    expect(ir.defs.map((d) => d.shortName).sort()).toEqual(["decide", "pick", "probe"]);
+  });
+
+  test("does not eagerly open uncalled generic helpers that match a local empty type or return a closure pair", async () => {
+    const { ir } = await translate(
+      "type Void is Data:\n" +
+      "def absurd(-A: Type, +e: Void) -> A:\n  match e:\n" +
+      "def mk_pair(-A: Type) -> Unit & (A -> A):\n  (Unit{}, x => x)\n" +
+      "def swap(-A: Type, -B: Type, p: A & B) -> B & A:\n  (a, b) = p\n  (b, a)\n" +
+      "def keep(n: Nat) -> Nat:\n  1n+n");
+    expect(ir.defs.map((d) => d.shortName).sort()).toEqual(["keep", "swap"]);
+    expect(ir.uncalled).toEqual(["absurd", "mk_pair"]);
+  });
+
+  test("inherits taken names without copying when specializing many generic calls", async () => {
+    const defs = Array.from({ length: 300 }, (_, i) => `def f${i}(n: Nat) -> Nat:\n  id(Nat, n)`).join("\n");
+    let largeCopies = 0;
+    const orig = Set.prototype[Symbol.iterator];
+    Set.prototype[Symbol.iterator] = function () {
+      if (this.size >= 300) largeCopies++;
+      return orig.call(this);
+    };
+    try {
+      const { ir } = await translate(`def id(-A: Data, x: A) -> A:\n  x\n${defs}`);
+      expect(ir.defs.length).toBe(301);
+    } finally {
+      Set.prototype[Symbol.iterator] = orig;
+    }
+    expect(largeCopies).toBeLessThan(20);
+  });
+
+  test("inlines non-recursive callback helpers inside polymorphic definitions even in closure mode", async () => {
+    const { ir } = await translate(
+      // Forces module-wide closures = true.
+      "@unsafe def loop(n: Nat, k: Nat -> Nat) -> Nat:\n" +
+      "  match n:\n    case 0n: k(0n)\n    case 1n+p: loop(p, x => k(1n+x))\n" +
+      "def run(n: Nat) -> Nat:\n  loop(n, x => x)\n" +
+      // Generic callback helper called from a polymorphic function.
+      "def step_list(-A: Data, b: Bool, x: A, rest: Unit -> List<&2, A>) -> List<&2, A>:\n" +
+      "  match b:\n    case True{}: [x]\n    case False{}: x <> rest(Unit{})\n" +
+      "def copy(-A: Data, xs: List<&2, A>) -> List<&2, A>:\n" +
+      "  match xs:\n    case Nil{}: []\n    case h <> t: step_list(A, False{}, h, u => copy(A, t))\n" +
+      // Monomorphic callback helper called from a polymorphic function capturing generic `t`.
+      "def step_nat(b: Bool, n: Nat, rest: Nat -> Nat) -> Nat:\n" +
+      "  match b:\n    case True{}: n\n    case False{}: rest(1n+n)\n" +
+      "def count(-A: Data, xs: List<&2, A>, n: Nat) -> Nat:\n" +
+      "  match xs:\n    case Nil{}: n\n    case h <> t: step_nat(False{}, n, m => count(A, t, m))");
+    const names = ir.defs.map((d) => d.shortName);
+    expect(names).toContain("copy");
+    expect(names).toContain("count");
+    expect(names).not.toContain("step_list");
+    expect(ir.defByName.get("copy")!.calls.has("step_list")).toBe(false);
+    expect(ir.defByName.get("count")!.calls.has("step_nat")).toBe(false);
+  });
+
+  test("allocates law patterns even when constructors cover every default prefix", async () => {
+    const { content } = await translate(
+      "type Prefix is Data:\n  B2rArg{}\n  B2rPat{}\n  B2rLoc{}\n  B2rVal{}\n  B2rX{}\n" +
+      "def keep(p: Prefix) -> Prefix:\n  p\n",
+      "law preserves:\n  for p: K.Prefix\n  {K.keep(p) == p : K.Prefix}\n",
+    );
+    const eq = content("proofs/Lib.antt").split("\n").find((l) => l.startsWith("law-preserves ") && l.includes(" = "));
+    expect(eq).toMatch(/^law-preserves b2r_[a-z0-9_]+ = grind \(default_tactic\)$/);
+    expect(eq).not.toContain(" b2r_arg0 ");
+  });
+
+  test("uses safe fresh positional pattern binders on law equations without altering statements", async () => {
+    const { content } = await translate(
+      "type Approval is Data:\n  Pending{}\n  Approved{}\n" +
+      "type Hostile is Data:\n  B2rArg0{}\n  Other{}\n" +
+      "def stay(a: Approval, h: Hostile) -> Bool:\n  True{}\n",
+      "law wait_like:\n  for approval: K.Approval\n  for hostile: K.Hostile\n  {K.stay(approval, hostile) == True{} : Bool}\n",
+    );
+    const proofs = content("proofs/Lib.antt");
+    // Type signature preserves the source binder names and statement.
+    expect(proofs).toContain(
+      "law-wait_like : (approval : specs.Approval) → (hostile : specs.Hostile) → ((specs.stay (approval) (hostile)) ≡ true)\n",
+    );
+    // Equation LHS avoids both `approval` (near `Approved`) and `b2r_arg0` (near `B2rArg0`).
+    const eqLine = proofs.split("\n").find((l) => l.startsWith("law-wait_like ") && l.includes(" = "));
+    expect(eqLine).toBeDefined();
+    expect(eqLine).not.toContain("approval");
+    expect(eqLine).not.toContain("hostile");
+    expect(eqLine).not.toContain("b2r_arg0");
+    expect(eqLine).toMatch(/^law-wait_like b2r_[a-z0-9_]+ b2r_[a-z0-9_]+ = grind \(default_tactic\)$/);
   });
 });

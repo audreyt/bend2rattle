@@ -137,6 +137,46 @@ def added(+n: Nat) -> Nat:
 def half(n: Nat) -> Nat:
   Nat.div(n, 2n)
 
+def wide_nat_ops(+a: Nat, +b: Nat) -> Nat:
+  q = Nat.div(a, b)
+  r = Nat.mod(a, b)
+  Nat.add(Nat.mul(q, b), r)
+
+def wide_nat_check(a: Nat, b: Nat) -> Nat:
+  wide_nat_ops!(a, b)
+
+def wide_nat_f32(n: Nat) -> U32:
+  F32.bits(F32.from_nat(n))
+
+def wide_nat_f32_probe(n: Nat) -> U32:
+  wide_nat_f32!(n)
+
+def wide_nat_match(n: Nat) -> Nat:
+  match n:
+    case 0n:
+      100n
+    case 1n:
+      101n
+    case 2n:
+      102n
+    case 3n:
+      103n
+    case 4n+r:
+      r
+
+def wide_nat_match_probe(n: Nat) -> Nat:
+  wide_nat_match!(n)
+
+def arr_size_snd(p: Array<U32> & U32) -> U32:
+  (b, n) = p
+  n
+
+def arr_size_probe(a: Array<U32>) -> U32:
+  arr_size_snd(Array.size(U32, a))
+
+def arr_size_gpu(a: Array<U32>) -> U32:
+  arr_size_probe!(a)
+
 def halved(n: Nat) -> Nat:
   half!(n)
 
@@ -160,6 +200,226 @@ def count(xs: List<&2, U32>) -> U32:
 def list(xs: List<&2, U32>) -> U32:
   count!(xs)
 
+def rev_go(xs: List<&2, U32>, acc: List<&2, U32>) -> List<&2, U32>:
+  match xs:
+    case Nil{}:
+      acc
+    case x <> rest:
+      rev_go(rest, x <> acc)
+
+def rev_list(xs: List<&2, U32>) -> List<&2, U32>:
+  rev_go!(xs, [])
+
+def range_go(+n: Nat, acc: List<&2, U32>) -> List<&2, U32>:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      range_go(p, U32.from_nat(p) <> acc)
+
+def range_list(n: Nat) -> List<&2, U32>:
+  range_go!(n, [])
+
+def list_hash_go(xs: List<&2, U32>, acc: U32) -> U32:
+  match xs:
+    case Nil{}:
+      acc
+    case x <> rest:
+      list_hash_go(rest, U32.add(U32.mul(acc, 31), x))
+
+def deep_list_roundtrip(n: Nat) -> U32:
+  list_hash_go(rev_go!(range_go(n, []), []), 0)
+
+def str_rev_go(s: String, acc: String) -> String:
+  match s:
+    case SNil{}:
+      acc
+    case SCon{c, rest}:
+      str_rev_go(rest, SCon{c, acc})
+
+def str_rev(s: String) -> String:
+  str_rev_go!(s, SNil{})
+
+type BTree is Data:
+  BLeaf{v: U32}
+  BNode{l: BTree, r: BTree}
+
+def bt_sum(t: BTree) -> U32:
+  match t:
+    case BLeaf{v}:
+      v
+    case BNode{l, r}:
+      a b = bt_sum(l) bt_sum(r)
+      U32.add(U32.mul(a, 30), b)
+
+def bt_flip(t: BTree) -> BTree:
+  match t:
+    case BLeaf{v}:
+      BLeaf{U32.add(v, 1)}
+    case BNode{l, r}:
+      a b = bt_flip(r) bt_flip(l)
+      BNode{a, b}
+
+def bt_shared(+t: BTree) -> U32:
+  a b = bt_sum(t) bt_sum(t)
+  U32.add(a, b)
+
+def btree_sum(t: BTree) -> U32:
+  bt_sum!(t)
+
+def btree_flip(t: BTree) -> BTree:
+  bt_flip!(t)
+
+def bt_left_mk(+n: Nat, acc: BTree) -> BTree:
+  match n:
+    case 0n:
+      acc
+    case 1n+p:
+      bt_left_mk(p, BNode{acc, BLeaf{U32.from_nat(p)}})
+
+def bt_left_sum(t: BTree, acc: U32) -> U32:
+  match t:
+    case BLeaf{v}:
+      U32.add(acc, v)
+    case BNode{l, r}:
+      match r:
+        case BLeaf{v}:
+          bt_left_sum(l, U32.add(U32.mul(acc, 31), v))
+        case BNode{_, _}:
+          acc
+
+def bt_left_roundtrip(n: Nat) -> U32:
+  bt_left_sum!(bt_left_mk(n, BLeaf{7}), 0)
+
+def btree_shared(t: BTree) -> U32:
+  bt_shared!(t)
+
+type Even is Data:
+  EZ{}
+  ES{o: Odd}
+type Odd is Data:
+  OS{e: Even}
+
+def even_bump(e: Even) -> Even:
+  match e:
+    case EZ{}:
+      ES{OS{EZ{}}}
+    case ES{OS{rest}}:
+      ES{OS{even_bump(rest)}}
+
+def even_run(e: Even) -> Even:
+  even_bump!(e)
+
+type Chain is Data:
+  CNil{}
+  CCons{k: U32, t: Chain}
+
+def chain_push_go(r: Array<Chain> & Chain, i: U32, v: U32) -> Array<Chain>:
+  (a, c) = r
+  Array.set(Chain, a, i, CCons{v, c})
+
+@unsafe
+def chain_fill(+d: Nat, +i: U32, +a: Array<Chain>) -> Array<Chain>:
+  match d:
+    case 0n:
+      chain_push_go(Array.get(Chain, a, i), i, U32.add(i, 10))
+    case 1n+p:
+      l r = chain_fill(p, U32.mul(i, 2), a) chain_fill(p, U32.add(U32.mul(i, 2), 1), a)
+      Array.join(Chain, l, r)
+
+@unsafe
+def chain_clash(+d: Nat, +i: U32, +a: Array<Chain>) -> Array<Chain>:
+  match d:
+    case 0n:
+      chain_push_go(Array.get(Chain, a, 0), 0, U32.add(i, 10))
+    case 1n+p:
+      l r = chain_clash(p, U32.mul(i, 2), a) chain_clash(p, U32.add(U32.mul(i, 2), 1), a)
+      Array.join(Chain, l, r)
+
+def chains_filled(+d: Nat, a: Array<Chain>) -> Array<Chain>:
+  chain_fill!(d, 0, a)
+
+def chains_clashed(+d: Nat, a: Array<Chain>) -> Array<Chain>:
+  chain_clash!(d, 0, a)
+
+type ArrList is Type:
+  ALNil{}
+  ALCons{a: Array<U32>, rest: ArrList}
+
+@unsafe
+def al_work(xs: ArrList, +flag: Bool) -> ArrList:
+  match xs:
+    case ALNil{}:
+      ALNil{}
+    case ALCons{a, rest}:
+      match flag:
+        case True{}:
+          ALCons{fill(2n, 0, a), al_work(rest, flag)}
+        case False{}:
+          ALCons{clash(2n, 0, a), al_work(rest, flag)}
+
+@unsafe
+def al_par(xs: ArrList) -> ArrList:
+  match xs:
+    case ALNil{}:
+      ALNil{}
+    case ALCons{a, rest}:
+      h t = fill(2n, 0, a) al_par(rest)
+      ALCons{h, t}
+
+def arrlist_alias_go(p: Array<U32> & Array<U32>) -> ArrList:
+  (a1, a2) = p
+  al_par!(ALCons{a1, ALCons{a2, ALNil{}}})
+
+def arrlist_alias(a: Array<U32>) -> ArrList:
+  arrlist_alias_go(Array.fork(U32, a))
+
+def arrlist_run(xs: ArrList, flag: Bool) -> ArrList:
+  al_work!(xs, flag)
+
+def DepTree(d: Nat) -> Data:
+  match d:
+    case 0n:
+      U32
+    case 1n+p:
+      Sigma<&2, &2, DepTree(p), _ => DepTree(p)>
+
+def dep_gen(d: Nat, +i: U32) -> DepTree(d):
+  match d:
+    case 0n:
+      U32.add(U32.mul(i, 7), 1)
+    case 1n++p:
+      a b = dep_gen(p, U32.mul(i, 2)) dep_gen(p, U32.add(U32.mul(i, 2), 1))
+      (a, b)
+
+def dep_sum(d: Nat, t: DepTree(d)) -> U32:
+  match d:
+    case 0n:
+      t
+    case 1n++p:
+      (l, r) = t
+      a b = dep_sum(p, l) dep_sum(p, r)
+      U32.add(U32.mul(a, 30), b)
+
+def dep_tree_probe(+d: Nat) -> U32:
+  dep_sum!(d, dep_gen(d, 0))
+
+def clo_add(a: U32, b: U32) -> U32:
+  U32.add(a, b)
+
+def clo_mul(a: U32, b: U32) -> U32:
+  U32.mul(a, b)
+
+def clo_run(fs: List<&1, U32 -> U32>, x: U32) -> U32:
+  match fs:
+    case Nil{}:
+      x
+    case f <> r:
+      clo_run(r, f(x))
+
+def clo_probe(+k: U32, x: U32) -> U32:
+  clo_run!([clo_add(k), clo_mul(3), y => U32.xor(y, k)], x)
+
 def scale(x: F32) -> F32:
   (x * 1.5 + 0.25 : F32)
 
@@ -174,6 +434,17 @@ def f32_div_bits(a: F32, b: F32) -> U32:
 
 def g_sqrt(x: F32) -> U32:
   f32_sqrt_bits!(x)
+
+def f32_elem(+x: F32, +y: F32) -> F32:
+  s = F32.add(F32.add(F32.sin(x), F32.cos(x)), F32.tan(x))
+  a = F32.add(F32.add(F32.asin(y), F32.acos(y)), F32.atan(x))
+  h = F32.add(F32.add(F32.sinh(y), F32.cosh(y)), F32.tanh(y))
+  l = F32.add(F32.add(F32.exp(y), F32.log(x)), F32.add(F32.log2(x), F32.log10(x)))
+  p = F32.add(F32.add(F32.atan2(y, x), F32.pow(F32.neg(2.0), 3.0)), F32.mod(x, y))
+  F32.add(F32.add(s, a), F32.add(h, F32.add(l, p)))
+
+def g_elem(x: F32, y: F32) -> F32:
+  f32_elem!(x, y)
 
 def g_div(a: F32, b: F32) -> U32:
   f32_div_bits!(a, b)
@@ -783,11 +1054,7 @@ test.each(VALUES)("carries the values of %s%j", async (name, args) => {
 /** What the GPU cannot do, and what the report says about it. */
 const REFUSED: readonly (readonly [string, readonly unknown[], RegExp])[] = [
   ["clashed", [3, array(4)], /same array item/],
-  ["large", [100_000], /Nat/],
-  ["added", [3_000_000_000], /Nat/],
-  ["halved", [2 ** 33], /argument has a Nat/],
   ["deep", [6_000], /too deep/],
-  ["list", [{ $: "Con", head: 4, tail: { $: "Con", head: 5, tail: { $: "Nil" } } }], /recursive/],
   ["float", [0.1], /F32/],
   ["wide_stack_probe", [41], /stack/],
   ["wide_huge_probe", [41], /words/],
@@ -798,6 +1065,123 @@ test.each(REFUSED)("computes %s%j in WebAssembly, and says why", async (name, ar
   expect(ran.map((r) => r.where)).toEqual(["wasm"]);
   expect(ran[0]!.reason).toMatch(why);
   expect(ran[0]!.reason).not.toContain("does not compile");
+});
+
+test("runs lists, strings, trees, and mutual recursive types on the GPU", async () => {
+  const mkList = (xs: readonly number[]) => xs.reduceRight<unknown>((tail, head) => ({ $: "Con", head, tail }), { $: "Nil" });
+  const emptyList = { $: "Nil" };
+  const smallList = mkList([4, 5, 6, 7]);
+  const deepList = mkList(Array.from({ length: 500 }, (_, i) => i + 1));
+  const leftTree = Array.from({ length: 20 }, (_, i) => i).reduce<unknown>((l, v) => ({ $: "BNode", l, r: { $: "BLeaf", v } }), { $: "BLeaf", v: 99 });
+  const rightTree = Array.from({ length: 20 }, (_, i) => i).reduce<unknown>((r, v) => ({ $: "BNode", l: { $: "BLeaf", v }, r }), { $: "BLeaf", v: 99 });
+  const balTree = { $: "BNode", l: { $: "BNode", l: { $: "BLeaf", v: 1 }, r: { $: "BLeaf", v: 2 } }, r: { $: "BNode", l: { $: "BLeaf", v: 3 }, r: { $: "BLeaf", v: 4 } } };
+  const even2 = { $: "ES", o: { $: "OS", e: { $: "ES", o: { $: "OS", e: { $: "EZ" } } } } };
+  for (const [name, args] of [
+    ["list", [emptyList]],
+    ["list", [smallList]],
+    ["rev_list", [emptyList]],
+    ["rev_list", [smallList]],
+    ["rev_list", [deepList]],
+    ["deep_list_roundtrip", [10000]],
+    ["bt_left_roundtrip", [10000]],
+    ["range_list", [250]],
+    ["str_rev", [""]],
+    ["str_rev", ["hello 🌍 bend"]],
+    ["btree_sum", [{ $: "BLeaf", v: 42 }]],
+    ["btree_sum", [balTree]],
+    ["btree_sum", [leftTree]],
+    ["btree_sum", [rightTree]],
+    ["btree_flip", [balTree]],
+    ["btree_flip", [leftTree]],
+    ["btree_shared", [balTree]],
+    ["even_run", [{ $: "EZ" }]],
+    ["even_run", [even2]],
+  ] as const) {
+    const { wasm, gpu, ran } = await call(name, args);
+    expect(gpu).toEqual(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
+});
+
+test("runs shared arrays with recursive data and grows the heap on the GPU", async () => {
+  const cnil = { $: "CNil" };
+  const chains = Array.from({ length: 8 }, (_, i) => (i % 2 === 0 ? cnil : { $: "CCons", k: i, t: cnil }));
+  const arrList = { $: "ALCons", a: [1, 2, 3, 4], rest: { $: "ALCons", a: [5, 6, 7, 8], rest: { $: "ALNil" } } };
+  for (const [name, args] of [["chains_filled", [3, chains]], ["arrlist_run", [arrList, true]]] as const) {
+    const { wasm, gpu, ran } = await call(name, args);
+    expect(gpu).toEqual(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
+  // Races on Array<Chain>, on a shared Array inside ArrList, and across aliased Arrays in two nodes of ArrList are caught.
+  for (const [name, args] of [["chains_clashed", [3, chains]], ["arrlist_run", [arrList, false]], ["arrlist_alias", [[1, 2, 3, 4]]]] as const) {
+    const { wasm, gpu, ran } = await call(name, args);
+    expect(gpu).toEqual(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["wasm"]);
+    expect(ran[0]!.reason).toMatch(/same array item/);
+  }
+  // Recursive allocation grows the heap up to maxBuffer and falls back with a heap reason when too tight.
+  const tight = await call("range_list", [500], { maxBuffer: 1024 });
+  expect(tight.gpu).toEqual(tight.wasm);
+  expect(tight.ran.map((r) => r.where)).toEqual(["wasm"]);
+  expect(tight.ran[0]!.reason).toContain("heap");
+});
+
+test("runs Nat above 2^32 on the GPU, and refuses overflow past 2^64 - 1", async () => {
+  for (const [name, args] of [
+    ["large", [100_000]],
+    ["large", [3_000_000_000]],
+    ["added", [3_000_000_000]],
+    ["halved", [2 ** 33]],
+    ["halved", [2 ** 52]],
+    ["wide_nat_check", [2 ** 50 + 123456789, 2 ** 32 + 7]],
+    ["wide_nat_check", [2 ** 52 - 1, 1_000_000_007]],
+    ["wide_nat_match_probe", [0]],
+    ["wide_nat_match_probe", [1]],
+    ["wide_nat_match_probe", [3]],
+    ["wide_nat_match_probe", [4]],
+    ["wide_nat_match_probe", [2 ** 32]],
+    ["wide_nat_match_probe", [2 ** 32 + 3]],
+    ["wide_nat_match_probe", [2 ** 32 + 4]],
+    ["arr_size_gpu", [[1, 2, 3, 4, 5, 6, 7, 8]]],
+  ] as const) {
+    const { wasm, gpu, ran } = await call(name, args);
+    expect(gpu).toBe(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
+  for (const n of [16777217, 4294967296, 4294967553, 4294968064, 281474976710655]) {
+    const { wasm, gpu, ran } = await call("wide_nat_f32_probe", [n], { approximate: true });
+    expect(gpu).toBe(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
+  // Overflow above 2^64 - 1 still reports the Nat error cleanly.
+  const overflow = await evalPage(`(async () => {
+    const { openGpu, GpuUnavailable } = await import("/out/wasm/gpu-host.js");
+    const { default: ks } = await import("/out/wasm/kernels.js");
+    const k = ks.find((x) => x.fn === "product");
+    const g = await openGpu();
+    try {
+      await g.run(k, new Uint32Array([0, 2]));
+      return "ran";
+    } catch (e) {
+      return e instanceof GpuUnavailable ? e.message : String(e);
+    } finally {
+      g.close();
+    }
+  })()`);
+  expect(overflow).toMatch(/a Nat went above 2\^64 - 1/);
+});
+
+test("runs dependent unions and known closures on the GPU", async () => {
+  for (const [name, args] of [
+    ["dep_tree_probe", [0]],
+    ["dep_tree_probe", [5]],
+    ["clo_probe", [2, 5]],
+    ["clo_probe", [17, 100]],
+  ] as const) {
+    const { wasm, gpu, ran } = await call(name, args);
+    expect(gpu).toEqual(wasm);
+    expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+  }
 });
 
 test("runs kernels with more than 255 words of arguments on the GPU", async () => {
@@ -812,6 +1196,18 @@ test("runs F32 on the GPU if the caller allows it", async () => {
   const { wasm, gpu, ran } = await call("float", [2], { approximate: true });
   expect(gpu).toBe(wasm);
   expect(ran.map((r) => r.where)).toEqual(["gpu"]);
+});
+
+test("runs elementary F32 functions on the GPU only when approximate is allowed", async () => {
+  const exact = await call("g_elem", [1.25, 0.5]);
+  expect(exact.gpu).toBe(exact.wasm);
+  expect(exact.ran.map((r) => r.where)).toEqual(["wasm"]);
+  expect(exact.ran[0]!.reason).toContain("F32");
+  const approx = await call("g_elem", [1.25, 0.5], { approximate: true });
+  expect(approx.ran.map((r) => r.where)).toEqual(["gpu"]);
+  // WGSL allows ~2^-11 error on trig/inverse-trig (SwiftShader uses the looser bound).
+  if (typeof approx.gpu !== "number" || typeof approx.wasm !== "number") throw new Error("expected two F32 results");
+  expect(Math.abs(approx.gpu - approx.wasm)).toBeLessThan(1e-3);
 });
 
 test("rounds F32 division and square root as Bend does, and never turns 0 / subnormal into NaN", async () => {
@@ -910,8 +1306,8 @@ test("reuses scratch arrays across many GPU pauses within a small heapCap", asyn
       }
     };
     try {
-      const flat = await tryRun(flatK, [32, 1, 0]);
-      const seg = await tryRun(segK, [4, 0, 32]);
+      const flat = await tryRun(flatK, [32, 0, 1, 0]);
+      const seg = await tryRun(segK, [4, 0, 0, 32, 0]);
       return { flat, flatExp: K.scratch(32), seg, segExp: K.scratch_pause(4, 32) };
     } finally {
       g.close();
@@ -938,7 +1334,7 @@ test("reuses join nodes across sequential rounds on the GPU", async () => {
     const k = ks.find((x) => x.fn === "rounds_run");
     const g = await openGpu({ target: 1024, nodeCap: 8192 });
     try {
-      const r = await g.run(k, new Uint32Array([20, 10, 0, 0]));
+      const r = await g.run(k, new Uint32Array([20, 0, 10, 0, 0, 0, 0]));
       return { answer: r.answer[0], expected: K.rounds_probe(20, 10, 0), dispatches: r.dispatches };
     } catch (e) {
       if (!(e instanceof GpuUnavailable)) throw e;
@@ -973,18 +1369,18 @@ test("pauses and resumes across many dispatches with forks, joins, loops, and sh
       const tot = new Uint32Array(1);
       const heap = new Uint32Array(65);
       // staged_round(3, 4, Array(0, log2=6), Array(64, log2=0))
-      const r1 = await g1.run(stagedK, new Uint32Array([3, 4, 0, 6, 64, 0]), heap);
+      const r1 = await g1.run(stagedK, new Uint32Array([3, 0, 4, 0, 0, 6, 64, 0]), heap);
       const exp1 = K.staged_probe(3, 4, Array(64).fill(0), [0]);
       // Single long tail loop pausing across >= 20 dispatches.
-      const r2 = await g1.run(roundsK, new Uint32Array([1, 0, 500, 0]));
+      const r2 = await g1.run(roundsK, new Uint32Array([1, 0, 0, 0, 500, 0, 0]));
       const exp2 = K.rounds_probe(1, 0, 500);
       // Many yields with a tight fixed nodeCap (reuses yield nodes).
-      const r3 = await g2.run(roundsK, new Uint32Array([6, 3, 24, 0]));
+      const r3 = await g2.run(roundsK, new Uint32Array([6, 0, 3, 0, 24, 0, 0]));
       const exp3 = K.rounds_probe(6, 3, 24);
       // Shared-array race is still caught across yields.
       let raceReason = "";
       try {
-        await g3.run(clashK, new Uint32Array([3, 0, 0, 2]), new Uint32Array(4));
+        await g3.run(clashK, new Uint32Array([3, 0, 0, 0, 2]), new Uint32Array(4));
       } catch (e) {
         if (!(e instanceof GpuUnavailable)) throw e;
         raceReason = e.message;
@@ -1045,7 +1441,7 @@ test("adapts the step budget to dispatch time without adding dispatches to short
     try {
       // 1. Short run: no extra dispatches (2 * 12 + 1 = 25).
       const gShort = await openGpu();
-      const shortRun = await gShort.run(treeK, new Uint32Array([12, 0]));
+      const shortRun = await gShort.run(treeK, new Uint32Array([12, 0, 0]));
       gShort.close();
 
       // 2. Slow dispatch: adaptive budget shrinks when dispatches take longer than target, and still answers right.
@@ -1053,7 +1449,7 @@ test("adapts the step budget to dispatch time without adding dispatches to short
       slices.length = 0;
       delayMs = 90;
       const gSlow = await openGpu({ dispatchMs: 40 });
-      const slowRun = await gSlow.run(freshSlow, new Uint32Array([1, 0, 400000, 0]));
+      const slowRun = await gSlow.run(freshSlow, new Uint32Array([1, 0, 0, 0, 400000, 0, 0]));
       const slowSlices = slices.slice();
       gSlow.close();
 
@@ -1062,7 +1458,7 @@ test("adapts the step budget to dispatch time without adding dispatches to short
       slices.length = 0;
       delayMs = 0;
       const gFast = await openGpu({ dispatchMs: 500 });
-      const fastRun = await gFast.run(freshFast, new Uint32Array([1, 0, 400000, 0]));
+      const fastRun = await gFast.run(freshFast, new Uint32Array([1, 0, 0, 0, 400000, 0, 0]));
       const fastSlices = slices.slice();
       gFast.close();
 
@@ -1127,7 +1523,7 @@ test("calibrates the remembered budget at peak lane count rather than tail strag
     };
     const g = await openGpu({ dispatchMs: 100 });
     try {
-      const args = new Uint32Array([8, 0, 20000, 200000]);
+      const args = new Uint32Array([8, 0, 0, 20000, 0, 200000, 0]);
       const r1 = await g.run(skewK, args);
       activeDelay = false;
       const r2 = await g.run(skewK, args);
@@ -1192,7 +1588,7 @@ test("keeps peak-width yielded tasks in place and tracks live task count across 
     try {
       // Multi-round fork/yield/join/drain cycle: enters in-place mode, drains CONTs back to compact mode, and repeats.
       recording = true;
-      const rRounds = await gFixed.run(roundsK, new Uint32Array([3, 7, 40, 0]));
+      const rRounds = await gFixed.run(roundsK, new Uint32Array([3, 0, 7, 0, 40, 0, 0]));
       const expRounds = K.rounds_probe(3, 7, 40);
       const inPlaceRounds = modes.filter((m, i) => m === 1 && modes[i - 1] !== 1).length;
       const returnedCompact = modes.includes(1) && modes.lastIndexOf(0) > modes.indexOf(1);
@@ -1200,7 +1596,7 @@ test("keeps peak-width yielded tasks in place and tracks live task count across 
       // Fixed-slice skewed workload at peak width: lane 0 stays in place while live count drops all the way to 1.
       modes.length = 0;
       lives.length = 0;
-      const rFixedSkew = await gFixed.run(skewK, new Uint32Array([6, 0, 50, 1200]));
+      const rFixedSkew = await gFixed.run(skewK, new Uint32Array([6, 0, 0, 50, 0, 1200, 0]));
       const expFixedSkew = K.skew_probe(6, 50, 1200);
       const skewInPlace = modes.includes(1);
       const minLive = lives.length ? Math.min(...lives) : 0;
@@ -1209,7 +1605,7 @@ test("keeps peak-width yielded tasks in place and tracks live task count across 
       initWrites.length = 0;
       mapCalls = 0;
       activeDelay = true;
-      const args = new Uint32Array([8, 0, 20000, 200000]);
+      const args = new Uint32Array([8, 0, 0, 20000, 0, 200000, 0]);
       const r1 = await gAdapt.run(skewK, args);
       activeDelay = false;
       const r2 = await gAdapt.run(skewK, args);
@@ -1281,8 +1677,8 @@ test("does not carry an untested upward slice extrapolation from a short run to 
     try {
       // 256 lanes -> initial usedLimit = 262144 / 16 = 16384. Run 1 yields once at ~85 ms (< aimMs * 0.5 = 150 ms)
       // and finishes on the next dispatch; seen should target at most half aimMs (~29000), not full aimMs (~58000).
-      const r1 = await g.run(fresh, new Uint32Array([8, 0, 200, 20000]));
-      const r2 = await g.run(fresh, new Uint32Array([8, 0, 200, 20000]));
+      const r1 = await g.run(fresh, new Uint32Array([8, 0, 0, 200, 0, 20000, 0]));
+      const r2 = await g.run(fresh, new Uint32Array([8, 0, 0, 200, 0, 20000, 0]));
       const exp = K.skew_probe(8, 200, 20000);
       return { ok: r1.answer[0] === exp && r2.answer[0] === exp, run2: initWrites[1] };
     } finally {
@@ -1397,13 +1793,13 @@ test("finishes short loop segments before pausing and aligns subgroup pauses", a
     try {
       // Single lane running phase_spin(385) then tail phase_spin(24) (~415 steps):
       // the trailing 24-iter loop finishes within the 1/8 grace (50 steps) instead of splitting mid-loop.
-      const short1 = await g400.run(phaseK, new Uint32Array([0, 0, 385]));
+      const short1 = await g400.run(phaseK, new Uint32Array([0, 0, 0, 385, 0]));
       // Long single loop still pauses every ~slice steps.
-      const long1 = await g400.run(roundsK, new Uint32Array([1, 0, 4000, 0]));
+      const long1 = await g400.run(roundsK, new Uint32Array([1, 0, 0, 0, 4000, 0, 0]));
       // 32 lanes with 16 sequential pairs each (d = 9 -> 512 leaves / 32 lanes) across many pauses,
       // and at slice = 1 (no livelock).
-      const par400 = await g400.run(phaseK, new Uint32Array([9, 0, 40]));
-      const par1 = await g1.run(phaseK, new Uint32Array([2, 0, 4]));
+      const par400 = await g400.run(phaseK, new Uint32Array([9, 0, 0, 40, 0]));
+      const par1 = await g1.run(phaseK, new Uint32Array([2, 0, 0, 4, 0]));
       return {
         shortOk: short1.answer[0] === K.phase_probe(0, 385),
         shortDispatches: short1.dispatches,

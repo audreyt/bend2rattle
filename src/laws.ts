@@ -1,5 +1,6 @@
 import type { IrDef, IrExpr, IrLaw, IrLawBinder, IrModule, IrProp, IrType } from "./ir.ts";
 import { Bend2RattleUnsupportedError, toSnakeIdent } from "./ir.ts";
+import { selectInductionBinder } from "./laws_induction.ts";
 import { Names } from "./names.ts";
 
 export interface DirectLawAttachment {
@@ -275,9 +276,19 @@ function collectCallsInProp(p: IrProp, out: CallOccurrence[]): void {
   if (p.kind === "Eq") {
     collectCallsInExpr(p.lhs, [], out);
     collectCallsInExpr(p.rhs, [], out);
-  } else {
+  } else if (p.kind === "Exists" || p.kind === "ForAll") {
+    collectCallsInProp(p.body, out);
+  } else if (p.kind === "Implies") {
+    collectCallsInProp(p.premise, out);
+    collectCallsInProp(p.body, out);
+  } else if (p.kind === "Or" || p.kind === "And") {
     collectCallsInProp(p.left, out);
     collectCallsInProp(p.right, out);
+  } else if (p.kind === "PredCall") {
+    for (const a of p.args) collectCallsInExpr(a, [], out);
+  } else if (p.kind === "PredMatch") {
+    collectCallsInExpr(p.scrutinee, [], out);
+    for (const arm of p.arms) collectCallsInProp(arm.body, out);
   }
 }
 
@@ -485,18 +496,27 @@ export { exprEquals };
 
 /** The binder on which most functions in a law recurse, if it can be taken apart. */
 export function inductionBinder(law: IrLaw, ir: IrModule): IrLawBinder | undefined {
-  const votes = new Map<IrLawBinder, number>();
-  const visit = (node: unknown): void => {
-    if (typeof node !== "object" || node === null) return;
-    const e = node as IrExpr;
-    const def = e.kind === "Call" ? ir.defByName.get(e.fn) : undefined;
-    if (e.kind === "Call" && def?.recursive) {
-      const arg = e.args[typeof def.decreasing === "number" ? def.decreasing : 0];
-      const binder = arg?.kind === "Var" && law.binders.find((b) => b.name === arg.name);
-      if (binder) votes.set(binder, (votes.get(binder) ?? 0) + 1);
+  const winner = selectInductionBinder(law, ir);
+  if (winner || !law.limits?.length) return winner;
+
+  // A recursive call on a length expression can instead split the value
+  // whose length the domain equates to that expression.
+  const calls: CallOccurrence[] = [];
+  for (const prop of [...law.hypotheses, law.conclusion]) collectCallsInProp(prop, calls);
+  const decreasing: IrExpr[] = [];
+  for (const { call } of calls) {
+    const def = ir.defByName.get(call.fn);
+    if (!def?.recursive) continue;
+    const arg = call.args[typeof def.decreasing === "number" ? def.decreasing : 0];
+    if (!arg) continue;
+    decreasing.push(arg);
+  }
+  for (const lim of law.limits) {
+    if (lim.kind === "Eq" && lim.lhs.kind === "Call" && lim.lhs.args.length === 1 && lim.lhs.args[0]?.kind === "Var") {
+      const target = lim.lhs.args[0].name;
+      const binder = law.binders.find((b) => b.name === target);
+      if (binder && decreasing.some((arg) => exprEquals(arg, lim.rhs))) return binder;
     }
-    Object.values(node).forEach(visit);
-  };
-  visit([law.hypotheses, law.conclusion]);
-  return [...votes].sort(([, a], [, b]) => b - a)[0]?.[0];
+  }
+  return undefined;
 }

@@ -1,7 +1,7 @@
 import type { ListLiteral, LTerm } from "./loader.ts";
 import type { IrDef, IrExpr, IrType } from "./ir.ts";
 import { literalName, type Names } from "./names.ts";
-import { mentions } from "./preconditions.ts";
+import { mentions } from "./mentions.ts";
 import type { StructuralTypes } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
@@ -126,8 +126,9 @@ export class LiteralPool {
   cases(rows: readonly { cond: IrExpr; thenBranch: IrExpr }[], fallback: IrExpr, resultType: IrType, calls: Set<string>): IrExpr {
     const first = rows[0]?.cond;
     const x = first?.kind === "Prim" && first.args[0];
+    const usesOther = (e: IrExpr) => e.kind === "Call" || (e.kind === "Var" && (!x || x.kind !== "Var" || e.name !== x.name));
     const split = rows.length > 100 && x && x.kind === "Var" &&
-      !mentions([rows, fallback], (e) => e.kind === "Call" || (e.kind === "Var" && e.name !== x.name));
+      !rows.some((row) => mentions(row.cond, usesOther) || mentions(row.thenBranch, usesOther)) && !mentions(fallback, usesOther);
     let next: string | undefined;
     const result = rows.reduceRight<IrExpr>((elseBranch, row, i) => {
       const body: IrExpr = { kind: "If", resultType, ...row, elseBranch, literal: true };

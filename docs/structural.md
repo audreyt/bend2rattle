@@ -126,9 +126,10 @@ proved that it does the same as Bend's runtime. The tests compare the two.
 
 ## Functions
 
-A generic function becomes one ordinary function per choice of types. If nothing
-uses it at a type, it is left out, and the translator says so. The translator
-first tries to expand a function that takes or returns another function at
+Structural mode can keep a type parameter on a function or a record and
+quantify over it in a law. For functions that require specialization, it
+emits one instance per concrete choice of types and reports functions
+with no such uses. The translator first tries to expand a function that takes or returns another function at
 each call. This often leaves no function values at all.
 
 A function can stay in a field. Expansion can also reach the same function
@@ -207,6 +208,13 @@ The translator refuses a law with `exs`, a law about every type, as with `for -A
 and one with a condition that has a "for all" inside or is defined by recursion. State a
 law about every type for the types that you use. A proof deeper inside a value, such as in the items
 of a list, is gone. A law about such a value has to hold without it.
+
+You do not need to write an upper bound for `U32` or `Char`, or a length
+condition for `Word(n)`. The translator adds these conditions to the law.
+It also checks fields inside nested records, lists, trees, arrays, options,
+pairs, strings and supported indexed families. It writes `b2r_word_len`,
+`b2r_len_*` or `b2r_in_*` helpers in `specs/Lib.antt` only when a law needs
+them. If you wrote a bound yourself, it stays in the law.
 
 With `--read-back`, Bend proves that each translated law and yours
 [follow from each other](roundtrip.md#read-the-laws-back).

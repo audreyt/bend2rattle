@@ -40,13 +40,24 @@ const builtin: Range[] = [
   { name: "suc", args: [WHOLE], fields: [WHOLE], ret: WHOLE },
 ];
 
-export function rangeProofs(source: string, ranges: readonly Range[], checked: Iterable<string>): string[] {
+export function rangeProofs(source: string, ranges: readonly Range[], checked?: Iterable<string>): string[] {
   const out: string[] = [];
-  const [types, rules] = source.split("# --- Widths");
+  const [types, rest] = source.split("# --- Widths");
+  const [rules, f32] = rest!.split("# --- F32 ---");
   out.push(types!, "def lazy_rgs(b: Bool, t: Unit -> Maybe<&2, Rgs>, f: Unit -> Maybe<&2, Rgs>) -> Maybe<&2, Rgs>:\n  match b:\n    case True{}: t(Unit{})\n    case False{}: f(Unit{})\n");
   emitTrieHelper(out, "rg_of", "Maybe<&2, Rgs>", "lazy_rgs", "", "", "None{}", [...builtin, ...ranges].map((r): [string, string] =>
     [r.name, `Some{Rgs{[${r.args.join(", ")}], [${(r.fields ?? []).join(", ")}], ${r.ret}}}`]));
   out.push(`# --- Widths${rules}`);
-  out.push(`def file_ranges_ok() -> {ranges_ok(spec(), [${[...checked].map((name) => `Rd{${quote(name)}, d_${name}()}`).join(", ")}]) == True{} : Bool}:\n  {==}\n`);
+  if (checked) {
+    out.push(`# --- F32 ---${f32}`);
+    // Termination helpers are inline in spec(), not named d_* definitions.
+    const rows = [...checked].map((name) => {
+      const eqs = name.endsWith("-calls") ? `def_eqs(spec(), ${quote(name)})` : `d_${name}()`;
+      return `Rd{${quote(name)}, ${eqs}}`;
+    });
+    out.push(`def file_ranges_ok() -> {ranges_f32_ok(spec(), [${rows.join(", ")}]) == True{} : Bool}:\n  {==}\n`);
+  } else {
+    out.push("def file_ranges_ok() -> {ranges_ok(spec()) == True{} : Bool}:\n  {==}\n");
+  }
   return out;
 }

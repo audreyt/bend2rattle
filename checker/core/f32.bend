@@ -174,8 +174,12 @@ def f32_no_dot(s: String) -> Bool:
     case SCon{c, r}: Bool.and(Bool.not(Char.is_eq(c, '.')), f32_no_dot(r))
 def f32_free(+s: String) -> Bool:
   Bool.and(f32_no_dot(s), Bool.not(str_in(s, List.append(&2, String, ["cond", "not"], f32_aliases()))))
+def f32_local_free(+s: String) -> Bool:
+  Bool.and(f32_free(s), Bool.not(str_in(s, ["true", "false"])))
 def f32_all_free(ss: List<&2, String>) -> Bool:
   List.all(&2, String, s => f32_free(s), ss)
+def f32_all_local_free(ss: List<&2, String>) -> Bool:
+  List.all(&2, String, s => f32_local_free(s), ss)
 def f32_inputs_free(l: T) -> Bool:
   match l:
     case Nm{s}: f32_free(s)
@@ -188,9 +192,9 @@ def f32_locals_free(t: T) -> Bool:
     case ApNl{f, x}: Bool.and(f32_locals_free(f), f32_locals_free(x))
     case Pa{u}: f32_locals_free(u)
     case Op{_, x, y}: Bool.and(f32_locals_free(x), f32_locals_free(y))
-    case Le{v, _, x, u}: Bool.and(f32_free(v), Bool.and(f32_locals_free(x), f32_locals_free(u)))
+    case Le{v, _, x, u}: Bool.and(f32_local_free(v), Bool.and(f32_locals_free(x), f32_locals_free(u)))
     case El{x, arms}: Bool.and(f32_locals_free(x), f32_locals_free(arms))
-    case Ar{_, vs, u, next}: Bool.and(f32_all_free(vs), Bool.and(f32_locals_free(u), f32_locals_free(next)))
+    case Ar{_, vs, u, next}: Bool.and(f32_all_local_free(vs), Bool.and(f32_locals_free(u), f32_locals_free(next)))
     case _: True{}
 def f32_eq_free(e: Eq) -> Bool:
   Eq{l, r} = e

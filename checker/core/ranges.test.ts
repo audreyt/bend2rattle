@@ -147,6 +147,20 @@ test("Bend refuses a word of another width", async () => {
   });
 }, 60_000);
 
+test("Bend checks the width of a Word field when building and opening a record", async () => {
+  await withProof(`type Packet is Data:
+  Packet{bits: Word(3n)}
+
+def keep(p: Packet) -> Packet: p
+`, checkSpecCore, async (proof, ask) => {
+    await ask(proof + answers([
+      [true, "keep (MkPacket w)", "(MkPacket (w))"],
+      [false, "keep (MkPacket w)", "(MkPacket ((WCon (true) (w))))"],
+      [false, "keep p", "(MkPacket (WNil))"],
+    ]));
+  });
+}, 15_000);
+
 test("Bend refuses a large number in an IO request, and an argument of another case", async () => {
   await withProof(`type T is Data:
   A{}
@@ -173,6 +187,17 @@ def one() -> Nat:
     ]) + `def other_case() -> {f_k_use([Ok{Boo{}, True{}}, Ok{T_Pick{}, M_PickBool{True{}}}]) == Bad{} : Val}:\n  {==}\n`);
   });
 }, 60_000);
+
+test("unpacking a U32 takes a Nat width but only a 32-bit value", async () => {
+  await withProof(`def larger(a: U32, b: U32) -> U32:
+  U32.max(a, b)
+`, checkSpecCore, async (proof, ask) => {
+    await ask(proof + answers([
+      [true, "larger a b", "(U32_to_word (32) (4294967295))"],
+      [false, "larger a b", "(U32_to_word (32) (4294967296))"],
+    ]));
+  });
+});
 
 test("ranges.bend never swaps sentinel widths (?, '', *) or widens * across branches", async () => {
   const kernel = `def make(n: Nat) -> Word(n):
@@ -207,5 +232,55 @@ def use_zero(m: Maybe<&2, Word(0n)>) -> Bool:
       // Positive control: cond between NoneWord ("*") and SomeWord (WNil) (width 0) still fits Word(0n).
       [true, "caller", "(use_zero ((cond (false) (NoneWord) ((SomeWord (WNil))))))"],
     ]));
+  });
+}, 60_000);
+
+test("ranges.bend checks every definition of spec() and refuses wildcard or unknown width escapes", async () => {
+  await withProof(`def half(x: U32) -> U32:
+  U32.shr(x)
+
+def bad() -> U32:
+  half(12345)
+
+def take0(w: Word(0n)) -> Word(0n):
+  w
+
+def flips(n: Nat, w: Word(n)) -> Word(n):
+  Word.not(n, w)
+`, checkSpecCore, async (proof, ask) => {
+    // 1. Forging `half 4294979641` is refused by ranges_ok(spec()) directly (no def list to omit).
+    const forgedBig = proof
+      .replaceAll("12345", "4294979641")
+      .replaceAll("K.half(4294979641)", "K.half(12345)");
+    expect(forgedBig).not.toBe(proof);
+    expect(proof).toContain("ranges_ok(spec())");
+    await expect(ask(forgedBig), "ranges_ok(spec()) must refuse large literal").rejects.toThrow(/file_ranges_ok/);
+
+    // 2. Wildcard width `*` joined with concrete/unknown width must not fit a different width.
+    // 3. `elim` on an unknown width (`?`) must not rewrite `?` in env into `0` or `p+1`.
+    await ask(proof + `
+def att_wild_3_fits_2() -> {rg_fits(rg_both(Wide{Wd{"*", 0n}}, Wide{Wd{"", 3n}}), Wide{Wd{"", 2n}}) == False{} : Bool}:
+  {==}
+def att_wild_unknown_fits_2() -> {rg_fits(rg_both(Wide{Wd{"*", 0n}}, Wide{Wd{"?", 0n}}), Wide{Wd{"", 2n}}) == False{} : Bool}:
+  {==}
+def att_rg_chosen_unknown() -> {rg_term(
+  Le{"n", None{}, Nu{"0"}, El{Op{"-", Nu{"0"}, Nu{"0"}}, Ar{"zero", [], Ap{Nm{"take0"}, Nm{"w"}}, Ar{"suc", ["p"], Nm{"WNil"}, No{}}}}},
+  [Bd{"n", Whole{}}, Bd{"w", Wide{Wd{"n", 0n}}}],
+  Nil{}
+) == None{} : Maybe<&2, Rg>}:
+  {==}
+`);
+  });
+}, 60_000);
+
+test("ranges_ok checks lexicographic -calls termination helpers", async () => {
+  await withProof(`def ack(+m: Nat, +n: Nat) -> Nat:
+  match m n:
+    case 0n n: Nat.add(n, 1n)
+    case 1n+p 0n: ack(p, 1n)
+    case 1n+p 1n+q: ack(p, ack(1n+p, q))
+`, checkSpecCore, async (proof, ask) => {
+    expect(proof).toContain("ack-calls");
+    await ask(proof);
   });
 }, 60_000);

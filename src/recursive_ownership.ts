@@ -1,4 +1,4 @@
-import type { IrExpr, IrModule, IrPattern, IrType } from "./ir.ts";
+import { instantiateType, typeMap, typeVarsInType, type IrExpr, type IrModule, type IrPattern, type IrType } from "./ir.ts";
 
 type Parameter = { readonly rustName: string; readonly type: IrType };
 
@@ -11,22 +11,30 @@ export function treeClones(
   body: IrExpr,
 ): ReadonlyMap<IrExpr, IrType | undefined> | undefined {
   const trees = ir.trees;
-  if (!trees) return;
-  const owns = (t: IrType) => t.kind === "Adt" && trees.owned.has(t.name);
+  const hasGeneric = ir.adts.some((a) => a.typeParams?.length) || params.some((p) => typeVarsInType(p.type).size > 0);
+  if (!trees && !hasGeneric) return;
+  const owns = (t: IrType): boolean =>
+    t.kind === "TypeVar" || (t.kind === "Adt" && (Boolean(trees?.owned.has(t.name)) || Boolean(ir.adtByName.get(t.name)?.typeParams?.length)));
   const clones = new Map<IrExpr, IrType | undefined>();
   type Locals = ReadonlyMap<string, IrType | undefined>;
   const roots = new Map(params.filter(p => owns(p.type)).map(p => [p.rustName, p.type]));
 
-  function within(pattern: IrPattern, locals: Locals): Map<string, IrType | undefined> {
+  function within(pattern: IrPattern, scrutType: IrType | undefined, locals: Locals): Map<string, IrType | undefined> {
     const inner = new Map(locals);
     if (pattern.kind === "Ctor") {
-      const ctor = ir.adtByName.get(pattern.adt)?.ctors.find(c => c.shortName === pattern.ctor);
+      const adt = ir.adtByName.get(pattern.adt);
+      const ctor = adt?.ctors.find(c => c.shortName === pattern.ctor);
+      const tmap = scrutType?.kind === "Adt" && adt?.typeParams?.length && scrutType.typeArgs
+        ? typeMap(adt.typeParams, scrutType.typeArgs)
+        : new Map<string, IrType>();
       pattern.binds.forEach((name, i) => {
         const field = ctor?.fields[i];
-        if (field && owns(field.type)) inner.set(name, field.type);
+        if (!field) return;
+        const fType = instantiateType(field.type, tmap);
+        if (owns(fType)) inner.set(name, fType);
       });
     } else if (pattern.kind === "Wildcard" && pattern.bind) {
-      inner.set(pattern.bind, undefined);
+      inner.set(pattern.bind, scrutType);
     }
     return inner;
   }
@@ -34,11 +42,20 @@ export function treeClones(
   function typeOf(expr: IrExpr, locals: Locals): IrType | undefined {
     switch (expr.kind) {
       case "Var": return locals.get(expr.name);
-      case "Ctor": return { kind: "Adt", name: expr.adt };
-      case "Call": return ir.defByName.get(expr.fn)?.returnType;
+      case "Ctor": return { kind: "Adt", name: expr.adt, ...(expr.typeArgs?.length && { typeArgs: expr.typeArgs }) };
+      case "Call": {
+        const def = ir.defByName.get(expr.fn);
+        if (!def) return;
+        return expr.typeArgs?.length && def.typeParams?.length
+          ? instantiateType(def.returnType, typeMap(def.typeParams, expr.typeArgs))
+          : def.returnType;
+      }
       case "If": return expr.resultType;
       case "Let": return typeOf(expr.body, bound(expr.bindings, locals));
-      case "Match": return expr.arms.map(a => typeOf(a.body, within(a.pattern, locals))).find(t => t);
+      case "Match": {
+        const scrutType = typeOf(expr.scrutinee, locals);
+        return expr.arms.map(a => typeOf(a.body, within(a.pattern, scrutType, locals))).find(t => t);
+      }
       default: return;
     }
   }
@@ -54,7 +71,7 @@ export function treeClones(
     if (["NatLit", "U32Lit"].includes(expr.kind)) return true;
     if (!ir.structural) return false;
     const type = typeOf(expr, locals);
-    return ["Prim", "F32Lit", "BoolLit"].includes(expr.kind) || (type !== undefined && type.kind !== "Adt");
+    return ["Prim", "F32Lit", "BoolLit"].includes(expr.kind) || (type !== undefined && type.kind !== "Adt" && type.kind !== "TypeVar");
   }
 
   function visit(expr: IrExpr, locals: Locals, live: Set<string>): void {
@@ -87,10 +104,11 @@ export function treeClones(
         return;
       }
       case "Match": {
+        const scrutType = typeOf(expr.scrutinee, locals);
         const after = new Set(live);
         for (const { pattern, body } of expr.arms) {
           const arm = new Set(after);
-          visit(body, within(pattern, locals), arm);
+          visit(body, within(pattern, scrutType, locals), arm);
           for (const name of arm) if (locals.has(name)) live.add(name);
         }
         before(expr.scrutinee);

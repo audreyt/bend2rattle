@@ -86,6 +86,28 @@ test("escapes user names that collide with writer or glue identifiers", async ()
   expect(dts).toContain("type b2r_Async =");
 });
 
+test("passes recursive values through the shared array heap without shadowing the Wasm helpers", async () => {
+  const { files, kernels } = await translate(`type Rows is Type:
+  Stop{}
+  Row{a: Array<U32>, rest: Rows}
+
+def ask(xs: Rows) -> Rows:
+  xs
+
+def alias(p: Array<U32> & Array<U32>) -> Rows:
+  (a, b) = p
+  ask!(Row{a, Row{b, Stop{}}})
+
+def probe(a: Array<U32>) -> Rows:
+  alias(Array.fork(U32, a))`);
+  expect(kernels).toEqual([{ fn: "ask" }]);
+  const lib = files.find((f) => f.relPath === "wasm/lib.rs")?.content;
+  expect(lib).toContain("super::Shelf::new(cells)");
+  expect(lib).toContain("crate::lay_in_Rows(&**f1, shelf, &mut fw)");
+  expect(lib).toContain("crate::pick_in_Rows(&node[2..], shelf)");
+  expect(lib).toContain("super::kernel::ask");
+});
+
 test("renames user types that collide with Rust prelude, primitives, or support code", async () => {
   const prelude = [
     "Copy", "Send", "Sized", "Sync", "Unpin", "Drop",

@@ -1,8 +1,9 @@
-import { expr, isImport, parseLaw, type Claim, type Data, type Definition, type Expr, type Specs, type Statement } from "./antt.ts";
+import { expr, isImport, parseLaw, typeArguments, typeHead, type Claim, type Data, type Definition, type Expr, type Specs, type Statement } from "./antt.ts";
+import { crateName } from "./crate.ts";
 import { reject } from "./source.ts";
 
 export type Link = { bend_name: string; antt_name: string; rust_name: string };
-export type RustSignature = { params: string[]; ret: string };
+export type RustSignature = { readonly typeParams: readonly string[]; params: string[]; ret: string };
 export type ManifestAdt = {
   name: string;
   constructors: string[];
@@ -48,33 +49,52 @@ export function lawItemBodies(text: string): Map<string, string> {
   return bodies;
 }
 
-/** Rattle reads src/kernel.rt and src/laws.rt only if src/lib.rt says so. */
-export function crateName(manifest: string, read: (path: string) => string): string {
-  const { crate_name: name, laws = [] }: { crate_name?: unknown; laws?: { placement: string }[] } = JSON.parse(manifest);
-  const lib = /^(?:#!\[targets\(""\)\] )?pub mod kernel;( pub mod laws;)?$/.exec(items(read("src/lib.rt")).join(" "));
-  if (!lib || (!lib[1] && laws.some((l) => l.placement === "laws_module"))) reject("src/lib.rt does not have the modules of this crate");
-  const built = [...read("BUILD.bazel").replace(/#.*/g, "").matchAll(/\bname\s*=\s*["']([^"']+)["']/g)].map((m) => m[1]);
-  if (typeof name !== "string" || built.join() !== name) reject("the manifest and BUILD.bazel name different crates");
-  return name;
+function splitTopCommas(text: string): string[] {
+  if (!text.trim()) return [];
+  const parts: string[] = [];
+  let start = 0, depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "<") depth++;
+    else if (ch === ")" || ch === ">") {
+      if (--depth < 0) reject(`unbalanced Rust type ${text}`);
+    } else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth) reject(`unbalanced Rust type ${text}`);
+  parts.push(text.slice(start).trim());
+  return parts;
 }
 
-const RUST_TYPE = /^[A-Za-z_]\w*(?:<[A-Za-z_]\w*>)?$/;
+export function rustArgs(ty: string): string[] {
+  const open = ty.indexOf("<");
+  return open < 0 ? [] : splitTopCommas(ty.slice(open + 1, -1));
+}
+
+function rustType(ty: string): boolean {
+  if (/^[A-Za-z_]\w*$/.test(ty)) return true;
+  if (!/^[A-Za-z_]\w*<.+>$/.test(ty)) return false;
+  const args = rustArgs(ty);
+  return args.length > 0 && args.every(rustType);
+}
 
 export function unwrapBox(ty: string): string {
-  const m = /^Box<([A-Za-z_]\w*)>$/.exec(ty);
-  return m ? m[1]! : ty;
+  return ty.startsWith("Box<") && rustArgs(ty).length === 1 ? ty.slice(4, -1) : ty;
 }
 
-function rustMatchesAntt(rustType: string, anttType: string, models: ReadonlyMap<string, string>, allowBox: boolean): boolean {
-  let ty = rustType;
-  if (allowBox && /^Box<([A-Za-z_]\w*)>$/.test(ty)) {
-    ty = unwrapBox(ty);
-    if (!models.has(ty)) return false;
-  }
+function rustMatchesAntt(rust: string, anttType: string, models: ReadonlyMap<string, string>, params: readonly string[], allowBox = false): boolean {
+  const ty = allowBox ? unwrapBox(rust) : rust;
+  const base = ty.split("<", 1)[0]!;
+  if (ty !== rust && !models.has(base)) return false;
+  if (params.includes(base)) return ty === base && anttType === base;
   if (anttType === "Bool") return ty === "bool";
   if (anttType === "b2r_float.Float") return ty === "MaybeNan<f32>";
   if (anttType === "ℕ") return ty === "u64" || ty === "u32";
-  return models.get(ty) === anttType;
+  if (models.get(base) !== typeHead(anttType)) return false;
+  const args = rustArgs(ty), want = typeArguments(anttType);
+  return args.length === want.length && args.every((arg, i) => rustMatchesAntt(arg, want[i]!, models, params));
 }
 
 function parseStructFields(body: string, type: string): { fields: string[]; fieldTypes: string[] } {
@@ -82,11 +102,11 @@ function parseStructFields(body: string, type: string): { fields: string[]; fiel
   if (!inner) return { fields: [], fieldTypes: [] };
   const fields: string[] = [];
   const fieldTypes: string[] = [];
-  for (const part of inner.split(",").map((s) => s.trim()).filter(Boolean)) {
+  for (const part of splitTopCommas(inner).filter(Boolean)) {
     const m = /^pub (\w+): (.+)$/.exec(part) ?? reject(`cannot read field "${part}" of ${type}`);
     if (m[2]!.trim() === "Infallible") continue;
     const ty = m[2]!.trim();
-    if (!RUST_TYPE.test(ty)) reject(`unsupported Rust field type "${ty}" in ${type}`);
+    if (!rustType(ty)) reject(`unsupported Rust field type "${ty}" in ${type}`);
     fields.push(m[1]!);
     fieldTypes.push(ty);
   }
@@ -96,12 +116,12 @@ function parseStructFields(body: string, type: string): { fields: string[]; fiel
 function parseEnumVariants(body: string, type: string): { name: string; fieldTypes: string[] }[] {
   const inner = body.slice(4).trim();
   if (!inner) return [];
-  return inner.split(/,(?![^(]*\))/).map((s) => s.trim()).filter(Boolean).map((v) => {
+  return splitTopCommas(inner).filter(Boolean).map((v) => {
     const m = /^(\w+)(?:\(([^)]*)\))?$/.exec(v) ?? reject(`cannot read variant "${v}" of ${type}`);
     const raw = m[2]?.trim() ?? "";
-    const fieldTypes = raw ? raw.split(",").map((t) => {
+    const fieldTypes = raw ? splitTopCommas(raw).map((t) => {
       const ty = t.trim();
-      if (!RUST_TYPE.test(ty)) reject(`unsupported Rust field type "${ty}" in ${type}`);
+      if (!rustType(ty)) reject(`unsupported Rust field type "${ty}" in ${type}`);
       return ty;
     }) : [];
     return { name: m[1]!, fieldTypes };
@@ -111,24 +131,36 @@ function parseEnumVariants(body: string, type: string): { name: string; fieldTyp
 // How a Rust type stands for one of the specs. Its values have to be built in the same way.
 function model(
   item: string,
-  types: ReadonlyMap<string, string>,
+  types: ReadonlyMap<string, { body: string; params: string[] }>,
   data: Data,
   models: ReadonlyMap<string, string>,
   adtFields: Map<string, Map<string, string[]>>,
+  dataParams: Specs["dataParams"],
 ) {
-  const [, type, value, rest] = /^impl Model for (\w+) \{ ghost Value = \{ specs\.(\w+) \}; (.*) \}$/.exec(item) ?? reject(`cannot read ${item.slice(0, 60)}`);
-  const body = types.get(type!) ?? reject(`${type} has a model and no definition`);
+  const [, tps = "", type, typeTps = "", value, specTps = "", rest] =
+    /^impl(?:<([^>]+)>)? Model for (\w+)(?:<([^>]+)>)? \{ ghost Value = \{ specs\.(\w+)((?: \w+::Value)*) \}; (.*) \}$/.exec(item)
+      ?? reject(`cannot read ${item.slice(0, 60)}`);
+  const implNames = tps ? tps.split(",").map((s) => s.trim().replace(/: Model$/, "")) : [];
+  const typeNames = typeTps ? typeTps.split(",").map((s) => s.trim()) : [];
+  const specNames = specTps ? specTps.trim().split(" ").map((s) => s.replace(/::Value$/, "")) : [];
+  const { body, params } = types.get(type!) ?? reject(`${type} has a model and no definition`);
+  if (new Set(params).size !== params.length || params.join() !== implNames.join() ||
+      implNames.join() !== typeNames.join() || typeNames.join() !== specNames.join() ||
+      (dataParams && (dataParams.get(value!) ?? []).join() !== specNames.join())) {
+    reject(`mismatched type parameters in the model of ${type}`);
+  }
   const declared = body.startsWith("struct")
     ? [{ name: type!, ...parseStructFields(body, type!) }]
-    : parseEnumVariants(body, type!).map((v) => ({ name: v.name, fields: undefined as string[] | undefined, fieldTypes: v.fieldTypes }));
+    : parseEnumVariants(body, type!).map((v) => ({ ...v, fields: undefined }));
   // A type without a value holds something that Rust cannot make either. `any` stands for a
   // value that is gone, for example after a move.
   const never = /^struct ?pub never: Infallible,? ?$/.test(body);
   const built = rest!.split(/(?<=;) /).filter((line) => line !== `ghost any = { specs.b2r_any_${value} };`).map((line) => {
     const [, name, given = "", tag, args] = /^ghost (\w+) = \{ (?:λ ([\w ]+)\. )?specs\.(\w+)((?: \w+)*) \};$/.exec(line) ?? reject(`cannot read the model of ${type}`);
     const params = never ? "" : given;
-    if (args!.trim() !== params) reject(`the model of ${type} changes the fields of ${name}`);
-    return { name: name!, tag: tag!, fields: params ? params.split(" ") : [] };
+    const fields = params ? params.split(" ") : [];
+    if (args!.trim() !== params || new Set(fields).size !== fields.length) reject(`the model of ${type} changes the fields of ${name}`);
+    return { name: name!, tag: tag!, fields };
   });
   const tags = [...data.get(value!) ?? reject(`${type} stands for ${value}, which the specs do not have`)];
   const fieldMap = new Map<string, string[]>();
@@ -137,7 +169,7 @@ function model(
     const anttFields = tags[i]![1];
     if (tag !== tags[i]![0] || fields.length !== anttFields.length || name !== decl.name ||
         (decl.fields ?? fields).join() !== fields.join() || decl.fieldTypes.length !== anttFields.length) return false;
-    if (!decl.fieldTypes.every((ft, j) => rustMatchesAntt(ft, anttFields[j]!, models, true))) return false;
+    if (!decl.fieldTypes.every((ft, j) => rustMatchesAntt(ft, anttFields[j]!, models, params, true))) return false;
     fieldMap.set(tag, decl.fieldTypes.map(unwrapBox));
     return true;
   });
@@ -150,64 +182,77 @@ export function contracts(kernel: string) {
   const found = new Map<string, string>();
   const guarded = new Map<string, string>();
   const signatures = new Map<string, RustSignature>();
-  const types = new Map<string, string>();
+  const types = new Map<string, { body: string; params: string[] }>();
   const modelItems: string[] = [];
   const models = new Map<string, string>();
   const adtFields = new Map<string, Map<string, string[]>>();
   for (const item of items(kernel)) {
-    const [, kind, type, body] = /^(?:#\[derive\([\w, ]+\)\] )?(?:#\[total\] )?pub (struct|enum) (\w+) ?(\{.*\}|;)$/.exec(item) ?? [];
-    if (type) types.set(type, `${kind}${body!.replace(/^\{|\}$/g, "")}`);
-    else if (item.startsWith("impl Model for ")) {
-      const m = /^impl Model for (\w+) \{ ghost Value = \{ specs\.(\w+) \};/.exec(item) ?? reject(`cannot read ${item.slice(0, 60)}`);
+    const [, kind, type, paramsText = "", body] = /^(?:#\[derive\([\w, ]+\)\] )?(?:#\[total\] )?pub (struct|enum) (\w+)(?:<([^>]+)>)? ?(\{.*\}|;)$/.exec(item) ?? [];
+    if (type) types.set(type, { body: `${kind}${body!.replace(/^\{|\}$/g, "")}`, params: splitTopCommas(paramsText) });
+    else if (/^impl(?:<[^>]+>)? Model for /.test(item)) {
+      const m = /^impl(?:<[^>]+>)? Model for (\w+)(?:<[^>]+>)? \{ ghost Value = \{ specs\.(\w+)(?: \w+::Value)* \};/.exec(item) ?? reject(`cannot read ${item.slice(0, 60)}`);
       if (models.has(m[1]!)) reject(`duplicate Model for ${m[1]}`);
       models.set(m[1]!, m[2]!);
       modelItems.push(item);
-    } else if (/^#\[total\] pub fn \w+\([^)]*\)(?: -> [^{}]+)? (?:requires \w+|ensures def_eq) \{/.test(item)) {
-      const [, rust, params, ret, guard, given, target, args] =
-        /^#\[total\] pub fn (\w+)\(([^)]*)\)(?: -> ([^{}]+?))? (?:requires fits \{ specs\.(\w+)((?: \(\w+\))*) ≡ true \} )?ensures def_eq \{ result ≡ specs\.(\w+)((?: \(\w+\))*) \} \{/.exec(item) ??
+    } else if (/^#\[total\] pub fn \w+(?:<[^>]+>)?\([^)]*\)(?: -> [^{}]+)? (?:requires \w+|ensures def_eq) \{/.test(item)) {
+      const [, rust, generics = "", params, ret, guard, given, target, args] =
+        /^#\[total\] pub fn (\w+)(?:<([^>]+)>)?\(([^)]*)\)(?: -> ([^{}]+?))? (?:requires fits \{ specs\.(\w+)((?: (?:\w+::Value|\(\w+\)))*) ≡ true \} )?ensures def_eq \{ result ≡ specs\.(\w+)((?: (?:\w+::Value|\(\w+\)))*) \} \{/.exec(item) ??
         reject(`cannot read the contract ${item.slice(0, 90)}`);
+      const typeParams = splitTopCommas(generics).filter((s) => !/^'\w+$/.test(s)).map((s) => s.replace(/: Clone$/, ""));
+      if (new Set(typeParams).size !== typeParams.length) reject(`duplicate type parameter of ${rust}`);
       const paramTypes: string[] = [];
       const paramNames: string[] = [];
       if (params!.trim()) {
-        for (const p of params!.split(",").map((s) => s.trim()).filter(Boolean)) {
+        for (const p of splitTopCommas(params!).filter(Boolean)) {
           const pm = /^(\w+)\s*:\s*(.+)$/.exec(p) ?? reject(`cannot read parameter "${p}" of ${rust}`);
           const ty = pm[2]!.trim();
-          if (!RUST_TYPE.test(ty)) reject(`unsupported Rust parameter type "${ty}" in ${rust}`);
+          if (!rustType(ty)) reject(`unsupported Rust parameter type "${ty}" in ${rust}`);
           paramNames.push(pm[1]!);
           paramTypes.push(ty);
         }
       }
       const retType = (ret ?? "").trim();
-      if (!retType || !RUST_TYPE.test(retType)) reject(`unsupported Rust return type "${retType}" in ${rust}`);
-      const names = paramNames.map((n) => ` (${n})`).join("");
+      if (!rustType(retType)) reject(`unsupported Rust return type "${retType}" in ${rust}`);
+      const names = typeParams.map((s) => ` ${s}::Value`).join("") + paramNames.map((n) => ` (${n})`).join("");
       if (names !== args || (guard && (names !== given || !new RegExp(`^${target}_fits(?:_here)*$`).test(guard)))) reject(`wrong contract arguments of ${rust}`);
       if (found.has(rust!)) reject(`duplicate contract ${rust}`);
       if (guard) guarded.set(target!, guard);
       found.set(rust!, target!);
-      signatures.set(target!, { params: paramTypes, ret: retType });
-    } else if (!LAW.test(item) && !/^use core::(?:marker::Model|num::MaybeNan|num::casts::FloatCast|convert::Infallible);$|^impl Clone for \w+ \{|^(?:#\[total\] )?fn \w+\(/.test(item)) {
+      signatures.set(target!, { typeParams, params: paramTypes, ret: retType });
+    } else if (!LAW.test(item) && !/^use core::(?:marker::Model|num::MaybeNan|num::casts::FloatCast|convert::Infallible);$|^impl(?:<[^>]+>)? Clone for \w+(?:<[^>]+>)? \{|^(?:#\[total\] )?fn \w+(?:<[^>]+>)?\(/.test(item)) {
       reject(`cannot read "${item.slice(0, 60)}" in src/kernel.rt`);
     }
   }
-  const check = (data: Data, defs?: ReadonlyMap<string, Definition>) => {
-    for (const item of modelItems) model(item, types, data, models, adtFields);
+  const check = (data: Data, defs?: ReadonlyMap<string, Definition>, dataParams?: Specs["dataParams"]) => {
+    for (const item of modelItems) model(item, types, data, models, adtFields, dataParams);
     if (defs) {
       for (const [target, sig] of signatures) {
         const def = defs.get(target);
         if (!def) continue;
+        if (sig.typeParams.join() !== (def.typeParams ?? []).join()) reject(`wrong Rust type parameters for ${target}`);
         if (def.types.length !== sig.params.length + 1) reject(`wrong Rust arity for ${target}`);
         for (let i = 0; i < sig.params.length; i++) {
-          if (!rustMatchesAntt(sig.params[i]!, def.types[i]!, models, false)) {
+          if (!rustMatchesAntt(sig.params[i]!, def.types[i]!, models, sig.typeParams)) {
             reject(`Rust parameter type ${sig.params[i]} does not match ${def.types[i]} in ${target}`);
           }
         }
-        if (!rustMatchesAntt(sig.ret, def.types.at(-1)!, models, false)) {
+        if (!rustMatchesAntt(sig.ret, def.types.at(-1)!, models, sig.typeParams)) {
           reject(`Rust return type ${sig.ret} does not match ${def.types.at(-1)} in ${target}`);
         }
       }
     }
   };
   return { found, guarded, signatures, models, adtFields, check };
+}
+
+function rustMatchesTarget(rust: string, target: string, rusts: ReadonlySet<string>, targets: ReadonlySet<string>): boolean {
+  const snake = (s: string) => s.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  const stem = (r: string, b: string) => r === b ||
+    (r.startsWith(`${b}_`) && /^\d+$/.test(r.slice(b.length + 1)) && !targets.has(rust)) ||
+    (b.startsWith(`${r}_`) && /^\d+$/.test(b.slice(r.length + 1)) && !rusts.has(target));
+  const bases = target.startsWith("k_") ? [snake(target), snake(target.slice(2))] : [snake(target)];
+  const names = rust.startsWith("b_") ? [rust, rust.slice(2)] : [rust];
+  return bases.some((b) => names.some((r) => stem(r, b)));
 }
 
 // Every row must agree with the actual function contract. Missing rows are
@@ -241,8 +286,8 @@ export function links(text: string, kernel: string) {
       });
     }
   }
-  const check = (data: Data, defs?: ReadonlyMap<string, Definition>) => {
-    checkContracts(data, defs);
+  const check = (data: Data, defs?: ReadonlyMap<string, Definition>, dataParams?: Specs["dataParams"]) => {
+    checkContracts(data, defs, dataParams);
     for (const [name, entry] of adts) {
       const schema = data.get(name);
       if (!schema) reject(`manifest ADT ${name} is not in specs`);
@@ -256,13 +301,16 @@ export function links(text: string, kernel: string) {
       }
     }
   };
+  const allRust = new Set(found.keys());
+  const allTargets = new Set(found.values());
   const seen = new Set<string>();
   const sources = new Set<string>();
   const rows: Link[] = [];
   for (const row of manifest.runtime_defs) {
     const { bend_name, rust_name, antt_name } = row;
     if (typeof bend_name !== "string" || typeof rust_name !== "string" || typeof antt_name !== "string" ||
-        seen.has(antt_name) || sources.has(bend_name) || found.get(rust_name) !== antt_name) reject(`wrong contract for ${bend_name}`);
+        seen.has(antt_name) || sources.has(bend_name) || found.get(rust_name) !== antt_name ||
+        !rustMatchesTarget(rust_name, antt_name, allRust, allTargets)) reject(`wrong contract for ${bend_name}`);
     seen.add(antt_name);
     sources.add(bend_name);
     found.delete(rust_name);
@@ -288,7 +336,7 @@ export function links(text: string, kernel: string) {
 export function lawStatements(manifest: string, specs: Specs, read: (path: string) => string): Map<string, Statement> {
   const { laws = [] }: { laws?: { name: string; placement: string; rattle_fn: string }[] } = JSON.parse(manifest);
   const crate = crateName(manifest, read);
-  const known = new Set([...specs.defs.keys(), ...[...specs.data].flatMap(([type, tags]) => ["Bool", "ℕ"].includes(type) ? [] : [type, ...tags.keys()])]);
+  const known = new Set([...specs.defs.keys(), ...(specs.predicates?.keys() ?? []), ...[...specs.data].flatMap(([type, tags]) => ["Bool", "ℕ"].includes(type) ? [] : [type, ...tags.keys()])]);
   const files = new Map<string, Map<string, Statement>>();
   const load = (path: string) => {
     const imported = new Set<string>();
@@ -312,6 +360,7 @@ export function lawStatements(manifest: string, specs: Specs, read: (path: strin
   if (/\bpub mod laws;/.test(items(read("src/lib.rt")).join(" "))) files.set("src/laws.rt", load("src/laws.rt"));
   const result = new Map<string, Statement>();
   for (const { name, placement, rattle_fn } of laws) {
+    if (result.has(name)) reject(`duplicate law ${name}`);
     const module = placement === "laws_module";
     if (!module && placement !== "pure_lemma_witness") reject(`cannot read a law in ${placement}`);
     const path = module ? "src/laws.rt" : "src/kernel.rt";
@@ -328,21 +377,43 @@ export function lawStatements(manifest: string, specs: Specs, read: (path: strin
 // Keep a variable of the law apart from a function with the same name.
 function resolve({ given, says }: Statement, known: ReadonlySet<string>, imported: ReadonlySet<string>): Statement {
   const variables = new Set<string>();
+  const typeVars = new Set<string>();
   const name = (text: string) => {
     if (text.startsWith("specs.")) return text.slice(6);
     if (known.has(text) && !imported.has(text)) reject(`${text} is not imported`);
     return text;
   };
+  const typeExpr = (text: string): string => {
+    if (text === "Type 0") return text;
+    return text.replace(/(?:specs\.)?[a-zA-Z_ℕ][\w.]*(?:-[a-zA-Z_]\w*)*/gu, (tok) =>
+      typeVars.has(tok) ? tok : name(tok));
+  };
   const term = (e: Expr): Expr => {
     if (e.head === "let" || e.head === "elim") reject("a law with a let or a case split");
-    return expr(variables.has(e.head) ? `law.${e.head}` : name(e.head), ...e.args.map(term));
+    return expr(variables.has(e.head) ? `law.${e.head}` : typeVars.has(e.head) ? e.head : name(e.head), ...e.args.map(term));
   };
-  const claim = (c: Claim): Claim => c.op === "⊎" ? { op: c.op, parts: [claim(c.parts[0]), claim(c.parts[1])] } : { op: c.op, sides: [term(c.sides[0]), term(c.sides[1])] };
+  const claim = (c: Claim): Claim => {
+    if (c.op === "⊥" || c.op === "⊤") return c;
+    if (c.op === "pred") return { op: "pred", expr: term(c.expr) };
+    if ("parts" in c) return { op: c.op, parts: [claim(c.parts[0]), claim(c.parts[1])] };
+    if ("binder" in c) {
+      if (variables.has(c.binder.name) || typeVars.has(c.binder.name)) reject(`${c.binder.name} is bound twice`);
+      variables.add(c.binder.name);
+      const body = claim(c.body);
+      variables.delete(c.binder.name);
+      return { op: c.op, binder: { name: c.binder.name, type: typeExpr(c.binder.type) }, body };
+    }
+    return { op: c.op, sides: [term(c.sides[0]), term(c.sides[1])] };
+  };
   const read = given.map((g) => {
     if ("op" in g) return claim(g);
-    if (variables.has(g.name)) reject(`${g.name} is bound twice`);
+    if (variables.has(g.name) || typeVars.has(g.name)) reject(`${g.name} is bound twice`);
+    if (g.type === "Type 0") {
+      typeVars.add(g.name);
+      return { name: g.name, type: g.type };
+    }
     variables.add(g.name);
-    return { name: g.name, type: name(g.type) };
+    return { name: g.name, type: typeExpr(g.type) };
   });
   return { given: read, says: claim(says) };
 }

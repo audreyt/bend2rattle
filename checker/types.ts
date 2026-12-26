@@ -1,4 +1,4 @@
-import type { Data, Specs } from "./antt.ts";
+import { typeArguments, typeHead, type Data, type Specs } from "./antt.ts";
 import { subst, type Source, type Signature, type Param } from "./book.ts";
 import type { ManifestAdt } from "./contracts.ts";
 import { reject } from "./source.ts";
@@ -26,13 +26,34 @@ export function arrow(t: string) {
   const result = parts.pop() ?? reject("empty type");
   return { inputs: parts.map((p) => p.replace(/^@[-+]?\w+:/, "").replace(/^\((.*)\)$/, "$1")), result };
 }
-export const live = (p: Param) => !p.proof && !p.erased;
+export function isStaticParam(raw: string): boolean {
+  const t = unparen(raw);
+  const res = t.startsWith("@") ? unparen(arrow(t).result) : t;
+  return res === "Quant" || /^(?:Data$|Type$|Kind\()/.test(res);
+}
+export const live = (p: Param) => !p.proof && !p.erased && !isStaticParam(p.type);
+export function unparen(t: string): string {
+  let s = t.trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    let depth = 0;
+    let balanced = true;
+    for (let i = 0; i < s.length - 1; i++) {
+      if (s[i] === "(") depth++;
+      else if (s[i] === ")" && --depth === 0) { balanced = false; break; }
+    }
+    if (!balanced) break;
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
 export function specialize(sig: Signature, fixes: ReadonlyMap<string, string>): Signature {
-  const nested = new Map([...fixes].map(([k, v]) => [k, v.startsWith("@") ? `(${v})` : v]));
-  const resolve = (t: string) => fixes.get(t) ?? subst(t, nested);
+  const clean = new Map([...fixes].map(([k, v]) => [k, unparen(v)]));
+  const nested = new Map([...clean].map(([k, v]) => [k, v.startsWith("@") ? `(${v})` : v]));
+  const resolve = (t: string) => clean.get(t) ?? subst(t, nested);
   return { params: sig.params.map((p) => ({ ...p, type: resolve(p.type) })), result: resolve(sig.result) };
 }
-export function label(type: string): string {
+export function label(raw: string): string {
+  const type = unparen(raw);
   if (type.startsWith("@")) {
     const { inputs, result } = arrow(type);
     return `Fn${inputs.map(label).join("")}To${label(result)}`;
@@ -147,6 +168,13 @@ export class Types {
     return this.source.normalize(t, bound);
   }
 
+  // A numeric alias must select the same representation as its definition.
+  // Keep all other source spellings, in particular indexed type families.
+  numericType(t: string, bound: string[]): string {
+    const normalized = this.normalize(t, bound);
+    return normalized === "Nat" || normalized === "U32" || normalized === "Char" ? normalized : t;
+  }
+
   // A tag is redundant only if Bend computes which of the arms it is.
   choice(t: string, tag: string, bound: string[]) {
     const normalized = this.normalize(t, bound);
@@ -168,39 +196,90 @@ export class Types {
     if (!normalized.startsWith("Sigma<")) reject(`indeterminate choice ${t} as ${normalized}`);
   }
 
+  // Only type parameters survive in AnTT. Quantities and value indices do not.
+  typeArgs(ty: string): string[] | undefined {
+    const base = root(ty);
+    if (base === "Sigma" || base === "Pair") return args(ty).slice(-2).map((x) => unparen(x.replace(/^_ => /, "")));
+    if (base === "Or") return args(ty).map(unparen);
+    const adt = this.source.book.tlds[this.byName.get(base) ?? ""];
+    if (adt?.$ === "ADT") {
+      const sig = this.source.signature(adt.T);
+      const xs = args(ty);
+      return sig.params.flatMap((p, i) => /^(?:Data$|Type$|Kind\()/.test(p.type) && xs[i] ? [unparen(xs[i]!)] : []);
+    }
+  }
+
   register(t: string, target: string) {
     if (t === "Nat" || t === "U32" || t === "Char" || t === "Bool" || t === "F32") {
       const repr = t === "Bool" ? "Bool" : t === "F32" ? "b2r_float.Float" : "ℕ";
       if (target !== repr) reject(`type mismatch ${t} vs ${target}`);
       return;
     }
-    if (!this.data.has(target)) reject(`unknown target type ${target} for ${t}`);
-    const claimed = this.manifestAdts.get(target)?.bendName;
-    if (claimed && !this.matchesBendName(claimed, t)) reject(`manifest names ${claimed} for ${target}, not ${t}`);
-    const old = this.byTarget.get(target);
-    if (old && root(old) !== root(t) && ![old, t].includes("Set")) reject(`conflicting types for ${target}: ${old} and ${t}`);
-    this.byTarget.set(target, t);
+    const head = typeHead(target);
+    if (/^[A-Za-z_]\w*$/.test(t) && !this.byName.has(t)) {
+      if (target === t) return;
+      if (!(head === "Hidden" && this.data.get("Hidden")?.has("HiddenHandle"))) {
+        reject(`unknown target type ${target} for ${t}`);
+      }
+    }
+    if (!this.data.has(head)) reject(`unknown target type ${target} for ${t}`);
+    const claimed = this.manifestAdts.get(head)?.bendName;
+    if (claimed && !this.matchesBendName(claimed, t)) reject(`manifest names ${claimed} for ${head}, not ${t}`);
+    const old = this.byTarget.get(head);
+    if (old && root(old) !== root(t) && ![old, t].includes("Set")) reject(`conflicting types for ${head}: ${old} and ${t}`);
+    this.byTarget.set(head, t);
+    const targetArgs = typeArguments(target);
+    if (targetArgs.length !== (this.specs.dataParams?.get(head)?.length ?? 0)) reject(`type mismatch ${t} vs ${target}`);
+    if (targetArgs.length) {
+      const sourceArgs = this.typeArgs(t) ?? this.typeArgs(this.normalize(t, []));
+      if (!sourceArgs || sourceArgs.length !== targetArgs.length) reject(`type mismatch ${t} vs ${target}`);
+      sourceArgs.forEach((s, i) => this.register(s, targetArgs[i]!));
+    }
   }
 
-  target(t: string) {
+  target(t: string): string {
     if (["Nat", "U32", "Char"].includes(t)) return "ℕ";
     if (t === "F32") return "b2r_float.Float";
-    for (const [name, ty] of this.byTarget) if (ty === t) return name;
+    if (t === "Bool") return "Bool";
+    if (/^[A-Za-z_]\w*$/.test(t) && !this.byName.has(t) && !this.data.has(t)) return t;
+    for (const [name, ty] of this.byTarget) {
+      if (ty === t && !this.specs.dataParams?.has(name)) return name;
+    }
+    const base = root(t);
+    const polyHead = [...(this.specs.dataParams?.keys() ?? [])].find((name) => {
+      const mapped = this.byTarget.get(name);
+      if (mapped && root(mapped) === base) return true;
+      const simpleBase = base.replace(/^[KL]\./, "");
+      const canon = simpleBase === "Sigma" ? "Pair" : simpleBase === "String" ? "Text" : simpleBase;
+      return name === canon || name === `Own${canon}`;
+    });
+    if (polyHead) {
+      const rawArgs = this.typeArgs(t);
+      if (rawArgs && rawArgs.length === this.specs.dataParams?.get(polyHead)?.length) {
+        const rendered = rawArgs.map((a) => {
+          const r = this.target(a);
+          return r.includes(" ") ? `(${r})` : r;
+        });
+        return `${polyHead} ${rendered.join(" ")}`;
+      }
+    }
     return this.label(t);
   }
 
   // Constructor order and field types come from Bend, not the manifest.
-  variants(t: string, target = this.target(t)): Variant[] {
+  variants(t: string, target = this.target(t), formals?: readonly string[]): Variant[] {
     if (t === "Nat") return [{ key: "Zero", tag: "zero", fields: [] }, { key: "Succ", tag: "suc", fields: [{ name: "p", type: "Nat" }] }];
     if (t === "Bool") return [{ key: "True", tag: "true", fields: [] }, { key: "False", tag: "false", fields: [] }];
-    const schema = this.data.get(target) ?? reject(`no datatype ${target} for ${t}`);
+    const head = typeHead(target);
+    const schema = this.data.get(head) ?? reject(`no datatype ${target} for ${t}`);
     let base = root(t);
     let xs = args(t);
     if (base === "Set") { base = "Map"; xs = ["&2", "Unit"]; }
     if (base === "Word") {
       const width = xs[0]!.replace(/^\((.*)\)$/, "$1");
-      const tail = width.startsWith("1n+") ? width.slice(3) : /^\d+n$/.test(width) ? `${Number(width.slice(0, -1)) - 1}n` : reject(`open width ${width}`);
       if (schema.size !== 2 || schema.get("WNil")?.length !== 0 || schema.get("WCon")?.join() !== "Bool,Word") reject("invalid Word representation");
+      if (width === "0n") return [{ key: "WNil", tag: "WNil", fields: [] }];
+      const tail = width.startsWith("1n+") ? width.slice(3) : /^[1-9]\d*n$/.test(width) ? `${Number(width.slice(0, -1)) - 1}n` : reject(`open width ${width}`);
       return [{ key: "WNil", tag: "WNil", fields: [] }, { key: "WCon", tag: "WCon", fields: [{ name: "head", type: "Bool" }, { name: "tail", type: `Word(${tail})` }] }];
     }
     const exists = /^&(\w+):(.+?) -> (.+)$/.exec(t);
@@ -211,7 +290,7 @@ export class Types {
       return [{ key: "Tuple", tag, fields: [{ name: exists[1]!, type: exists[2]! }, { name: "snd", type: exists[3]!, proof }] }];
     }
     if (base === "Pair" || base === "Sigma") {
-      const [left, right] = xs.slice(-2).map((x) => x.replace(/^_ => /, ""));
+      const [left, right] = formals ?? xs.slice(-2).map((x) => x.replace(/^_ => /, ""));
       if (!left || !right || right.includes("=>")) reject(`dependent pair ${t}`);
       const tag = [...schema.keys()][0]!;
       const fields = [{ name: "fst", type: left }, { name: "snd", type: right }].map((f) => ({ ...f, proof: f.type.startsWith("{") }));
@@ -223,7 +302,7 @@ export class Types {
     const adt = this.source.book.tlds[key];
     if (adt?.$ !== "ADT") reject(`type family ${t}`);
     if (adt.c.length !== schema.size || xs.length !== adt.n) reject(`datatype shape ${t}`);
-    const manifestEntry = this.manifestAdts.get(target);
+    const manifestEntry = this.manifestAdts.get(head);
     if (manifestEntry?.bendName && !this.matchesBendName(manifestEntry.bendName, t)) {
       reject(`manifest names ${manifestEntry.bendName} for ${target}, not ${t}`);
     }
@@ -246,7 +325,14 @@ export class Types {
     return adt.c.map((c, i) => {
       const tag = tags[i]!;
       const tel = this.source.signature(c.T);
-      const bindings = new Map(tel.params.slice(0, adt.n).map((p, n) => [p.name, xs[n]!]));
+      // A model describes the declaration, not whichever instantiation was
+      // seen last. Keep quantity and value indices in their original slots.
+      let next = 0;
+      const bindings = new Map(tel.params.slice(0, adt.n).map((p, n) => {
+        const arg = formals && /^(?:Data$|Type$|Kind\()/.test(p.type) ? formals[next++] : xs[n];
+        return [p.name, arg ?? reject(`missing type argument of ${head}`)];
+      }));
+      if (formals && next !== formals.length) reject(`type parameter arity of ${head}`);
       const fields = specialize(tel, bindings).params.slice(adt.n);
       if (fields.filter(live).length !== schema.get(tag)!.length) reject(`wrong fields of ${tag}`);
       return { key: this.source.name(c.k), tag, fields };
@@ -257,7 +343,7 @@ export class Types {
   inside(t: string, bound: string[]): Field[] {
     const found = new Map<string, Field>();
     const visit = (field: Field, names: string[]) => {
-      const type = this.normalize(field.type, names);
+      const type = unparen(this.normalize(field.type, names));
       const f = { ...field, type, proof: field.proof || type.startsWith("{") };
       const key = `${f.erased ?? false} ${type}`;
       if (found.has(key)) return;
@@ -293,7 +379,7 @@ export class Types {
         return { key: this.source.name(single.k), tag, fields: this.source.signature(single.T).params };
       }
     }
-    this.register(t, target);
+    this.register(t, this.specs.dataParams?.has(target) ? this.target(t) : target);
     return this.variants(t, target).find((c) => c.tag === tag) ?? reject(`not a ${t}: ${tag}`);
   }
 }

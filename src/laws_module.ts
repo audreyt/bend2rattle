@@ -119,9 +119,14 @@ function binderGroups(binders: LawStatement["binders"]): string[] {
 function printLaw(law: LawStatement, short: (text: string) => string): string[] {
   const indent = "        ";
   const leads = (lines: string[]) => lines.map((line, i) => (i === lines.length - 1 ? `${line} →` : line));
+  const hyp = (h: string): string[] => {
+    const simplified = simplify(parse(short(h)));
+    const items = simplified.includes("→") ? [{ open: "(" as const, items: simplified }] : simplified;
+    return leads(layout(items, indent));
+  };
   const premises = [
     ...leads(wrap(binderGroups(law.binders).map(short), indent, " → ")),
-    ...law.hypotheses.flatMap((h) => leads(layout(simplify(parse(short(h))), indent))),
+    ...law.hypotheses.flatMap(hyp),
   ];
   return [
     "#[total]",
@@ -170,12 +175,14 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
   const first = body.findIndex((line) => !line.startsWith("//"));
   const names = wrap([...imported].sort(), "        ", ", ");
   const code = body.filter((line) => !line.startsWith("//")).join("\n");
+  const hasExists = /\([^()]+:\s*[^()]+\)\s*×/.test(code);
   const legend = [
     ["→", "`(x : T) →` means for every x of type T. Any other `p →` means if p."],
     ["≡", "`a ≡ b` means a equals b."],
     ["≢", "`a ≢ b` means a and b differ."],
     ["⊎", "`p ⊎ q` means p or q."],
-    ["×", "`p × q` means p and q."],
+    ["×", hasExists ? "`p × q` means p and q; `(x : T) × p` means there is an x of type T such that p." : "`p × q` means p and q."],
+    ["⊥", "`⊥` means false (impossible)."],
     ["leb", "`leb a b` is true when a ≤ b."],
     ["ltb", "`ltb a b` is true when a < b."],
     ["eqb", "`eqb a b` is true when a equals b."],

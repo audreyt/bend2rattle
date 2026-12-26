@@ -23,11 +23,11 @@ const COMPILE_TIMEOUT_MS = 60_000;
 /** What ctl[0] says, by its code. */
 const ERRORS = [
   "",
-  "a Nat went above 2^32 - 1",
+  "a Nat went above 2^64 - 1",
   "the recursion was too deep for a lane of the GPU",
   "it forked more often than there are join nodes",
   "it made more tasks at once than the queue holds",
-  "its arrays need more room than the heap has",
+  "its arrays or values need more room than the heap has",
   "two branches that run at once may touch the same array item",
   "it reached a branch that the types rule out, or an array with unequal halves",
   "one lane ran for too many steps",
@@ -316,7 +316,7 @@ async function grow(home, { target, stepCap, slice, dispatchMs, maxBuffer, signa
   const max = {
     taskCap: Math.min(Math.floor(ceilingWords / words.taskCap), 64 * limits.maxComputeWorkgroupsPerDimension),
     nodeCap: Math.floor(ceilingWords / words.nodeCap),
-    heapCap: ceilingWords,
+    heapCap: Math.min(ceilingWords, 0x7fffffff),
   };
   const key = `${kernel.layout.heap}\n${kernel.wgsl}`;
   let seen = home.seen.get(key);
@@ -359,7 +359,9 @@ function once(home, caps, seen, kernel, args, heap) {
     // One dispatch has at most 64 lanes for each of its workgroups.
     const taskCap = Math.min(caps.taskCap, Math.floor(most / layout.task), 64 * limits.maxComputeWorkgroupsPerDimension);
     const nodeCap = Math.min(caps.nodeCap, Math.floor(most / Math.max(layout.node, 1)));
-    const heapCap = layout.heap ? Math.min(caps.heapCap, most) : 0;
+    const heapCap = layout.heap ? Math.min(caps.heapCap, most, 0x7fffffff) : 0;
+    const needShadow = layout.shadow ?? layout.heap;
+    const shadowWords = needShadow ? heapCap : 1;
     if (layout.heap && heap.length > heapCap) throw new GpuUnavailable(`${fn}: ${ERRORS[5]}`);
 
     const U = GPUBufferUsage;
@@ -380,7 +382,7 @@ function once(home, caps, seen, kernel, args, heap) {
     }
     for (const [name, words] of [
       ["tasks0", taskWords], ["tasks1", taskWords], ["nodes", nodeWords],
-      ...(layout.heap ? [["heap", heapCap], ["shadow", heapCap]] : []),
+      ...(layout.heap ? [["heap", heapCap], ["shadow", shadowWords]] : []),
     ]) {
       const old = home.buffers.get(name);
       const size = needSize(words);
@@ -402,7 +404,7 @@ function once(home, caps, seen, kernel, args, heap) {
     const counts = [0, 1].map((i) => room(`counts${i}`, 4, U.STORAGE | U.INDIRECT | U.COPY_SRC | U.COPY_DST));
     const nodes = room("nodes", nodeWords, U.STORAGE | U.COPY_SRC | U.COPY_DST);
     const items = layout.heap ? room("heap", heapCap, U.STORAGE | U.COPY_SRC | U.COPY_DST) : null;
-    const shadow = layout.heap ? room("shadow", heapCap, U.STORAGE | U.COPY_DST) : null;
+    const shadow = layout.heap ? room("shadow", shadowWords, U.STORAGE | U.COPY_DST) : null;
     const status = room("status", CTL + MAX_CHUNK, U.MAP_READ | U.COPY_DST);
     const bound = ({ buffer, size }, binding) => ({ binding, resource: { buffer, size } });
     // The second group reads what the first wrote, and the other way round.
@@ -432,7 +434,7 @@ function once(home, caps, seen, kernel, args, heap) {
     if (layout.heap) {
       if (heap.length > 0) queue.writeBuffer(items.buffer, 0, heap);
       if (items.size > 4 * heap.length) encoder.clearBuffer(items.buffer, 4 * heap.length, items.size - 4 * heap.length);
-      encoder.clearBuffer(shadow.buffer, 0, shadow.size);
+      if (needShadow) encoder.clearBuffer(shadow.buffer, 0, shadow.size);
     }
 
     let dispatches = 0;

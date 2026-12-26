@@ -153,7 +153,7 @@ const rustShow = (t: IrType, x: string): string =>
 
 /** What makes the arrays of the samples. With `flat`, a perfect one is a block of memory, as an argument from JavaScript is. */
 function rustMakers(ir: IrModule, flat: FlatArrays | undefined): string[] {
-  return ir.adts.filter((adt) => adt.fullName === "Array").map((adt) => {
+  return ir.adts.filter((adt) => !adt.typeParams?.length && adt.fullName === "Array").map((adt) => {
     const { shortName: name, ctors: [leaf, node] } = adt;
     const cell = leaf!.fields[0]!;
     const item = cell.type.kind === "Adt" ? cell.type.name : cell.type.kind === "Nat" ? "u64" : cell.type.kind === "Bool" ? "bool" : cell.type.kind === "F32" ? "f32" : "u32";
@@ -167,7 +167,7 @@ function rustMakers(ir: IrModule, flat: FlatArrays | undefined): string[] {
 function rustPrinters(ir: IrModule, flat?: FlatArrays): string {
   const f32 = "fn show_f32(x: &f32) -> String { if x.is_nan() { \"nan\".to_string() } else { x.to_bits().to_string() } }";
   const char = "fn show_char(x: u32) -> String { char::from_u32(x).map_or(0xFFFD, |c| c as u32).to_string() }";
-  return [f32, char, ...rustMakers(ir, flat), ...ir.adts.map((adt) => {
+  return [f32, char, ...rustMakers(ir, flat), ...ir.adts.filter((adt) => !adt.typeParams?.length).map((adt) => {
     const calls = applications(adt, ir);
     if (calls) {
       const own = adt.handle ? `${adt.shortName}::${adt.ctors[0]!.shortName}(id) => format!("${adt.shortName}({},)", id),` : "";

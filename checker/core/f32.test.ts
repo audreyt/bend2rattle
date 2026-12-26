@@ -103,6 +103,10 @@ test("Bend refuses forged proof files about F32", async () => {
       ["a NaN with other bits everywhere", (s) => s.replaceAll("1069547520", "2143289345"), /mean_f_literal/],
       ["the name of a row as a name of the file", (s) => s.replace(/Eq\{Ap\{Nm\{"f_neg"\}, Nm\{"a"\}\}, .*?\}\}\]/, 'Eq{Ap{Nm{"f_neg"}, Nm{"a"}}, Ap{Pa{Nm{"#neg"}}, Nm{"a"}}}]')
         .replaceAll(/f_neg a = \(b2r_float\.canonicalize \(b2r_float\.neg \(a\)\)\)/g, "f_neg a = (#neg) a"), /file_reads_ok/],
+      ["a let that shadows false around F32.abs", (s) => s
+        .replace(/Eq\{Ap\{Nm\{"f_abs"\}, Nm\{"a"\}\}, (Ap\{Nm\{"#abs"\}, Nm\{"a"\}\})\}/, 'Eq{Ap{Nm{"f_abs"}, Nm{"a"}}, Pa{Le{"false", None{}, Nm{"true"}, $1}}}')
+        .replaceAll("f_abs a = (b2r_float.with_sign false (a))", "f_abs a = (let false = true in (b2r_float.with_sign false (a)))"), /file_f32_names_ok/],
+      ["omitted definition in ranges_f32_ok", (s) => s.replace(/ranges_f32_ok\(spec\(\), \[[^\]]*\]\)/, "ranges_f32_ok(spec(), [])"), /file_ranges_ok/],
     ];
     for (const [label, forge, where] of forgeries) {
       const forged = forge(proof);

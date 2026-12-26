@@ -1,9 +1,35 @@
-import { stripPrefix, toAnttIdent, toSnakeIdent, type IrAdt, type IrAdtCtor, type IrDef, type IrExpr, type IrType } from "./ir.ts";
+import { instantiateType, stripPrefix, toAnttIdent, toSnakeIdent, typeMap, type IrAdt, type IrAdtCtor, type IrDef, type IrExpr, type IrType } from "./ir.ts";
 import { F32_OPERATIONS } from "./f32.ts";
 import { bits32 } from "./words.ts";
 import type { BendCtr, LoadedBendBundle, LTerm } from "./loader.ts";
-import { fieldNames, type StructuralNames } from "./names.ts";
+import { fieldNames, Names, type StructuralNames } from "./names.ts";
 import { Bend2RattleUnsupportedError as Unsupported } from "./unsupported.ts";
+
+export const TYPE_VAR_PREFIX = "#T:";
+
+export function typeVar(name: string): LTerm {
+  return { $: "Ref", k: `${TYPE_VAR_PREFIX}${name}` };
+}
+
+export function typeVarName(term: LTerm): string | undefined {
+  return term.$ === "Ref" && term.k.startsWith(TYPE_VAR_PREFIX) ? term.k.slice(TYPE_VAR_PREFIX.length) : undefined;
+}
+
+export function hasTypeVar(term: unknown): boolean {
+  if (Array.isArray(term)) return term.some(hasTypeVar);
+  if (typeof term !== "object" || term === null) return false;
+  if ("$" in term && term.$ === "Ref" && "k" in term && typeof term.k === "string") return term.k.startsWith(TYPE_VAR_PREFIX);
+  return Object.values(term).some(hasTypeVar);
+}
+
+/** A clean AnTT + Rust identifier for a type parameter binder. */
+export function claimTypeParam(raw: string, used: Names): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_]/g, "");
+  const base = cleaned && /^[A-Za-z]/.test(cleaned)
+    ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+    : "T";
+  return used.claim(base, "", 2);
+}
 
 // Structural mode gives every closed Bend type one target datatype. List,
 // String and Maybe are ordinary types here, as they are in Base, so a Base
@@ -148,8 +174,8 @@ export class StructuralTypes {
   readonly functionTypes = new Map<string, LTerm>();
   private readonly naming = new Set<string>();
   /** Types chosen by an index, such as Word(n), with the cases of each. */
-  private readonly families = new Map<string, readonly string[]>();
-  private readonly familyOf = new Map<string, string>();
+  readonly families = new Map<string, readonly string[]>();
+  readonly familyOf = new Map<string, string>();
   private readonly unions = new Map<string, Union>();
   private readonly recursive = new Set<string>();
   /** Field types before the constructor hides its type arguments. */
@@ -159,6 +185,7 @@ export class StructuralTypes {
   private readonly unchecked: IrAdt[] = [];
   readonly withoutValue = new Map<string, readonly IrAdtCtor[]>();
   private nesting = 0;
+  private freshLevel = 1_000_000;
 
   constructor(private readonly bundle: LoadedBendBundle, readonly names: StructuralNames) {
     const recursive = new Set<string>();
@@ -167,7 +194,10 @@ export class StructuralTypes {
       const body = bundle.bend.term_lower(def.v, 0);
       const refs = new Set<string>();
       collectNames(body, refs);
-      if (refs.has(name)) recursive.add(name);
+      if (refs.has(name)) {
+        recursive.add(name);
+        if (def.u) this.recursive.add(name);
+      }
       const { binders } = telescope(bundle.bend.term_lower(def.T, 0));
       if (binders.length === 0 || binders.some((b) => telescope(b.A).result.$ === "Typ")) continue;
       const cases = [...new Set(this.cases(body))];
@@ -256,7 +286,7 @@ export class StructuralTypes {
       if (this.families.has(head.k) || this.recursive.has(head.k) || (keepIO && head.k === "IO")) return term;
       const def = this.bundle.book.tlds[head.k];
       if (def?.$ === "Def" && def.v && this.isTypeLevel(head.k)) {
-        const unfolded = next(apply(this.bundle.bend.term_lower(def.v, 0), args));
+        const unfolded = next(apply(this.bundle.bend.term_lower(def.v, (this.freshLevel += 1000)), args));
         return isStuck(unfolded) ? term : unfolded;
       }
       if (def?.$ === "ADT" && args.length === 0) return { $: "ADT", k: head.k, x: [], r: [] };
@@ -366,6 +396,29 @@ export class StructuralTypes {
     return this.content(type, new Set()) === "proof";
   }
 
+  /** Whether a type carries no runtime data (only proofs, Unit, or Empty). */
+  isNonData(type: LTerm): boolean {
+    return this.content(type, new Set()) !== "data";
+  }
+
+  /** Whether `name` is a safe, branching or recursive value-indexed Type-level predicate (returning propositions / Unit / Empty, not data). */
+  isPredicateDef(name: string): boolean {
+    const def = this.bundle.book.tlds[name];
+    if (def?.$ !== "Def" || !def.v || def.x || def.u || !this.isTypeLevel(name)) return false;
+    const { binders } = telescope(this.bundle.bend.term_lower(def.T, 0));
+    if (!binders.length) return false;
+    if (binders.some((b) => b.q.$ === "None" || isStatic(b.A) || this.isFunction(b.A) || this.takesCallback(b.A))) return false;
+    const applied = apply(this.bundle.bend.term_lower(def.v, 0), binders.map(() => ANY));
+    if (!this.recursive.has(name) && !isStuck(this.normalize(applied))) return false;
+    return this.choices(applied).every((c) => this.content(c, new Set([name])) !== "data");
+  }
+
+  /** Whether `type` is an application of a value-indexed Type-level predicate. */
+  isPredicate(type: LTerm): boolean {
+    const { head, args } = unapply(type);
+    return head.$ === "Ref" && args.length > 0 && this.isPredicateDef(head.k);
+  }
+
   private content(type: LTerm, seen: Set<string>): "proof" | "data" | "nothing" {
     const normal = this.normalize(type);
     if (normal.$ === "Eql") return "proof";
@@ -472,8 +525,13 @@ export class StructuralTypes {
     const result = this.program(term);
     if (result) return this.names.type("IO program", "IO", [this.name(result, ctx)]);
     const type = this.normalize(term);
+    const tv = typeVarName(type);
+    if (tv) return tv;
     if (type.$ === "Ref" && type.k.startsWith("#Param")) return type.k.slice(1);
     if (type.$ === "All") {
+      if (hasTypeVar(type)) {
+        throw new Unsupported(ctx, "generic function type cannot be defunctionalized; specialize it to concrete types first");
+      }
       const key = JSON.stringify(type);
       if (this.naming.has(key)) throw new Unsupported(ctx, "function type unfolds into itself");
       this.naming.add(key);
@@ -512,6 +570,8 @@ export class StructuralTypes {
   private translate(term: LTerm, ctx: string): IrType {
     const result = this.program(term);
     const type = this.normalize(term);
+    const tv = typeVarName(type);
+    if (tv) return { kind: "TypeVar", name: tv };
     if (result || type.$ === "All") return this.given(term, ctx);
     const handle = this.handle(type);
     if (handle) {
@@ -553,7 +613,9 @@ export class StructuralTypes {
     }
     if (type.$ !== "ADT") throw new Unsupported(ctx, `no target type for ${this.show(type)}`);
     if (Object.hasOwn(NATIVE, type.k)) return NATIVE[type.k]!;
-    const suffix = this.typeArguments(type).map((a) => this.name(a, ctx)).join("");
+    const tArgs = this.typeArguments(type);
+    if (tArgs.some(hasTypeVar)) return this.registerGeneric(type, tArgs, ctx);
+    const suffix = tArgs.map((a) => this.name(a, ctx)).join("");
     return this.register(type.k, this.name(type, ctx), suffix, [type], ctx);
   }
 
@@ -564,7 +626,14 @@ export class StructuralTypes {
    */
   lacks(type: IrType, equation: boolean, seen = new Set<string>()): string | undefined {
     if (equation && type.kind === "F32") return "every NaN";
-    if (type.kind !== "Adt" || seen.has(type.name)) return;
+    if (type.kind !== "Adt") return;
+    if (type.typeArgs) {
+      for (const arg of type.typeArgs) {
+        const found = this.lacks(arg, equation, seen);
+        if (found) return found;
+      }
+    }
+    if (seen.has(type.name)) return;
     seen.add(type.name);
     const given = this.functionTypes.get(type.name);
     if (given) return `every value of ${this.show(given)}`;
@@ -574,6 +643,44 @@ export class StructuralTypes {
       for (const field of fields) {
         const found = this.lacks(field.type, equation, seen);
         if (found) return found;
+      }
+    }
+  }
+
+  /**
+   * What Rattle adds to a law binder's type that Bend forbids: an indexed datatype family
+   * (`Word(n)`), a tagged union over a dependent type-level definition (`Match(p, s)`), or
+   * a datatype whose constructors carry erased proposition/index constraints (`Expr<t>`).
+   * Quantifying over the widened type can turn a true Bend law into a false one in Rattle.
+   */
+  widens(term: LTerm, ctx: string, checkedIndices?: ReadonlySet<string>, seen = new Set<string>()): string | undefined {
+    const type = this.normalize(term);
+    if (this.program(term) || type.$ === "All" || this.handle(type) || type.$ === "Eql" || isStatic(type)) return;
+    const family = this.family(type);
+    if (family) return checkedIndices?.has(this.name(type, ctx)) ? undefined : `the indexed family ${family}`;
+    const union = this.union(type, ctx);
+    if (union) {
+      if (union.types.size > 1) return checkedIndices?.has(union.name) ? undefined : `the dependent type ${union.name}`;
+      for (const choice of union.types.values()) {
+        const inner = this.widens(choice, ctx, checkedIndices, seen);
+        if (inner) return inner;
+      }
+      return;
+    }
+    if (type.$ !== "ADT" || Object.hasOwn(NATIVE, type.k)) return;
+    const key = this.name(type, ctx);
+    if (seen.has(key)) return;
+    seen.add(key);
+    const ctors = this.declared(type.k);
+    for (const ctor of ctors) {
+      const fields = this.fields(ctor, type.x);
+      if (fields.some((f) => this.isProposition(f.A))) {
+        return `the erased constraint on ${ctor.k}`;
+      }
+      for (const f of fields) {
+        if (f.q.$ === "None" || isStatic(f.A) || this.isProposition(f.A)) continue;
+        const inner = this.widens(f.A, ctx, checkedIndices, seen);
+        if (inner) return inner;
       }
     }
   }
@@ -641,6 +748,62 @@ export class StructuralTypes {
     const answer = this.program(type);
     if (!answer) throw new Unsupported(ctx, `${name} is not an IO action`);
     return { label, params, answer: this.resolve(answer, ctx), arity: n };
+  }
+
+  /** A parametric datatype parameterized by its type arguments, used whenever an argument mentions a type variable. */
+  private registerGeneric(type: Extract<LTerm, { $: "ADT" }>, tArgs: readonly LTerm[], ctx: string): IrType {
+    const source = this.bundle.book.tlds[type.k];
+    if (source?.$ !== "ADT") throw new Unsupported(ctx, `type '${type.k}' has no constructors to translate`);
+    const { binders } = telescope(this.bundle.bend.term_lower(source.T, 0));
+    const resolvedArgs = tArgs.map((a) => this.resolve(a, ctx));
+    const name = this.names.type(`generic ${type.k}`, this.localName(type.k), []);
+    const result: IrType = { kind: "Adt", name, typeArgs: resolvedArgs };
+    if (this.adtByName.has(name)) return result;
+    const tpScope = this.names.typeParams([name]);
+    const typeParams: string[] = [];
+    const canonicalArgs: LTerm[] = binders.map((b, n) => {
+      if (this.typeBox(b.A, type.x[n])) {
+        throw new Unsupported(ctx, `generic type box in '${type.k}' is unsupported`);
+      }
+      if (telescope(b.A).result.$ === "Typ") {
+        const tp = claimTypeParam(b.k, tpScope);
+        typeParams.push(tp);
+        if (b.A.$ === "Typ") return typeVar(tp);
+        const fam = this.normalize(this.familyBody(b.A, type.x[n]!));
+        if (mentions(fam, ANY.i)) {
+          throw new Unsupported(ctx, `dependent type family in generic '${type.k}' is unsupported`);
+        }
+        return telescope(b.A).binders.reduceRight<LTerm>((f) => ({ $: "Lam", k: "_", i: -2, f }), typeVar(tp));
+      }
+      return ANY;
+    });
+    if (typeParams.length !== resolvedArgs.length) {
+      throw new Unsupported(ctx, `type parameter count mismatch for generic '${type.k}'`);
+    }
+    const ctors: StructuralCtor[] = [];
+    const adt: IrAdt = { fullName: type.k, shortName: name, kind: "enum", ctors, typeParams };
+    this.adtByName.set(name, adt);
+    for (const ctor of source.c) {
+      this.checkGrowth(type.k, ctor, canonicalArgs.length, ctx);
+      const fields: IrAdtCtor["fields"] = [];
+      const fieldScope = fieldNames();
+      let lost: string | undefined;
+      const erased: boolean[] = [];
+      const bindersC = this.fields(ctor, canonicalArgs);
+      for (const field of bindersC) {
+        const noData = isStatic(field.A) || this.isProof(field.A);
+        const gone = field.q.$ === "None" || noData;
+        if (gone && !noData) lost ??= field.k;
+        erased.push(gone);
+        if (gone) continue;
+        fields.push({ name: field.k, rustName: fieldScope.claim(toSnakeIdent(field.k)), type: this.resolve(field.A, `${name}.${ctor.k}.${field.k}`) });
+      }
+      const shortName = this.names.ctor(name, ctor.k, "");
+      ctors.push({ fullName: ctor.k, shortName, fields, erased, lost });
+    }
+    if (ctors.length === 1 && ctors[0]!.fields.length > 0) adt.kind = "struct";
+    this.unchecked.push(adt);
+    return result;
   }
 
   /** One datatype with the constructors of each source, whose arguments are left open if none are given. */
@@ -772,9 +935,13 @@ export class StructuralTypes {
       case "Adt": {
         if (seen.has(type.name)) return;
         const inner = new Set([...seen, type.name]);
-        for (const ctor of this.adtByName.get(type.name)?.ctors ?? []) {
-          const args = ctor.fields.map((f) => this.inhabitant(f.type, inner));
-          if (args.every((x) => x !== undefined)) return { kind: "Ctor", adt: type.name, ctor: ctor.shortName, args };
+        const adt = this.adtByName.get(type.name);
+        const tmap = adt?.typeParams && type.typeArgs ? typeMap(adt.typeParams, type.typeArgs) : new Map<string, IrType>();
+        for (const ctor of adt?.ctors ?? []) {
+          const args = ctor.fields.map((f) => this.inhabitant(instantiateType(f.type, tmap), inner));
+          if (args.every((x) => x !== undefined)) {
+            return { kind: "Ctor", adt: type.name, ctor: ctor.shortName, ...(type.typeArgs?.length && { typeArgs: type.typeArgs }), args };
+          }
         }
         return;
       }

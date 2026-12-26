@@ -6,7 +6,8 @@ import { Source, subst, TOO_LARGE, type Engine, type Term } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
 import { file } from "../pins.ts";
 import { arms, bind, cases, obligation, possible, reduce, select, type Scope } from "../clauses.ts";
-import { crateName, links } from "../contracts.ts";
+import { links } from "../contracts.ts";
+import { crateName } from "../crate.ts";
 import { action as resolveEffectAction } from "../effects.ts";
 import { infer } from "../primitives.ts";
 import { Reader } from "../reader.ts";
@@ -14,10 +15,11 @@ import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, type Range } from "./ranges.ts";
-import { typedConstructors, type CoreSpecPreloaded, type CoreSpecResult } from "./spec.ts";
+import { lawLimitRange, typedConstructors, type CoreSpecPreloaded, type CoreSpecResult } from "./spec.ts";
 import {
   bendList, collectDatas, collectDefs, collectTreeNames, containerTypes, emitTrieHelper,
-  emitWholeFileProofs, FallbackReason, findLargeNumeral, hasEl, isStrHelperDef,
+  emitWholeFileProofs, FallbackReason, findLargeNumeral, hasEl, hasMultilineStep,
+  isLawLimitHelper, isStrHelperDef, MAX_CORE_SPEC_BYTES,
   parseSpecFile, peelPa, quote, renderArmsAst, renderTree, RULE, signatureTypes,
   stripLeadingImportBase, treeHasSucApp, U64_LIMIT, unwindLhs,
   type DataAst, type DefAst, type SpecFileAst, type Tree,
@@ -25,6 +27,7 @@ import {
   splitCommas,
 } from "./spec_common.ts";
 import { Guards } from "./guard_proofs.ts";
+import { kernelProofs } from "./kernel_items.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
@@ -1030,6 +1033,19 @@ function renderGuardExpr(
   fnCallMap: Map<string, string>,
   guardSet: Set<string>,
 ): string {
+  const isBinTree = (u: Tree): boolean => {
+    const p = peelPa(u);
+    if (p.k === "Nm") return varTypes.get(p.s) === "B.Bin";
+    if (p.k === "Nu") return p.s.length > 4;
+    if (p.k === "Op") return isBinTree(p.x) || isBinTree(p.y);
+    return false;
+  };
+  const asBin = (u: Tree) => {
+    const p = peelPa(u);
+    if (p.k === "Nu") return p.s.length <= 4 ? `B.nat_to_bin(${p.s}n)` : `B.dec_to_bin(${quote(p.s)})`;
+    const r = renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
+    return isBinTree(u) ? r : `B.nat_to_bin(${r})`;
+  };
   switch (t.k) {
     case "Pa": return renderGuardExpr(t.t, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet);
     case "Nu": return `${t.s}n`;
@@ -1049,6 +1065,10 @@ function renderGuardExpr(
     case "Op": {
       const opInfo = OPERATORS[t.o];
       if (!opInfo) throw new FallbackReason(`unsupported guard operator ${t.o}`);
+      if (opInfo[1] === "Num" && (isBinTree(t.x) || isBinTree(t.y))) {
+        const binOp = `B.bin_${opInfo[0].slice(4)}`;
+        return `${binOp}(${asBin(t.x)}, ${asBin(t.y)})`;
+      }
       return `${opInfo[0]}(${renderGuardExpr(t.x, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(t.y, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
     }
     case "Ap":
@@ -1064,7 +1084,12 @@ function renderGuardExpr(
       if (h === "ltb" && xs.length === 2) {
         const rhs = peelPa(xs[1]!);
         if (rhs.k === "Nu" && rhs.s === U64_LIMIT) {
-          return `B.fits_u64(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+          return isBinTree(xs[0]!)
+            ? `B.fits_u64_bin(${asBin(xs[0]!)})`
+            : `B.fits_u64(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+        }
+        if (isBinTree(xs[0]!) || isBinTree(xs[1]!)) {
+          return `B.bin_is_lt(${asBin(xs[0]!)}, ${asBin(xs[1]!)})`;
         }
         return `Nat.is_lt(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[1]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
       }
@@ -1506,29 +1531,34 @@ function emitUnusedBranchGuardRejects(
 // 9. Encoding / Decoding expression helpers.
 // ---------------------------------------------------------------------------
 
-function encFor(bendType: string, anttType: string, typeByAnTT: Map<string, ExtTypeInfo>): string | null {
-  if (bendType === "U32") return "U32.to_nat";
-  if (bendType === "Char") return "char_to_nat";
+function encFor(bendType: string, anttType: string, typeByAnTT: Map<string, ExtTypeInfo>, usesBig = false): string | null {
+  if (bendType === "U32") return usesBig ? "B.u32_to_bin" : "U32.to_nat";
+  if (bendType === "Char") return usesBig ? "B.char_to_bin" : "char_to_nat";
   return typeByAnTT.get(anttType)?.encName ?? null;
 }
 
-function decFor(bendType: string, anttType: string, typeByAnTT: Map<string, ExtTypeInfo>): string | null {
-  if (bendType === "U32") return "U32.from_nat";
-  if (bendType === "Char") return "char_from_nat";
+function decFor(bendType: string, anttType: string, typeByAnTT: Map<string, ExtTypeInfo>, usesBig = false): string | null {
+  if (bendType === "U32") return usesBig ? "B.u32_from_bin" : "U32.from_nat";
+  if (bendType === "Char") return usesBig ? "B.char_from_bin" : "char_from_nat";
   return typeByAnTT.get(anttType)?.decName ?? null;
 }
 
-function decEncFor(bendType: string, anttType: string, typeByAnTT: Map<string, ExtTypeInfo>): string | null {
-  if (bendType === "U32") return "u32_from_to";
-  if (bendType === "Char") return "char_from_to";
+function decEncFor(bendType: string, anttType: string, typeByAnTT: Map<string, ExtTypeInfo>, usesBig = false): string | null {
+  if (bendType === "U32") return usesBig ? "UL.u32_from_to_bin" : "u32_from_to";
+  if (bendType === "Char") return usesBig ? "UL.char_from_to_bin" : "char_from_to";
   return typeByAnTT.get(anttType)?.decEncName ?? null;
+}
+
+function codeFor(bendType: string, anttType: string, model: Pick<CrateModel, "typeByAnTT" | "usesBig">): string {
+  if (model.usesBig && (bendType === "U32" || bendType === "Char")) return "Big";
+  return model.typeByAnTT.get(anttType)!.code;
 }
 
 /** The functions and requests of the crate, with the arguments that the table decodes and Bend cannot see through. */
 function calleesOf(model: CrateModel): Map<string, Callee[]> {
   const out = new Map<string, Callee[]>();
   const slot = (bend: string, antt: string) =>
-    encFor(bend, antt, model.typeByAnTT) && decFor(bend, antt, model.typeByAnTT) && decEncFor(bend, antt, model.typeByAnTT) ? { bend, antt } : null;
+    encFor(bend, antt, model.typeByAnTT, model.usesBig) && decFor(bend, antt, model.typeByAnTT, model.usesBig) && decEncFor(bend, antt, model.typeByAnTT, model.usesBig) ? { bend, antt } : null;
   const add = (name: string, shape: Callee) => out.set(name, [...out.get(name) ?? [], shape]);
   for (const f of model.fns) {
     const antts = f.catFn.def.types;
@@ -1561,17 +1591,18 @@ function rewriteArguments(
     const shift = (p: number, end: boolean) => done.reduce((n, d) => n + (d.from <= p ? d.open : 0) + ((end ? d.to < p : d.to <= p) ? d.close : 0), p);
     const [from, to] = [shift(a.from, false), shift(a.to, true)];
     const inner = now.slice(from, to);
-    const open = `${decFor(a.bend, a.antt, model.typeByAnTT)}(${encFor(a.bend, a.antt, model.typeByAnTT)}(`;
-    steps.push(`%${decEncFor(a.bend, a.antt, model.typeByAnTT)}(${inner}) : ${motive(`${now.slice(0, from)}_${now.slice(to)}`)}`);
+    const open = `${decFor(a.bend, a.antt, model.typeByAnTT, model.usesBig)}(${encFor(a.bend, a.antt, model.typeByAnTT, model.usesBig)}(`;
+    steps.push(`%${decEncFor(a.bend, a.antt, model.typeByAnTT, model.usesBig)}(${inner}) : ${motive(`${now.slice(0, from)}_${now.slice(to)}`)}`);
     now = `${now.slice(0, from)}${open}${inner}))${now.slice(to)}`;
     done.push({ from: a.from, to: a.to, open: open.length, close: 2 });
   }
   return now;
 }
 
-function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Map<string, string>): string {
-  if (t.k === "Pa") return renderLitValue(t.t, ctorByAnTT, litVals);
+function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Map<string, string>, expectedCode = "Num"): string {
+  if (t.k === "Pa") return renderLitValue(t.t, ctorByAnTT, litVals, expectedCode);
   if (t.k === "Nu") {
+    if (expectedCode === "Big") return t.s.length <= 4 ? `B.nat_to_bin(${t.s}n)` : `B.dec_to_bin(${quote(t.s)})`;
     if (t.s.length > 5) throw new FallbackReason(`large numeral (${t.s}) in literal`);
     return `${t.s}n`;
   }
@@ -1590,7 +1621,7 @@ function renderLitValue(t: Tree, ctorByAnTT: Map<string, CtorEntry>, litVals: Ma
     if (cur.k !== "Nm") throw new FallbackReason("non-name head in literal");
     const c = ctorByAnTT.get(cur.s);
     if (!c || c.args.length !== xs.length) throw new FallbackReason(`unknown constructor ${cur.s} in literal`);
-    return `${c.elCtor}{${xs.map((a) => renderLitValue(a, ctorByAnTT, litVals)).join(", ")}}`;
+    return `${c.elCtor}{${xs.map((a, i) => renderLitValue(a, ctorByAnTT, litVals, c.args[i]!)).join(", ")}}`;
   }
   throw new FallbackReason(`unsupported literal kind ${t.k}`);
 }
@@ -1870,6 +1901,7 @@ interface CrateModel {
   defsByName: Map<string, DefAst>;
   usesF32Pass: boolean;
   usesU32OrChar: boolean;
+  usesBig: boolean;
   hasHidden: boolean;
 }
 
@@ -1962,18 +1994,17 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       throw new FallbackReason(`F32 float operation (${n})`);
     }
   }
+  let usesBig = false;
   for (const d of allDefs) {
-    if (isStrHelperDef(d)) continue;
+    if (isStrHelperDef(d) || (isLawLimitHelper(d.name) && !calledNames.has(d.name))) continue;
     if (catalog.specs.guards.has(d.name)) continue;
     for (const eq of d.eqs) {
-      // `parse_num` reads a longer numeral as a binary number, and the types here have only Nat.
       const big = findLargeNumeral(eq.r, 9_999n);
       if (big !== null) {
-        throw new FallbackReason(
-          big === "4294967296" || big === "4294967295"
-            ? `U32 wrap arithmetic (${big} in ${d.name})`
-            : `large numeral (${big} in ${d.name})`,
-        );
+        if (big === "4294967296" || big === "4294967295") {
+          throw new FallbackReason(`U32 wrap arithmetic (${big} in ${d.name})`);
+        }
+        usesBig = true;
       }
     }
     if (d.name.startsWith("U32_") && (d.name.includes("word") || d.name.includes("Word"))) {
@@ -2499,8 +2530,10 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       for (const f of v.fields) {
         if (f.erased || f.proof) { hasHiddenOrProof = true; continue; }
         const ft = normBendType(f.type);
-        if (ft.startsWith("Word(")) throw new FallbackReason(`Word(n) in ${anttType}.${v.tag}`);
         const anttF = liveAnTTs[li++]!;
+        if (ft.startsWith("Word(") || ft.startsWith("Word.") || anttF === "Word") {
+          throw new FallbackReason(`Word(n) in ${anttType}.${v.tag}`);
+        }
         const fTi = typeByAnTT.get(anttF);
         if (ft === "U32" || ft === "Char") hasLossyField = true;
         if (fTi) {
@@ -2544,6 +2577,12 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
   }
 
   const typeByCode = new Map(types.map((t) => [t.code, t]));
+  typeByCode.set("Big", {
+    code: "Big", antt: "ℕ", bend: "B.Bin", elType: "B.Bin", kind: "prim",
+    mirrored: false, isData: true, isDataHandle: false, hasHandleCtor: false, handleCtorAnTT: null, localCtors: [],
+    encName: null, decName: null, decEncName: null, canReify: false, variants: [],
+    indexParams: [], familyParamType: null, familyCases: [], depSigmaKind: null, depSigmaExtra: null,
+  });
 
   // Build constructors table.
   const ctors: CtorEntry[] = [
@@ -2556,12 +2595,15 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
     if (info.kind === "prim") continue;
     const schema = catalog.data.get(info.antt)!;
     for (const [tag, flds] of schema.entries()) {
-      const argCodes = flds.map((ft) => {
+      const vMatch = info.variants.find((v) => v.antt === tag);
+      const argCodes = flds.map((ft, idx) => {
+        if (usesBig && vMatch && (vMatch.liveFieldBends[idx] === "U32" || vMatch.liveFieldBends[idx] === "Char")) {
+          return "Big";
+        }
         const ti = typeByAnTT.get(ft);
         if (!ti) throw new FallbackReason(`unknown field type ${ft} in ${info.antt}.${tag}`);
         return ti.code;
       });
-      const vMatch = info.variants.find((v) => v.antt === tag);
       ctors.push({
         antt: tag,
         bend: vMatch?.bend ?? tag,
@@ -2687,22 +2729,52 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       }
     }
     steps.set(info.antt, { stepAnTT: info.antt, resAnTT, resBend: exactResBend, isIO, useElReturn, actions });
+    if (usesBig) {
+      for (const act of actions) {
+        const ce = ctorByAnTT.get(act.ctorAnTT);
+        if (!ce) continue;
+        if (act.kind === "halt" || act.kind === "exit") {
+          ce.args[0] = "Big";
+        } else if (act.kind === "emit" && (exactResBend === "U32" || exactResBend === "Char")) {
+          ce.args[0] = "Big";
+        } else if (act.kind === "continue" && act.framesAnTT) {
+          const fb = frames.get(act.framesAnTT)?.ansBend;
+          if (fb === "U32" || fb === "Char") ce.args[0] = "Big";
+        } else if (act.kind === "io_effect" && act.liveArgBends) {
+          for (let i = 0; i < act.liveArgBends.length; i++) {
+            if (act.liveArgBends[i] === "U32" || act.liveArgBends[i] === "Char") ce.args[i] = "Big";
+          }
+        } else if (act.kind === "call_handle" && act.callArgBends) {
+          let li = 0;
+          for (const pt of act.callArgBends) {
+            if (pt.startsWith("{")) continue;
+            if (pt === "U32" || pt === "Char") ce.args[1 + li] = "Big";
+            li++;
+          }
+        }
+      }
+    }
   }
 
   // Collect program functions.
+  const normAlias = (t: string, bound: string[]) => {
+    try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
+  };
   const fns: FnEntry[] = [];
   for (const [anttName, fn] of catalog.functions.entries()) {
+    const bound = fn.params.map((p) => p.name);
     const liveParams = fn.params.filter((p) => !p.erased && !p.proof && !fn.fixed.has(p.name));
-    const liveParamTypes = liveParams.map((p) => normBendType(p.type));
+    const liveParamTypes = liveParams.map((p) => normAlias(p.type, bound));
     for (const pt of liveParamTypes) {
       if (pt.startsWith("Word(")) throw new FallbackReason(`Word(n) param in ${anttName}`);
       if (pt.startsWith("IO.OP<")) throw new FallbackReason(`direct IO.OP param in ${anttName}`);
     }
-    const resBend = normBendType(fn.result);
+    const resBend = normAlias(fn.result, bound);
     if (resBend.startsWith("Word(")) throw new FallbackReason(`Word(n) result in ${anttName}`);
     if (resBend.startsWith("IO.OP<")) throw new FallbackReason(`direct IO.OP result in ${anttName}`);
     const argAnTTs = fn.def.types.slice(0, -1);
-    const argCodes = argAnTTs.map((t) => {
+    const argCodes = argAnTTs.map((t, i) => {
+      if (usesBig && (liveParamTypes[i] === "U32" || liveParamTypes[i] === "Char")) return "Big";
       const ti = typeByAnTT.get(t);
       if (!ti) throw new FallbackReason(`unknown arg type ${t} in ${anttName}`);
       return ti.code;
@@ -2710,6 +2782,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
     const resAnTT = fn.def.types.at(-1)!;
     const resTi = typeByAnTT.get(resAnTT);
     if (!resTi) throw new FallbackReason(`unknown result type ${resAnTT} in ${anttName}`);
+    const resultCode = usesBig && (resBend === "U32" || resBend === "Char") ? "Big" : resTi.code;
     if (
       fn.params.some((p) => new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resBend)) &&
       resTi.kind !== "family" && resTi.kind !== "indexed" && !resTi.depSigmaKind
@@ -2732,7 +2805,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       liveParamTypes,
       argCodes,
       resultBend: resBend,
-      resultCode: resTi.code,
+      resultCode,
       resultAnTT: resAnTT,
       frame: fn.frame,
       catFn: fn,
@@ -2779,7 +2852,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
   const thenHelpers: ThenHelperEntry[] = [];
 
   for (const d of allDefs) {
-    if (isStrHelperDef(d)) continue;
+    if (isStrHelperDef(d) || (isLawLimitHelper(d.name) && !calledNames.has(d.name))) continue;
     if (fnByAnTT.has(d.name)) continue;
     const genOrigin = catalog.generated.get(d.name);
     if (genOrigin && /^(resume|apply|start)\./.test(genOrigin)) continue;
@@ -2787,7 +2860,9 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       const m = /^(.+?)_fits(?:_here)*$/.exec(d.name);
       const target = m?.[1];
       const argAnTTs = d.sig.slice(0, -1);
-      const argCodes = argAnTTs.map((a) => {
+      const targetFn = target ? fnByAnTT.get(target) : undefined;
+      const argCodes = argAnTTs.map((a, i) => {
+        if (usesBig && targetFn && targetFn.argCodes[i] === "Big") return "Big";
         const ti = typeByAnTT.get(a);
         if (!ti) throw new FallbackReason(`unknown guard arg type ${a} in ${d.name}`);
         return ti.code;
@@ -2806,9 +2881,11 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       const resAnTT = d.sig[0]!;
       const resTi = typeByAnTT.get(resAnTT);
       if (!resTi) throw new FallbackReason(`unknown lit type ${resAnTT}`);
-      const valExpr = renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals);
+      const isBigLit = usesBig && resTi.code === "Num" && findLargeNumeral(d.eqs[0]!.r, 9_999n) !== null;
+      const resCode = isBigLit ? "Big" : resTi.code;
+      const valExpr = renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals, resCode);
       litVals.set(d.name, valExpr);
-      lits.push({ antt: d.name, resAnTT, resCode: resTi.code, valExpr });
+      lits.push({ antt: d.name, resAnTT, resCode, valExpr });
       continue;
     }
     if (d.name.startsWith("hide_") && d.sig.length === 2 && d.sig[1] === "ListHidden" && d.sig[0]!.startsWith("List")) {
@@ -2884,7 +2961,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
 
   return {
     types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers,
-    steps, afters, frames, closures, defsByName, usesF32Pass, usesU32OrChar,
+    steps, afters, frames, closures, defsByName, usesF32Pass, usesU32OrChar, usesBig,
     hasHidden: typeByAnTT.has("Hidden"),
   };
 }
@@ -2999,8 +3076,8 @@ function collectCrateHandleParams(model: CrateModel, catalog: Catalog): {
 function simpleDecodeExpr(varExpr: string, bendType: string, antt: string, model: CrateModel): string | null {
   const ti = model.typeByAnTT.get(antt);
   if (!ti) return null;
-  if (bendType === "U32") return `U32.from_nat(${varExpr})`;
-  if (bendType === "Char") return `char_from_nat(${varExpr})`;
+  if (bendType === "U32") return `${model.usesBig ? "B.u32_from_bin" : "U32.from_nat"}(${varExpr})`;
+  if (bendType === "Char") return `${model.usesBig ? "B.char_from_bin" : "char_from_nat"}(${varExpr})`;
   if (!ti.mirrored) return varExpr;
   if (ti.decName) return `${ti.decName}(${varExpr})`;
   if ((ti.kind === "fn" || ti.kind === "io") && !ti.hasHandleCtor) return `dec_${antt}(${varExpr})`;
@@ -3122,7 +3199,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
   const mirrorDefs: string[] = [];
   const mirrorLemmas: string[] = [];
 
-  if (model.usesU32OrChar) {
+  if (model.usesU32OrChar && !model.usesBig) {
     mirrorDefs.push(
       "def char_to_nat(c: Char) -> Nat:\n  match c:\n    case Chr{u}: U32.to_nat(u)\n",
       "def char_from_nat(n: Nat) -> Char:\n  Chr{U32.from_nat(n)}\n",
@@ -3134,7 +3211,10 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
     const schema = catalog.data.get(info.antt)!;
     mirrorDefs.push(`type ${info.elType} is Data:`);
     for (const [tag, fieldAnTTs] of schema.entries()) {
-      const flds = fieldAnTTs.map((ft, i) => `f${i}: ${model.typeByAnTT.get(ft)!.elType}`).join(", ");
+      const ce = model.ctorByAnTT.get(tag);
+      const flds = (ce ? ce.args : fieldAnTTs.map((ft) => model.typeByAnTT.get(ft)!.code))
+        .map((ac, i) => `f${i}: ${model.typeByCode.get(ac)!.elType}`)
+        .join(", ");
       mirrorDefs.push(`  M_${tag}{${flds}}`);
     }
     mirrorDefs.push("");
@@ -3164,7 +3244,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
             const idxPass = fTi.indexParams.map((_, k) => subArgs[k]!).join(", ");
             liveExprs.push(`${fTi.encName}(${idxPass}, a${i})`);
           } else {
-            const enc = encFor(fb, ft, model.typeByAnTT);
+            const enc = encFor(fb, ft, model.typeByAnTT, model.usesBig);
             liveExprs.push(enc ? `${enc}(a${i})` : `a${i}`);
           }
         }
@@ -3178,7 +3258,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
       const fnName = info.bend.slice(0, info.bend.indexOf("("));
       mirrorDefs.push(`def ${info.encName}(b: ${info.familyParamType}, x: ${fnName}(b)) -> ${info.elType}:\n  match b:`);
       for (const fc of info.familyCases) {
-        const enc = encFor(fc.fieldBend, fc.fieldAnTT, model.typeByAnTT);
+        const enc = encFor(fc.fieldBend, fc.fieldAnTT, model.typeByAnTT, model.usesBig);
         const body = enc ? `${enc}(x)` : "x";
         mirrorDefs.push(`    case ${fc.idxPat}:\n      M_${fc.ctorAnTT}{${body}}`);
       }
@@ -3194,7 +3274,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
         const boundVar = /^&(\w+):/.exec(info.bend)?.[1];
         const extras = [...new Set(freeVars.filter((v) => v !== boundVar && !/^\d+n$/.test(v)))];
         const extraParams = extras.map((v) => `-${v}: Nat`).join(", ");
-        const enc = encFor(ex.valType!, ex.valAnTT!, model.typeByAnTT);
+        const enc = encFor(ex.valType!, ex.valAnTT!, model.typeByAnTT, model.usesBig);
         const valExpr = enc ? `${enc}(a0)` : "a0";
         mirrorDefs.push(
           `def ${info.encName}(${extraParams ? extraParams + ", " : ""}x: ${info.bend}) -> ${info.elType}:\n  match x:\n    case Tuple{a0, _}:\n      M_${ex.ctorAnTT}{${valExpr}}\n`,
@@ -3223,7 +3303,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
           const ft = v.liveFieldAnTTs[li]!;
           const fb = v.liveFieldBends[li]!;
           li++;
-          const enc = encFor(fb, ft, model.typeByAnTT);
+          const enc = encFor(fb, ft, model.typeByAnTT, model.usesBig);
           liveExprs.push(enc ? `${enc}(a${i})` : `a${i}`);
         }
         mirrorDefs.push(`    case ${v.bend}{${patVars}}:\n      M_${v.antt}{${liveExprs.join(", ")}}`);
@@ -3235,7 +3315,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
         for (const v of info.variants) {
           const patVars = v.liveFieldAnTTs.map((_, i) => `a${i}`).join(", ");
           const bendExprs = v.liveFieldAnTTs.map((ft, i) => {
-            const dec = decFor(v.liveFieldBends[i]!, ft, model.typeByAnTT);
+            const dec = decFor(v.liveFieldBends[i]!, ft, model.typeByAnTT, model.usesBig);
             return dec ? `${dec}(a${i})` : `a${i}`;
           });
           mirrorDefs.push(`    case M_${v.antt}{${patVars}}:\n      ${v.bend}{${bendExprs.join(", ")}}`);
@@ -3303,13 +3383,13 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
             lem.push(`    case ${v.bend}{${patVars}}:`);
             const lhsFields = v.liveFieldAnTTs.map((ft, i) => {
               const fb = v.liveFieldBends[i]!;
-              const enc = encFor(fb, ft, model.typeByAnTT);
-              const dec = decFor(fb, ft, model.typeByAnTT);
+              const enc = encFor(fb, ft, model.typeByAnTT, model.usesBig);
+              const dec = decFor(fb, ft, model.typeByAnTT, model.usesBig);
               return enc && dec ? `${dec}(${enc}(a${i}))` : `a${i}`;
             });
             const rhsFields = v.liveFieldAnTTs.map((_, i) => `a${i}`);
             for (let i = 0; i < v.liveFieldAnTTs.length; i++) {
-              const de = decEncFor(v.liveFieldBends[i]!, v.liveFieldAnTTs[i]!, model.typeByAnTT);
+              const de = decEncFor(v.liveFieldBends[i]!, v.liveFieldAnTTs[i]!, model.typeByAnTT, model.usesBig);
               if (!de) continue;
               const motiveRhs = rhsFields.map((e, j) => (j === i ? "_" : e)).join(", ");
               lem.push(`      %${de}(a${i}) : {${v.bend}{${lhsFields.join(", ")}} == ${v.bend}{${motiveRhs}} : ${info.bend}}`);
@@ -3337,10 +3417,12 @@ function expandEncPattern(
   model: CrateModel,
 ): string {
   const trimmed = pat.trim();
-  if (bendType === "U32") return `U32.to_nat(${trimmed})`;
+  if (bendType === "U32") return `${model.usesBig ? "B.u32_to_bin" : "U32.to_nat"}(${trimmed})`;
   if (bendType === "Char") {
-    if (trimmed.startsWith("Chr{") && trimmed.endsWith("}")) return `U32.to_nat(${trimmed.slice(4, -1).trim()})`;
-    return `char_to_nat(${trimmed})`;
+    if (trimmed.startsWith("Chr{") && trimmed.endsWith("}")) {
+      return `${model.usesBig ? "B.u32_to_bin" : "U32.to_nat"}(${trimmed.slice(4, -1).trim()})`;
+    }
+    return `${model.usesBig ? "B.char_to_bin" : "char_to_nat"}(${trimmed})`;
   }
   const ti = model.typeByCode.get(code)!;
   if (!ti.encName) return trimmed;
@@ -3447,11 +3529,16 @@ function rewriteEqualitySteps(
     return entries !== undefined && entries.some((e) => fnSpecNames.has(e.antt));
   };
 
-  // First rewrite any direct `dec_T(enc_T(x))` or `U32.from_nat(U32.to_nat(x))` or `char_from_nat(char_to_nat(x))`
-  const roundtrips: [string, string, string][] = [
-    ["U32.from_nat(U32.to_nat(", "))", "u32_from_to"],
-    ["char_from_nat(char_to_nat(", "))", "char_from_to"],
-  ];
+  // First rewrite any direct `dec_T(enc_T(x))` or `U32`/`Char` roundtrips
+  const roundtrips: [string, string, string][] = model.usesBig
+    ? [
+        ["B.u32_from_bin(B.u32_to_bin(", "))", "UL.u32_from_to_bin"],
+        ["B.char_from_bin(B.char_to_bin(", "))", "UL.char_from_to_bin"],
+      ]
+    : [
+        ["U32.from_nat(U32.to_nat(", "))", "u32_from_to"],
+        ["char_from_nat(char_to_nat(", "))", "char_from_to"],
+      ];
   for (const ti of model.types) {
     if (ti.decName && ti.encName && ti.decEncName) {
       roundtrips.push([`${ti.decName}(${ti.encName}(`, "))", ti.decEncName]);
@@ -3547,24 +3634,88 @@ function rewriteEqualitySteps(
         continue;
       }
     }
-    const u32Cmps: [string, string, (a: string, b: string) => string][] = [
-      ["U32.is_eq", "u32_is_eq_nat", (a, b) => `Nat.is_eq(U32.to_nat(${a}), U32.to_nat(${b}))`],
-      ["U32.is_lt", "u32_is_lt_nat", (a, b) => `Nat.is_lt(U32.to_nat(${a}), U32.to_nat(${b}))`],
-      ["U32.is_le", "u32_is_le_nat", (a, b) => `Nat.is_le(U32.to_nat(${a}), U32.to_nat(${b}))`],
-      ["U32.is_gt", "u32_is_gt_nat", (a, b) => `Nat.is_lt(U32.to_nat(${b}), U32.to_nat(${a}))`],
-      ["U32.is_ge", "u32_is_ge_nat", (a, b) => `Nat.is_le(U32.to_nat(${b}), U32.to_nat(${a}))`],
-      ["U32.cmp", "u32_cmp_cond", (a, b) => `Bool.pick(Cmp, Nat.is_lt(U32.to_nat(${a}), U32.to_nat(${b})), LT{}, Bool.pick(Cmp, Nat.is_eq(U32.to_nat(${a}), U32.to_nat(${b})), EQ{}, GT{}))`],
-      ["Char.is_eq", "char_is_eq_nat", (a, b) => `Nat.is_eq(char_to_nat(${a}), char_to_nat(${b}))`],
-    ];
-    for (const [opName, lem, expand] of u32Cmps) {
-      if (isCalledCrateFn(opName)) continue;
-      const hit = findCall(rhs, opName);
-      if (hit && hit[1].length === 2) {
-        const [before, [a, b], after] = hit;
-        steps.push(`%${lem}(${a}, ${b}) : ${makeMotive(`${before}_${after}`)}`);
-        rhs = `${before}${expand(a!, b!)}${after}`;
-        changed = true;
-        break;
+    if (model.usesBig) {
+      while (true) {
+        const idx = rhs.indexOf("B.char_to_bin(Chr{");
+        if (idx < 0) break;
+        let depth = 0, endBrace = -1;
+        for (let j = idx + "B.char_to_bin(Chr".length; j < rhs.length; j++) {
+          if (rhs[j] === "{") depth++;
+          else if (rhs[j] === "}") { depth--; if (depth === 0) { endBrace = j; break; } }
+        }
+        if (endBrace < 0 || rhs[endBrace + 1] !== ")") break;
+        const inner = rhs.slice(idx + "B.char_to_bin(Chr{".length, endBrace).trim();
+        rhs = `${rhs.slice(0, idx)}B.u32_to_bin(${inner})${rhs.slice(endBrace + 2)}`;
+      }
+      if (!isCalledCrateFn("Char.from_u32")) {
+        while (true) {
+          const idx = rhs.indexOf("B.char_to_bin(Char.from_u32(");
+          if (idx < 0) break;
+          const inner = findCall(rhs.slice(idx + "B.char_to_bin(".length), "Char.from_u32");
+          if (!inner || inner[1].length !== 1 || !inner[2].startsWith(")")) break;
+          rhs = `${rhs.slice(0, idx)}B.u32_to_bin(${inner[1][0]})${inner[2].slice(1)}`;
+        }
+      }
+      if (!isCalledCrateFn("Char.to_u32")) {
+        const idx = rhs.indexOf("B.u32_to_bin(Char.to_u32(");
+        if (idx >= 0) {
+          const inner = findCall(rhs.slice(idx + "B.u32_to_bin(".length), "Char.to_u32");
+          if (inner && inner[1].length === 1 && inner[2].startsWith(")")) {
+            const [cArg] = inner[1];
+            const before = rhs.slice(0, idx);
+            const after = inner[2].slice(1);
+            const orig = `B.u32_to_bin(Char.to_u32(${cArg}))`;
+            const expanded = `B.char_to_bin(${cArg})`;
+            steps.push(`%sym(B.Bin, ${orig}, ${expanded}, UL.char_to_u32_bin(${cArg})) : ${makeMotive(`${before}_${after}`)}`);
+            rhs = `${before}${expanded}${after}`;
+            changed = true;
+            continue;
+          }
+        }
+      }
+      const u32BinCmps: [string, number, string, string, (args: string[]) => string][] = [
+        ["U32.is_eq", 2, "Bool", "UL.u32_is_eq_bin", ([a, b]) => `B.bin_is_eq(B.u32_to_bin(${a}), B.u32_to_bin(${b}))`],
+        ["U32.is_lt", 2, "Bool", "UL.u32_is_lt_bin", ([a, b]) => `B.bin_is_lt(B.u32_to_bin(${a}), B.u32_to_bin(${b}))`],
+        ["U32.is_le", 2, "Bool", "UL.u32_is_le_bin", ([a, b]) => `B.bin_is_le(B.u32_to_bin(${a}), B.u32_to_bin(${b}))`],
+        ["U32.is_gt", 2, "Bool", "UL.u32_is_gt_lt_bin", ([a, b]) => `B.bin_is_lt(B.u32_to_bin(${b}), B.u32_to_bin(${a}))`],
+        ["U32.is_ge", 2, "Bool", "UL.u32_is_ge_le_bin", ([a, b]) => `B.bin_is_le(B.u32_to_bin(${b}), B.u32_to_bin(${a}))`],
+        ["U32.is_zero", 1, "Bool", "UL.u32_is_zero_bin", ([a]) => `B.bin_is_eq(B.u32_to_bin(${a}), B.bin_zero())`],
+        ["U32.cmp", 2, "Cmp", "UL.u32_cmp_cond_bin", ([a, b]) => `Bool.pick(Cmp, B.bin_is_lt(B.u32_to_bin(${a}), B.u32_to_bin(${b})), LT{}, Bool.pick(Cmp, B.bin_is_eq(B.u32_to_bin(${a}), B.u32_to_bin(${b})), EQ{}, GT{}))`],
+        ["Char.is_eq", 2, "Bool", "UL.char_is_eq_bin", ([a, b]) => `B.bin_is_eq(B.char_to_bin(${a}), B.char_to_bin(${b}))`],
+      ];
+      for (const [opName, arity, resTy, lem, expand] of u32BinCmps) {
+        if (isCalledCrateFn(opName)) continue;
+        const hit = findCall(rhs, opName);
+        if (hit && hit[1].length === arity) {
+          const [before, callArgs, after] = hit;
+          const orig = `${opName}(${callArgs.join(", ")})`;
+          const expanded = expand(callArgs);
+          steps.push(`%sym(${resTy}, ${orig}, ${expanded}, ${lem}(${callArgs.join(", ")})) : ${makeMotive(`${before}_${after}`)}`);
+          rhs = `${before}${expanded}${after}`;
+          changed = true;
+          break;
+        }
+      }
+    } else {
+      const u32Cmps: [string, string, (a: string, b: string) => string][] = [
+        ["U32.is_eq", "u32_is_eq_nat", (a, b) => `Nat.is_eq(U32.to_nat(${a}), U32.to_nat(${b}))`],
+        ["U32.is_lt", "u32_is_lt_nat", (a, b) => `Nat.is_lt(U32.to_nat(${a}), U32.to_nat(${b}))`],
+        ["U32.is_le", "u32_is_le_nat", (a, b) => `Nat.is_le(U32.to_nat(${a}), U32.to_nat(${b}))`],
+        ["U32.is_gt", "u32_is_gt_nat", (a, b) => `Nat.is_lt(U32.to_nat(${b}), U32.to_nat(${a}))`],
+        ["U32.is_ge", "u32_is_ge_nat", (a, b) => `Nat.is_le(U32.to_nat(${b}), U32.to_nat(${a}))`],
+        ["U32.cmp", "u32_cmp_cond", (a, b) => `Bool.pick(Cmp, Nat.is_lt(U32.to_nat(${a}), U32.to_nat(${b})), LT{}, Bool.pick(Cmp, Nat.is_eq(U32.to_nat(${a}), U32.to_nat(${b})), EQ{}, GT{}))`],
+        ["Char.is_eq", "char_is_eq_nat", (a, b) => `Nat.is_eq(char_to_nat(${a}), char_to_nat(${b}))`],
+      ];
+      for (const [opName, lem, expand] of u32Cmps) {
+        if (isCalledCrateFn(opName)) continue;
+        const hit = findCall(rhs, opName);
+        if (hit && hit[1].length === 2) {
+          const [before, [a, b], after] = hit;
+          steps.push(`%${lem}(${a}, ${b}) : ${makeMotive(`${before}_${after}`)}`);
+          rhs = `${before}${expand(a!, b!)}${after}`;
+          changed = true;
+          break;
+        }
       }
     }
     if (rhs !== prev) changed = true;
@@ -4119,13 +4270,13 @@ function emitEffectsAndProofs(
         }
       } else if (act.kind === "halt") {
         if (sm.isIO) {
-          casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{c, m}}:\n      Halt{U32.from_nat(c), dec_Text(m)}`);
+          casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{c, m}}:\n      Halt{${model.usesBig ? "B.u32_from_bin" : "U32.from_nat"}(c), dec_Text(m)}`);
         } else {
           casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{_, _}}:\n      ${failExpr}`);
         }
       } else if (act.kind === "exit") {
         if (sm.isIO) {
-          casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{c}}:\n      Exit{U32.from_nat(c)}`);
+          casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{c}}:\n      Exit{${model.usesBig ? "B.u32_from_bin" : "U32.from_nat"}(c)}`);
         } else {
           casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{_}}:\n      ${failExpr}`);
         }
@@ -4204,11 +4355,11 @@ function emitEffectsAndProofs(
             contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{T_${af.ansAnTT}{}, M_${ansTi.handleCtorAnTT}{0n}}, Ok{T_${af.afterAnTT}{}, next}])` +
               (recArgs ? `, ${recArgs}` : "") + `)`;
           } else {
-            const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT);
+            const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT, model.usesBig);
             if (!enc && ansTi.mirrored) throw new FallbackReason(`cannot encode the answer ${af.ansAnTT}`);
             const encAns = enc ? `${enc}(ans)` : "ans";
             const recArgs = passH(remMap);
-            contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${ansTi.code}{}, ${encAns}}, Ok{T_${af.afterAnTT}{}, next}])` +
+            contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${codeFor(af.ansBend, af.ansAnTT, model)}{}, ${encAns}}, Ok{T_${af.afterAnTT}{}, next}])` +
               (recArgs ? `, ${recArgs}` : "") + `)`;
           }
         }
@@ -4265,11 +4416,11 @@ function emitEffectsAndProofs(
             if (ansTi.kind === "family") {
               encCall = `${ansTi.encName}(${argExprs[0]!}, ${callStr})`;
             } else {
-              const enc = encFor(act.callResultBend!, af.ansAnTT, model.typeByAnTT);
+              const enc = encFor(act.callResultBend!, af.ansAnTT, model.typeByAnTT, model.usesBig);
               encCall = enc ? `${enc}(${callStr})` : callStr;
             }
             const recArgs = passH(remMap);
-            innerBody = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${ansTi.code}{}, ${encCall}}, Ok{T_${af.afterAnTT}{}, next}])` +
+            innerBody = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${codeFor(act.callResultBend!, af.ansAnTT, model)}{}, ${encCall}}, Ok{T_${af.afterAnTT}{}, next}])` +
               (recArgs ? `, ${recArgs}` : "") + `)`;
           } else {
             let contExpr: string;
@@ -4283,10 +4434,10 @@ function emitEffectsAndProofs(
                 contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${ansSlot.tyTag}{}, 0n}, Ok{T_${af.afterAnTT}{}, next}])` +
                   (recArgs ? `, ${recArgs}` : "") + `)`;
               } else {
-                const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT);
+                const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT, model.usesBig);
                 const encAns = enc ? `${enc}(ans)` : "ans";
                 const recArgs = passH(remMap);
-                contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${ansTi.code}{}, ${encAns}}, Ok{T_${af.afterAnTT}{}, next}])` +
+                contExpr = `dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${codeFor(af.ansBend, af.ansAnTT, model)}{}, ${encAns}}, Ok{T_${af.afterAnTT}{}, next}])` +
                   (recArgs ? `, ${recArgs}` : "") + `)`;
               }
             }
@@ -4526,15 +4677,14 @@ function emitEffectsAndProofs(
       const argNames = cl.argBends.map((_, i) => `a${i}`);
       const revArgs = [
         ...cl.argAnTTs.map((at, i) => {
-          const ti = model.typeByAnTT.get(at)!;
-          const enc = encFor(cl.argBends[i]!, at, model.typeByAnTT);
-          return `Ok{${ti.code}{}, ${enc ? `${enc}(a${i})` : `a${i}`}}`;
+          const enc = encFor(cl.argBends[i]!, at, model.typeByAnTT, model.usesBig);
+          return `Ok{${codeFor(cl.argBends[i]!, at, model)}{}, ${enc ? `${enc}(a${i})` : `a${i}`}}`;
         }).reverse(),
         `Ok{T_${cl.antt}{}, f}`,
       ].join(", ");
       const retTi = model.typeByAnTT.get(cl.retAnTT)!;
       const retNeedsDec = retTi.mirrored && !retTi.encName && containsClosureOrIO(cl.retAnTT, model);
-      const retEnc = encFor(cl.retBend, cl.retAnTT, model.typeByAnTT);
+      const retEnc = encFor(cl.retBend, cl.retAnTT, model.typeByAnTT, model.usesBig);
       const callRhs = `dec_${cl.antt}(f)(${argNames.join(", ")})`;
       const lhsRun = `run(d_${cl.dispatchDefName}(), ${quote(cl.dispatchDefName)}, [${revArgs}])`;
       let lhsThm: string;
@@ -4548,7 +4698,7 @@ function emitEffectsAndProofs(
         eqTy = `Maybe<&1, ${retTi.bend}>`;
       } else {
         lhsThm = lhsRun;
-        rhsVal = `Ok{${retTi.code}{}, ${retEnc ? `${retEnc}(${callRhs})` : callRhs}}`;
+        rhsVal = `Ok{${codeFor(cl.retBend, cl.retAnTT, model)}{}, ${retEnc ? `${retEnc}(${callRhs})` : callRhs}}`;
         eqTy = "Val";
       }
 
@@ -4624,7 +4774,7 @@ function emitEffectsAndProofs(
             slotMap.set(sp.paramName, `Some{${pName}}`);
             fieldMirrorExprs.push(`M_${fTi.handleCtorAnTT}{0n}`);
           } else {
-            const enc = encFor(fb, ft, model.typeByAnTT);
+            const enc = encFor(fb, ft, model.typeByAnTT, model.usesBig);
             fieldMirrorExprs.push(enc ? `${enc}(${pName})` : pName);
           }
         }
@@ -4642,7 +4792,7 @@ function emitEffectsAndProofs(
           const ft = lc.fieldAnTTs[i]!;
           const fTi = model.typeByAnTT.get(ft)!;
           const fb = ft === "ℕ" ? "Nat" : ft === "Bool" ? "Bool" : fTi.bend;
-          const de = decEncFor(fb, ft, model.typeByAnTT);
+          const de = decEncFor(fb, ft, model.typeByAnTT, model.usesBig);
           if (de) {
             // Rewrite `dec_enc` on any field that got decoded in `dec_Step*`!
             // We'll emit the theorem cleanly using `run_maybe_io`!
@@ -4698,7 +4848,7 @@ function emitEffectsAndProofs(
             slotMap.set(sp.paramName, `Some{${pn}}`);
             fieldMirrors.push(`M_${fTi.handleCtorAnTT}{0n}`);
           } else {
-            const enc = encFor(fb, ft, model.typeByAnTT);
+            const enc = encFor(fb, ft, model.typeByAnTT, model.usesBig);
             fieldMirrors.push(enc ? `${enc}(${pn})` : pn);
           }
         }
@@ -4711,9 +4861,8 @@ function emitEffectsAndProofs(
           pNames.push(pn);
           argNames.push(pn);
           binders.push(`  for ${isBendData(catalog, bt) ? "+" : ""}${pn}: ${bt}\n`);
-          const enc = encFor(bt, at, model.typeByAnTT);
-          const aTi = model.typeByAnTT.get(at)!;
-          argVals.push(`Ok{${aTi.code}{}, ${enc ? `${enc}(${pn})` : pn}}`);
+          const enc = encFor(bt, at, model.typeByAnTT, model.usesBig);
+          argVals.push(`Ok{${codeFor(bt, at, model)}{}, ${enc ? `${enc}(${pn})` : pn}}`);
         }
         const mVal = `M_${lc.tag}{${fieldMirrors.join(", ")}}`;
         const revArgs = [...argVals.reverse(), `Ok{T_${cl.antt}{}, ${mVal}}`].join(", ");
@@ -4750,9 +4899,8 @@ function emitEffectsAndProofs(
           pNames.push(pn);
           argNames.push(pn);
           binders.push(`  for ${isBendData(catalog, bt) ? "+" : ""}${pn}: ${bt}\n`);
-          const enc = encFor(bt, at, model.typeByAnTT);
-          const aTi = model.typeByAnTT.get(at)!;
-          argVals.push(`Ok{${aTi.code}{}, ${enc ? `${enc}(${pn})` : pn}}`);
+          const enc = encFor(bt, at, model.typeByAnTT, model.usesBig);
+          argVals.push(`Ok{${codeFor(bt, at, model)}{}, ${enc ? `${enc}(${pn})` : pn}}`);
         }
         const slotMap = new Map([[sp.paramName, "Some{h_self}"]]);
         const hArgs = hNoneArgs(slotMap);
@@ -4783,10 +4931,10 @@ function emitEffectsAndProofs(
     const hDecl = hParamDecl();
     const hNames = hParamNames();
     const ansIsData = isBendData(catalog, fm.ansBend);
-    const encAns = encFor(fm.ansBend, fm.ansAnTT, model.typeByAnTT);
+    const encAns = encFor(fm.ansBend, fm.ansAnTT, model.typeByAnTT, model.usesBig);
     const ansExpr = encAns ? `${encAns}(b2r_ans)` : "b2r_ans";
     const stepArgs = [...hNames, ...(ansSlot ? ["None{}"] : [])];
-    const lhs = `dec_${sm.stepAnTT}(${fuel}, run(d_${fm.resumeDefName}(), ${quote(fm.resumeDefName)}, [Ok{${ansTi.code}{}, ${ansExpr}}, Ok{T_${fm.framesAnTT}{}, fr}])` +
+    const lhs = `dec_${sm.stepAnTT}(${fuel}, run(d_${fm.resumeDefName}(), ${quote(fm.resumeDefName)}, [Ok{${codeFor(fm.ansBend, fm.ansAnTT, model)}{}, ${ansExpr}}, Ok{T_${fm.framesAnTT}{}, fr}])` +
       (stepArgs.length ? `, ${stepArgs.join(", ")}` : "") + `)`;
     const rhs = hNames.length ? `dec_${fm.framesAnTT}(fr, b2r_ans, ${hNames.join(", ")})` : `dec_${fm.framesAnTT}(fr, b2r_ans)`;
 
@@ -4814,7 +4962,7 @@ function emitEffectsAndProofs(
         const caseLhs = lhs.replace(`Ok{T_${fm.framesAnTT}{}, fr}`, `Ok{T_${fm.framesAnTT}{}, ${patCtor}}`);
         const caseRhs = hNames.length ? `dec_${fm.framesAnTT}(${patCtor}, b2r_ans, ${hNames.join(", ")})` : `dec_${fm.framesAnTT}(${patCtor}, b2r_ans)`;
         // Rewrite `dec_enc_*` on `b2r_ans` if `fm.ansBend` is mirrored with a `decEncName` (e.g. `p699` `ListNat`)!
-        const ansDe = decEncFor(fm.ansBend, fm.ansAnTT, model.typeByAnTT);
+        const ansDe = decEncFor(fm.ansBend, fm.ansAnTT, model.typeByAnTT, model.usesBig);
         if (ansDe) {
           const recIdx = c.fieldAnTTs.findIndex((ft) => ft === fm.framesAnTT);
           if (recIdx < 0) {
@@ -4920,9 +5068,9 @@ function emitEffectsAndProofs(
         } else if (ansTi.hasHandleCtor) {
           ansValExpr = `Ok{T_${af.ansAnTT}{}, M_${ansTi.handleCtorAnTT}{0n}}`;
         } else {
-          const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT);
+          const enc = encFor(af.ansBend, af.ansAnTT, model.typeByAnTT, model.usesBig);
           if (!enc && ansTi.mirrored) throw new FallbackReason(`cannot encode the answer ${af.ansAnTT}`);
-          ansValExpr = `Ok{${ansTi.code}{}, ${enc ? `${enc}(b2r_ans)` : "b2r_ans"}}`;
+          ansValExpr = `Ok{${codeFor(af.ansBend, af.ansAnTT, model)}{}, ${enc ? `${enc}(b2r_ans)` : "b2r_ans"}}`;
         }
         const stepArgs = [...hPassArgs, ...(ansSlot ? [stepAnsSlotArg] : [])];
         const lhs = `dec_${sm.stepAnTT}(${fuel}, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [${ansValExpr}, Ok{T_${af.afterAnTT}{}, ${nextVal}}])` +
@@ -4946,14 +5094,14 @@ function emitEffectsAndProofs(
                 const innerV = fTi.variants[0]!;
                 const iPats = innerV.liveFieldBends.map((ib, j) => {
                   const vn = `av_${i}_${j}`;
-                  const de = decEncFor(ib, innerV.liveFieldAnTTs[j]!, model.typeByAnTT);
+                  const de = decEncFor(ib, innerV.liveFieldAnTTs[j]!, model.typeByAnTT, model.usesBig);
                   if (de) rewrites.push(`%${de}(${vn})`);
                   return isBendData(catalog, ib) ? `+${vn}` : vn;
                 });
                 avVars.push(`${innerV.bend}{${iPats.join(", ")}}`);
               } else {
                 const vn = `av_${i}`;
-                const de = decEncFor(fb, ft, model.typeByAnTT);
+                const de = decEncFor(fb, ft, model.typeByAnTT, model.usesBig);
                 if (de) rewrites.push(`%${de}(${vn})`);
                 avVars.push(isBendData(catalog, fb) ? `+${vn}` : vn);
               }
@@ -4963,13 +5111,15 @@ function emitEffectsAndProofs(
             if (av.bend === "Fail" && rewrites.length === 2 && sm.isIO) {
               const cVar = "av_0_0";
               const mVar = "av_0_1";
+              const u32De = decEncFor("U32", "ℕ", model.typeByAnTT, model.usesBig)!;
+              const u32Rt = `${decFor("U32", "ℕ", model.typeByAnTT, model.usesBig)!}(${encFor("U32", "ℕ", model.typeByAnTT, model.usesBig)!}(${cVar}))`;
               body = [
-                `      %u32_from_to(${cVar}) : {Halt{U32.from_nat(U32.to_nat(${cVar})), dec_Text(enc_Text(${mVar}))} == Halt{_, ${mVar}} : ${retTy}}`,
-                `      %dec_enc_Text(${mVar}) : {Halt{U32.from_nat(U32.to_nat(${cVar})), dec_Text(enc_Text(${mVar}))} == Halt{U32.from_nat(U32.to_nat(${cVar})), _} : ${retTy}}`,
+                `      %${u32De}(${cVar}) : {Halt{${u32Rt}, dec_Text(enc_Text(${mVar}))} == Halt{_, ${mVar}} : ${retTy}}`,
+                `      %dec_enc_Text(${mVar}) : {Halt{${u32Rt}, dec_Text(enc_Text(${mVar}))} == Halt{${u32Rt}, _} : ${retTy}}`,
                 "      {==}",
               ].join("\n");
             } else if (av.bend === "Done" && rewrites.length === 1 && sm.isIO) {
-              const rwM = /^%(\w+)\((\w+)\)$/.exec(rewrites[0]!);
+              const rwM = /^%([\w.]+)\((\w+)\)$/.exec(rewrites[0]!);
               if (rwM) {
                 const [, lemName, vName] = rwM;
                 const caseAnsVal = `Ok{${ansTi.code}{}, ${expandEncPattern(af.ansBend, ansTi.code, `${av.bend}{${vName}}`, model)}}`;
@@ -5259,13 +5409,14 @@ function emitEffectsAndProofs(
             const fTi = model.typeByAnTT.get(fld.antt)!;
             fExprs.push(`M_${fTi.handleCtorAnTT}{${sp.id}n}`);
           } else {
-            const enc = encFor(fld.bend, fld.antt, model.typeByAnTT);
+            const enc = encFor(fld.bend, fld.antt, model.typeByAnTT, model.usesBig);
             fExprs.push(enc ? `${enc}(${fld.name})` : fld.name);
           }
         }
         return `Ok{${ti.code}{}, M_${unp.anttCtor}{${fExprs.join(", ")}}}`;
       }
-      return `Ok{${ti.code}{}, ${expandEncPattern(p.type, ti.code, exprOverride, model)}}`;
+      const pc = codeFor(p.type, p.antt!, model);
+      return `Ok{${pc}{}, ${expandEncPattern(p.type, pc, exprOverride, model)}}`;
     };
 
     const emitTheoremForParams = (
@@ -5283,7 +5434,8 @@ function emitEffectsAndProofs(
           const ti = model.typeByAnTT.get(p.antt!)!;
           if (p.isFrame) return `Ok{T_${p.antt}{}, ${liveExprs[i]!}}`;
           if (closureParamIdxs.has(p.liveIdx)) return `Ok{${ti.code}{}, ${liveExprs[i]!}}`;
-          return `Ok{${ti.code}{}, ${expandEncPattern(p.type, ti.code, liveExprs[i]!, model)}}`;
+          const pc = codeFor(p.type, p.antt!, model);
+          return `Ok{${pc}{}, ${expandEncPattern(p.type, pc, liveExprs[i]!, model)}}`;
         })
         .reverse()
         .join(", ");
@@ -5364,14 +5516,13 @@ function emitEffectsAndProofs(
             if (b.erased || b.proof) continue;
             const bt = normBendType(b.type);
             if (bt === "U32" && new RegExp(`\\b${b.name}\\b`).test(curR)) {
-              // Check if `curR` contains `b.name`
               const motiveR = substVar(curR, b.name, "_");
-              steps.push(`%u32_from_to(${b.name}) : {${targetLhs} == ${motiveR} : ${eqType}}`);
-              curR = substVar(curR, b.name, `U32.from_nat(U32.to_nat(${b.name}))`);
+              steps.push(`%${decEncFor("U32", "ℕ", model.typeByAnTT, model.usesBig)}(${b.name}) : {${targetLhs} == ${motiveR} : ${eqType}}`);
+              curR = substVar(curR, b.name, `${decFor("U32", "ℕ", model.typeByAnTT, model.usesBig)}(${encFor("U32", "ℕ", model.typeByAnTT, model.usesBig)}(${b.name}))`);
             } else if (bt === "Char" && new RegExp(`\\b${b.name}\\b`).test(curR)) {
               const motiveR = substVar(curR, b.name, "_");
-              steps.push(`%char_from_to(${b.name}) : {${targetLhs} == ${motiveR} : ${eqType}}`);
-              curR = substVar(curR, b.name, `char_from_nat(char_to_nat(${b.name}))`);
+              steps.push(`%${decEncFor("Char", "ℕ", model.typeByAnTT, model.usesBig)}(${b.name}) : {${targetLhs} == ${motiveR} : ${eqType}}`);
+              curR = substVar(curR, b.name, `${decFor("Char", "ℕ", model.typeByAnTT, model.usesBig)}(${encFor("Char", "ℕ", model.typeByAnTT, model.usesBig)}(${b.name}))`);
             } else {
               // Check if `bt` has a mirrored TypeInfo with `decEncName`
               const ti = model.types.find((t) => t.bend === bt && t.decEncName !== null);
@@ -5545,7 +5696,8 @@ function emitEffectsAndProofs(
             const ti = model.typeByAnTT.get(p.antt!)!;
             if (p.isFrame) return `Ok{T_${p.antt}{}, ${caseExprs[i]!}}`;
             if (closureParamIdxs.has(p.liveIdx)) return `Ok{${ti.code}{}, ${caseExprs[i]!}}`;
-            return `Ok{${ti.code}{}, ${expandEncPattern(p.type, ti.code, caseExprs[i]!, model)}}`;
+            const pc = codeFor(p.type, p.antt!, model);
+            return `Ok{${pc}{}, ${expandEncPattern(p.type, pc, caseExprs[i]!, model)}}`;
           })
           .reverse()
           .join(", ");
@@ -5713,7 +5865,7 @@ function closing(text: string, open: number): number {
 }
 
 /** What the decoders in `text` make of each number: a U32 or a Char has 32 bits. */
-function tableRanges(model: CrateModel, text: string): Range[] {
+function tableRanges(model: CrateModel, text: string, sf: SpecFileAst): Range[] {
   // Free only if every decoder of this field is there and none of them cuts it.
   const cases = text.split(/\n(?= {4}case |def |law |type )/).filter((c) => c.startsWith("    case "));
   const wraps = (head: string, i: number) => {
@@ -5723,13 +5875,13 @@ function tableRanges(model: CrateModel, text: string): Range[] {
       const end = at < 0 ? -1 : closing(c, at + head.length);
       if (end < 0 || end > c.indexOf("\n")) continue;
       const name = splitCommas(c.slice(at + head.length + 1, end))[i]?.trim().replace(/^\+/, "");
-      if (name === "_" || /^[a-z]\w*$/.test(name ?? "") && !c.includes(`from_nat(${name})`)) seen = true;
+      if (name === "_" || /^[a-z]\w*$/.test(name ?? "") && !c.includes(`from_nat(${name})`) && !c.includes(`from_bin(${name})`)) seen = true;
       else return true;
     }
     return !seen;
   };
   // Bend compares the type of a function or a constructor of the source, so an alias can count as a Nat first.
-  const kind = (code: string | undefined, bend: string, unknown = LOW) => (code !== "Num" ? FREE : ofType(bend) === FREE ? unknown : ofType(bend));
+  const kind = (code: string | undefined, bend: string, unknown = LOW) => (code !== "Num" && code !== "Big" ? FREE : ofType(bend) === FREE ? unknown : ofType(bend));
   const codeOf = (antt: string) => model.typeByAnTT.get(antt)?.code;
   const out: Range[] = [
     ...model.lits.map((l) => ({ name: l.antt, args: [], ret: kind(l.resCode, "Nat") })),
@@ -5747,7 +5899,7 @@ function tableRanges(model: CrateModel, text: string): Range[] {
   for (const c of model.ctors) {
     if (["Boo", "Num"].includes(c.result)) continue;
     const known = variants.get(c.antt) ?? actions.get(c.antt) ?? [];
-    const args = c.args.map((code, i) => kind(code, known[i] || (code === "Num" && !wraps(`M_${c.antt}`, i) ? "Nat" : "U32"), variants.has(c.antt) ? WHOLE : LOW));
+    const args = c.args.map((code, i) => kind(code, known[i] || ((code === "Num" || code === "Big") && !wraps(`M_${c.antt}`, i) ? "Nat" : "U32"), variants.has(c.antt) ? WHOLE : LOW));
     out.push({ name: c.antt, args, fields: args, ret: FREE });
   }
   for (const f of model.fns) {
@@ -5763,6 +5915,15 @@ function tableRanges(model: CrateModel, text: string): Range[] {
   }
   const byName = new Map(out.map((r) => [r.name, r]));
   for (const g of model.guards) out.push({ name: g.antt, args: byName.get(g.target)?.args ?? g.argCodes.map((code) => kind(code, "U32")), ret: FREE });
+  for (const d of collectDefs(sf)) {
+    if (isLawLimitHelper(d.name) && !byName.has(d.name)) {
+      out.push(lawLimitRange(d));
+      continue;
+    }
+    if (!d.name.endsWith("-calls") || byName.has(d.name)) continue;
+    const base = byName.get(d.name.slice(0, -6));
+    out.push({ name: d.name, args: base?.args ?? d.sig.slice(0, -1).map((t) => (t === "ℕ" ? WHOLE : FREE)), ret: WHOLE });
+  }
   return out;
 }
 
@@ -5774,7 +5935,7 @@ export async function checkEffectsCore(
   engine: Engine,
   kernelPath: string,
   crateDir: string,
-  opts?: { lawsPath?: string; workDir?: string; preloaded?: CoreSpecPreloaded; wholeFileAlreadyChecked?: boolean },
+  opts?: { lawsPath?: string; workDir?: string; preloaded?: CoreSpecPreloaded; wholeFileAlreadyChecked?: boolean; deferWholeFile?: boolean },
 ): Promise<EffectsCoreResult> {
   const checked: string[] = [];
   const fallback: { name: string; reason: string }[] = [];
@@ -5794,17 +5955,20 @@ export async function checkEffectsCore(
   try {
     let rows: ReturnType<typeof links>;
     let specText: string;
+    let kernelText: string;
     let spec: Specs;
     let source: Source;
     let catalog: Catalog;
     if (opts?.preloaded) {
       ({ rows, specText, spec, source, catalog } = opts.preloaded);
+      kernelText = opts.preloaded.read("src/kernel.rt");
     } else {
       const absCrate = realpathSync(crateDir);
       const read = (p: string) => file(join(absCrate, p)).toString("utf8");
       const manifest = read("bend2rattle.manifest.json");
       crateName(manifest, read);
-      rows = links(manifest, read("src/kernel.rt"));
+      kernelText = read("src/kernel.rt");
+      rows = links(manifest, kernelText);
       specText = read("specs/Lib.antt");
       if (specText.length > 5_000_000) reject("specification exceeds core limit");
       spec = parseSpecs(specText, new Set(rows.rows.map((r) => r.antt_name)));
@@ -5814,27 +5978,27 @@ export async function checkEffectsCore(
       catalog = new Catalog(source, spec, rows);
     }
 
-    // 1. Parse whole specs/Lib.antt into the SpecFile AST.
-    const sf = parseSpecFile(specText);
-    const unread = unreadName(sf);
-    if (unread) {
-      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
+    if (catalog.errors.length) {
+      errors.push(...catalog.errors);
       return { wholeFileChecked: false, checked, fallback, outside, errors };
     }
 
-    if (catalog.errors.length) {
-      errors.push(...catalog.errors);
+    // 1. Parse whole specs/Lib.antt into the SpecFile AST.
+    const sf = parseSpecFile(specText);
+    const unread = unreadName(sf);
+    if (unread && !hasMultilineStep(sf)) {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
       return { wholeFileChecked: false, checked, fallback, outside, errors };
     }
 
     const syntaxSrc = readFileSync(join(CORE_DIR, "syntax.bend"), "utf8");
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
 
-    const tooLarge = (): CoreSpecResult => {
-      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: "the specification is too large for the core" });
-      return { wholeFileChecked: false, checked: [], fallback, outside, errors };
-    };
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
+      if (reason && opts?.deferWholeFile) {
+        for (const r of rows.rows) fallback.push({ name: r.antt_name, reason });
+        return { wholeFileChecked: false, checked, fallback, outside, errors };
+      }
       if (opts?.wholeFileAlreadyChecked) {
         if (reason) {
           for (const r of rows.rows) fallback.push({ name: r.antt_name, reason });
@@ -5850,7 +6014,6 @@ export async function checkEffectsCore(
       try {
         await source.checkFile(proofFile);
       } catch (e) {
-        if (message(e) === TOO_LARGE) return tooLarge();
         errors.push({ name: "whole-file", reason: message(e) });
         return { wholeFileChecked: false, checked, fallback, outside, errors, proofFile: ownedTmp ? undefined : proofFile };
       }
@@ -5860,6 +6023,8 @@ export async function checkEffectsCore(
       return { wholeFileChecked: true, checked, fallback, outside, errors, proofFile: ownedTmp ? undefined : proofFile };
     };
 
+    if (unread) return await runWholeFileOnly(unread);
+    if (Buffer.byteLength(specText) > MAX_CORE_SPEC_BYTES) return await runWholeFileOnly("the specification is too large for the core");
     if (catalog.outside.length) {
       outside.push(...catalog.outside);
       return await runWholeFileOnly();
@@ -5872,11 +6037,11 @@ export async function checkEffectsCore(
     const allDefs = collectDefs(sf);
     const calledNames = new Set<string>();
     for (const d of allDefs) {
-      if (isStrHelperDef(d)) continue;
+      if (isStrHelperDef(d) || isLawLimitHelper(d.name)) continue;
       for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
     }
 
-    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()]);
+    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name));
     let model: CrateModel;
     try {
       containerTypes(catalog, signatureTypes(catalog));
@@ -5901,11 +6066,14 @@ export async function checkEffectsCore(
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
         }
-        const stuck = laws.find((bl) => /^\d+_case\d+$/.test(bl.suffix) && laws.some((top) => top.suffix === bl.suffix.replace(/_case\d+$/, "") && /\bu => /.test(top.right)));
+        const stuck = laws.find((bl) => /^\d+_case\d+$/.test(bl.suffix));
         if (stuck) return await runWholeFileOnly(`a branch that waits for a computed value in ${f.antt}`);
         for (const bl of laws) {
           if (bl.binders.some((v) => v.type.startsWith("Word("))) {
             return await runWholeFileOnly(`Word bit-splitting pattern in ${f.antt}`);
+          }
+          if ([...bl.right.matchAll(/\b(\d{5,})n\b/g)].some((m) => BigInt(m[1]!) > 40_000n)) {
+            return await runWholeFileOnly(`large unary Nat literal in Bend source (${f.antt})`);
           }
           // Pre-detect IO continuation lambdas that require rewriting under a binder
           // (impossible without funext in Bend 2): Succ on IO answer, IO.join.go, or
@@ -5938,7 +6106,9 @@ export async function checkEffectsCore(
           outside.push({ name: f.antt, reason: e.message });
           return await runWholeFileOnly();
         }
-        errors.push({ name: f.antt, reason: source.explain(e) });
+        const msg = source.explain(e);
+        if (/- expected : %/.test(msg)) return await runWholeFileOnly(`rewrite transport in ${f.antt}`);
+        errors.push({ name: f.antt, reason: msg });
         return { wholeFileChecked: false, checked, fallback, outside, errors };
       }
     }
@@ -6153,7 +6323,7 @@ type Val is Data:
       if (cl.dispatchDefName && preEmittedPureClosures.has(cl.antt)) {
         const retTi = model.typeByAnTT.get(cl.retAnTT)!;
         if (retTi.mirrored && !retTi.encName) continue;
-        const argCodes = [model.typeByAnTT.get(cl.antt)!.code, ...cl.argAnTTs.map((a) => model.typeByAnTT.get(a)!.code)];
+        const argCodes = [model.typeByAnTT.get(cl.antt)!.code, ...cl.argAnTTs.map((a, i) => codeFor(cl.argBends[i]!, a, model))];
         const callArgs = cl.argAnTTs.map((at, i) => {
           const dec = simpleDecodeExpr(`a${i + 1}`, cl.argBends[i]!, at, model);
           return dec ?? `a${i + 1}`;
@@ -6162,11 +6332,11 @@ type Val is Data:
           const dec = simpleDecodeExpr(`$${i + 1}`, cl.argBends[i]!, at, model);
           return dec ?? `$${i + 1}`;
         });
-        const enc = encFor(cl.retBend, cl.retAnTT, model.typeByAnTT);
+        const enc = encFor(cl.retBend, cl.retAnTT, model.typeByAnTT, model.usesBig);
         const rawCall = `dec_${cl.antt}(a0)(${callArgs.join(", ")})`;
         const rawTpl = `dec_${cl.antt}($0)(${tplArgs.join(", ")})`;
         fnCallTemplates.set(cl.dispatchDefName, enc ? `${enc}(${rawTpl})` : rawTpl);
-        fnEmitInfo.push({ name: cl.dispatchDefName, argCodes, resultCode: retTi.code, body: enc ? `${enc}(${rawCall})` : rawCall });
+        fnEmitInfo.push({ name: cl.dispatchDefName, argCodes, resultCode: codeFor(cl.retBend, cl.retAnTT, model), body: enc ? `${enc}(${rawCall})` : rawCall });
       }
     }
 
@@ -6353,7 +6523,7 @@ type Val is Data:
         body = `${resTi.encName}(${aPre ? aPre + ", " : ""}${rawCall})`;
         tplBody = `${resTi.encName}(${tPre ? tPre + ", " : ""}${rawTpl})`;
       } else {
-        const resEnc = encFor(f.resultBend, f.resultAnTT, model.typeByAnTT);
+        const resEnc = encFor(f.resultBend, f.resultAnTT, model.typeByAnTT, model.usesBig);
         body = resEnc ? `${resEnc}(${rawCall})` : rawCall;
         tplBody = resEnc ? `${resEnc}(${rawTpl})` : rawTpl;
       }
@@ -6385,15 +6555,36 @@ type Val is Data:
     }
 
     // Emit `name` dispatch table!
+    if (model.usesBig) {
+      tableLines.push(
+        "def match_nil(xs: List<&2, Val>, v: Val) -> Val:\n  match xs:\n    case Nil{}: v\n    case _: Bad{}\n",
+        "def with_Big(xs: List<&2, Val>, k: @+v: B.Bin -> List<&2, Val> -> Val) -> Val:\n  match xs:\n    case Con{Ok{Big{}, +b}, r}: k(b, r)\n    case Con{Ok{Num{}, n}, r}: k(B.nat_to_bin(n), r)\n    case _: Bad{}\n",
+        "def with_Num(xs: List<&2, Val>, k: @+v: Nat -> List<&2, Val> -> Val) -> Val:\n  match xs:\n    case Con{Ok{Num{}, +n}, r}: k(n, r)\n    case Con{Ok{Big{}, b}, r}: k(B.bin_to_nat(b), r)\n    case _: Bad{}\n",
+        ...model.types
+          .filter((t) => t.code !== "Num")
+          .map((t) => `def with_${t.code}(xs: List<&2, Val>, k: @+v: ${t.elType} -> List<&2, Val> -> Val) -> Val:\n  match xs:\n    case Con{Ok{${t.code}{}, +v}, r}: k(v, r)\n    case _: Bad{}\n`),
+      );
+    }
     const names: [string, string][] = [];
     const entry = (name: string, prefix: string, argCodes: string[], result: string, body: string, extraCases: string[] = [], when?: string) => {
       const value = `Ok{${result}{}, ${body}}`;
+      const finalExpr = when ? `Bool.pick(Val, ${when}, ${value}, Bad{})` : value;
+      if (model.usesBig && !extraCases.length && argCodes.some((c) => c === "Big" || c === "Num")) {
+        let cur = `match_nil(r${argCodes.length}, ${finalExpr})`;
+        for (let i = argCodes.length - 1; i >= 0; i--) {
+          const inList = i === 0 ? "xs" : `r${i}`;
+          cur = `with_${argCodes[i]!}(${inList}, +a${i} => r${i + 1} => ${cur})`;
+        }
+        tableLines.push(`def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  ${cur}\n`);
+        names.push([name, `${prefix}_${name}`]);
+        return;
+      }
       let pattern = "Nil{}";
       for (let i = argCodes.length - 1; i >= 0; i--) {
         pattern = `Con{Ok{${argCodes[i]}{}, +a${i}}, ${pattern}}`;
       }
       tableLines.push(
-        `def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  match xs:\n    case ${pattern}: ${when ? `Bool.pick(Val, ${when}, ${value}, Bad{})` : value}\n${extraCases.map((c) => `    ${c}\n`).join("")}    case _: Bad{}\n`,
+        `def ${prefix}_${name}(xs: List<&2, Val>) -> Val:\n  match xs:\n    case ${pattern}: ${finalExpr}\n${extraCases.map((c) => `    ${c}\n`).join("")}    case _: Bad{}\n`,
       );
       names.push([name, `${prefix}_${name}`]);
     };
@@ -6417,7 +6608,21 @@ type Val is Data:
     for (const cr of callRecords) entry(cr.fnName, "k", cr.argCodes, `TC_${cr.fnName}`, `MkCall_${cr.fnName}{${fields(cr.argCodes.length)}}`);
     for (const fe of fnEmitInfo) entry(fe.name, "f", fe.argCodes, fe.resultCode, fe.body, [], fe.when);
     for (const [name, [bend, argCodes, result]] of Object.entries(PRIM_FUNCTIONS)) {
-      entry(name, "p", argCodes, result, `${bend}(${fields(argCodes.length)})`);
+      if (model.usesBig && argCodes.length === 2 && argCodes[0] === "Num" && argCodes[1] === "Num") {
+        const binOp = `B.bin_${bend.slice(4)}`;
+        const bigRes = result === "Num" ? "Big" : result;
+        tableLines.push(`def p_${name}(xs: List<&2, Val>) -> Val:
+  match xs:
+    case Con{Ok{Num{}, +a0}, Con{Ok{Num{}, +a1}, Nil{}}}: Ok{${result}{}, ${bend}(a0, a1)}
+    case Con{Ok{Num{}, a0}, Con{Ok{Big{}, +b1}, Nil{}}}: Ok{${bigRes}{}, ${binOp}(B.nat_to_bin(a0), b1)}
+    case Con{Ok{Big{}, +b0}, Con{Ok{Num{}, a1}, Nil{}}}: Ok{${bigRes}{}, ${binOp}(b0, B.nat_to_bin(a1))}
+    case Con{Ok{Big{}, +b0}, Con{Ok{Big{}, +b1}, Nil{}}}: Ok{${bigRes}{}, ${binOp}(b0, b1)}
+    case _: Bad{}
+`);
+        names.push([name, `p_${name}`]);
+      } else {
+        entry(name, "p", argCodes, result, `${bend}(${fields(argCodes.length)})`);
+      }
     }
     for (const [name, binOp] of Object.entries(PRIM_BIT_FUNCTIONS)) {
       tableLines.push(`def p_${name}(xs: List<&2, Val>) -> Val:
@@ -6443,6 +6648,11 @@ type Val is Data:
 
     tableLines.push(
       "def p_cond(xs: List<&2, Val>) -> Val:\n  match xs:" +
+        (model.usesBig
+          ? "\n    case Con{Ok{Boo{}, c}, Con{Ok{Big{}, x}, Con{Ok{Big{}, y}, Nil{}}}}: Ok{Big{}, Bool.pick(B.Bin, c, x, y)}" +
+            "\n    case Con{Ok{Boo{}, c}, Con{Ok{Big{}, x}, Con{Ok{Num{}, y}, Nil{}}}}: Ok{Big{}, Bool.pick(B.Bin, c, x, B.nat_to_bin(y))}" +
+            "\n    case Con{Ok{Boo{}, c}, Con{Ok{Num{}, x}, Con{Ok{Big{}, y}, Nil{}}}}: Ok{Big{}, Bool.pick(B.Bin, c, B.nat_to_bin(x), y)}"
+          : "") +
         model.types
           .map((t) => `\n    case Con{Ok{Boo{}, c}, Con{Ok{${t.code}{}, x}, Con{Ok{${t.code}{}, y}, Nil{}}}}: Ok{${t.code}{}, Bool.pick(${t.elType}, c, x, y)}`)
           .join("") +
@@ -6462,9 +6672,21 @@ type Val is Data:
     tableLines.push("def name(+s: String, +xs: List<&2, Val>) -> Val:\n  name_t(xs, s)\n");
 
     for (const [bend, arg, result] of Object.values(OPERATORS)) {
-      tableLines.push(
-        `def o_${bend.replace(/\./g, "_")}(x: Val, y: Val) -> Val:\n  match x y:\n    case Ok{${arg}{}, a0} Ok{${arg}{}, a1}: Ok{${result}{}, ${bend}(a0, a1)}\n    case _ _: Bad{}\n`,
-      );
+      if (model.usesBig && arg === "Num") {
+        const binOp = `B.bin_${bend.slice(4)}`;
+        tableLines.push(
+          `def o_${bend.replace(/\./g, "_")}(x: Val, y: Val) -> Val:\n  match x y:\n` +
+          `    case Ok{Num{}, +a0} Ok{Num{}, +a1}: Ok{Num{}, ${bend}(a0, a1)}\n` +
+          `    case Ok{Num{}, a0} Ok{Big{}, +b1}: Ok{Big{}, ${binOp}(B.nat_to_bin(a0), b1)}\n` +
+          `    case Ok{Big{}, +b0} Ok{Num{}, a1}: Ok{Big{}, ${binOp}(b0, B.nat_to_bin(a1))}\n` +
+          `    case Ok{Big{}, +b0} Ok{Big{}, +b1}: Ok{Big{}, ${binOp}(b0, b1)}\n` +
+          `    case _ _: Bad{}\n`,
+        );
+      } else {
+        tableLines.push(
+          `def o_${bend.replace(/\./g, "_")}(x: Val, y: Val) -> Val:\n  match x y:\n    case Ok{${arg}{}, a0} Ok{${arg}{}, a1}: Ok{${result}{}, ${bend}(a0, a1)}\n    case _ _: Bad{}\n`,
+        );
+      }
     }
     let opChain = "Bad{}";
     for (const [sign, [bend]] of Object.entries(OPERATORS).reverse()) {
@@ -6497,6 +6719,12 @@ type Val is Data:
     copyFileSync(join(CORE_DIR, "bin.bend"), join(workDir, "bin.bend"));
     const baseImports = source.imports.includes("import Base") ? [...source.imports] : ["import Base", ...source.imports];
     const imports = [...baseImports, "import ./bin.bend as B"];
+    if (model.usesBig) {
+      copyFileSync(join(CORE_DIR, "bin_lemmas.bend"), join(workDir, "bin_lemmas.bend"));
+      copyFileSync(join(CORE_DIR, "word_lemmas.bend"), join(workDir, "word_lemmas.bend"));
+      copyFileSync(join(CORE_DIR, "u32_lemmas.bend"), join(workDir, "u32_lemmas.bend"));
+      imports.push("import ./u32_lemmas.bend as UL");
+    }
     const maybeIOHelpers = `def maybe_bind(-A: Type, -B: Type, m: Maybe<&1, A>, none: Unit -> B, k: A -> B) -> B:
   match m:
     case None{}: none(Unit{})
@@ -6527,7 +6755,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
       "# Proved untrusted lemmas (checked by Bend, zero axioms).",
       RULE,
       CORE_LEMMAS,
-      model.usesU32OrChar ? U32_BASIC_LEMMAS : "",
+      model.usesU32OrChar && !model.usesBig ? U32_BASIC_LEMMAS : "",
       maybeIOHelpers,
       mirrorLemmas.join("\n"),
       ...emitWholeFileProofs(sf, specText, eqRefs),
@@ -6635,7 +6863,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
       for (const g of model.guards) checked.push(g.antt);
     }
 
-    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(model, out.join("\n")), eqRefs), ...typedOut);
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(model, out.join("\n"), sf)), ...typedOut);
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
     for (const [genName, origin] of catalog.generated.entries()) {
@@ -6653,6 +6881,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
     }
 
     try {
+      out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(rows.rows.map((r) => r.antt_name))));
       out.push(...guarded.proofs());
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -6664,7 +6893,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
     try {
       await source.checkFile(proofFile);
     } catch (e) {
-      if (message(e) === TOO_LARGE) return tooLarge();
+      if (message(e) === TOO_LARGE) return await runWholeFileOnly("the specification is too large for the core");
       throw e;
     }
     const equations = [...knownLaws.values()].reduce((n, ls) => n + ls.length, 0);

@@ -250,7 +250,9 @@ export class StructuralNames {
     const base = this.specs.taken.has(plain) || plain === "Value" || plain === "String" ? `Mk${plain}` : plain;
     const name = this.specs.name(`ctor ${type} ${source}`, base, "");
     const local = this.local(source);
-    if (name !== plain && (name !== `Mk${plain}` || local.includes(":"))) {
+    // A prelude escape and a real source constructor can both look like MkFoo.
+    // Record the source name so law read-back never has to guess which it is.
+    if (name !== plain) {
       this.renamed.set(name, local.includes(":") ? source : local);
     }
     return name;
@@ -258,6 +260,10 @@ export class StructuralNames {
 
   locals(extra: Iterable<string> = []): Names {
     return new Names([...extra, "_", "from"], [this.rust.taken, this.specs.taken]);
+  }
+
+  typeParams(extra: Iterable<string> = []): Names {
+    return new Names(extra, [this.specs.taken]);
   }
 
   support(params: Iterable<string>) {

@@ -51,7 +51,7 @@ export class Flat extends Body {
         env = bound(env, p.rustName, held);
       });
     }
-    const mark = layout.heap && self.allocs && !layout.hasArray(self.def.returnType) ? this.names.next("m") : undefined;
+    const mark = layout.arrays && self.allocs && !layout.hasArray(self.def.returnType) ? this.names.next("m") : undefined;
     if (mark !== undefined) lines.push(`let ${mark} = loc_live;`, "loc_in += 1u;");
     const { lines: body } = this.capture(() => this.last(self.body, env, { self, vars, pack, width, mark }));
     const type = width === 0 ? "" : ` -> ${width === 1 ? "u32" : `array<u32, ${width}>`}`;
@@ -85,7 +85,7 @@ export class Flat extends Body {
           (c) => this.last(c.body, env, shape));
         break;
       case "Match":
-        return this.chain(this.cases(e.arms, this.expr(e.scrutinee, env)), (c) => this.last(c.body, this.enter(c, env), shape),
+        return this.chain(this.matchCases(e.arms, this.expr(e.scrutinee, env)), (c) => this.last(c.body, this.enter(c, env), shape),
           () => this.out.push(...this.give([], shape.width, shape.mark)));
       case "Call":
         if (e.fn === shape.self.def.shortName) {

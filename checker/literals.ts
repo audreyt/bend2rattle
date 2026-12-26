@@ -41,8 +41,11 @@ export function sequence(c: Catalog, term: Expr, type: string, used: Set<string>
 
 export function displayLiteral(values: number[], type: string): string {
   if (type === "String") {
+    if (values.some((n) => n < 0 || n > 0xffffffff || !Number.isInteger(n))) reject("literal out of range");
+    if (values.some((n) => n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff))) {
+      return values.reduceRight((t, n) => `SCon{Chr{${n}}, ${t}}`, "SNil{}");
+    }
     const chars = values.map((n) => {
-      if (n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) reject("not a Unicode scalar");
       if (n < 32 || n > 126) return `\\u{${n.toString(16)}}`;
       return String.fromCodePoint(n).replace(/["\\]/g, "\\$&");
     });

@@ -1,12 +1,15 @@
-import { cover, type Definition, type Specs } from "./antt.ts";
+import { cover, typeArguments, typeHead, type Clause, type Definition, type Expr, type Specs } from "./antt.ts";
+import { obligation, replace } from "./clauses.ts";
 import { type Signature, type Source, subst, type Term } from "./book.ts";
 import { args, arrow, io, label, live, root, specialize, Types } from "./types.ts";
 import { model, type Model } from "./words.ts";
-import type { links } from "./contracts.ts";
+import { rustArgs, type links } from "./contracts.ts";
 import { reject } from "./source.ts";
 
 export type Function = Signature & {
   frame?: { answer: string; result: string; target: string };
+  caseWrap?: { parent: Function; clause: Clause; wrap: (args: Expr[]) => Expr[] };
+  typeParamOf?: ReadonlyMap<string, string>;
   def: Definition; key: string; callee: string; prefix: string[]; fixed: Map<string, string>;
 };
 export type Problem = { name: string; reason: string };
@@ -119,12 +122,22 @@ export class Catalog extends Types {
         const right = left && field(pair[1]!, name.slice(4 + this.label(left).length));
         if (left && right) this.arguments.set(name, `Pair(${left}, ${right})`);
       }
+      const con = [...cs].find(([c]) => c.startsWith("Con"))?.[1];
+      if (name.startsWith("List") && con?.length === 2 && con[1] === name) {
+        const t = field(con[0]!, name.slice(4));
+        if (t) this.arguments.set(name, `List<&2, ${t}>`);
+      }
+      const leaf = [...cs].find(([c]) => c.startsWith("ALeaf"))?.[1];
+      if (name.startsWith("Array") && leaf?.length === 1) {
+        const t = field(leaf[0]!, name.slice(5));
+        if (t) this.arguments.set(name, `Array<${t}>`);
+      }
     }
     const required = new Set<string>();
     for (const [key, d] of Object.entries(source.book.tlds)) {
       if (!key.startsWith("K:") || d.$ !== "Def" || d.i || !d.v || d.x) continue;
       const sig = source.signature(d.T);
-      if (typeLevel(sig.result) || sig.result.startsWith("{")) continue;
+      if (typeLevel(sig.result) || sig.result.startsWith("{") || sig.proposition) continue;
       collect(sig.result);
       for (const p of sig.params) if (live(p)) collect(p.type);
       required.add(key);
@@ -165,7 +178,43 @@ export class Catalog extends Types {
       this.functions.set(name, { ...f, def, frame: { answer, result, target } });
       this.generated.delete(name);
     }
-    targets.check(specs.data, specs.defs);
+    // Workers split from a constructor arm: `f ... (C a0..ak) ... = worker ... a0..ak ...`.
+    const isVar = (p: { head: string; args: readonly unknown[] }) => !p.args.length && !this.byCtor.has(p.head) && p.head !== "_";
+    for (const fn of [...this.functions.values()]) {
+      for (const clause of fn.def.clauses) {
+        const workerName = clause.body.head;
+        const origin = this.generated.get(workerName);
+        if (!origin || /^(?:apply|start|resume)\./.test(origin) || !/\.case\./.test(origin) || this.functions.has(workerName)) continue;
+        const workerDef = specs.defs.get(workerName);
+        if (!workerDef || workerDef.types.at(-1) !== fn.def.types.at(-1)) continue;
+        // A lexicographic worker can unpack both the index and its dependent payload.
+        if (!clause.patterns.some((p) => this.byCtor.has(p.head) && p.args.length)) continue;
+        const fields = clause.patterns.flatMap((p) => this.byCtor.has(p.head) ? p.args : [p]);
+        if (!fields.every(isVar) || new Set(fields.map((p) => p.head)).size !== fields.length) continue;
+        const types = fn.def.typeParams ?? [];
+        if (types.join() !== (workerDef.typeParams ?? []).join()) continue;
+        const expected = [...types, ...fields.map((p) => p.head)];
+        if (clause.body.args.length !== expected.length || workerDef.types.length !== fields.length + 1) continue;
+        if (!clause.body.args.every((a, i) => !a.args.length && a.head === expected[i])) continue;
+        const wrap = (args: Expr[]) => {
+          if (args.length !== fields.length) reject(`wrong worker arity for ${workerName}`);
+          const bindings = new Map(fields.map((p, i) => [p.head, args[i]!]));
+          return clause.patterns.map((p) => replace(p, bindings));
+        };
+        this.functions.set(workerName, {
+          ...fn,
+          def: workerDef,
+          caseWrap: { parent: fn, clause, wrap },
+        });
+        this.generated.delete(workerName);
+      }
+    }
+    try {
+      targets.check(specs.data, specs.defs, specs.dataParams ?? new Map());
+    } catch (e) {
+      if (!this.errors.length) throw e;
+      reject([...this.errors.map((p) => p.reason), message(e)].join("; "));
+    }
     for (const [name, fn] of this.functions) {
       const rustSig = targets.signatures.get(name);
       if (!rustSig) continue;
@@ -207,7 +256,15 @@ export class Catalog extends Types {
       if (rustType !== "MaybeNan<f32>") reject(`Rust type ${rustType} does not match F32 in ${where}`);
       return;
     }
-    if (models.get(rustType) !== anttType) reject(`Rust type ${rustType} does not model ${anttType} in ${where}`);
+    if (rustType === anttType && norm === anttType && !this.data.has(anttType)) return;
+    if (models.get(root(rustType)) !== typeHead(anttType)) reject(`Rust type ${rustType} does not model ${anttType} in ${where}`);
+    const actual = rustArgs(rustType);
+    if (actual.length) {
+      const params = this.typeArgs(norm);
+      const spec = typeArguments(anttType);
+      if (!params || params.length !== actual.length || spec.length !== actual.length) reject(`type mismatch ${norm} vs ${anttType}`);
+      actual.forEach((arg, i) => this.checkRustBendType(arg, params[i]!, spec[i]!, models, bound, where));
+    }
   }
 
   private checkFunctionRustTypes(
@@ -218,7 +275,15 @@ export class Catalog extends Types {
     adtFields: ReadonlyMap<string, ReadonlyMap<string, string[]>>,
   ) {
     const bound = fn.params.map((p) => p.name);
-    const liveParams = fn.params.filter((p) => live(p) && !fn.fixed.has(p.name));
+    let liveParams: { type: string }[] = fn.params.filter((p) => live(p) && !fn.fixed.has(p.name));
+    if (fn.caseWrap) {
+      const { parent, clause } = fn.caseWrap;
+      const { scope } = obligation(this, parent, clause);
+      liveParams = clause.body.args.slice(fn.def.typeParams?.length ?? 0).map((p) => {
+        const v = scope.get(p.head) ?? reject(`unknown worker parameter ${p.head}`);
+        return { type: v.wrapped ?? v.type };
+      });
+    }
     const expectedLen = liveParams.length + (fn.frame ? 1 : 0);
     if (rustSig.params.length !== expectedLen) reject(`wrong Rust parameter count for ${name}`);
     for (let i = 0; i < liveParams.length; i++) {
@@ -258,7 +323,12 @@ export class Catalog extends Types {
       if (this.isStep(anttName) || anttName.startsWith("Frames") || anttName.startsWith("Fn") ||
           anttName === "Hidden" || base === "Word" || base === "Set" || base.startsWith("@") || io(bendType)) continue;
       let vs;
-      try { vs = this.variants(bendType, anttName); } catch { continue; }
+      const formals = this.specs.dataParams?.get(anttName);
+      try { vs = this.variants(bendType, anttName, formals); }
+      catch (e) {
+        if (formals) this.errors.push({ name: anttName, reason: message(e) });
+        continue;
+      }
       for (const v of vs) {
         const rustFields = rustByTag.get(v.tag);
         const anttFields = schema.get(v.tag);
@@ -269,18 +339,22 @@ export class Catalog extends Types {
         for (let i = 0; i < liveFields.length; i++) {
           const ft = subst(liveFields[i]!.type, new Map());
           const anttField = anttFields[i]!;
-          const isAdt = this.data.has(anttField) && !["ℕ", "Bool", "b2r_float.Float"].includes(anttField);
+          const head = typeHead(anttField);
+          const isAdt = this.data.has(head) && !["ℕ", "Bool", "b2r_float.Float"].includes(head);
           try {
             if (isAdt) {
-              if (models.get(rustFields[i]!) !== anttField) {
+              if (models.get(root(rustFields[i]!)) !== head) {
                 reject(`Rust type ${rustFields[i]} does not model ${anttField} in ${anttName}.${v.tag}`);
+              }
+              if (rustArgs(rustFields[i]!).length) {
+                this.checkRustBendType(rustFields[i]!, ft, anttField, models, bound, `${anttName}.${v.tag}`);
               }
             } else {
               this.checkRustBendType(rustFields[i]!, ft, anttField, models, bound, `${anttName}.${v.tag}`);
             }
           } catch (e) { this.errors.push({ name: anttName, reason: message(e) }); }
-          if (isAdt && !visited.has(anttField)) {
-            queue.push([anttField, ft]);
+          if (isAdt && !visited.has(head)) {
+            queue.push([head, ft]);
           }
         }
       }
@@ -299,13 +373,21 @@ export class Catalog extends Types {
       // A suffix on an instance records the type parameters but not quantities.
       for (let cut = base.lastIndexOf("."); cut > 0; cut = base.lastIndexOf(".", cut - 1)) {
         const head = base.slice(0, cut);
-        const k = [`K:${head}`, `L:${head}`, head].find((x) => book.tlds[x]?.$ === "Def");
+        const k = [`K:${head}`, `L:${head}`, head, ...Object.keys(book.tlds).filter((x) => x.includes(":") && simple(x) === head)].find((x) => book.tlds[x]?.$ === "Def");
         if (!k) continue;
         const sig = this.source.signature(book.tlds[k]!.T);
-        const types = sig.params.filter((p) => typeLevel(p.type));
-        if (!types.length) continue;
+        const allTypes = sig.params.filter((p) => typeLevel(p.type));
+        if (!allTypes.length) continue;
         const suffix = base.slice(cut + 1).split(".");
-        if (types.length !== suffix.length) continue;
+        const nPoly = def.typeParams?.length ?? 0;
+        const polyMatch = (p: { name: string }) => def.typeParams!.includes(p.name);
+        const polyBase = (p: { name: string }) => def.typeParams!.some((tp) => tp.replace(/_\d+$/, "") === p.name);
+        let types = allTypes.length === suffix.length ? allTypes
+          : allTypes.length === suffix.length + nPoly ? allTypes.filter((p) => !polyMatch(p)) : [];
+        if (nPoly && types.length !== suffix.length && allTypes.length === suffix.length + nPoly) {
+          types = allTypes.filter((p) => !polyBase(p));
+        }
+        if (!types.length || types.length !== suffix.length) continue;
         for (const [i, p] of types.entries()) {
           const want = suffix[i]!;
           const args = this.calls.get(k)?.find((xs) => types.every((t, j) => {
@@ -317,7 +399,7 @@ export class Catalog extends Types {
           if (want === "Hidden" && this.data.get("Hidden")?.has("HiddenHandle")) {
             const q = sig.params.find((v) => v.type === "Quant");
             if (q) fixed.set(q.name, "&1");
-          } else if (args) {
+          } else if (args && !nPoly) {
             sig.params.forEach((v, n) => { if ((typeLevel(v.type) || v.type === "Quant") && args[n]) fixed.set(v.name, this.source.argument(args[n]!)); });
           } else if (this.byName.has(want)) fixed.set(p.name, want);
           else if (this.byName.has(`K.${want}`)) fixed.set(p.name, `K.${want}`);
@@ -327,7 +409,7 @@ export class Catalog extends Types {
           else if (renamed && this.byName.has(`L.${renamed}`)) fixed.set(p.name, `L.${renamed}`);
           else fixed.set(p.name, this.arguments.get(want) ?? reject(`unknown instance argument ${want}`));
         }
-        for (const p of sig.params) if (p.type === "Quant" && !fixed.has(p.name)) fixed.set(p.name, "&2");
+        if (!nPoly) for (const p of sig.params) if (p.type === "Quant" && !fixed.has(p.name)) fixed.set(p.name, "&2");
         key = k;
         break;
       }
@@ -336,7 +418,20 @@ export class Catalog extends Types {
     if (!key) return;
     const d = book.tlds[key];
     if (d?.$ !== "Def" || !d.v || d.x) reject(`no checked body for ${key}`);
-    const sig = specialize(this.source.signature(d.T), fixed);
+    let sig = specialize(this.source.signature(d.T), fixed);
+    let typeParamOf: Map<string, string> | undefined;
+    if (def.typeParams?.length) {
+      const typParams = sig.params.filter((p) => typeLevel(p.type) && !fixed.has(p.name));
+      if (typParams.length !== def.typeParams.length) reject(`type parameter arity of ${key}`);
+      typeParamOf = new Map();
+      const renames = new Map<string, string>();
+      typParams.forEach((p, i) => {
+        const anttTp = def.typeParams![i]!;
+        typeParamOf!.set(p.name, anttTp);
+        if (p.name !== anttTp) renames.set(p.name, anttTp);
+      });
+      if (renames.size) sig = specialize(sig, renames);
+    }
     if (sig.params.filter(live).length + 1 > def.types.length) {
       const uses = this.calls.get(key) ?? [];
       for (const [i, p] of sig.params.entries()) {
@@ -353,6 +448,12 @@ export class Catalog extends Types {
         sig.result = result;
       }
     }
+    const bound = sig.params.map((p) => p.name);
+    sig = {
+      ...sig,
+      params: sig.params.map((p, i) => live(p) ? { ...p, type: this.numericType(p.type, bound.slice(0, i)) } : p),
+      result: this.numericType(sig.result, bound),
+    };
     const params = sig.params.filter((p) => live(p) && !fixed.has(p.name));
     if (params.length + 1 !== def.types.length) reject(`arity of ${key}`);
     params.forEach((p, i) => this.register(p.type, def.types[i]!));
@@ -366,6 +467,6 @@ export class Catalog extends Types {
       if (answer) reject(`expected a step for ${key}`);
       this.register(sig.result, ret);
     }
-    return { ...sig, def, key, fixed, callee: this.source.name(key.replace(/~\d+$/, "")), prefix: this.instances.get(key) ?? [] };
+    return { ...sig, ...(typeParamOf && { typeParamOf }), def, key, fixed, callee: this.source.name(key.replace(/~\d+$/, "")), prefix: this.instances.get(key) ?? [] };
   }
 }

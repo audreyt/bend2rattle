@@ -13,7 +13,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { sha256Hex } from "./loader.ts";
 
 export interface OutputFile {
@@ -108,7 +108,7 @@ function inspectRelPath(outDir: string, relPath: string): { kind: "missing" | "f
 
 function isInsideRealOut(realOut: string, target: string): boolean {
   const realParent = realpathSync(dirname(target));
-  return realParent === realOut || realParent.startsWith(`${realOut}/`);
+  return realParent === realOut || realParent.startsWith(realOut.endsWith(sep) ? realOut : realOut + sep);
 }
 
 function collectLegacy010Files(outDir: string, manifest: Record<string, unknown>): Map<string, string> {

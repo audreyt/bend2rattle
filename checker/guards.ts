@@ -1,6 +1,6 @@
 import { cover, expr, type Definition, type Expr } from "./antt.ts";
 import { message, type Catalog, type Problem } from "./catalog.ts";
-import { arms, instance, obligation, possible, reduce, replace } from "./clauses.ts";
+import { arms, floatWord, instance, obligation, possible, reduce, replace } from "./clauses.ts";
 import { verifyDeadObligations, type BranchStep, type DeadObligation, type GuardRow } from "./dead_guards.ts";
 import { Reader } from "./reader.ts";
 import { reject } from "./source.ts";
@@ -153,6 +153,14 @@ function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Guar
   // Nothing is a value of Empty, so no input gives one or has one.
   const goal = fn.result === "Empty" ? undefined : possible(() => obligation(c, fn, { patterns, body }));
   if (!goal || [...goal.scope.values()].some((v) => v.empty)) return;
+  if (term.head === "elim") {
+    const word = floatWord(c, term.args[0]!);
+    if (word && goal.scope.get(word.x.head)?.wrapped === "F32") {
+      const cons = arms(c.specs, term).rows.find((r) => r.pattern.head === "WCon");
+      if (cons?.body.head === "true" && !cons.body.args.length &&
+          cons.pattern.args.length === 2 && cons.pattern.args.every((p) => !p.args.length && !c.byCtor.has(p.head))) return;
+    }
+  }
   try { new Reader(c, 0).read(term, "Bool", goal.scope); }
   catch (e) {
     if (e instanceof NaNPayload) throw e;

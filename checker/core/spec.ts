@@ -6,9 +6,10 @@ import { Source, subst, TOO_LARGE, type Engine } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
 import { file } from "../pins.ts";
 import { arms, bind, cases, obligation, possible, select } from "../clauses.ts";
-import { crateName, links } from "../contracts.ts";
+import { links } from "../contracts.ts";
+import { crateName } from "../crate.ts";
 import { infer } from "../primitives.ts";
-import { Reader } from "../reader.ts";
+import { Reader, readingMasks } from "../reader.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, root as typeRoot } from "../types.ts";
@@ -24,7 +25,9 @@ import {
   FallbackReason,
   findLargeNumeral,
   hasEl,
+  isLawLimitHelper,
   isStrHelperDef,
+  MAX_CORE_SPEC_BYTES,
   parseSpecFile,
   peelPa,
   quote,
@@ -45,7 +48,8 @@ import {
 } from "./spec_common.ts";
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { Guards } from "./guard_proofs.ts";
-import { decodedArguments, type Callee } from "./decoded.ts";
+import { kernelProofs } from "./kernel_items.ts";
+import { decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
@@ -211,23 +215,27 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
     }
   }
   let why = "no reading";
-  let count = 1;
+  const masks = [0];
+  let expanded = false;
   let failure: unknown;
-  for (let n = 0; n < count; n++) {
-    const reader = new Reader(c, n === 32 ? -1 : n);
+  for (let idx = 0; idx < masks.length; idx++) {
+    const reader = new Reader(c, masks[idx]!);
     let rhs: string;
     try {
       rhs = reader.read(row.body, goal.type, goal.scope);
     } catch (e) {
-      if (!n) failure = e;
+      if (!idx) failure = e;
       continue;
     } finally {
-      count = Math.max(count, Math.min(33, 2 ** reader.choices));
+      if (!expanded && reader.choices > 0) {
+        expanded = true;
+        masks.push(...readingMasks(reader.choices));
+      }
     }
     const text = goal.law(name, rhs);
     const err = c.source.tryLaw(text);
     if (!err) return text;
-    if (!n) why = err;
+    if (!idx) why = err;
   }
   if (failure) throw failure;
   return reject(`Bend rejected ${name}: ${why}`);
@@ -699,11 +707,6 @@ function convertPattern(pat: string, dataVars: Set<string>): string {
   const escaped = [...dataVars].map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   s = s.replace(new RegExp(`\\b(${escaped})\\b(?!\\{)`, "g"), "+$1");
   return stripTupleSecondPlus(s);
-}
-
-function substVar(exprStr: string, name: string, rep: string): string {
-  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return exprStr.replace(new RegExp(`\\b${esc}\\b(?!\\{)`, "g"), rep);
 }
 
 // ---------------------------------------------------------------------------
@@ -1566,6 +1569,83 @@ law nat_is_le_bin_bb:
 def nat_is_le_bin_bb(a, b):
   Equal.cong(Cmp, Bool, c => Cmp.is_le(c), B.bin_cmp(a, b), Nat.cmp(B.bin_to_nat(a), B.bin_to_nat(b)), BL.bin_cmp_to_nat(a, b))
 
+law nat_is_eq_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_is_eq(B.nat_to_bin(a), B.nat_to_bin(b)) == Nat.is_eq(a, b) : Bool}
+def nat_is_eq_to_bin(a, b):
+  Equal.trans(Bool, B.bin_is_eq(B.nat_to_bin(a), B.nat_to_bin(b)), Nat.is_eq(a, B.bin_to_nat(B.nat_to_bin(b))), Nat.is_eq(a, b),
+    nat_is_eq_bin_r(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Bool, k => Nat.is_eq(a, k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_is_lt_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_is_lt(B.nat_to_bin(a), B.nat_to_bin(b)) == Nat.is_lt(a, b) : Bool}
+def nat_is_lt_to_bin(a, b):
+  Equal.trans(Bool, B.bin_is_lt(B.nat_to_bin(a), B.nat_to_bin(b)), Nat.is_lt(a, B.bin_to_nat(B.nat_to_bin(b))), Nat.is_lt(a, b),
+    nat_is_lt_bin_r(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Bool, k => Nat.is_lt(a, k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_is_le_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_is_le(B.nat_to_bin(a), B.nat_to_bin(b)) == Nat.is_le(a, b) : Bool}
+def nat_is_le_to_bin(a, b):
+  Equal.trans(Bool, B.bin_is_le(B.nat_to_bin(a), B.nat_to_bin(b)), Nat.is_le(a, B.bin_to_nat(B.nat_to_bin(b))), Nat.is_le(a, b),
+    nat_is_le_bin_r(a, B.nat_to_bin(b)),
+    Equal.cong(Nat, Bool, k => Nat.is_le(a, k), B.bin_to_nat(B.nat_to_bin(b)), b, BL.bin_to_nat_nat_to_bin(b)))
+
+law nat_add_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_to_nat(B.bin_add(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.add(a, b) : Nat}
+def nat_add_to_bin(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_add(B.nat_to_bin(a), B.nat_to_bin(b))), B.bin_to_nat(B.nat_to_bin(Nat.add(a, b))), Nat.add(a, b),
+    Equal.cong(B.Bin, Nat, k => B.bin_to_nat(k), B.bin_add(B.nat_to_bin(a), B.nat_to_bin(b)), B.nat_to_bin(Nat.add(a, b)),
+      Equal.sym(B.Bin, B.nat_to_bin(Nat.add(a, b)), B.bin_add(B.nat_to_bin(a), B.nat_to_bin(b)), BL.bin_add_nat(a, b))),
+    BL.bin_to_nat_nat_to_bin(Nat.add(a, b)))
+
+law nat_sub_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_to_nat(B.bin_sub(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.sub(a, b) : Nat}
+def nat_sub_to_bin(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_sub(B.nat_to_bin(a), B.nat_to_bin(b))), B.bin_to_nat(B.nat_to_bin(Nat.sub(a, b))), Nat.sub(a, b),
+    Equal.cong(B.Bin, Nat, k => B.bin_to_nat(k), B.bin_sub(B.nat_to_bin(a), B.nat_to_bin(b)), B.nat_to_bin(Nat.sub(a, b)),
+      Equal.sym(B.Bin, B.nat_to_bin(Nat.sub(a, b)), B.bin_sub(B.nat_to_bin(a), B.nat_to_bin(b)), BL.bin_sub_nat(a, b))),
+    BL.bin_to_nat_nat_to_bin(Nat.sub(a, b)))
+
+law nat_mul_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_to_nat(B.bin_mul(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.mul(a, b) : Nat}
+def nat_mul_to_bin(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_mul(B.nat_to_bin(a), B.nat_to_bin(b))), B.bin_to_nat(B.nat_to_bin(Nat.mul(a, b))), Nat.mul(a, b),
+    Equal.cong(B.Bin, Nat, k => B.bin_to_nat(k), B.bin_mul(B.nat_to_bin(a), B.nat_to_bin(b)), B.nat_to_bin(Nat.mul(a, b)),
+      Equal.sym(B.Bin, B.nat_to_bin(Nat.mul(a, b)), B.bin_mul(B.nat_to_bin(a), B.nat_to_bin(b)), BL.bin_mul_nat(a, b))),
+    BL.bin_to_nat_nat_to_bin(Nat.mul(a, b)))
+
+law nat_div_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_to_nat(B.bin_div(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.div(a, b) : Nat}
+def nat_div_to_bin(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_div(B.nat_to_bin(a), B.nat_to_bin(b))), B.bin_to_nat(B.nat_to_bin(Nat.div(a, b))), Nat.div(a, b),
+    Equal.cong(B.Bin, Nat, k => B.bin_to_nat(k), B.bin_div(B.nat_to_bin(a), B.nat_to_bin(b)), B.nat_to_bin(Nat.div(a, b)),
+      Equal.sym(B.Bin, B.nat_to_bin(Nat.div(a, b)), B.bin_div(B.nat_to_bin(a), B.nat_to_bin(b)), BL.bin_div_nat(a, b))),
+    BL.bin_to_nat_nat_to_bin(Nat.div(a, b)))
+
+law nat_mod_to_bin:
+  for +a: Nat
+  for +b: Nat
+  {B.bin_to_nat(B.bin_mod(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.mod(a, b) : Nat}
+def nat_mod_to_bin(a, b):
+  Equal.trans(Nat, B.bin_to_nat(B.bin_mod(B.nat_to_bin(a), B.nat_to_bin(b))), B.bin_to_nat(B.nat_to_bin(Nat.mod(a, b))), Nat.mod(a, b),
+    Equal.cong(B.Bin, Nat, k => B.bin_to_nat(k), B.bin_mod(B.nat_to_bin(a), B.nat_to_bin(b)), B.nat_to_bin(Nat.mod(a, b)),
+      Equal.sym(B.Bin, B.nat_to_bin(Nat.mod(a, b)), B.bin_mod(B.nat_to_bin(a), B.nat_to_bin(b)), BL.bin_mod_nat(a, b))),
+    BL.bin_to_nat_nat_to_bin(Nat.mod(a, b)))
+
 def word_bit_diff(d: Nat, n: Nat, a: Word(n), b: Word(n)) -> Bool:
   match d n:
     case 0n 1n+p:
@@ -1725,6 +1805,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       continue;
     }
     if (d.name.endsWith("-calls") && !calledNames.has(d.name)) continue;
+    if (isLawLimitHelper(d.name) && !calledNames.has(d.name)) continue;
     if (d.name.startsWith("U32_") && (d.name.includes("word") || d.name.includes("Word"))) {
       throw new FallbackReason(`Word helper (${d.name})`);
     }
@@ -1885,7 +1966,9 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     const probeBend = isWidthContainer ? tpl!.replace("Word($k)", "Word(0n)") : bend;
 
     let bendVariants;
-    try { bendVariants = catalog.variants(probeBend, anttType); }
+    // Keep the index symbolic in every field, including recursive tails.
+    // The zero-width probe is only for declarations that need a closed type.
+    try { bendVariants = catalog.variants(isWidthContainer ? tpl! : bend, anttType); }
     catch (e) { throw new FallbackReason(`unsupported datatype ${anttType} (${message(e)})`); }
 
     let hasHiddenOrProof = false;
@@ -1894,20 +1977,16 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     for (const v of bendVariants) {
       const liveAnTTs = schema.get(v.tag)!;
       const liveBends: string[] = [];
-      let liveFieldIdx = 0;
       for (const f of v.fields) {
         if (f.erased || f.proof) { hasHiddenOrProof = true; continue; }
-        let ft = normBendType(f.type);
+        const ft = normBendType(f.type);
         const fex = mentionsExcludedType(ft);
         if (fex) throw new FallbackReason(`${fex} in ${anttType}.${v.tag}`);
         if (ft === "U32" || ft === "Char") hasLossyField = true;
-        if (isWidthContainer && liveAnTTs[liveFieldIdx] === "Word") {
-          ft = "Word($k)";
-        }
-        liveFieldIdx++;
         liveBends.push(ft);
       }
-      variants.push({ antt: v.tag, bend: v.key, liveFieldAnTTs: liveAnTTs, liveFieldBends: liveBends, allFields: v.fields });
+      const allFields = isWidthContainer ? v.fields.map((f) => ({ ...f, type: f.type.replaceAll("$k", "0n") })) : v.fields;
+      variants.push({ antt: v.tag, bend: v.key, liveFieldAnTTs: liveAnTTs, liveFieldBends: liveBends, allFields });
     }
     if (probeBend.includes("<")) {
       for (const arg of typeArgs(probeBend)) {
@@ -2069,17 +2148,21 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     }
   }
 
+  const normAlias = (t: string, bound: string[]) => {
+    try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
+  };
   const fns: FnEntry[] = [];
   for (const [anttName, fn] of catalog.functions.entries()) {
+    const bound = fn.params.map((p) => p.name);
     const liveParams = fn.params.filter((p) => !p.erased && !p.proof && !fn.fixed.has(p.name));
     const liveParamTypes: string[] = [];
     for (const p of liveParams) {
-      const pt = normBendType(p.type);
+      const pt = normAlias(p.type, bound);
       const ex = mentionsExcludedType(pt);
       if (ex) throw new FallbackReason(`${ex} parameter in ${anttName}`);
       liveParamTypes.push(pt);
     }
-    const resBend = normBendType(fn.result);
+    const resBend = normAlias(fn.result, bound);
     const rex = mentionsExcludedType(resBend);
     if (rex) throw new FallbackReason(`${rex} result in ${anttName}`);
     const argCodes = fn.def.types.slice(0, -1).map((t, i) => {
@@ -2126,7 +2209,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     }
     fns.push({
       antt: anttName, bend: fn.callee, prefix: fn.prefix, fixed: fn.fixed,
-      params: fn.params.map((p) => ({ ...p, type: normBendType(p.type) })),
+      params: fn.params.map((p) => ({ ...p, type: normAlias(p.type, bound) })),
       liveParamTypes, argCodes, resultBend: resBend, resultCode: resCode,
       erasedWidthRec,
     });
@@ -2135,6 +2218,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
   const litVals = new Map<string, string>();
   const lits: LitEntry[] = [];
+  let litChars = 0;
   for (const name of litDefNames) {
     const d = defsByName.get(name)!;
     const resAnTT = d.sig[0]!;
@@ -2143,6 +2227,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     const isBigLit = resInfo.code === "Num" && findLargeNumeral(d.eqs[0]!.r, 9_999n) !== null;
     const resCode = isBigLit ? "Big" : resInfo.code;
     const valExpr = renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals, resCode);
+    litChars += valExpr.length;
+    if (lits.length >= 1 && litChars > 16_000) throw new FallbackReason("large pooled literal");
     litVals.set(name, valExpr);
     lits.push({ antt: name, resAnTT, resCode, valExpr });
   }
@@ -2184,9 +2270,16 @@ export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "v
   });
 }
 
+/** Limit equations inspect the full AnTT input. The law proof must establish the bound. */
+export function lawLimitRange({ name, sig }: DefAst): Range {
+  const args = sig.slice(0, -1).map((t) => t === "ℕ" ? WHOLE : t === "Word" ? "Own{}" : FREE);
+  return { name, args, ret: sig.at(-1) === "ℕ" ? WHOLE : FREE };
+}
+
 /** What the crate table decodes: numbers of 32 bits, and words whose width something else gives. */
 function tableRanges(
-  { types, typeByCode, fns, lits, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
+  { types, typeByAnTT, typeByCode, fns, lits, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
+  sf: SpecFileAst,
 ): Range[] {
   const out: Range[] = [];
   for (const info of types) {
@@ -2196,10 +2289,14 @@ function tableRanges(
     }
     for (const v of info.variants) {
       const first = v.liveFieldBends.findIndex((fb) => fb.includes("$k"));
+      // A field like Word(3n) has its own width, independent of the enclosing
+      // record. Require it on construction and restore it on pattern matching.
+      const fieldRange = (fb: string, i: number) => typeByAnTT.get(v.liveFieldAnTTs[i]!)?.widthParam
+        ? widthOf(extractWidthArg(fb) ?? "?", new Map()) : ofType(fb);
       out.push({
         name: v.antt,
-        args: v.liveFieldBends.map((fb, i) => (!fb.includes("$k") ? ofType(fb) : i === first ? "Own{}" : wide(`#len${first}`))),
-        fields: v.liveFieldBends.map((fb) => (fb.includes("$k") ? wide("#w") : ofType(fb))),
+        args: v.liveFieldBends.map((fb, i) => (!fb.includes("$k") ? fieldRange(fb, i) : i === first ? "Own{}" : wide(`#len${first}`))),
+        fields: v.liveFieldBends.map((fb, i) => (fb.includes("$k") ? wide("#w") : fieldRange(fb, i))),
         ret: !info.widthParam ? FREE : first < 0 ? wide("*") : wide(`#len${first}`),
       });
     }
@@ -2224,7 +2321,16 @@ function tableRanges(
   for (const lit of lits) out.push({ name: lit.antt, args: [], ret: lit.resAnTT === "ℕ" ? WHOLE : FREE });
   for (const s of sizes) out.push({ name: s.antt, args: [s.dataName === "Word" ? "Own{}" : FREE], ret: WHOLE });
   for (const g of guards) out.push({ name: g.antt, args: byFn.get(g.target)?.args ?? [WHOLE, "Own{}"], ret: FREE });
-  if (unpackName !== null) out.push({ name: unpackName, args: [WHOLE, WHOLE], ret: wide("#0") });
+  for (const d of collectDefs(sf)) {
+    if (isLawLimitHelper(d.name) && !byFn.has(d.name)) {
+      out.push(lawLimitRange(d));
+      continue;
+    }
+    if (!d.name.endsWith("-calls") || byFn.has(d.name)) continue;
+    const base = byFn.get(d.name.slice(0, -6));
+    out.push({ name: d.name, args: base?.args ?? d.sig.slice(0, -1).map((t) => (t === "ℕ" ? WHOLE : FREE)), ret: WHOLE });
+  }
+  if (unpackName !== null) out.push({ name: unpackName, args: [WHOLE, LOW], ret: wide("#0") });
   if (packName !== null) out.push({ name: packName, args: [WHOLE, "Own{}"], ret: LOW });
   return types.some((t) => t.code === "F32T") ? [...out, ...f32Ranges] : out;
 }
@@ -2431,7 +2537,7 @@ def spec_m_u32_of_to_word(u):
 
     if (info.widthParam && info.bendTemplate) {
       const tyK = info.bendTemplate.replace("$k", "k");
-      out.push(`def ${info.encName}(k: Nat, x: ${tyK}) -> ${info.elType}:\n  match x:`);
+      out.push(`def ${info.encName}(+k: Nat, x: ${tyK}) -> ${info.elType}:\n  match x:`);
       for (const v of info.variants) {
         const patVars = v.allFields.map((_, i) => `a${i}`).join(", ");
         const liveExprs: string[] = [];
@@ -2449,7 +2555,7 @@ def spec_m_u32_of_to_word(u):
       out.push("");
 
       if (info.decName) {
-        out.push(`def ${info.decName}(k: Nat, x: ${info.elType}) -> ${tyK}:\n  match x:`);
+        out.push(`def ${info.decName}(+k: Nat, x: ${info.elType}) -> ${tyK}:\n  match x:`);
         for (const v of info.variants) {
           const patVars = v.liveFieldAnTTs.map((_, i) => `a${i}`).join(", ");
           const bendExprs = v.liveFieldAnTTs.map((ft, i) => {
@@ -2595,8 +2701,14 @@ def ${info.substName}(R, f, k, x):
           const ft = v.liveFieldAnTTs[liveIdx]!;
           const fb = v.liveFieldBends[liveIdx]!;
           liveIdx++;
-          const enc = encFor(fb, ft, typeByAnTT);
-          liveExprs.push(enc ? `${enc}(a${i})` : `a${i}`);
+          const fTi = typeByAnTT.get(ft);
+          if (fTi?.widthParam) {
+            const w = extractWidthArg(fb);
+            if (!w || /[A-Za-z_]/.test(w.replace(/\b\d+n\b/g, ""))) {
+              throw new FallbackReason(`dependent field ${fb} in ${info.antt}.${v.antt}`);
+            }
+          }
+          liveExprs.push(encExpr(fb, ft, `a${i}`, typeByAnTT));
         }
         out.push(`    case ${v.bend}{${patVars}}:\n      M_${v.antt}{${liveExprs.join(", ")}}`);
       }
@@ -2607,10 +2719,7 @@ def ${info.substName}(R, f, k, x):
       out.push(`def ${info.decName}(x: ${info.elType}) -> ${info.bend}:\n  match x:`);
       for (const v of info.variants) {
         const patVars = v.liveFieldAnTTs.map((_, i) => `a${i}`).join(", ");
-        const bendExprs = v.liveFieldAnTTs.map((ft, i) => {
-          const dec = decFor(v.liveFieldBends[i]!, ft, typeByAnTT);
-          return dec ? `${dec}(a${i})` : `a${i}`;
-        });
+        const bendExprs = v.liveFieldAnTTs.map((ft, i) => decExpr(v.liveFieldBends[i]!, ft, `a${i}`, typeByAnTT));
         out.push(`    case M_${v.antt}{${patVars}}:\n      ${v.bend}{${bendExprs.join(", ")}}`);
       }
       out.push("");
@@ -2678,16 +2787,14 @@ def ${info.substName}(R, f, k, x):
           lem.push(`    case ${v.bend}{${patVars}}:`);
           const lhsFields = v.liveFieldAnTTs.map((ft, i) => {
             const fb = v.liveFieldBends[i]!;
-            const enc = encFor(fb, ft, typeByAnTT);
-            const dec = decFor(fb, ft, typeByAnTT);
-            return enc && dec ? `${dec}(${enc}(a${i}))` : `a${i}`;
+            return decExpr(fb, ft, encExpr(fb, ft, `a${i}`, typeByAnTT), typeByAnTT);
           });
           const rhsFields = v.liveFieldAnTTs.map((_, i) => `a${i}`);
           for (let i = 0; i < v.liveFieldAnTTs.length; i++) {
-            const de = decEncFor(v.liveFieldBends[i]!, v.liveFieldAnTTs[i]!, typeByAnTT);
+            const de = decEncExpr(v.liveFieldBends[i]!, v.liveFieldAnTTs[i]!, `a${i}`, typeByAnTT);
             if (!de) continue;
             const motiveRhs = rhsFields.map((e, j) => (j === i ? "_" : e)).join(", ");
-            lem.push(`      %${de}(a${i}) : {${v.bend}{${lhsFields.join(", ")}} == ${v.bend}{${motiveRhs}} : ${info.bend}}`);
+            lem.push(`      %${de} : {${v.bend}{${lhsFields.join(", ")}} == ${v.bend}{${motiveRhs}} : ${info.bend}}`);
             rhsFields[i] = lhsFields[i]!;
           }
           lem.push("      {==}");
@@ -3477,10 +3584,11 @@ function collectSucArgNames(t: Tree, out: Set<string>): void {
   }
 }
 
-/** The instance of a generic function that a call names with its fixed arguments. */
+/** Template arguments precede the ordinary parameters and can change their types. */
 function instance(entries: readonly FnEntry[], callArgs: readonly string[]): FnEntry {
+  const candidates = entries.filter((f) => f.prefix.every((arg, i) => callArgs[i] === arg));
   const names = (f: FnEntry) => f.params.every((p, i) => !f.fixed.has(p.name) || callArgs[f.prefix.length + i]?.trim() === f.fixed.get(p.name));
-  return entries.find(names) ?? entries[0]!;
+  return candidates.find(names) ?? candidates[0] ?? reject("no matching template instance");
 }
 
 function rewriteRhsSteps(
@@ -3558,18 +3666,18 @@ function rewriteRhsSteps(
     ["Char.is_eq", 2, "Bool", "UL.char_is_eq_bin", ([a, bArg]) => `B.bin_is_eq(B.char_to_bin(${a}), B.char_to_bin(${bArg}))`],
   ];
 
-  const natBinArith: [string, string, string, string, string][] = [
-    ["Nat.add", "B.bin_add", "nat_add_bin_l", "nat_add_bin_r", "BL.bin_to_nat_add"],
-    ["Nat.sub", "B.bin_sub", "nat_sub_bin_l", "nat_sub_bin_r", "BL.bin_to_nat_sub"],
-    ["Nat.mul", "B.bin_mul", "nat_mul_bin_l", "nat_mul_bin_r", "BL.bin_to_nat_mul"],
-    ["Nat.div", "B.bin_div", "nat_div_bin_l", "nat_div_bin_r", "BL.bin_to_nat_div"],
-    ["Nat.mod", "B.bin_mod", "nat_mod_bin_l", "nat_mod_bin_r", "BL.bin_to_nat_mod"],
+  const natBinArith: [string, string, string, string, string, string][] = [
+    ["Nat.add", "B.bin_add", "nat_add_bin_l", "nat_add_bin_r", "BL.bin_to_nat_add", "nat_add_to_bin"],
+    ["Nat.sub", "B.bin_sub", "nat_sub_bin_l", "nat_sub_bin_r", "BL.bin_to_nat_sub", "nat_sub_to_bin"],
+    ["Nat.mul", "B.bin_mul", "nat_mul_bin_l", "nat_mul_bin_r", "BL.bin_to_nat_mul", "nat_mul_to_bin"],
+    ["Nat.div", "B.bin_div", "nat_div_bin_l", "nat_div_bin_r", "BL.bin_to_nat_div", "nat_div_to_bin"],
+    ["Nat.mod", "B.bin_mod", "nat_mod_bin_l", "nat_mod_bin_r", "BL.bin_to_nat_mod", "nat_mod_to_bin"],
   ];
 
-  const natBinCmp: [string, string, string, string, string][] = [
-    ["Nat.is_eq", "B.bin_is_eq", "nat_is_eq_bin_l", "nat_is_eq_bin_r", "nat_is_eq_bin_bb"],
-    ["Nat.is_lt", "B.bin_is_lt", "nat_is_lt_bin_l", "nat_is_lt_bin_r", "nat_is_lt_bin_bb"],
-    ["Nat.is_le", "B.bin_is_le", "nat_is_le_bin_l", "nat_is_le_bin_r", "nat_is_le_bin_bb"],
+  const natBinCmp: [string, string, string, string, string, string][] = [
+    ["Nat.is_eq", "B.bin_is_eq", "nat_is_eq_bin_l", "nat_is_eq_bin_r", "nat_is_eq_bin_bb", "nat_is_eq_to_bin"],
+    ["Nat.is_lt", "B.bin_is_lt", "nat_is_lt_bin_l", "nat_is_lt_bin_r", "nat_is_lt_bin_bb", "nat_is_lt_to_bin"],
+    ["Nat.is_le", "B.bin_is_le", "nat_is_le_bin_l", "nat_is_le_bin_r", "nat_is_le_bin_bb", "nat_is_le_to_bin"],
   ];
 
   const unwrapBinToNat = (s: string): string | null => {
@@ -3671,7 +3779,7 @@ function rewriteRhsSteps(
         const inner = findCall(rhs.slice(idx + "B.nat_to_bin(".length), natOp);
         if (!inner || inner[1].length !== 2 || !inner[2].startsWith(")")) { pos = idx + 1; continue; }
         const [a, bArg] = inner[1] as [string, string];
-        if (!a.includes("U32.to_nat(") && !bArg.includes("U32.to_nat(") && !a.includes("B.bin_to_nat(") && !bArg.includes("B.bin_to_nat(")) { pos = idx + 1; continue; }
+        if (!a.includes("U32.to_nat(") && !bArg.includes("U32.to_nat(") && !a.includes("B.bin_to_nat(") && !bArg.includes("B.bin_to_nat(") && !/\b\d{5,}n\b/.test(a) && !/\b\d{5,}n\b/.test(bArg)) { pos = idx + 1; continue; }
         const before = rhs.slice(0, idx);
         const after = inner[2].slice(1);
         const orig = `B.nat_to_bin(${natOp}(${a}, ${bArg}))`;
@@ -3822,8 +3930,8 @@ function rewriteRhsSteps(
       rhs = `${before}f32_of_bin(B.u32_to_bin(${a}))${after}`;
     }
 
-    // Lift `B.bin_to_nat` out of mixed `Nat` arithmetic & comparisons (e.g. `Nat_read_go`).
-    for (const [natOp, binOp, lemL, lemR, lemBB] of natBinArith) {
+    // Lift `B.bin_to_nat` (and five-digit Nat literals parsed as `Big`) out of `Nat` arithmetic & comparisons.
+    for (const [natOp, binOp, lemL, lemR, lemBB, lemNN] of natBinArith) {
       let pos = 0;
       while (true) {
         const hit = findCall(rhs.slice(pos), natOp);
@@ -3853,10 +3961,17 @@ function rewriteRhsSteps(
           pos = 0;
           continue;
         }
+        if (!ua && !ub && (/^\d{5,}n$/.test(a!.trim()) || /^\d{5,}n$/.test(bArg!.trim()))) {
+          const expanded = `B.bin_to_nat(${binOp}(B.nat_to_bin(${a}), B.nat_to_bin(${bArg})))`;
+          steps.push(`%${lemNN}(${a}, ${bArg}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
         pos = absBefore.length + natOp.length + 1;
       }
     }
-    for (const [natOp, binOp, lemL, lemR, lemBB] of natBinCmp) {
+    for (const [natOp, binOp, lemL, lemR, lemBB, lemNN] of natBinCmp) {
       let pos = 0;
       while (true) {
         const hit = findCall(rhs.slice(pos), natOp);
@@ -3886,25 +4001,19 @@ function rewriteRhsSteps(
           pos = 0;
           continue;
         }
+        if (!ua && !ub && (/^\d{5,}n$/.test(a!.trim()) || /^\d{5,}n$/.test(bArg!.trim()))) {
+          const expanded = `${binOp}(B.nat_to_bin(${a}), B.nat_to_bin(${bArg}))`;
+          steps.push(`%${lemNN}(${a}, ${bArg}) : ${makeMotive(`${absBefore}_${after}`)}`);
+          rhs = `${absBefore}${expanded}${after}`;
+          pos = 0;
+          continue;
+        }
         pos = absBefore.length + natOp.length + 1;
       }
     }
 
     // Rewrite arguments of called functions (including nested inside constructor args like MLeaf{v1, v2}!).
     // Never rewrite inside erased/fixed `~(...)` arguments (which may contain bound lambda variables!).
-    const insideTilde = (s: string, offset: number): boolean => {
-      const stack: boolean[] = [];
-      for (let i = 0; i < offset; i++) {
-        if (s[i] === '"') {
-          i++;
-          while (i < offset && s[i] !== '"') { if (s[i] === "\\") i++; i++; }
-          continue;
-        }
-        if (s[i] === "(") stack.push(i > 0 && s[i - 1] === "~");
-        else if (s[i] === ")" && stack.length) stack.pop();
-      }
-      return stack.some(Boolean);
-    };
     let changedDec = true;
     let decGuard = 0;
     while (changedDec && decGuard++ < 64) {
@@ -3915,12 +4024,12 @@ function rewriteRhsSteps(
           const hit = findCall(rhs.slice(searchPos), calleeName);
           if (!hit) break;
           const [relBefore, callArgs, after] = hit;
-          const entry = instance(entries, callArgs);
           const absBefore = rhs.slice(0, searchPos) + relBefore;
           if (insideTilde(rhs, absBefore.length)) {
             searchPos = absBefore.length + calleeName.length + 1;
             continue;
           }
+          const entry = instance(entries, callArgs);
           const callSubst = new Map<string, string>();
           {
             let ci = entry.prefix.length;
@@ -5046,7 +5155,7 @@ export async function checkSpecCore(
   engine: Engine,
   kernelPath: string,
   crateDir: string,
-  opts?: { lawsPath?: string; workDir?: string; preloaded?: CoreSpecPreloaded },
+  opts?: { lawsPath?: string; workDir?: string; deferWholeFile?: boolean; preloaded?: CoreSpecPreloaded },
 ): Promise<CoreSpecResult> {
   const checked: string[] = [];
   const fallback: { name: string; reason: string }[] = [];
@@ -5066,17 +5175,20 @@ export async function checkSpecCore(
   try {
     let rows: ReturnType<typeof links>;
     let specText: string;
+    let kernelText: string;
     let spec: Specs;
     let source: Source;
     let catalog: Catalog;
     if (opts?.preloaded) {
       ({ rows, specText, spec, source, catalog } = opts.preloaded);
+      kernelText = opts.preloaded.read("src/kernel.rt");
     } else {
       const absCrate = realpathSync(crateDir);
       const read = (p: string) => file(join(absCrate, p)).toString("utf8");
       const manifest = read("bend2rattle.manifest.json");
       crateName(manifest, read);
-      rows = links(manifest, read("src/kernel.rt"));
+      kernelText = read("src/kernel.rt");
+      rows = links(manifest, kernelText);
       specText = read("specs/Lib.antt");
       if (specText.length > 5_000_000) reject("specification exceeds core limit");
       spec = parseSpecs(specText, new Set(rows.rows.map((r) => r.antt_name)));
@@ -5086,16 +5198,21 @@ export async function checkSpecCore(
       catalog = new Catalog(source, spec, rows);
     }
 
-    // 1. Parse whole specs/Lib.antt into the SpecFile AST.
-    const sf = parseSpecFile(specText);
-    const unread = unreadName(sf);
-    if (unread) {
-      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
+    if (catalog.errors.length) {
+      errors.push(...catalog.errors);
       return { wholeFileChecked: false, checked, fallback, outside, errors };
     }
 
-    if (catalog.errors.length) {
-      errors.push(...catalog.errors);
+    const tooLarge = (): CoreSpecResult => {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: "the specification is too large for the core" });
+      return { wholeFileChecked: false, checked: [], fallback, outside, errors };
+    };
+    // 1. Parse whole specs/Lib.antt into the SpecFile AST.
+    const sf = parseSpecFile(specText);
+    if (Buffer.byteLength(specText) > MAX_CORE_SPEC_BYTES) return tooLarge();
+    const unread = unreadName(sf);
+    if (unread) {
+      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
       return { wholeFileChecked: false, checked, fallback, outside, errors };
     }
 
@@ -5104,11 +5221,11 @@ export async function checkSpecCore(
     let f32: F32Spec | undefined;
     const eqsOf = (name: string) => (f32?.has(name) ? `f32_eqs(d_${name}())` : `d_${name}()`);
 
-    const tooLarge = (): CoreSpecResult => {
-      for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: "the specification is too large for the core" });
-      return { wholeFileChecked: false, checked: [], fallback, outside, errors };
-    };
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
+      if (reason && opts?.deferWholeFile) {
+        for (const r of rows.rows) fallback.push({ name: r.antt_name, reason });
+        return { wholeFileChecked: false, checked, fallback, outside, errors };
+      }
       const textOnly = [
         "import Base\n",
         stripLeadingImportBase(syntaxSrc),
@@ -5151,7 +5268,7 @@ export async function checkSpecCore(
     const allDefs = collectDefs(read);
     const calledNames = new Set<string>();
     for (const d of allDefs) {
-      if (isStrHelperDef(d) || d.name.endsWith("-calls")) continue;
+      if (isStrHelperDef(d) || d.name.endsWith("-calls") || isLawLimitHelper(d.name)) continue;
       for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
     }
 
@@ -5208,11 +5325,17 @@ export async function checkSpecCore(
         ) {
           return await runWholeFileOnly(`mixed nested Nat pattern in ${f.antt}`);
         }
+        if (laws.some((bl) => bl.right.includes("U32.to_nat(Bool.pick("))) {
+          return await runWholeFileOnly(`U32.to_nat over Bool.pick in ${f.antt}`);
+        }
         known.set(f.antt, laws);
       } catch (e) {
         if (e instanceof NaNPayload) return await runWholeFileOnly(TAKEN_APART);
         if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
-        errors.push({ name: f.antt, reason: source.explain(e) });
+        const msg = source.explain(e);
+        if (/- expected : %/.test(msg)) return await runWholeFileOnly(`rewrite transport in ${f.antt}`);
+        if (f32 && /F32\{/.test(msg)) return await runWholeFileOnly(TAKEN_APART);
+        errors.push({ name: f.antt, reason: msg });
         return { wholeFileChecked: false, checked, fallback, outside, errors };
       }
     }
@@ -5270,6 +5393,7 @@ export async function checkSpecCore(
 
     const eqRefs = new Set<string>([
       ...fns.map((f) => f.antt),
+      ...allDefs.filter((d) => isLawLimitHelper(d.name)).map((d) => d.name),
       ...lits.map((l) => l.antt),
       ...sizes.map((s) => s.antt),
       ...guards.map((g) => g.antt),
@@ -5298,8 +5422,9 @@ export async function checkSpecCore(
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
     ];
 
-    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(tableData), eqRefs));
-    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name), [...rows.guarded.values()]);
+    const rangeNames = f32 ? [...eqRefs, ...allDefs.filter((d) => d.name.endsWith("-calls")).map((d) => d.name)] : undefined;
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(tableData, sf), rangeNames));
+    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name));
     out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
 
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
@@ -5634,6 +5759,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
     }
 
     try {
+      out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(rows.rows.map((r) => r.antt_name))));
       out.push(...guarded.proofs());
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);

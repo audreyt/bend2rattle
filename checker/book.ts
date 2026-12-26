@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { bendURL } from "./bend-paths.ts";
 import { cacheKey, file, pins, sha256 } from "./pins.ts";
 import { reject } from "./source.ts";
 
@@ -9,8 +9,18 @@ import { reject } from "./source.ts";
 export type Term =
   | { $: "All"; k: string; q: { $: string }; A: Term; B: Term }
   | { $: "App"; f: Term; x: Term }
-  | { $: "Ref" | "Var"; k: string }
-  | { $: "Typ" | "Eql" | "Qnt" | "Qua" | "Lit" | "Mat" | "Ctr" | "Lam" | "ADT" | "Let" | "Ann" | "Rwt" | "Rfl" | "Efq" | "Min" };
+  | { $: "Ref"; k: string }
+  | { $: "Var"; k: string; i: number }
+  | { $: "Lam"; k: string; f: Term }
+  | { $: "Let"; k: string[]; v: Term[]; f: Term }
+  | { $: "Ctr" | "ADT"; k: string; x: Term[] }
+  | { $: "Typ"; g: Term }
+  | { $: "Min"; a: Term; b: Term }
+  | { $: "Mat"; h: Term; m: Term }
+  | { $: "Eql"; a: Term; b: Term; T: Term }
+  | { $: "Ann"; x: Term; T: Term }
+  | { $: "Rwt"; e: Term; p: Term; f: Term }
+  | { $: "Qnt" | "Qua" | "Lit" | "Rfl" | "Efq" };
 export type Decl = { $: "Def"; T: unknown; v: unknown; n: number; x: number; i?: string[]; e?: unknown; u?: boolean; l?: boolean }
   | { $: "ADT"; T: unknown; n: number; c: { k: string; n: number; T: unknown }[] };
 export interface Book {
@@ -49,7 +59,7 @@ export async function compiler() {
   for (const [key, digest] of Object.entries(pins)) {
     if (sha256(file(join(dir, key))) !== digest) reject(`Bend pin mismatch: ${key}`);
   }
-  const bend: Compiler = await import(pathToFileURL(join(dir, "bend.ts")).href);
+  const bend: Compiler = await import(bendURL(join(dir, "bend.ts")));
   const base = bend.book_nil();
   const seen = new Map<string, string | null>();
   await bend.book_load(base, join(dir, "base.bend"), "", seen);
@@ -105,7 +115,7 @@ function besideLaws(path: string): string {
 }
 
 export type Param = { name: string; type: string; erased: boolean; proof: boolean };
-export type Signature = { params: Param[]; result: string };
+export type Signature = { params: Param[]; result: string; proposition?: boolean };
 export function subst(text: string, bindings: ReadonlyMap<string, string>): string {
   return text.replace(/[\w.]+/g, (word) => bindings.get(word) ?? word);
 }
@@ -114,11 +124,16 @@ export class Source {
   readonly aliases: Record<string, string> = { K: "K" };
   readonly imports: string[] = [];
   private readonly graph: Imports = new Map();
+  private readonly copied = new Map<string, string>();
   private readonly base: Book;
   readonly book: Book;
   readonly bend: Compiler;
   readonly kernel: string;
   private readonly laws: string | undefined;
+  private lawImports: Record<string, string> = {};
+  get kernelAlias() {
+    return Object.keys(this.lawImports).find((name) => this.lawImports[name] === "K");
+  }
   private closed: Book | undefined;
   constructor(readonly engine: Engine, kernel: string, laws?: string) {
     this.bend = engine.bend;
@@ -164,6 +179,7 @@ export class Source {
         return `${prefix}./${target}`;
       });
       writeFileSync(dest, text);
+      this.copied.set(realpathSync(dest), sha256(text));
     }
   }
 
@@ -182,9 +198,10 @@ export class Source {
       const m = /^import\s+(\S+)\s+as\s+(\w+)\s*(?:#.*)?$/.exec(line) ?? reject(`unsupported import: ${line}`);
       const [, spec, alias] = m;
       const target = this.graph.get(path)?.get(spec!) ?? reject(`unresolved import ${spec}`);
-      if (!seen.has(target)) await this.loadBeside(target, relative(target.startsWith(store + sep) ? store : root, target).replace(/\.bend$/, ""), root, seen);
+      if (!seen.has(target)) await this.loadBeside(target, relative(target.startsWith(store + sep) ? store : root, target).split(sep).join("/").replace(/\.bend$/, ""), root, seen);
       aliases[alias!] = seen.get(target)!;
     }
+    if (path === this.laws) this.lawImports = { ...aliases };
     this.bend.parse_book(this.book, dirname(path) + sep, text.replace(/^[ \t]*import\b.*$/gm, ""), ns, aliases);
     seen.set(path, ns);
   }
@@ -208,17 +225,51 @@ export class Source {
     return this.show({ $: "Ref", k: key });
   }
 
+  /** Whether a HOAS type in this book only states a proposition (no runtime data). */
+  proposition(T: unknown, depth = 0): boolean {
+    return this.propContent(T, depth) === "proof";
+  }
+
+  private propContent(raw: unknown, depth: number): "proof" | "data" | "nothing" {
+    const t = this.bend.term_wnf(this.book, raw);
+    if (!t || typeof t !== "object" || !("$" in t)) reject("invalid Bend type");
+    if (t.$ === "Eql") return "proof";
+    if (t.$ === "All" && "B" in t && typeof t.B === "function") {
+      const body: unknown = this.bend.term_wnf(this.book, t.B({ $: "Var", k: "k" in t ? t.k : "_", i: depth }));
+      if (body && typeof body === "object" && "$" in body && body.$ === "ADT" && "k" in body && body.k === "Empty") return "proof";
+      return this.propContent(body, depth + 1);
+    }
+    if (t.$ === "ADT" && "k" in t) {
+      if (t.k === "Unit" || t.k === "Empty") return "nothing";
+      if (t.k !== "Sigma" && t.k !== "Either") return "data";
+      if (!("x" in t) || !Array.isArray(t.x)) reject("invalid Bend type arguments");
+      const found = new Set(t.x.slice(-2).map((p: unknown) => {
+        const w = this.bend.term_wnf(this.book, p);
+        if (w && typeof w === "object" && "$" in w && w.$ === "Lam" && "f" in w && typeof w.f === "function") {
+          return this.propContent(w.f({ $: "Var", k: "k" in w ? w.k : "_", i: depth }), depth + 1);
+        }
+        return this.propContent(w, depth);
+      }));
+      return found.has("data") ? "data" : found.has("proof") ? "proof" : "nothing";
+    }
+    return "data";
+  }
+
   signature(T: unknown): Signature {
     const params: Param[] = [];
     const bound: string[] = [];
     let t = this.bend.term_lower(T);
+    let h = T;
     while (t.$ === "All") {
       const type = this.show(t.A, bound);
       params.push({ name: t.k, type, erased: t.q.$ === "None", proof: t.A.$ === "Eql" });
+      const head = this.bend.term_wnf(this.book, h);
+      if (!head || typeof head !== "object" || !("B" in head) || typeof head.B !== "function") reject("invalid Bend binder");
+      h = head.B({ $: "Var", k: t.k, i: bound.length });
       bound.push(t.k);
       t = t.B;
     }
-    return { params, result: this.show(t, bound) };
+    return { params, result: this.show(t, bound), ...(this.proposition(h, bound.length) ? { proposition: true } : {}) };
   }
 
   // Reduce a type family on the chosen index. This only suggests the
@@ -237,7 +288,7 @@ export class Source {
     return this.show(this.bend.term_lower(this.bend.term_wnf(b, tel.A), bound.length), bound);
   }
 
-  private left(law: string) {
+  left(law: string, opaque?: string) {
     const b = fork(this.book);
     this.bend.parse_book(b, "", law, "", this.aliases);
     const d = b.tlds[b.order.at(-1)!]!;
@@ -248,7 +299,9 @@ export class Source {
       bound.push(t.k);
       t = t.B({ $: "Var", k: t.k, i });
     }
-    return { term: this.bend.term_wnf(this.book, t.a), bound };
+    const book = opaque ? fork(this.book) : this.book;
+    if (opaque) delete book.tlds[opaque];
+    return { term: this.bend.term_wnf(book, t.a), bound };
   }
 
   continuation(law: string, name: string) {
@@ -326,14 +379,35 @@ export class Source {
     return [...Object.keys(this.book.tlds), ...Object.keys(this.book.ctrs)].map((k) => k.replace(/^.*:/, "")).find((k) => k in tlds || k in ctrs);
   }
 
-  async checkFile(path: string) {
+  async checkFile(path: string): Promise<Book> {
     const { seen } = this.engine;
     const base = /^import Base(?:\s*#.*)?\r?$/m.test(file(path).toString()) ? this.engine.base : this.base;
     const b = fork(base);
+    const loaded = new Map(seen);
     try {
-      await this.bend.book_load(b, path, "", new Map(seen));
+      await this.bend.book_load(b, path, "", loaded);
       this.bend.book_valid(b, base.order.length);
     } catch (e) { reject(this.explain(e)); }
     if (b.hols) reject("unfinished proof file");
+    const allowedNs = new Set<string>();
+    for (const [loadedPath, ns] of loaded) {
+      if (!ns) continue;
+      const digest = this.copied.get(realpathSync(loadedPath));
+      if (digest) {
+        if (sha256(file(loadedPath)) !== digest) reject(`changed source copy in proof file: ${ns}`);
+        allowedNs.add(ns);
+      } else if (!this.copied.size) {
+        // A standalone replay has no record of rewritten import paths.
+        const original = ns === "Original" ? file(this.kernel).toString() : ns === "Laws" && this.laws ? besideLaws(this.laws) : undefined;
+        if (original !== undefined && original === file(loadedPath).toString()) allowedNs.add(ns);
+      }
+    }
+    for (const [k, d] of Object.entries(b.tlds)) {
+      if (d.$ !== "Def" || k in base.tlds) continue;
+      const ns = k.includes(":") ? k.slice(0, k.indexOf(":")) : "";
+      if (ns && allowedNs.has(ns)) continue;
+      if (d.u || d.i !== undefined || d.v === null) reject(`unsafe definition in proof file: ${k}`);
+    }
+    return b;
   }
 }

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { compiler, Source } from "../book.ts";
+import { expectedFileEntries } from "./spec_common.ts";
 import { checkSpecCore } from "./spec.ts";
 import { emitWholeFileProofs, parseSpecFile } from "./spec_common.ts";
 
@@ -95,6 +96,41 @@ test("checks the last digit even when one equation exceeds the chunk size", asyn
     await expect(prove(text.slice(0, -2) + "1\n")).rejects.toThrow(/file_text/);
   });
 }, 30_000);
+
+test("reifies the outer array without changing the template lambda or the list instance", async () => {
+  const kernel = `import Base
+
+def tag(~T: Type, ~f: T -> T & Nat, items: T) -> T & Nat:
+  f(items)
+
+def keep(items: Array<Nat>) -> Array<Nat> & Nat:
+  tag(~Array<Nat>, ~(items => (items, 3n)), items)
+
+def keep_list(items: List<&2, Nat>) -> List<&2, Nat> & Nat:
+  tag(~List<&2, Nat>, ~(items => (items, 3n)), items)
+`;
+  await withInlineCrate("tag", kernel, async (dir, path, workDir) => {
+    const honest = await checkSpecCore(engine, path, dir, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.checked).toContain("tag_0");
+    expect(honest.checked).toContain("keep");
+    expect(honest.checked).toContain("tag_1");
+    expect(honest.checked).toContain("keep_list");
+    expect(honest.equations).toBe(4);
+
+    const specPath = join(dir, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    const forged = spec.replace("TupleArrayNatNat (items) (3)", "TupleArrayNatNat (items) (4)");
+    expect(forged).not.toBe(spec);
+    writeFileSync(specPath, forged);
+    const bad = await checkSpecCore(engine, path, dir);
+    expect(bad.wholeFileChecked).toBe(false);
+    expect(bad.errors[0]?.reason).toMatch(/Bend rejected back_tag_0_1:.*expected : \(items, 3n\).*observed : \(items, 4n\)/s);
+  });
+});
 
 test("checks transfer example (whole file, mirrors, functions, _fits guards)", async () => {
   await withExample("transfer", "examples/transfer/kernel.bend", "examples/transfer/LAWS.bend", async (dir, k, l) => {
@@ -637,3 +673,295 @@ def next(l: ${type}) -> ${type}:
     expect(own.fallback[0]?.reason).toBe("Bool has another meaning in Base");
   });
 });
+
+test("refuses @unsafe definitions and unexpected imports in proof files", async () => {
+  const kernel = `import Base
+
+def dec(n: Nat) -> Nat:
+  Nat.sub(n, 1n)
+`;
+  await withInlineCrate("unsafe_proof", kernel, async (crateDir, kernelPath, workDir) => {
+    const honest = await checkSpecCore(engine, kernelPath, crateDir, { workDir });
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.errors).toEqual([]);
+
+    const proofText = readFileSync(honest.proofFile!, "utf8");
+    const forged = proofText
+      .replace('Nu{"1"}', 'Nu{"999"}')
+      .replaceAll("dec n = ((n) - (1))", "dec n = ((n) - (999))")
+      .replace(/def mean_dec\(([^)]*)\):\n(?:  .*\n)+/, "@unsafe\ndef mean_dec($1):\n  mean_dec($1)\n")
+      .replace(/def back_dec_1\(([^)]*)\):\n(?:  .*\n)+/, "@unsafe\ndef back_dec_1($1):\n  back_dec_1($1)\n");
+    expect(forged).not.toBe(proofText);
+    expect(forged).toContain("@unsafe\ndef mean_dec");
+    const forgedPath = join(workDir, "ForgedUnsafe.bend");
+    writeFileSync(forgedPath, forged, "utf8");
+    const src = new Source(engine, kernelPath);
+    await src.load(join(workDir, "Back.bend"));
+    await expect(src.checkFile(forgedPath), "direct @unsafe in proof file must fail").rejects.toThrow(/unsafe definition in proof file/);
+
+    // Also refuse an unexpected sidecar import that sneaks in @unsafe.
+    writeFileSync(join(workDir, "Evil.bend"), "import Base\n@unsafe\ndef lie(a: Nat) -> {a == 0n : Nat}:\n  lie(a)\n");
+    const withImport = proofText
+      .replace("import Base\n", "import Base\nimport ./Evil.bend as Evil\n");
+    const importPath = join(workDir, "ForgedImport.bend");
+    writeFileSync(importPath, withImport, "utf8");
+    await expect(src.checkFile(importPath), "sidecar @unsafe import in proof file must fail").rejects.toThrow(/unsafe definition in proof file.*Evil:lie/);
+
+    // The file name alone must not grant the privileges of the original source.
+    const original = join(workDir, "Original.bend");
+    writeFileSync(original, kernel + "\n@unsafe\ndef lie(a: Nat) -> {a == 0n : Nat}:\n  lie(a)\n");
+    await expect(new Source(engine, kernelPath).checkFile(honest.proofFile!)).rejects.toThrow(/unsafe definition in proof file.*Original:lie/);
+    await expect(src.checkFile(honest.proofFile!)).rejects.toThrow(/changed source copy.*Original/);
+  });
+});
+
+test("checks Nat arithmetic and comparisons with five-digit literals in the core and refuses mutations", async () => {
+  const kernel = `import Base
+
+def is_dot(n: Nat) -> Bool:
+  Nat.is_eq(n, 12290n)
+
+def below_dot(n: Nat) -> Bool:
+  Nat.is_lt(n, 12290n)
+
+def at_most_dot(n: Nat) -> Bool:
+  Nat.is_le(n, 12290n)
+
+def add_dot(n: Nat) -> Nat:
+  Nat.add(n, 12290n)
+
+def sub_dot(n: Nat) -> Nat:
+  Nat.sub(n, 12290n)
+`;
+  await withInlineCrate("nat_five_digits", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    const honest = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.errors).toEqual([]);
+    expect(honest.checked.toSorted()).toEqual(["add_dot", "add_dot_fits", "at_most_dot", "below_dot", "is_dot", "sub_dot"]);
+
+    for (const [label, from, to] of [
+      ["off-by-1 in eqb", "eqb (n) (12290)", "eqb (n) (12291)"],
+      ["off-by-1 in add", "((n) + (12290))", "((n) + (12291))"],
+    ] as const) {
+      expect(honestSpec, label).toContain(from);
+      writeFileSync(specPath, honestSpec.replace(from, to), "utf8");
+      const bad = await checkSpecCore(engine, kernelPath, crateDir);
+      expect(bad.errors.length, `${label} must be refused`).toBeGreaterThan(0);
+    }
+  });
+}, 30_000);
+
+test("joins multi-line equations that contain let bindings in whole-file proofs", async () => {
+  const sample = [
+    "pub data Pair : Type 0 where",
+    "  MkPair : ℕ → ℕ → Pair",
+    "",
+    "mutual",
+    "  pub data T : Type 0 where",
+    "    MkT : ℕ → T",
+    "  unfoldable pub a : ℕ → ℕ",
+    "  a n = (cond (eqb n 0)",
+    "  ((let k = 1 in k))",
+    "  (b n))",
+    "  unfoldable pub b : ℕ → ℕ",
+    "  b n = n",
+    "",
+    "abbrev mutual",
+    "  pub sz : T → ℕ",
+    "  sz (MkT _) = 1",
+    "",
+    "unfoldable pub pick : Bool → ℕ → ℕ",
+    "pick b n = (cond (b)",
+    "  ((let k = (n + 1) in k))",
+    "  ((let k = (n + 2) in k)))",
+    "",
+  ].join("\n");
+  expect(expectedFileEntries(sample)).toEqual([
+    "pub data Pair : Type 0 where",
+    "  MkPair : ℕ → ℕ → Pair",
+    "",
+    "mutual",
+    "  pub data T : Type 0 where",
+    "    MkT : ℕ → T",
+    "  unfoldable pub a : ℕ → ℕ",
+    "  a n = (cond (eqb n 0)\n  ((let k = 1 in k))\n  (b n))",
+    "  unfoldable pub b : ℕ → ℕ",
+    "  b n = n",
+    "",
+    "abbrev mutual",
+    "  pub sz : T → ℕ",
+    "  sz (MkT _) = 1",
+    "",
+    "unfoldable pub pick : Bool → ℕ → ℕ",
+    "pick b n = (cond (b)\n  ((let k = (n + 1) in k))\n  ((let k = (n + 2) in k)))",
+  ]);
+
+  const kernel = `import Base
+
+def pick(b: Bool, +n: Nat) -> Nat:
+  Bool.pick(Nat, b, (+x = Nat.add(n, 1n); Nat.add(x, x)), (+y = Nat.add(n, 2n); Nat.add(y, y)))
+`;
+  await withInlineCrate("multiline_let", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    const honest = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.checked).toContain("pick");
+
+    const mutated = honestSpec.replace("(n) + (1)", "(n) + (3)");
+    expect(mutated).not.toBe(honestSpec);
+    writeFileSync(specPath, mutated, "utf8");
+    expect((await checkSpecCore(engine, kernelPath, crateDir)).errors.length).toBeGreaterThan(0);
+  });
+}, 30_000);
+
+test("falls back cleanly on multi-line pub *-step headers instead of rejecting", async () => {
+  const kernel = `import Base
+
+def flip(d: Nat, m: Nat) -> Nat:
+  match d:
+    case 0n:
+      0n
+    case 1n+p:
+      match m:
+        case 0n:
+          flip(p, 1n)
+        case 1n:
+          flip(1n+p, 0n)
+        case q:
+          0n
+`;
+  await withInlineCrate("multiline_step", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    expect(honestSpec).toContain("pub flip_fits-step :");
+    const core = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(core.errors).toEqual([]);
+    expect(core.fallback.length).toBeGreaterThan(0);
+
+    const { roundtrip } = await import("../roundtrip.ts");
+    const honest = await roundtrip(engine, kernelPath, crateDir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const badSpec = honestSpec.replace("flip zero m = 0", "flip zero m = 1");
+    expect(badSpec).not.toBe(honestSpec);
+    writeFileSync(specPath, badSpec, "utf8");
+    expect((await roundtrip(engine, kernelPath, crateDir)).unread.length).toBeGreaterThan(0);
+
+    const badStep = honestSpec.replace("≡ (elim d [ zero ↦ 0", "≡ (elim d [ zero ↦ 00");
+    expect(badStep).not.toBe(honestSpec);
+    writeFileSync(specPath, badStep);
+    const bad = await roundtrip(engine, kernelPath, crateDir);
+    expect(bad.confirmed).toBe(0);
+    expect(bad.unread).toContainEqual({ name: "whole-file", reason: expect.stringContaining("file_step_layouts_ok") });
+  });
+}, 30_000);
+
+test("bails out of core on specifications over 50 KB instead of timing out in whole-file proofs", async () => {
+  const big = "abcdefghij".repeat(600);
+  const kernel = `import Base
+
+def text() -> String:
+  "${big}"
+
+def main() -> String:
+  text()
+`;
+  await withInlineCrate("large_spec_bailout", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    expect(honestSpec.length).toBeGreaterThan(50_000);
+    const t0 = performance.now();
+    const core = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(core.errors).toEqual([]);
+    expect(core.fallback.some((f) => f.reason.includes("too large for the core"))).toBe(true);
+    expect(performance.now() - t0).toBeLessThan(2000);
+
+    const { roundtrip } = await import("../roundtrip.ts");
+    const honest = await roundtrip(engine, kernelPath, crateDir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const mutated = honestSpec.replace("SCon (97)", "SCon (98)");
+    expect(mutated).not.toBe(honestSpec);
+    writeFileSync(specPath, mutated, "utf8");
+    expect((await roundtrip(engine, kernelPath, crateDir)).unread.length).toBeGreaterThan(0);
+  });
+}, 10_000);
+
+test("confirms >50 KB src/guards/preconditions.bend in Bend core and rejects forged names, types, and equations", async () => {
+  await withExample("guards_pass", "src/guards/preconditions.bend", undefined, async (dir, kernelPath) => {
+    const specPath = join(dir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    expect(Buffer.byteLength(honestSpec)).toBeGreaterThan(50_000);
+
+    const { roundtrip } = await import("../roundtrip.ts");
+    const honest = await roundtrip(engine, kernelPath, dir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.functions).toBe(58);
+    expect(honest.equations).toBe(405);
+    expect(honest.confirmed).toBe(405);
+    const by = Object.values(honest.checkedBy ?? {});
+    expect(by.filter((k) => k === "core").length).toBe(58);
+    expect(by.filter((k) => k === "reader").length).toBe(0);
+
+    const mutations: readonly [string, string, string][] = [
+      ["forged equation bound", "(Pow2 (64))", "(Pow2 (63))"],
+      ["forged function name", "unfoldable pub nat_blacken :", "unfoldable pub nat_darken :"],
+      ["forged constructor name", "  Red : Color", "  Crimson : Color"],
+      ["forged signature type", "unfoldable pub is_true : Expr → Bool", "unfoldable pub is_true : Expr → ℕ"],
+      ["forged data field type", "  NNode : Color → NatTree → ℕ → NatTree → NatTree", "  NNode : Color → NatTree → Bool → NatTree → NatTree"],
+    ];
+    for (const [label, from, to] of mutations) {
+      const forged = honestSpec.replace(from, to);
+      expect(forged, label).not.toBe(honestSpec);
+      writeFileSync(specPath, forged, "utf8");
+      const bad = await checkSpecCore(engine, kernelPath, dir);
+      expect(bad.wholeFileChecked, label).toBe(false);
+      expect(bad.errors.length, label).toBeGreaterThan(0);
+    }
+  });
+}, 90_000);
+
+test("bails out quickly on mid-sized chained pooled literals without stalling spec core", async () => {
+  const big = "abcdefghij".repeat(300);
+  const kernel = `import Base
+
+def text() -> String:
+  "${big}"
+
+def main() -> String:
+  text()
+`;
+  await withInlineCrate("pooled_lit_bailout", kernel, async (crateDir, kernelPath) => {
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const honestSpec = readFileSync(specPath, "utf8");
+    expect(Buffer.byteLength(honestSpec)).toBeGreaterThan(50_000);
+    const t0 = performance.now();
+    const core = await checkSpecCore(engine, kernelPath, crateDir);
+    expect(core.errors).toEqual([]);
+    expect(core.fallback.length).toBeGreaterThan(0);
+    expect(performance.now() - t0).toBeLessThan(5000);
+
+    const { roundtrip } = await import("../roundtrip.ts");
+    const honest = await roundtrip(engine, kernelPath, crateDir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBeGreaterThan(0);
+
+    const mutated = honestSpec.replace("SCon (97)", "SCon (98)");
+    expect(mutated).not.toBe(honestSpec);
+    writeFileSync(specPath, mutated, "utf8");
+    expect((await roundtrip(engine, kernelPath, crateDir)).unread.length).toBeGreaterThan(0);
+  });
+}, 20_000);

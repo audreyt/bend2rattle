@@ -101,6 +101,10 @@ fn arr_new(log: u32, v: u32) -> u32 {
   steps += n >> 4u;
   return start;
 }
+fn arr_new64(lo: u32, hi: u32, v: u32) -> u32 {
+  if (hi != 0u) { fail(5u); return 0u; }
+  return arr_new(lo, v);
+}
 fn arr_clone(old: u32, log: u32) -> u32 {
   let start = arr_room(log);
   if (dead) { return 0u; }
@@ -108,5 +112,19 @@ fn arr_clone(old: u32, log: u32) -> u32 {
   for (var k = 0u; k < n; k++) { atomicStore(&heap[start + k], arr_get(old, log, k)); }
   steps += n >> 4u;
   return start;
+}
+`;
+
+// Nodes of recursive types live in the same bump arena as arrays. They are written
+// once by the lane that allocates them and read thereafter, so no shadow check is needed.
+export const NODES = `fn heap_room(words: u32) -> u32 {
+  if (dead) { return 0u; }
+  let start = atomicAdd(&ctl[3], words);
+  if (start > P.heapCap || words > P.heapCap - start) { fail(5u); return 0u; }
+  return start;
+}
+fn heap_get(i: u32) -> u32 {
+  if (dead) { return 0u; }
+  return atomicLoad(&heap[i]);
 }
 `;

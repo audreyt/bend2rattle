@@ -61,7 +61,7 @@ export class Guards {
   private readonly defs: Map<string, DefAst>;
   private readonly deadOwner?: string;
 
-  constructor(sf: SpecFileAst, private readonly functions: string[], private readonly required: string[]) {
+  constructor(sf: SpecFileAst, functions: string[]) {
     const defs = collectDefs(sf);
     this.defs = new Map(defs.map((d) => [d.name, d]));
     const names = new Set(defs.map((d) => d.name));
@@ -149,11 +149,10 @@ def never_${guard}_${constructor}(${params.join(", ")}):\n  {==}\n`;
     if (missing) throw new FallbackReason(`the guard of ${missing} rules out an input`);
     const unproven = this.order.find((g) => !this.proven.has(g));
     if (unproven) reject(`guard ${unproven} was not proved unreachable`);
-    const functions = strings(this.functions);
     return [
       ...this.last,
-      `def file_guards_ok() -> {guards_ok(spec(), ${functions}, ${strings(new Set(this.required))}) == True{} : Bool}:\n  {==}\n`,
-      `def file_rules_out() -> {rules_out(spec(), ${functions}) == ${strings(this.order)} : List<&2, String>}:\n  {==}\n`,
+      `def file_guards_ok() -> {guards_ok(spec(), functions(kernel()), required(kernel())) == True{} : Bool}:\n  {==}\n`,
+      `def file_rules_out() -> {rules_out(spec(), functions(kernel())) == ${strings(this.order)} : List<&2, String>}:\n  {==}\n`,
     ];
   }
 }

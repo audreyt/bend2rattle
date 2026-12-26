@@ -7,6 +7,7 @@ import { args, label, live } from "../types.ts";
 export const RULE = "# " + "-".repeat(75);
 export const CHUNK_THRESHOLD = 10_000;
 export const CHUNK_TARGET = 8_000;
+export const MAX_CORE_SPEC_BYTES = 100_000;
 export const U64_LIMIT = "18446744073709551616";
 
 export const quote = (s: string) =>
@@ -245,18 +246,19 @@ function parseDefBlock(lines: string[], indent = ""): DefAst {
 }
 
 function parseStepBlock(lines: string[]): StepAst {
-  const m = /^pub (\S+) : (.+?) → (.+?) ≡ (.+)$/.exec(lines[0] ?? "");
-  if (!m) reject(`bad step header: ${lines[0]}`);
+  const joined = joinContinuations(lines);
+  const m = /^pub (\S+) : (.+?) → (.+?) ≡ ([\s\S]+)$/.exec(joined[0] ?? "");
+  if (!m) reject(`bad step header: ${joined[0]}`);
   const [, name, paramsStr, lhsStr, rhsStr] = m;
   const params: [string, string][] = [...paramsStr!.matchAll(/\((\S+) : ([^)]+)\)/g)].map((x) => [x[1]!, x[2]!]);
   let idx = 1;
   let unf: string | null = null;
-  if (idx < lines.length && lines[idx]!.startsWith("unfolding ")) {
-    unf = lines[idx]!.slice("unfolding ".length);
+  if (idx < joined.length && joined[idx]!.startsWith("unfolding ")) {
+    unf = joined[idx]!.slice("unfolding ".length);
     idx++;
   }
   const eqs: { l: Tree; r: Tree }[] = [];
-  for (const l of lines.slice(idx)) {
+  for (const l of joined.slice(idx)) {
     const eq = l.indexOf(" = ");
     if (eq < 0) reject(`malformed step equation: ${l}`);
     eqs.push({ l: parseExprTree(l.slice(0, eq)), r: parseExprTree(l.slice(eq + 3)) });
@@ -299,6 +301,8 @@ export function parseSpecFile(text: string): SpecFileAst {
         if (i < lines.length && lines[i] === "") i++;
       }
       items.push({ k: "IMutData", ds });
+    } else if (lines[i] === "unfoldable mutual") {
+      throw new FallbackReason("mutually recursive definitions");
     } else if (lines[i] === "abbrev mutual") {
       i++;
       const ds: DefAst[] = [];
@@ -329,7 +333,7 @@ export function expectedFileEntries(rawText: string): string[] {
   if (lines.at(-1) === "") lines.pop();
   const out: string[] = [];
   for (const l of lines) {
-    if (l.startsWith("  ") && out.length && !l.startsWith("  pub ") && !l.includes(" : ") && !l.includes(" = ")) {
+    if (out.length && /^  (?:\(|\d|\S+$)/.test(l)) {
       out[out.length - 1] += "\n" + l;
     } else {
       out.push(l);
@@ -394,10 +398,27 @@ export function renderSpecFile(sf: SpecFileAst, eqRefs?: ReadonlySet<string>, eq
   return `SpecFile{\n  ${bendList(imps)},\n  [\n    ${its.join(",\n    ")}\n  ]\n}`;
 }
 
+function hasApNl(t: Tree): boolean {
+  switch (t.k) {
+    case "ApNl": return true;
+    case "Ap": return hasApNl(t.f) || hasApNl(t.x);
+    case "Pa": return hasApNl(t.t);
+    case "Op": return hasApNl(t.x) || hasApNl(t.y);
+    case "Le": return hasApNl(t.x) || hasApNl(t.t);
+    case "El": return hasApNl(t.x) || t.arms.some((a) => hasApNl(a.body));
+    default: return false;
+  }
+}
+
+export function hasMultilineStep(sf: SpecFileAst): boolean {
+  return sf.items.some((it) => it.k === "IStep" && hasApNl(it.s.rhs));
+}
+
 /** `syntax.bend` takes a name that starts with _ for a pattern, so it cannot read a definition with one. */
 export function unreadName(sf: SpecFileAst): string | undefined {
   const def = collectDefs(sf).find((d) => d.name.startsWith("_"));
-  return def && `the core reads no name that starts with _ (${def.name})`;
+  if (def) return `the core reads no name that starts with _ (${def.name})`;
+  if (hasMultilineStep(sf)) return "a multi-line step declaration";
 }
 
 export function collectDefs(sf: SpecFileAst): DefAst[] {
@@ -418,6 +439,10 @@ export function collectDatas(sf: SpecFileAst): DataAst[] {
   return out;
 }
 
+export function isLawLimitHelper(name: string): boolean {
+  return name === "b2r_word_len" || name.startsWith("b2r_len_") || name.startsWith("b2r_in_");
+}
+
 export function isStrHelperDef(d: DefAst): boolean {
   if (d.kind !== "abbrev pub") return false;
   if (d.sig.join(",") === "List ℕ,List ℕ,Bool" && d.eqs.length === 1 &&
@@ -426,6 +451,15 @@ export function isStrHelperDef(d: DefAst): boolean {
       d.eqs[0]!.rawL === `${d.name} []` && d.eqs[0]!.rawR === "true" &&
       d.eqs[1]!.rawL === `${d.name} (_ ∷ _)` && d.eqs[1]!.rawR === "false") return true;
   return false;
+}
+
+// Generic signatures are outside SpecFile, but the prelude before them is not.
+export function readerStringHelpersOk(text: string): boolean {
+  const prelude = parseSpecFile(text.split("\n\n", 3).join("\n\n"));
+  const [eq, empty] = prelude.items;
+  return prelude.imports.some((i) => i.k === "ImpFrom" && i.mod === "Rattle.core.specs.Traits.Cmp" && i.items.join() === "text_eq")
+    && eq?.k === "IDef" && /^str_eq(?:_\d+)?$/.test(eq.d.name) && eq.d.eqs.length === 1 && isStrHelperDef(eq.d)
+    && empty?.k === "IDef" && /^str_is_empty(?:_\d+)?$/.test(empty.d.name) && empty.d.eqs.length === 2 && isStrHelperDef(empty.d);
 }
 
 export function collectTreeNames(t: Tree, acc: Set<string>): void {
@@ -565,6 +599,39 @@ def unlines_flatten(cs):
       unlines_append(c, List.concat(&2, String, r))
 `;
 
+// Only a step's parenthesized right side can use continuation layout.
+// Check that layout with the same reads judgment as a definition, and check
+// the original single-line grammar after replacing only ApNl with Ap in Bend.
+// Printing, imports, heads, data and helper checks still use the exact tree.
+const STEP_LAYOUT = `def single_line(t: T) -> T:
+  match t:
+    case ApNl{f, x}: Ap{single_line(f), single_line(x)}
+    case Ap{f, x}: Ap{single_line(f), single_line(x)}
+    case Pa{x}: Pa{single_line(x)}
+    case Op{o, x, y}: Op{o, single_line(x), single_line(y)}
+    case Le{v, ty, x, u}: Le{v, ty, single_line(x), single_line(u)}
+    case El{x, arms}: El{single_line(x), single_line(arms)}
+    case Ar{c, vs, u, next}: Ar{c, vs, single_line(u), single_line(next)}
+    case x: x
+def step_layout(it: Item) -> Bool:
+  match it:
+    case IStep{StepDecl{_, _, _, Pa{u}, _, _}}: reads(Pa{u}, Level{1n}, False{}, True{})
+    case IStep{s}: step_reads(s)
+    case _: True{}
+def single_line_step(it: Item) -> Item:
+  match it:
+    case IStep{StepDecl{n, ps, l, r, u, es}}: IStep{StepDecl{n, ps, l, single_line(r), u, es}}
+    case other: other
+def single_line_file(sf: SpecFile) -> SpecFile:
+  SpecFile{imps, its} = sf
+  SpecFile{imps, List.foldr(&2, Item, List<&2, Item>, it => r => single_line_step(it) <> r, its, Nil{})}
+def step_layouts(sf: SpecFile) -> Bool:
+  SpecFile{_, its} = sf
+  List.all(&2, Item, step_layout, its)
+def file_step_layouts_ok() -> {step_layouts(spec()) == True{} : Bool}:
+  {==}
+`;
+
 /** `f32` has the definitions as the F32 table writes them, and `eqsOf` puts the file's own trees back. */
 export function emitWholeFileProofs(
   sf: SpecFileAst, specText: string, eqRefs?: ReadonlySet<string>, f32 = sf, eqsOf?: (name: string) => string,
@@ -624,11 +691,13 @@ export function emitWholeFileProofs(
     );
   }
 
+  const multiline = hasMultilineStep(sf);
+  if (multiline) out.push(STEP_LAYOUT);
   out.push(
     "def file_imports_ok() -> {imports_ok(spec()) == True{} : Bool}:\n  {==}\n",
     "def file_datas_ok() -> {datas_ok(spec()) == True{} : Bool}:\n  {==}\n",
     "def file_heads_ok() -> {eq_heads_ok(spec()) == True{} : Bool}:\n  {==}\n",
-    "def file_reads_ok() -> {file_reads(spec()) == True{} : Bool}:\n  {==}\n",
+    `def file_reads_ok() -> {file_reads(${multiline ? "single_line_file(spec())" : "spec()"}) == True{} : Bool}:\n  {==}\n`,
     "def file_str_helpers_ok() -> {str_helpers_ok(spec()) == True{} : Bool}:\n  {==}\n",
   );
   return out;

@@ -1,8 +1,8 @@
 // The calls that Bend marks with `!`, in the WebAssembly crate. Each asks the host
 // first, which can answer from a GPU. If it does not, the call runs here.
-import type { IrDef, IrModule, IrType } from "./ir.ts";
-import { childField } from "./recursive.ts";
-import { FLAT, flat, reached, rust } from "./wasm_flat.ts";
+import { Layout } from "./gpu_layout.ts";
+import type { IrDef, IrModule } from "./ir.ts";
+import { FLAT, flat, own, reached } from "./wasm_flat.ts";
 import { Shelf } from "./wasm_shelf.ts";
 
 const HOST = `
@@ -50,27 +50,22 @@ export function bangRust(ir: IrModule, targets: readonly BangTarget[]): string {
   if (!targets.length) return "";
   const able = targets.filter((t) => t.able);
   const adts = reached(able.flatMap(({ def }) => [def.returnType, ...def.params.map((p) => p.type)]), ir);
-  for (const adt of adts) {
-    if (adt.fullName !== "Array" && adt.ctors.some((c) => c.fields.some((f) => childField(adt, f, ir.trees)))) {
-      throw new Error(`${adt.shortName} is recursive and has no fixed size`);
-    }
-  }
-  const own = (t: IrType) => rust(t).replace("kernel::", "super::kernel::");
+  const layout = new Layout(ir.shared ?? ir);
   const signature = (d: IrDef) => `pub fn ${d.rustName}(${d.params.map((p, i) => `a${i}: ${own(p.type)}`).join(", ")}) -> ${own(d.returnType)}`;
   const here = (d: IrDef) => `super::kernel::${d.rustName}(${d.params.map((_, i) => `a${i}`).join(", ")})`;
   const calls = targets.map(({ def, worker, able: runs }, kernel) => {
     if (!runs) return `\n${signature(worker ?? def)} {\n    super::wants(${kernel});\n    ${here(worker ?? def)}\n}\n`;
     if (worker) return "";
-    const lays = def.params.map((_, i) => `a${i}.clone().lay(w, heap)`).join(" & ") || "true";
+    const lays = def.params.map((_, i) => `a${i}.lay(w, heap)`).join(" && ") || "true";
     return `\n${signature(def)} {\n    if let Some(answer) = super::ask(${kernel}, |w, heap| ${lays}) { return answer; }\n    ${here(def)}\n}\n`;
   });
   const shared = targets.flatMap(({ def, worker, able: runs }, kernel) => (runs && worker ? [{ def, worker, kernel }] : []));
   let shelf = "";
   if (shared.length) {
-    const blocks = new Shelf(ir, shared);
+    const blocks = new Shelf(ir, shared, layout);
     calls.push(blocks.calls(shared, shared.map((t) => t.kernel)));
     shelf = blocks.rust();
   }
-  const code = able.length ? `${FLAT}${ASK}${adts.map(flat).join("")}${shelf}` : "";
+  const code = able.length ? `${FLAT}${ASK}${adts.map((adt) => flat(adt, ir, layout)).join("")}${shelf}` : "";
   return `${HOST}${code}\npub mod bang {\n${able.length ? "    use super::Flat as _;\n" : ""}${calls.join("")}}\n`;
 }

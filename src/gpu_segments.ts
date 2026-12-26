@@ -92,7 +92,7 @@ export class Segments extends Body {
     const { layout } = this.plan;
     const params = callee.def.params.map((p) => [p.rustName, layout.width(p.type)] as const);
     const total = params.reduce((sum, [, w]) => sum + w, 0);
-    const mark = callee.flat && layout.heap && callee.allocs && !layout.hasArray(callee.def.returnType) ? `S[fp + ${HEAD + total}u]` : undefined;
+    const mark = callee.flat && layout.arrays && callee.allocs && !layout.hasArray(callee.def.returnType) ? `S[fp + ${HEAD + total}u]` : undefined;
     this.frames.set(frame, HEAD + total + (mark !== undefined ? 1 : 0));
     if (mark !== undefined) {
       const bodySeg = this.seg();
@@ -143,7 +143,7 @@ export class Segments extends Body {
             (c) => last(c.body, scope));
           break;
         case "Match":
-          return this.chain(this.cases(e.arms, this.expr(e.scrutinee, scope)), (c) => last(c.body, this.enter(c, scope)),
+          return this.chain(this.matchCases(e.arms, this.expr(e.scrutinee, scope)), (c) => last(c.body, this.enter(c, scope)),
             () => this.out.push(...give([])));
         case "Call":
           if (e.fn === callee.def.shortName) {
@@ -196,7 +196,7 @@ export class Segments extends Body {
         this.waiting.push(() => this.writeLoop(first, frame, callee));
       } else {
         const params = callee.def.params.map((p) => [p.rustName, this.plan.layout.width(p.type)] as const);
-        const scratch = callee.flat && this.plan.layout.heap && callee.allocs && !this.plan.layout.hasArray(callee.def.returnType);
+        const scratch = callee.flat && this.plan.layout.arrays && callee.allocs && !this.plan.layout.hasArray(callee.def.returnType);
         this.waiting.push(() => this.write(first, frame, params, callee.body, scratch));
       }
     }
@@ -227,7 +227,8 @@ export class Segments extends Body {
       case "If":
         if (e.strict) throw new Error("a strict If that suspends has no name");
         return this.branches([{ test: this.test(e.cond, env), binds: [], body: e.thenBranch }, { test: undefined, binds: [], body: e.elseBranch }], env, dest);
-      case "Match": return this.branches(this.cases(e.arms, this.expr(e.scrutinee, env)), env, dest);
+      case "Match":
+        return this.branches(this.matchCases(e.arms, this.expr(e.scrutinee, env)), env, dest);
       case "Call": return this.jump(e, env, dest);
       default: throw new Error(`a ${e.kind} that suspends has no name`);
     }
