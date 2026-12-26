@@ -2,6 +2,8 @@ import type { IrDef, IrExpr, IrLaw, IrLawBinder, IrModule, IrProp, IrType } from
 import type { LeanLocalScope, LeanNameTable } from "./lean_emit_names.ts";
 import type { ValidatedLeanIr } from "./lean_emit_validate.ts";
 import { collectTransitiveDefs, listProof } from "./lean_emit_induction.ts";
+import { emitType } from "./lean_emit_types.ts";
+import { mentions } from "./mentions.ts";
 
 export interface LawProofContext {
   readonly law: IrLaw;
@@ -509,7 +511,7 @@ function chooseInductionBinder(
   return best;
 }
 
-function closingTactic(isBoolEq: boolean): string {
+function closingTactic(isBoolEq: boolean, symbolic = false): string {
   if (isBoolEq) {
     return (
       "all_goals first" +
@@ -524,8 +526,7 @@ function closingTactic(isBoolEq: boolean): string {
     );
   }
   return (
-    "all_goals first" +
-    " | rfl" +
+    (symbolic ? "all_goals try first | (with_reducible rfl)" : "all_goals first | rfl") +
     " | assumption" +
     " | decide" +
     " | omega" +
@@ -533,6 +534,71 @@ function closingTactic(isBoolEq: boolean): string {
     " | (simp_all; done)" +
     " | (simp_all; omega)"
   );
+}
+
+// Reassemble limbs before comparing products. In particular there is no
+// monotonicity rule for remainder. Each rewrite reduces a division pair,
+// associates additions to the left or factors out a shared multiplier.
+const reassemble = "repeat (first" +
+  " | simp only [Nat.div_add_mod'] | simp only [Nat.mod_add_div']" +
+  " | simp only [Nat.div_add_mod] | simp only [Nat.mod_add_div]" +
+  " | simp only [← Nat.add_assoc] | simp only [← Nat.add_mul] | simp only [← Nat.mul_add])";
+
+function monotoneSteps(lemma?: string): string[] {
+  return [
+    "all_goals with_reducible",
+    "  repeat' first | assumption | exact Nat.le_refl _" +
+      (lemma ? ` | apply ${lemma}` : "") +
+      " | apply Nat.div_le_div_right | apply Nat.mul_le_mul | apply Nat.add_le_add",
+    "done",
+  ];
+}
+
+// Sharing a proof matters when an aggregate calls the same decoder many
+// times. Keep its other arguments fixed; Lean checks the local theorem for
+// *every* input. A non-monotone function cannot supply this lemma.
+function sharedOrderProof(ctx: LawProofContext, roots: ReadonlySet<string>): string[] {
+  const { names, localScope, ir, validated } = ctx;
+  for (const root of roots) {
+    const calls: Extract<IrExpr, { kind: "Call" }>[] = [];
+    collectCallsInExpr(ir.defByName.get(root)!.body, new Set(), calls);
+    const seen = new Set<string>();
+    for (const { fn } of calls) {
+      if (!seen.has(fn)) {
+        seen.add(fn);
+        continue;
+      }
+      const def = ir.defByName.get(fn)!;
+      if (def.returnType.kind !== "Nat" || def.params.filter(p => p.type.kind === "Nat").length !== 1) continue;
+      const inside = collectTransitiveDefs(new Set([fn]), validated.actualCalls);
+      const outside = collectTransitiveDefs(roots, validated.actualCalls, new Set([fn]));
+      const unfold = (set: ReadonlySet<string>) =>
+        ir.defs.filter(d => set.has(d.shortName)).map(d => names.defNames.get(d.shortName)!).join(", ");
+      const lemma = localScope.claimHelper("step_le");
+      const x = localScope.claimHelper("lo");
+      const y = localScope.claimHelper("hi");
+      const h = localScope.claimHelper("ordered");
+      const params: string[] = [];
+      const fixed = def.params.map(p => {
+        if (p.type.kind === "Nat") return;
+        const v = localScope.claimHelper("fixed");
+        params.push(`(${v} : ${emitType(p.type, names)})`);
+        return v;
+      });
+      params.push(`(${x} ${y} : Nat)`, `(${h} : ${x} ≤ ${y})`);
+      const term = (n: string) => `${names.defNames.get(fn)} ${fixed.map(v => v ?? n).join(" ")}`;
+      return [
+        "|",
+        `  have ${lemma} ${params.join(" ")} : ${term(x)} ≤ ${term(y)} := by`,
+        `    simp [${unfold(inside)}]`,
+        `    ${reassemble}`,
+        ...monotoneSteps().map(line => `    ${line}`),
+        `  simp only [Nat.ble_eq, ${unfold(outside)}] at *`,
+        ...monotoneSteps(lemma).map(line => `  ${line}`),
+      ];
+    }
+  }
+  return [];
 }
 
 function peelConclusion(
@@ -851,7 +917,26 @@ export function emitLawProof(ctx: LawProofContext): string[] {
     lines.push("all_goals try constructor");
   }
 
-  lines.push(closingTactic(isBoolEq));
+  const symbolic = !recReachable.length && !intros.length && innerConcl.kind === "Eq" &&
+    !innerConcl.differs && innerConcl.lhs.kind === "Prim" &&
+    (innerConcl.lhs.op === "Nat.is_le" || innerConcl.lhs.op === "Nat.is_ge") &&
+    innerConcl.rhs.kind === "BoolLit" && innerConcl.rhs.value &&
+    reachableInOrder.some(d => mentions(d.body, e => e.kind === "Prim" && (e.op === "Nat.div" || e.op === "Nat.mod")));
+  // On large literals definitional equality alone can exhaust the budget.
+  // Keep the general case split as a fallback, but don't force numeral reduction.
+  lines.push(closingTactic(isBoolEq, symbolic));
+  if (symbolic) {
+    return [
+      "first",
+      ...sharedOrderProof(ctx, lawInfo.directCalls),
+      "|",
+      `  ${simpCmd}`,
+      `  ${reassemble}`,
+      ...monotoneSteps().map(line => `  ${line}`),
+      "|",
+      ...lines.map(line => `  ${line}`),
+    ];
+  }
   return lines;
 }
 

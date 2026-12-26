@@ -811,6 +811,88 @@ law implies_concl_law:
     );
   });
 
+  test("nested limbs: compose quotient monotonicity without assuming that remainder is monotone", async () => {
+    // A wide sum exceeded 200000 heartbeats even though its summands all
+    // use the same decoder. Check the sum without any earlier law to reuse.
+    const total = Array.from({ length: 44 }, (_, i) => `sample(f, Nat.mul(n, ${i + 1}n))`)
+      .reduce((a, b) => `Nat.add(${a}, ${b})`);
+    const ordered = (name: string, a: string, b: string) => `law ${name}:
+  for +f: K.Frame
+  for +m: Nat
+  for +n: Nat
+  for +h: {Nat.is_le(m, n) == True{} : Bool}
+  {Nat.is_le(${a}, ${b}) == True{} : Bool}
+`;
+    const imports = "import Base\nimport ./kernel.bend as K\n\n";
+    await withTempBend({
+      "kernel.bend": `import Base
+
+type Packet is Data:
+  Parts{high: Nat, low: Nat}
+
+type Frame is Data:
+  Pair{left: Packet, right: Packet}
+
+def unpack(p: Packet) -> Nat:
+  match p:
+    case Parts{a, b}: Nat.add(Nat.mul(65536n, a), b)
+
+def decode(f: Frame) -> Nat:
+  match f:
+    case Pair{a, b}:
+      Nat.add(Nat.mul(65536n, Nat.mul(65536n, unpack(a))), unpack(b))
+
+def chunk(+n: Nat) -> Packet:
+  Parts{Nat.div(n, 65536n), Nat.mod(n, 65536n)}
+
+def lift(+n: Nat) -> Frame:
+  high = Nat.div(Nat.div(n, 65536n), 65536n)
+  mid = Nat.mod(Nat.div(n, 65536n), 65536n)
+  Pair{chunk(high), Parts{mid, Nat.mod(n, 65536n)}}
+
+def sample(f: Frame, n: Nat) -> Nat:
+  x = unpack(chunk(Nat.mul(decode(f), n)))
+  decode(lift(Nat.div(x, 17n)))
+
+def total(+f: Frame, +n: Nat) -> Nat:
+  ${total}
+
+def reverse_digits(f: Frame, n: Nat) -> Nat:
+  +x = Nat.mul(decode(f), n)
+  Nat.add(Nat.mod(x, 65536n), Nat.mul(Nat.div(x, 65536n), 65536n))
+`,
+      "laws.bend": imports + [
+        ordered("wide", "K.total(f, m)", "K.total(f, n)"),
+        ordered("single", "K.sample(f, m)", "K.sample(f, n)"),
+        ordered("digits", "K.reverse_digits(f, m)", "K.reverse_digits(f, n)"),
+      ].join("\n"),
+      "wrong.bend": imports + ordered("backwards", "K.sample(f, n)", "K.sample(f, m)"),
+      "mod.bend": imports + ordered("remainder", "Nat.mod(m, 65536n)", "Nat.mod(n, 65536n)"),
+    }, async dir => {
+      const generate = async (file: string) => emitLean(await loadIr({
+        kernelPath: join(dir, "kernel.bend"), lawsPath: join(dir, file),
+      }));
+      const lean = await generate("laws.bend");
+      const names = assertLeanModuleHygiene(lean, 3);
+      expect(lean).toContain("have step_le");
+      assertLeanProvesCleanly(lean + `
+open B2R
+example : ∀ f m n, Nat.ble m n = true → Nat.ble (total f m) (total f n) = true := law_wide
+example : sample (.Pair (.Parts 0 0) (.Parts 0 17)) 1 = 1 := by decide
+example : sample (.Pair (.Parts 0 0) (.Parts 0 17)) 0 = 0 := by decide
+example : 65535 % 65536 > 65536 % 65536 := by decide
+`, names, true);
+      if (!LEAN_BIN) return;
+      for (const file of ["wrong.bend", "mod.bend"]) {
+        const bad = runLeanCheck(await generate(file));
+        expect(bad.timedOut).toBe(false);
+        expect(bad.exitCode).toBe(1);
+        expect(bad.stdout).toContain("unsolved goals");
+        expect(bad.stdout).not.toMatch(/maximum recursion depth|heartbeats/);
+      }
+    });
+  }, 60_000);
+
   test("duplicate sanitized ADT names and ADT/def/law name collisions stay disjoint and valid", async () => {
     const dir = join(REPO_ROOT, "examples", "permissions");
     const baseIr = await loadIr({
