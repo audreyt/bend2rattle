@@ -74,6 +74,37 @@ def scan(xs: List<&2, Row>) -> Bool:
   expect(stdout).toContain("ROUNDTRIP functions=1 equations=6 confirmed=6 core=1 reader=0 outside=0 unread=0");
 });
 
+const indexedScan = scan.slice(0, scan.indexOf("def scan(")) + `def scan(xs: List<&2, Row>, left: Nat, index: Nat) -> Nat:
+  match xs:
+    case Nil{}: index
+    case Con{Row{active, state}, tail}:
+      match active:
+        case False{}: scan(tail, left, 1n+index)
+        case True{}:
+          match state:
+            case Take{}: index
+            case Skip{_}:
+              match left:
+                case 0n: index
+                case 1n+less: scan(tail, less, 1n+index)
+`;
+
+test("splitting a carried Nat leaves it intact while the index advances", () => {
+  const { stdout } = emit(indexedScan, ["--read-back", "--require-core"]);
+  expect(stdout).toContain("ROUNDTRIP functions=1 equations=5 confirmed=5 core=1 reader=0");
+});
+
+for (const wrong of ["1n+left, 1n+index", "left, index"]) {
+  test(`indexed scan rejects the wrong recursive arguments: ${wrong}`, async () => {
+    const { dir, crate } = emit(indexedScan.replace("left, 1n+index", wrong), []);
+    const original = join(dir, "original.bend");
+    writeFileSync(original, indexedScan);
+    const report = await roundtrip(await compiler(), original, crate);
+    expect(report.unread.some(row => row.name === "scan")).toBe(true);
+    expect(report.confirmed).toBe(0);
+  });
+}
+
 for (const [branch, result] of [
   ["False{}", "scan(tail)"],
   ["Take{}", "True{}"],

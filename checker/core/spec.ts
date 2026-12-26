@@ -1147,13 +1147,45 @@ function emitGuardDefAndProof(
     return `${pName}(${[...scope.map((v) => v.bend), scrutCode].join(", ")})`;
   };
 
+  // `fit` tests the last field first, even when an earlier Bool field
+  // already determines the source branch. Split only a variable needed to
+  // rule out a preceding equation. Leave the guard itself unchanged.
+  const patternTable = { ctorByAnTT, typeByCode, typeByAnTT: new Map([...typeByCode.values()].map(t => [t.antt, t])) };
+  let splits = 0;
+  const proveGuardCase = (args: readonly PatternSlot[], proof: string): string => {
+    for (const { l } of g.def.eqs) {
+      const fit = fitClauseEnv(l, { name: g.antt, args }, patternTable);
+      if (Array.isArray(fit)) return proof;
+      if (!fit) continue;
+      const { code, bendPat: name } = fit;
+      const type = typeByCode.get(code);
+      if (!type || type.mirrored || type.widthParam || name === "_") return proof;
+      const variants = [...ctorByAnTT.values()].filter(v => v.result === code);
+      if (!variants.length) return proof;
+      if (++splits > 256) throw new FallbackReason(`too many pattern splits in ${g.antt}`);
+      const cases = variants.map(v => {
+        const fields = v.args.map((_, i) => `guard_${splits}_${i}`);
+        const val = ctor(v.bend, fields);
+        const sub = args.map(a => ({ ...a, bendPat: substVar(a.bendPat, name, val) }));
+        const body = proveGuardCase(sub, substVar(proof, name, val));
+        return `  case ${v.elCtor}{${fields.map(f => `+${f}`).join(", ")}}:\n    ${indentBlock(body, 4)}`;
+      });
+      return `match ${name}:\n${cases.join("\n")}`;
+    }
+    return proof;
+  };
   const renderBranchProof = (br: GuardBranch): string => {
     const scope: ScopeVar[] = [...br.varTypes.entries()].map(([n, ty]) => {
       const code = [...typeByCode.values()].find((ti) => ti.elType === ty)!.code;
       return { bend: n, code, elType: ty };
     });
     const envItems = scope.map((v) => `Bind{${quote(v.bend)}, Ok{${v.code}{}, ${v.bend}}}`);
-    return proveNode(br.body, scope, new Map(), envItems, true);
+    const proof = proveNode(br.body, scope, new Map(), envItems, true);
+    const args = br.pats.map((pat, i) => {
+      const code = g.argCodes[i]!;
+      return { code, bendType: typeByCode.get(code)!.bend, bendPat: pat.replaceAll("+", "") };
+    });
+    return proveGuardCase(args, proof);
   };
 
   if (pNames.length === 0) {
@@ -4680,7 +4712,10 @@ function buildCaseProof(
     return wrapVal(`${runFn}(d_${f.antt}(), ${quote(f.antt)}, [${revArgs}])`);
   };
 
-  const buildInner = (curPats: string[], curLeft: string, curRight: string, curVars: string[], indent = "      "): string => {
+  const buildInner = (
+    curPats: string[], curLeft: string, curRight: string, curVars: string[],
+    indent = "      ", openedSuccessors: readonly string[] = [],
+  ): string => {
     const curLiveTypes = liveTypesFor(curPats);
     const curResultBend = resultBendFor(curPats);
     const wrapRes = (e: string) => wrapResFor(curPats, e);
@@ -4731,7 +4766,12 @@ function buildCaseProof(
           const subLeft = substVar(curLeft, vName, bendCtor);
           const subRight = substVar(curRight, vName, bendCtor);
           const subVars = curVars.map((x) => substVar(x, vName, bendCtor));
-          const body = buildInner(subPats, subLeft, subRight, subVars, indent + "    ");
+          // Opening a parameter for `fit` also substitutes its constructor
+          // into unchanged uses on the right. That successor is the matched
+          // value, not a source addition that the spec evaluates via Nat.add.
+          const opened = code === "Num" && v.bend === "Succ"
+            ? [...openedSuccessors, ...fNames] : openedSuccessors;
+          const body = buildInner(subPats, subLeft, subRight, subVars, indent + "    ", opened);
           branches.push(`${indent}  case ${bendPat}:\n${indent}    ${body}`);
         }
         return `match ${vName}:\n${branches.join("\n")}`;
@@ -4963,11 +5003,12 @@ function buildCaseProof(
     }
 
     const sucSkipVars: Set<string> | null = (() => {
-      if (!clauseHasSucApp || !matchedR || !matchedEnv || !treeHasPlusOne(matchedR)) return null;
+      if (!clauseHasSucApp) return openedSuccessors.length ? new Set(openedSuccessors) : null;
+      if (!matchedR || !matchedEnv || !treeHasPlusOne(matchedR)) return null;
       const anttSucArgs = new Set<string>();
       collectSucArgNames(matchedR, anttSucArgs);
       if (anttSucArgs.size === 0) return null;
-      const bendVars = new Set<string>();
+      const bendVars = new Set(openedSuccessors);
       for (const e of matchedEnv) {
         if (anttSucArgs.has(e.name)) bendVars.add(e.bendPat.trim());
       }
