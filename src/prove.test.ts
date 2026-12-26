@@ -195,6 +195,7 @@ describe("bend2rattle prove (standalone AnTT)", () => {
       expect(missJson.laws[0].name).toBe("transfer_keeps_total");
       expect(missJson.laws[0].status).toBe("unproved");
       expect(missJson.laws[0].detail).toContain("missing");
+      expect(missJson.laws[0].diagnostic).toEqual({ kind: "missing-declaration" });
 
       // 4. Axiom added to specs/Lib.antt taints everything
       writeFileSync(proofsPath, origProofs);

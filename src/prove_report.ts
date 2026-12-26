@@ -75,6 +75,10 @@ export interface LawOutcome {
   readonly declName: string;
   readonly status: LawVerdictStatus;
   readonly detail?: string;
+  readonly diagnostic?:
+    | { readonly kind: "missing-declaration" }
+    | { readonly kind: "declaration-rejected"; readonly anttKind: string }
+    | { readonly kind: "proof-not-found" };
 }
 
 export interface TaintInfo {
@@ -186,6 +190,7 @@ export function classifyDeclaration(
   decl: AnTTDeclReport,
   tainted: ReadonlyMap<string, TaintInfo>,
   specClean: boolean,
+  source: "law" | "theorem" = "law",
 ): LawOutcome {
   const qn = qualName(report.module, decl.name);
   const taint = tainted.get(qn);
@@ -213,7 +218,24 @@ export function classifyDeclaration(
     return { name: displayName, declName: decl.name, status: "unproved", detail: "specs/Lib.antt was not accepted" };
   }
 
-  const refuting = decl.errors.find(isClosedRefutation);
+  // A user can supply the wrong proof of a true statement. Even two computed
+  // types in a TypeMismatch compare that proof with its goal, not the goal's sides.
+  const limitErr = decl.errors.find((e) => e.kind === "ResourceLimit");
+  if (source === "theorem" && decl.status === "rejected" && !limitErr) {
+    const error = decl.errors.find((e) => e.kind !== "NoProofFound");
+    if (error) {
+      const reason = compactText(error.finding ?? error.summary ?? error.message);
+      return {
+        name: displayName,
+        declName: decl.name,
+        status: "unproved",
+        diagnostic: { kind: "declaration-rejected", anttKind: error.kind },
+        detail: `declaration rejected (${error.kind})${reason ? `: ${reason}` : ""}`,
+      };
+    }
+  }
+
+  const refuting = decl.errors.find((e) => (source === "law" || e.kind === "NoProofFound") && isClosedRefutation(e));
   if (refuting) {
     return {
       name: displayName,
@@ -223,7 +245,6 @@ export function classifyDeclaration(
     };
   }
 
-  const limitErr = decl.errors.find((e) => e.kind === "ResourceLimit");
   if (limitErr) {
     return {
       name: displayName,
@@ -237,7 +258,7 @@ export function classifyDeclaration(
     // If a law only failed because its own private helper `b2r_law_<slug>__*` failed,
     // classify from the helper: exact conjunct parts (`__part*`) propagate refutations,
     // whereas stronger sufficient helpers (`__ug`, `__gen`) never refute the parent law.
-    if (decl.name.startsWith("law-") && decl.depends_on_unadmitted.length > 0) {
+    if (source === "law" && decl.name.startsWith("law-") && decl.depends_on_unadmitted.length > 0) {
       const ownPrefix = `b2r_law_${decl.name.slice("law-".length)}__`;
       if (decl.depends_on_unadmitted.every((u) => u.startsWith(ownPrefix))) {
         const helpers = decl.depends_on_unadmitted
@@ -288,11 +309,21 @@ export function classifyDeclaration(
   }
 
   const first = decl.errors[0];
+  const detail = compactText(first?.finding ?? first?.summary ?? first?.message ?? taint?.reason);
+  if (source === "theorem" && first?.kind === "NoProofFound") {
+    return {
+      name: displayName,
+      declName: decl.name,
+      status: "not found",
+      diagnostic: { kind: "proof-not-found" },
+      detail: `proof not found: ${detail ?? first.kind}`,
+    };
+  }
   return {
     name: displayName,
     declName: decl.name,
     status: "not found",
-    detail: compactText(first?.finding ?? first?.summary ?? first?.message ?? taint?.reason),
+    detail,
   };
 }
 

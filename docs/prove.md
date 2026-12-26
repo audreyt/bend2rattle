@@ -266,10 +266,26 @@ Each law or theorem gets one status:
 * `not found` — AnTT's tactic did not find a proof (the statement may still be true;
   try adding a smaller helper law above it in `LAWS.bend`, or proving it in an `.antt`
   file).
-* `unproved` — missing, or rests on an axiom, a hole, or an unproved declaration.
+* `unproved` — missing, rejected, or rests on an axiom, a hole, or an unproved declaration.
   `b2r prove` never reports `proved` for anything that depends, directly or
   transitively, on an axiom, a hole, or an unproved lemma.
 * `limit` — hit a step or memory limit (`--step-limit`, `--memory-limit`).
+
+Read the reason after the name (`detail` in `--json`). An expected law absent
+from `proofs/Lib.antt` gets `missing from proofs/Lib.antt`. For a custom theorem,
+`declaration rejected (TypeMismatch)` means you need to check the statement or
+the proof term. A type error does not refute the statement. If the tactic
+finds neither a proof nor a counterexample, the reason starts with
+`proof not found` and the status stays `not found`.
+
+For mutation tests, use the optional `diagnostic` object in `--json` instead
+of parsing `detail`. Its `kind` is `missing-declaration` for an absent
+expected law, `declaration-rejected` for a rejected custom declaration
+(`anttKind` gives the original error, e.g. `TypeMismatch`), or
+`proof-not-found` for an unsuccessful custom proof search. A custom file
+doesn't list the names you expected to see. Check `theorems[].declName`
+against your own list to detect a deleted theorem. If AnTT stops before it
+can report declarations, the error belongs to `(file)`.
 
 Exit statuses for scripts (add `--json` for machine-readable output):
 

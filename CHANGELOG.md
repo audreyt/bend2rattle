@@ -7,6 +7,10 @@
   for a machine-readable result. `--require-core` on a receipt or structural
   read-back rejects any fallback. `--check` now compares bytes even when
   two different files decode to the same text.
+* `b2r prove` distinguishes a rejected custom AnTT declaration from a
+  failed proof search. Passing the wrong proof term does not refute the
+  statement. Mutation tests can read `diagnostic.kind` in `--json` and
+  use `diagnostic.anttKind` to identify a type mismatch.
 * The Bend core checks multiple list and option types in one law, explicit
   list arguments, both branches of `Bool.pick`, `Nat.is_gt`, successors
   inside calls and hypotheses, and quotient/remainder pairs passed to a
@@ -17,7 +21,9 @@
   and tree example with Lean 4.37.1 and `Std`. Removing the sorted-input
   premise from insertion makes verification fail. Stateful folds can change
   the accumulator and the element type. Pure string readers can distinguish
-  exact labels and classify their results. A failed proof reports the first
+  exact labels and classify their results. Lean can prove non-strict order
+  through natural products and quotient/remainder reconstruction without
+  assuming that remainder is monotone. A failed proof reports the first
   elaboration error before any `sorryAx` introduced by Lean's error recovery.
 * The offline BendHub survey records failures and unattempted stages as
   well as passes. In a paired run on 385 package origins, complete

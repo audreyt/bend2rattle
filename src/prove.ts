@@ -710,11 +710,13 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
       for (const { displayName, declName } of pendingLaws.expected) {
         const entry = pendingLaws.mergedDecls.get(declName);
         if (!entry) {
+          const missing = pendingLaws.firstStopped === undefined && !indeterminate && !presentLawDecls?.has(declName);
           outcomes.push({
             name: displayName,
             declName,
             status: "unproved",
-            detail: pendingLaws.firstStopped ?? "missing from proofs/Lib.antt",
+            diagnostic: missing ? { kind: "missing-declaration" } : undefined,
+            detail: pendingLaws.firstStopped ?? (missing ? "missing from proofs/Lib.antt" : "no declaration result from AnTT"),
           });
           continue;
         }
@@ -749,7 +751,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
       for (const decl of report.declarations) {
         const keep = decl.kind === "definition" || decl.kind === "axiom" || decl.status !== "admitted" || decl.goals.length > 0;
         if (!keep) continue;
-        const item = classifyDeclaration(decl.name, report, decl, tainted, specOk);
+        const item = classifyDeclaration(decl.name, report, decl, tainted, specOk, "theorem");
         if (item.status === "limit") indeterminate = true;
         theorems.push({ ...item, file: file.label });
       }
