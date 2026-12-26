@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+* `b2r receipt` compares an existing translation with fresh source and
+  reports which functions and laws needed the fallback reader. Use `--json`
+  for a machine-readable result. `--require-core` on a receipt or structural
+  read-back rejects any fallback. `--check` now compares bytes even when
+  two different files decode to the same text.
+* The Bend core checks multiple list and option types in one law, explicit
+  list arguments, both branches of `Bool.pick` and successors inside calls
+  and hypotheses. It can prove closed parts of a large specification while
+  still checking the whole file. Large natural literals use bounded binary
+  proofs. The counted Bend core grew from 2,979 to 3,040 lines.
+* `b2r lean` now emits concrete lists and proves all 13 laws of the list
+  and tree example with Lean 4.37.1 and `Std`. Removing the sorted-input
+  premise from insertion makes verification fail.
+
 ## 0.3.0 (2026-12-26)
 
 The package is still `bend2rattle`. Use `b2r` at the command line. Both names

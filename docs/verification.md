@@ -148,6 +148,42 @@ unreachable branches for `Empty` or impossible indexed-family inputs, and 1 (`cl
 hands the same `U32 -> U32` function to a foreign effect in another array shape. None changes what
 any program does.
 
+## Downstream read-back
+
+These are checks of the same inputs with 0.3.0 (`1a7fcc7`) and the
+development checkout (`e79c160`), using Bun 1.4.4 and Bend 2.0.41.
+Each fraction counts functions or law statements that Bend checked
+through the core, out of all those read back. Both runs confirmed all
+the equations and all the statements. None were outside or unread.
+
+| Source | Equations | Core functions, before → after | Core laws, before → after |
+| --- | ---: | ---: | ---: |
+| [Pocket Polis](https://github.com/audreyt/pocket-polis/tree/f2e73030068f96342b32acaade29739071e6b0db/core), 14 kernels | 2,128 | 116 → 582 / 825 | 324 → 409 / 536 |
+| [BisonFold](https://github.com/audreyt/bisonfold/tree/4d2a73ca8369c6a209918fe82a27b9d1861bd5c4/skeleton), planner only | 102 | 58 → 58 / 58 | 13 → 28 / 28 |
+
+Use the linked revisions. Set `POLIS` and `BISON` to the respective
+checkout roots and run this from each bend2rattle checkout:
+
+```sh
+set -e
+work=$(mktemp -d)
+for m in axes ballot chance diverse door evidence gate ledger locale map privacy random screen text; do
+  d="$POLIS/core/$m"
+  bun src/cli.ts --structural --read-back --laws-module \
+    --kernel "$d/kernel.bend" --laws "$d/LAWS.bend" --proof "$d/PROOF.bend" \
+    --crate-name "polis_$m" --out "$work/$m"
+done
+k="$BISON/skeleton"
+bun src/cli.ts --structural --read-back --laws-module --allow-unproved-laws \
+  --kernel "$k/kernel.bend" --laws "$k/LAWS.bend" --crate-name bison --out "$work/bison"
+```
+
+Read `core` and `core_laws` on each `ROUNDTRIP` line. To enforce complete
+core coverage on the planner, add `--require-core` to the last command
+in the development checkout. The planner comparison deliberately supplies
+law headers without proofs. It does not check the server, model weights,
+tokenizer or numerical inference. Neither comparison runs Rattle.
+
 ## Packages from BendHub
 
 How does it do with programs that we did not pick? On 2026-12-24 we took the newest version of each

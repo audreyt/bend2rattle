@@ -1,6 +1,6 @@
 # bend2rattle (`b2r`)
 
-**0.3.0** · [Try it](#try-it) · [What gets proved?](#who-checks-the-translator) · [Run on the web](docs/wasm.md)
+**0.3.0** · [Try it](#try-it) · [What gets proved?](#who-checks-the-translator) · [Run on the web](docs/wasm.md) · [Unreleased changes](CHANGELOG.md#unreleased)
 
 **Can a transfer create money?** In [Bend 2](https://github.com/bendlang/bend)
 you can write both the [function](examples/transfer/kernel.bend) and the
@@ -108,6 +108,17 @@ AnTT proves the equation for **all** natural numbers. The
 [generated `u64` code](#what-goes-in-what-comes-out) has additional
 conditions to prevent overflow.
 
+From this checkout, you can also check the files on disk without writing
+anything to the crate. This [receipt](docs/receipt.md) command is new since
+0.3.0. `--require-core` rejects a translation if any function or law needs
+the TypeScript fallback reader. It does not require or run an AnTT proof.
+
+```sh
+bun src/cli.ts receipt --json --require-core --laws-module --allow-unproved-laws \
+  --crate-name transfer --kernel examples/transfer/kernel.bend \
+  --laws examples/transfer/LAWS.bend --out "$work/good"
+```
+
 ### Break the program, then test the reader
 
 Remove just the balance check in a copy. Keep the law unchanged.
@@ -161,7 +172,8 @@ the balance, but the translated function always pays. Compare
   Lean proofs or prove arbitrary theorems for you.
 * **[Native Lean and Mathlib](docs/lean.md):** generate `B2R.lean` from a
   small pure kernel, check the laws and inspect the axiom report. Use
-  `import B2R` in a separate Lake project.
+  `import B2R` in a separate Lake project. This checkout also proves the
+  [13 list and tree laws](docs/lean.md#prove-the-list-and-tree-laws) by induction.
 * **Full Rattle:** on x86-64 Linux, [bootstrap Rattle](docs/BOOTSTRAP.md#rattle-verification)
   and set `RATTLE_ROOT`. `bash scripts/transfer.sh --rattle` checks the library.
   For an executable, see [the reminder example](#laws-for-a-language-model).
@@ -420,6 +432,12 @@ and, for machine code, [what Rattle trusts](https://github.com/anthropics/rattle
 Bend cannot compute `F32`, so `f32.bend` is
 [a table that you trust](docs/roundtrip.md#f32). For anything labeled `reader`,
 you also trust the TypeScript fallback reader.
+
+In the [downstream comparison](docs/verification.md#downstream-read-back),
+the core checks 582 of 825 functions in 14 Pocket Polis kernels, up from
+116 in 0.3.0. The reader checks the other 243. All 28 laws of BisonFold's
+attention planner now pass the core check, up from 13. That tells you the
+law statements survived translation. It says nothing about a model's answers.
 
 In the [0.2.0 results](docs/roundtrip.md#results), the core checked all five
 examples (`transfer`, `laws`, `lists`, `checkin`, `press`: 103 functions and
