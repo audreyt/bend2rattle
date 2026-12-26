@@ -183,8 +183,8 @@ the proof file.
 
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
-(974 lines), `laws_lemmas.bend` (79 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,783 lines), `effects_core.ts` (6,916 lines), `laws.ts` (2,816 lines),
+(974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
+`spec.ts` (5,783 lines), `effects_core.ts` (6,916 lines), `laws.ts` (2,823 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (200 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -334,8 +334,9 @@ The following counts describe the earlier library sample:
   digits, and Bend runs out of stack between 6,000 and 7,000.
 * **Successors with restricted inputs**: the core transports the equality
   between `1n+x` and `x + 1` through the whole proposition, including
-  hypotheses, constructors and function arguments. Erased inputs and linear
-  inputs whose type is not `Data`, such as `List<T>`, still need the reader.
+  hypotheses, constructors and function arguments. A linear list whose
+  elements are `Data` is consumed once by induction, not made shareable.
+  Erased inputs and unsupported linear types still need the reader.
 * **Other laws**: `Nat.is_gt` and floats.
 * **A program that uses a name of Base for something of its own**, without `import Base`.
 

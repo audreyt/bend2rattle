@@ -50,7 +50,8 @@ function join(...parts: readonly (Part | string)[]): Part {
 }
 
 interface Context {
-  readonly names: ReadonlyMap<string, boolean>;
+  readonly names: ReadonlySet<string>;
+  readonly variable: (name: string, operand: boolean) => string;
   readonly type: (name: string) => string;
   readonly ctor: (name: string) => string;
   readonly call: (name: string) => string;
@@ -68,10 +69,7 @@ export function proposition(ctx: Context, prop: BProp): Part {
   const term = (t: BT, operand = false): Part => {
     const child = (x: BT) => term(x, operand);
     switch (t.tag) {
-      case "BVar":
-        // The equality lemma consumes its operand as well as the law itself.
-        if (operand && !ctx.names.get(t.s)) throw new FallbackReason(`linear rewrite operand ${t.s}`);
-        return unchanged(t.s);
+      case "BVar": return unchanged(ctx.variable(t.s, operand));
       case "BNat": return unchanged(`${t.s}n`);
       case "BStr": return unchanged(quote(t.s));
       case "BSucc": {
@@ -119,6 +117,25 @@ interface Binder {
   readonly name: string;
   readonly ty: Part;
   readonly shared: boolean;
+  readonly elem?: string;
+}
+
+interface Statement {
+  readonly binders: readonly Binder[];
+  readonly goal: Part;
+}
+
+type Side = "source" | "model";
+
+// The model telescope uses ordinary binders for both linear and shared
+// values. The source telescope must keep the exact original quantities.
+function arrowFrom(law: Statement, side: Side, start: number): string {
+  const suffix = law.binders.slice(start).map((b) => {
+    const q = side === "model" && b.q === "+" ? "" : b.q;
+    const ty = b.ty[side];
+    return `@${q}${b.name}: ${/->| & | \| /.test(ty) ? `(${ty})` : ty}`;
+  });
+  return [...suffix, law.goal[side]].join(" -> ");
 }
 
 function forward(p: Part, proof: string) {
@@ -128,45 +145,68 @@ function backward(p: Part, proof: string) {
   return p.steps.reduceRight((h, s) => `${s.backward}(${s.args}, ${s.motive}, ${h})`, proof);
 }
 
-export function groundLaw(name: string, qs: string, law: { readonly binders: readonly Binder[]; readonly goal: Part }) {
-  const { binders, goal } = law;
+export function groundLaw(name: string, qs: string, render: (variable: Context["variable"]) => Statement) {
+  const operands = new Set<string>();
+  const values = new Map<string, string>();
+  const variable = (s: string, operand = false) => {
+    if (operand) operands.add(s);
+    return values.get(s) ?? s;
+  };
+  const law = render(variable);
+  // Each elimination abstracts over the rest of the telescope, including
+  // hypotheses mentioning this list. Re-render only BVar nodes in its scope.
+  const lifts = new Map<string, (side: Side, body: string) => string>();
+  let inner = law;
+  for (const [i, b] of law.binders.entries()) {
+    if (!operands.has(b.name) || b.shared) continue;
+    if (!b.elem || b.q !== "") throw new FallbackReason(`linear rewrite operand ${b.name}`);
+    const before = inner;
+    lifts.set(b.name, (side, body) =>
+      `on_linear(${b.elem}, ${b.name}, ${b.name} => ${arrowFrom(before, side, i + 1)}, ${b.name} => ${body})`);
+    values.set(b.name, `as_linear(${b.elem}, ${b.name})`);
+    inner = render(variable);
+  }
+  const { binders, goal } = inner;
   const params = binders.map((b) => b.name);
   const args = params.length ? `, ${params.join(", ")}` : "";
-  const lines = (which: "source" | "model", share = false) =>
-    binders.map((b) => `  for ${share && b.shared ? "+" : b.q}${b.name}: ${b.ty[which]}\n`).join("");
-  const arrow = [...binders.map(({ q, name, ty }) =>
-    `@${q}${name}: ${/->| & | \| /.test(ty.source) ? `(${ty.source})` : ty.source}`), goal.source].join(" -> ");
-  const header = `${lines("source")}  ${goal.source}\n`;
+  const helperLines = (side: Side) => binders.map((b) => {
+    if (lifts.has(b.name)) return `  for +${b.name}: List<&2, ${b.elem}>\n`;
+    return `  for ${b.shared ? "+" : b.q}${b.name}: ${b.ty[side]}\n`;
+  }).join("");
+  const arrow = arrowFrom(law, "source", 0);
+  const header = law.binders.map((b) => `  for ${b.q}${b.name}: ${b.ty.source}\n`).join("") + `  ${law.goal.source}\n`;
   const rt = `says_rt(real_ops(), rt_${name}(), ${qs}, `;
   const proved = `  for proved: ${rt}True{})\n`;
   const given = `  for given: ${arrow}\n`;
-  const intro = params.length ? `${params.join(" => ")} => ` : "";
-  const cast = goal.steps.length || binders.some((b) => b.ty.steps.length);
-  const fromArgs = binders.map((b) => `, ${forward(b.ty, b.name)}`).join("");
-  const toArgs = binders.map((b) => backward(b.ty, b.name));
+  const intro = (side: Side, proof: string) => params.reduceRight((rest, x) =>
+    `${x} => ${lifts.get(x)?.(side, rest) ?? rest}`, proof);
+  const cast = goal.steps.length > 0 || binders.some((b) => b.ty.steps.length > 0);
+  const fromArgs = binders.map((b) => `, ${forward(b.ty, variable(b.name))}`).join("");
+  const toArgs = binders.map((b) => backward(b.ty, variable(b.name)));
   const fromBody = backward(goal, `from_rattle_${name}(real_ops(), proved${fromArgs})`);
   const toBody = forward(goal, toArgs.length ? `given(${toArgs.join(", ")})` : "given");
   // Leave all domain limits, tuple unpacking and binder order to the same
   // parametric adapters as an ordinary law. Only transport the source side.
   const helpers = cast ? `law real_from_rattle_${name}_go:
-${proved}${lines("source", true)}  ${goal.source}
+${proved}${helperLines("source")}  ${goal.source}
 def real_from_rattle_${name}_go(proved${args}):
   ${fromBody}
 
 law real_to_rattle_${name}_go:
-${given}${lines("model", true)}  ${goal.model}
+${given}${helperLines("model")}  ${goal.model}
 def real_to_rattle_${name}_go(given${args}):
   ${toBody}
 
 ` : "";
+  const from = cast ? `real_from_rattle_${name}_go(proved${args})` : fromBody;
   const body = `${helpers}law real_from_rattle_${name}:
-${proved}${header}def real_from_rattle_${name}(proved${args}):
-  ${cast ? `real_from_rattle_${name}_go(proved${args})` : fromBody}
+${proved}${header}def real_from_rattle_${name}(proved${lifts.size ? "" : args}):
+  ${lifts.size ? intro("source", from) : from}
 
 law real_to_rattle_${name}:
 ${given}  ${rt}False{})
 def real_to_rattle_${name}(given):
-  to_rattle_${name}(real_ops(), ${intro}${cast ? `real_to_rattle_${name}_go(given${args})` : toBody})
+  to_rattle_${name}(real_ops(), ${intro("model", cast ? `real_to_rattle_${name}_go(given${args})` : toBody)})
 `;
   return { header, arrow, body };
 }

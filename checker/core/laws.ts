@@ -2552,13 +2552,20 @@ def real_pick_${t.code}(b, x, y):
     }
 
     // ---- Concrete grounding at real_ops() ----
-    const names = new Map(bendBinders.map((b, i) => [b.name, shared[i] === true]));
-    const ctx = { ...qualify, names };
-    const binders = bendBinders.map((b, i) => ({
-      name: b.name, q: b.q === "BQ0" ? "-" : b.q === "BQ2" ? "+" : "", shared: shared[i] === true,
-      ty: b.prop ? proposition(ctx, b.prop) : unchanged(qualify.type(b.ty ?? reject(`missing binder type in ${name}`))),
-    }));
-    const concrete = groundLaw(name, qsExpr, { binders, goal: proposition(ctx, bendConcl) });
+    const names = new Set(bendBinders.map((b) => b.name));
+    const concrete = groundLaw(name, qsExpr, (variable) => {
+      const ctx = { ...qualify, names, variable };
+      const binders = bendBinders.map((b, i) => {
+        const canonical = b.ty && spellings.get(b.ty);
+        const [quantity, element] = canonical?.startsWith("List<") ? args(canonical) : [];
+        return {
+          name: b.name, q: b.q === "BQ0" ? "-" : b.q === "BQ2" ? "+" : "", shared: shared[i] === true,
+          ty: b.prop ? proposition(ctx, b.prop) : unchanged(qualify.type(b.ty ?? reject(`missing binder type in ${name}`))),
+          elem: quantity === "&1" && element && isBendData(catalog, element) ? element : undefined,
+        };
+      });
+      return { binders, goal: proposition(ctx, bendConcl) };
+    });
     lawTexts.set(name, `law check_core:\n${concrete.header}`);
 
     if (hasPr) {

@@ -17,6 +17,25 @@ def real_succ(n):
   %succ(n) : {bend_succ(real_ops(), False{}, mk_num(real_ops(), n)) == mk_num(real_ops(), _) : Val<Ty, El(real_ops())>}
   {==}
 
+# A rewrite and its proof may both need a linear list. Eliminate it
+# once, by induction, instead of assigning a shared quantity to its type.
+def as_linear(-A: Data, xs: List<&2, A>) -> List<&1, A>:
+  match xs:
+    case Nil{}: Nil{}
+    case x <> r: x <> as_linear(A, r)
+
+law on_linear:
+  for -A: Data
+  for xs: List<&1, A>
+  for -P: @-xs: List<&1, A> -> Type
+  for all: @+ys: List<&2, A> -> P(as_linear(A, ys))
+  P(xs)
+def on_linear(A, xs, P, all):
+  match xs:
+    case Nil{}: all([])
+    case +x <> r:
+      on_linear(A, r, tail => P(x <> tail), more => all(x <> more))
+
 # Transport one occurrence in an arbitrary proposition, not just the RHS
 # of an equality. An assumption needs the opposite direction to the goal.
 law cast_succ_to_add:

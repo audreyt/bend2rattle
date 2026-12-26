@@ -244,7 +244,7 @@ for (const [shape, kernelBody, claim, by] of [
   ["a linear number under a successor", "def bump(n: Nat) -> Nat:\n  Nat.add(n, 1n)",
     "for n: Nat\n  {K.bump(n) == 1n+n : Nat}", "core"],
   ["a linear list under a successor", "def size(xs: List<Nat>) -> Nat:\n  List.length(&1, Nat, xs)\n\ndef grow(xs: List<Nat>) -> Nat:\n  Nat.add(size(xs), 1n)",
-    "for xs: List<Nat>\n  {K.grow(xs) == 1n+K.size(xs) : Nat}", "reader"],
+    "for xs: List<Nat>\n  {K.grow(xs) == 1n+K.size(xs) : Nat}", "core"],
   ["character argument", "def keep(c: Char) -> Char:\n  c",
     "for c: Char\n  {K.keep(c) == c : Char}", "reader"],
   ["shared list notation", "def keep(xs: +List<Nat>) -> +List<Nat>:\n  xs",

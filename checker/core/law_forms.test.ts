@@ -180,6 +180,20 @@ example("successors on both sides and under reversed comparisons", {
   ],
 });
 
+example("successors over two linear list arguments and a dependent condition", {
+  kernel: `def size(xs: List<Nat>) -> Nat:
+  List.length(&1, Nat, xs)`,
+  laws: `  for xs: List<Nat>
+  for ys: List<&1, Nat>
+  for +n: Nat
+  for h: {Nat.is_le(1n+R.size(xs), n) == True{} : Bool}
+  {1n+List.length(&1, Nat, List.append(&1, Nat, xs, ys)) == Nat.add(1n+R.size(xs), R.size(ys)) : Nat}`,
+  mutations: [
+    ["change the linear assumption", "size xs + 1", "size ys + 1"],
+    ["reverse linear inputs", "List_append_Nat xs ys", "List_append_Nat ys xs"],
+  ],
+});
+
 example("typed choices in a hypothesis, an unused branch and a list", {
   kernel: `type Mark is Data:
   On{}
