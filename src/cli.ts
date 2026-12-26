@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
-import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
+import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
 import { formatProveResult, parseProveArgs, proveCrate } from "./prove.ts";
+import { compareGeneratedFiles, formatReceipt, makeReceipt, receiptRefusal, translationLines } from "./receipt.ts";
+import { defaultCrateName, parseArgs, type CliArgs } from "./receipt_args.ts";
 import { requireReadBack } from "./receipt_readback.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
@@ -16,6 +18,7 @@ import manifest from "../package.json" with { type: "json" };
 
 const usage = `usage: b2r setup [--antt]
        b2r demo
+       b2r receipt --kernel FILE.bend --out DIR [--json] [--require-core] [source options]
        b2r prove DIR [options]
        b2r mathlib PROJECT --mathlib DIR --crate DIR [options]
        b2r lean --kernel FILE.bend [--laws FILE.bend] [--proof PROOF.bend] --out FRESH_DIR [--check] [--json]
@@ -27,6 +30,11 @@ setup downloads the Bend compiler that this version is made for, and checks it. 
 Add --antt to also fetch, verify and build the pinned AnTT prover (needs git and Rust ${anttLock.rust_toolchain},
 ~51 MB in cache plus ~1.5 GB temporary build space, ~8 min on first build).
 After setup, run demo to see Bend check a transfer law's translation and reject a change. No Rattle needed.
+
+receipt compares an existing structural read-back crate with a fresh translation; it writes nothing.
+  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, and --wasm as used.
+  --json                  print one receipt only after all expected text files match byte for byte
+  --require-core          refuse any reader function or law; not an AnTT, Rattle or Wasm proof
 
 prove checks specs/Lib.antt and proves the laws in DIR with AnTT alone (macOS and Linux, ARM and x86-64).
   --proof FILE|DIR        also check your own AnTT theorem file(s) against DIR/specs/Lib.antt
@@ -67,93 +75,6 @@ Translation options:
   --version, -h, --help
 
 Other modes and options: https://github.com/audreyt/bend2rattle/blob/main/docs/modes.md`;
-
-interface CliArgs {
-  compilerLock: string;
-  compilerCache?: string;
-  kernel: string;
-  laws?: string;
-  proof?: string;
-  out: string;
-  crateName: string;
-  wire?: string;
-  allowUnprovedLaws: boolean;
-  check: boolean;
-  validateScalars?: boolean;
-  recursive?: boolean;
-  closures?: boolean;
-  dependent?: boolean;
-  implementation?: string;
-  lawsModule?: boolean;
-  structural?: boolean;
-  readBack?: boolean;
-  requireCore?: boolean;
-  wasm?: boolean;
-}
-
-const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back", "--require-core", "--wasm"]);
-const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
-
-function defaultCrateName(kernelPath: string): string {
-  const stem = basename(kernelPath).replace(/\.[^.]+$/, "");
-  const cleaned = stem.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-  if (!cleaned) return "kernel";
-  return /^[a-z]/.test(cleaned) ? cleaned : `k_${cleaned}`;
-}
-
-function parseArgs(argv: string[]): CliArgs {
-  const map = new Map<string, string>();
-  const flags = new Set<string>();
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (!arg || flags.has(arg) || map.has(arg)) {
-      throw new TypeError(`Option ${arg} was passed more than once. Pass each option at most once (run --help for usage).`);
-    }
-    if (switches.has(arg)) {
-      flags.add(arg);
-      continue;
-    }
-    if (!options.has(arg)) {
-      if (!arg.startsWith("-")) {
-        throw new TypeError(`Unexpected positional argument: ${arg}. Pass input with --kernel FILE.bend --out DIR (run b2r --help for usage).`);
-      }
-      throw new TypeError(`Unknown CLI option: ${arg}. Run b2r --help to see supported options.`);
-    }
-    const value = argv[++i];
-    if (!value || value.startsWith("--")) {
-      throw new TypeError(`Option ${arg} requires a value. Run b2r --help for usage.`);
-    }
-    map.set(arg, value);
-  }
-  const required = (k: string, placeholder: string): string => {
-    const v = map.get(k);
-    if (!v) throw new Error(`Missing required option: ${k} ${placeholder}. Pass --kernel FILE.bend --out DIR (or run --help for usage).`);
-    return v;
-  };
-  const kernel = required("--kernel", "FILE.bend");
-  return {
-    compilerLock: map.get("--compiler-lock") ?? defaultLock,
-    compilerCache: map.get("--compiler-cache"),
-    kernel,
-    laws: map.get("--laws"),
-    proof: map.get("--proof"),
-    out: required("--out", "DIR"),
-    crateName: map.get("--crate-name") ?? defaultCrateName(kernel),
-    wire: map.get("--wire"),
-    allowUnprovedLaws: flags.has("--allow-unproved-laws"),
-    check: flags.has("--check"),
-    validateScalars: flags.has("--validate-scalars"),
-    recursive: flags.has("--recursive"),
-    closures: flags.has("--closures"),
-    dependent: flags.has("--dependent"),
-    implementation: map.get("--implementation"),
-    lawsModule: flags.has("--laws-module"),
-    structural: flags.has("--structural"),
-    readBack: flags.has("--read-back"),
-    requireCore: flags.has("--require-core"),
-    wasm: flags.has("--wasm"),
-  };
-}
 
 async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: string) {
   if (args.closures || args.dependent) {
@@ -283,18 +204,8 @@ async function translate(args: CliArgs) {
   const files = withGeneratedFiles(rawFiles, Boolean(wasm));
   const outDir = resolve(args.out);
   let kept: KeptFile[] = [];
-  if (args.check) {
-    for (const file of files) {
-      const target = join(outDir, file.relPath);
-      if (!existsSync(target)) {
-        throw new Error(`Generated file missing in --check mode: ${file.relPath}. Re-run without --check to regenerate ${outDir}.`);
-      }
-      const expected = typeof file.content === "string" ? Buffer.from(file.content, "utf8") : file.content;
-      if (!readFileSync(target).equals(expected)) {
-        throw new Error(`Generated file differs from emitted bytes: ${file.relPath}. Re-run without --check to update ${outDir}.`);
-      }
-    }
-  } else {
+  const comparedFiles = args.check ? compareGeneratedFiles(outDir, files) : undefined;
+  if (!args.check) {
     // Another rustc gives other bytes, so --check leaves these out.
     if (wasm) files.push({ relPath: "wasm/index.wasm", content: await compileWasm(wasm) });
     const inputs = [args.kernel, args.laws, args.proof, args.wire].filter((p): p is string => Boolean(p));
@@ -302,25 +213,37 @@ async function translate(args: CliArgs) {
   }
 
   const lines = [...(emitted.validation ? [emitted.validation] : []), ...(back?.lines ?? [])];
-  return { fileCount: files.length, wasm, kept, readBack: back?.report, lines, ...emitted.counts };
+  const source = { inputHashes: bundle.inputHashes, proofVerified: bundle.proofVerified, lawsProved: bundle.lawsProved };
+  const summary = { fileCount: files.length, wasm, kept, ...emitted.counts };
+  return { summary, comparedFiles, readBack: back?.report, lines, source };
 }
+
+export type Translation = Awaited<ReturnType<typeof translate>>;
 
 export async function runBend2Rattle(args: CliArgs) {
   const result = await translate(args);
   for (const line of result.lines) console.log(line);
-  return result;
+  return result.summary;
 }
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
-  if (argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);
   await (async () => {
     if (argv[0] === "lean") {
       process.exitCode = await (await import("./lean_cli.ts")).leanCli(argv.slice(1));
       return;
     }
-    if (argv.length === 0 || argv.includes("-h") || argv.includes("--help")) return console.log(usage);
+    const help = argv.includes("-h") || argv.includes("--help");
+    if (argv.length === 0 || (help && (argv[0] !== "receipt" || argv.length === 2))) return console.log(usage);
     if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-V")) return console.log(manifest.version);
+    if (argv[0] === "receipt" || argv.includes("--read-back")) (await import("../checker/stack.ts")).deepen(import.meta.path);
+    if (argv[0] === "receipt") {
+      const args = parseArgs(argv.slice(1), "receipt");
+      const result = await translate(args);
+      const receipt = makeReceipt(args, result);
+      return console.log(args.json ? JSON.stringify(receipt, null, 2)
+        : formatReceipt(receipt, [...result.lines, ...translationLines(args, result.summary)]));
+    }
     if (argv[0] === "setup") {
       if (argv.length === 1) return await setup();
       if (argv.length === 2 && (argv[1] === "--antt" || argv[1] === "antt")) return await setup({ antt: true });
@@ -348,20 +271,14 @@ if (import.meta.main) {
       if (argv.length !== 1) throw new TypeError("The demo takes no arguments. Run b2r demo.");
       return await (await import("./demo.ts")).demo(runBend2Rattle);
     }
-    const args = parseArgs(argv);
+    const args = parseArgs(argv, "translate");
     const summary = await runBend2Rattle(args);
-    const counts = summary.defCount === undefined ? "" :
-      ` adts=${summary.adtCount} defs=${summary.defCount} laws=${summary.lawCount}`;
-    console.log(`Bend2Rattle ${args.check ? "CHECKED" : "EMITTED"} crate=${args.crateName} files=${summary.fileCount}${counts}`);
-    for (const { relPath, reason } of summary.kept) console.log(`KEPT ${relPath}: ${reason}`);
-    if (summary.wasm) {
-      console.log(`WASM wasm/index.js functions=${summary.wasm.exported.length}`);
-      for (const { name, reason } of summary.wasm.leftOut) console.log(`NOT IN WASM ${name}: ${reason}`);
-      for (const { fn, reason } of summary.wasm.kernels) console.log(reason ? `NOT ON THE GPU ${fn}: ${reason}` : `ON THE GPU ${fn}`);
-    }
-    if (summary.uncalled) console.log(`LEFT OUT ${summary.uncalled.join(", ")}: generic template, and nothing uses it at concrete types (add a wrapper calling it to include it)`);
+    for (const line of translationLines(args, summary)) console.log(line);
   })().catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : String(error));
+    if (argv[0] === "receipt") {
+      const refusal = receiptRefusal(error);
+      console.error(argv.includes("--json") ? JSON.stringify(refusal) : `Receipt refused: ${refusal.reason}`);
+    } else console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
   });
 }
