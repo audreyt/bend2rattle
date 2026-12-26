@@ -534,6 +534,44 @@ def main() -> IO(Unit):
   });
 }, 30_000);
 
+test("proves a divmod argument to a quotient consumer in IO, including zero and the input guard", async () => {
+  const kernel = `import Base
+
+def parity(p: Nat & Nat) -> Nat:
+  (q, r) = p
+  Nat.mod(q, 2n)
+
+def answer(+x: Nat, +d: Nat) -> IO(Nat):
+  IO.pure(Nat, parity(Nat.divmod(1n+x, d)))
+`;
+  await withInlineCrate("divmod_argument", kernel, async (crateDir, kernelPath) => {
+    const path = join(crateDir, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir);
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toEqual(expect.arrayContaining(["Nat_mod_go", "Nat_mod", "parity", "answer", "answer_fits"]));
+
+    for (const [label, from, to] of [
+      ["remainder instead of quotient", /(TupleNatNat (\w+) (\w+) ↦ \(Nat_mod )\(\2\)/, "$1($3)"],
+      ["changed modulus", /(\(Nat_mod \(\w+\) )\(2\)/, "$1(3)"],
+      ["lost remainder at zero", "(TupleNatNat (0) (a))", "(TupleNatNat (0) (0))"],
+      ["zero case also used at one", "(eqb (d) (0))", "(leb (d) (1))"],
+      ["unguarded division", "((eqb (d) (0)))", "(false)"],
+      ["unguarded successor", "answer_fits x d = (ltb (((x) + (1)))", "answer_fits x d = (ltb (x)"],
+      ["one-past-end sum allowed", "answer_fits x d = (ltb ", "answer_fits x d = (leb "],
+    ] as const) {
+      const changed = spec.replace(from, to);
+      expect(changed, label).not.toBe(spec);
+      writeFileSync(path, changed);
+      const bad = await checkEffectsCore(engine, kernelPath, crateDir);
+      expect(bad.errors.length, label).toBeGreaterThan(0);
+    }
+  });
+}, 30_000);
+
 test("deferWholeFile skips only the direct effects proof; roundtrip validates the file and source", async () => {
   const kernel = `import Base
 

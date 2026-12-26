@@ -1596,6 +1596,20 @@ function rewriteArguments(
     now = `${now.slice(0, from)}${open}${inner}))${now.slice(to)}`;
     done.push({ from: a.from, to: a.to, open: open.length, close: 2 });
   }
+  // p_cond chooses between already-encoded values; dec(enc(choice)) alone
+  // cannot reduce when the divisor (and hence the choice) is symbolic.
+  for (const t of new Set(args.map((a) => model.typeByAnTT.get(a.antt)))) {
+    if (!t?.encName) continue;
+    let at: number;
+    while ((at = now.indexOf(`${t.encName}(Bool.pick(`)) !== -1) {
+      const choice = findCall(now.slice(at + t.encName.length + 1), "Bool.pick");
+      if (!choice || choice[1].length !== 4 || !choice[2].startsWith(")")) break;
+      const [, [ty, cond, yes, no], tail] = choice;
+      const before = now.slice(0, at), after = tail.slice(1);
+      steps.push(`%pick(${ty}, ${t.elType}, ${cond}, ${t.encName}, ${yes}, ${no}) : ${motive(`${before}_${after}`)}`);
+      now = `${before}Bool.pick(${t.elType}, ${cond}, ${t.encName}(${yes}), ${t.encName}(${no}))${after}`;
+    }
+  }
   return now;
 }
 
@@ -5543,10 +5557,13 @@ function emitEffectsAndProofs(
             const right = subst(only.right, lawNames(only));
             const names = curBinders.filter((b) => !b.erased && !b.proof).map((b) => b.name);
             // A binder by itself is simpler to rewrite in the call on the right than in the whole text.
-            if (decodedArguments(right, callees).some((a) => !names.includes(right.slice(a.from, a.to)) && names.some((v) => new RegExp(`(?<![\\w.])${v}(?![\\w.])`).test(right.slice(a.from, a.to))))) {
+            const args = decodedArguments(right, callees).map((a) => right.slice(a.from, a.to));
+            if (args.some((arg) => !names.includes(arg) && names.some((v) => new RegExp(`(?<![\\w.])${v}(?![\\w.])`).test(arg)))) {
               const motive = (mid: string) => `{${curLhs} == ${isStepRes && sm!.isIO ? liftIOExprToMaybe(mid, sm!.resBend) : `Some{${mid}}`} : ${eqType}}`;
               const steps: string[] = [];
-              rewriteArguments(right, callees, names, motive, model, steps);
+              const plain = args.some((arg) => findCall(arg, "Nat.divmod"))
+                ? rewriteEqualitySteps(right, motive, model, fnHasSuc, fnByBend, fnSpecNames, steps) : right;
+              rewriteArguments(plain, callees, names, motive, model, steps);
               return [...steps, "{==}"].join("\n      ");
             }
           }
@@ -6092,9 +6109,6 @@ export async function checkEffectsCore(
             return await runWholeFileOnly(`a function value applied to the answer of another in ${f.antt}`);
           }
           const args = decodedArguments(bl.right, callees);
-          if (args.some((a) => bl.right.slice(a.from, a.to).includes("Nat.divmod("))) {
-            return await runWholeFileOnly(`a quotient and remainder as an argument in ${f.antt}`);
-          }
           // Bend has no function extensionality, so a proof cannot rewrite what depends on the answer of a request.
           if (args.some((a) => a.bound.length)) {
             return await runWholeFileOnly(`a value that depends on an answer in ${f.antt}`);

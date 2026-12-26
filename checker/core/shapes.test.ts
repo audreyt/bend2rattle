@@ -241,7 +241,6 @@ def sums(n: Nat, +acc: U32) -> Result<&2, &2, String, U32>:
   },
   {
     name: "a quotient and remainder as an argument",
-    reason: "a quotient and remainder as an argument in rest",
     kernel: `def second(p: Nat & Nat) -> Nat:
   (a, b) = p
   b

@@ -184,7 +184,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,892 lines), `effects_core.ts` (6,916 lines), `laws.ts` (2,823 lines),
+`spec.ts` (5,892 lines), `effects_core.ts` (6,930 lines), `laws.ts` (2,823 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (200 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -332,8 +332,8 @@ The following counts describe the earlier library sample:
   function extensionality.
 * **Rarer shapes, mostly in Bend's own programs**: a call with an erased argument, a match
   on an answer after another request, an answer that holds a handle and is never opened, a
-  value that the translator keeps in parts, arithmetic on what a match gives, a quotient
-  and remainder as one argument, a function value that takes `Empty` or is applied to the
+  value that the translator keeps in parts, arithmetic on what a match gives,
+  a function value that takes `Empty` or is applied to the
   answer of another, a branch that waits for a computed value, and a name that starts
   with `_`. For such a name the core does not check the file either.
 * **Repeated erased-proof records in one law**: when a record with an erased
