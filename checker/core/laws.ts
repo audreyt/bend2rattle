@@ -9,6 +9,7 @@ import { checkLawHeader, checkLawsProof, crateName, lawOutside, otherLaws, usesF
 import { reject } from "../source.ts";
 import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
+import { F32_TYPE } from "./f32.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
 import { emitInstance, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
@@ -1094,7 +1095,7 @@ function buildLawsCoreSource(
   for (const tname of [...neededTypes].sort()) {
     if (tyByAntt.has(tname)) continue;
     const ctors = spec.data.get(tname);
-    if (!ctors) fallback(`unknown AnTT type ${tname}`);
+    if (!ctors) fallback(tname === F32_TYPE ? `no checked law-core type correspondence for ${tname}` : `unknown AnTT type ${tname}`);
     const ctorNames = [...ctors.keys()];
     const bendAdt = catalog.adtBend.get(tname) ?? tname;
     if (tname === "Text" && ctorNames.length === 2 && ctors.has("SNil") && ctors.has("SCon")) {
@@ -2698,6 +2699,8 @@ export async function checkLawsCore(
           outside.push({ name, reason: outCheck.less });
           continue;
         }
+        if (rtByLaw.get(name)?.module && statement.given.some((g) => !("op" in g) && g.type === F32_TYPE) &&
+            !/\bghost\s+\{\s+use\s+RattleIeee\.Float\s+as\s+b2r_float\s+\};/.test(stripRustCode(read("src/laws.rt")))) reject("missing pinned Float import in src/laws.rt");
       } catch (e) {
         if (e instanceof NaNPayload) {
           outside.push({ name, reason: e.message });
@@ -2710,12 +2713,9 @@ export async function checkLawsCore(
 
       const rtInfo = rtByLaw.get(name);
       const bendFull = bendBlocks.get(name);
-      if (!bendFull) {
-        fb.push({ name, reason: `law header not in core syntax: ${name}` });
-        continue;
-      }
-      if (!rtInfo) {
-        errors.push({ name, reason: `missing Rattle law block for ${name}` });
+      if (!bendFull || !rtInfo) {
+        if (!bendFull) fb.push({ name, reason: `law header not in core syntax: ${name}` });
+        else errors.push({ name, reason: `missing Rattle law block for ${name}` });
         continue;
       }
       try {

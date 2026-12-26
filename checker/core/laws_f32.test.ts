@@ -1,0 +1,78 @@
+import { expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { compiler } from "../book.ts";
+import { roundtrip } from "../roundtrip.ts";
+
+test("F32-to-Bool law read-back does not conflate kernel proof, law transport, or float equality", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-laws-f32-"));
+  try {
+    const kernel = join(dir, "kernel.bend");
+    const laws = join(dir, "LAWS.bend");
+    const crate = join(dir, "crate");
+    const strict = join(dir, "strict");
+    const goal = "{K.gt_zero(x) == K.gt_zero(x) : Bool}";
+    const sourceLaw = `import Base
+import ./kernel.bend as K
+
+law gt_zero_refl:
+  for +x: F32
+  ${goal}
+`;
+    writeFileSync(kernel, "import Base\n\ndef gt_zero(x: F32) -> Bool:\n  F32.is_gt(x, 0.0)\n");
+    writeFileSync(laws, sourceLaw);
+    const argv = [
+      process.execPath, resolve(import.meta.dir, "../../src/cli.ts"),
+      "--structural", "--laws-module", "--allow-unproved-laws", "--read-back",
+      "--crate-name", "float_law", "--kernel", kernel, "--laws", laws,
+    ];
+    const emit = (out: string, flags: readonly string[] = []) =>
+      Bun.spawnSync([...argv, ...flags, "--out", out], { env: process.env, stdout: "pipe", stderr: "pipe" });
+
+    const honest = emit(crate);
+    expect(honest.exitCode, honest.stderr.toString()).toBe(0);
+    expect(honest.stdout.toString()).toContain("CHECKED gt_zero: core");
+    expect(honest.stdout.toString()).toMatch(/CHECKED law gt_zero_refl: reader \([^)\n]*b2r_float\.Float/);
+
+    const coreOnly = emit(strict, ["--require-core"]);
+    expect(coreOnly.exitCode).toBe(1);
+    expect(coreOnly.stderr.toString()).toMatch(/law gt_zero_refl/);
+    expect(existsSync(strict)).toBe(false);
+
+    const engine = await compiler();
+    const check = () => roundtrip(engine, kernel, crate, { laws });
+    const rt = join(crate, "src/laws.rt");
+    const spec = join(crate, "specs/Lib.antt");
+    for (const [label, path, from, to, rejected] of [
+      ["missing Float import", rt, "ghost { use RattleIeee.Float as b2r_float };\n", "", "law gt_zero_refl"],
+      ["commented-out Float import", rt, "ghost { use RattleIeee.Float", "// ghost { use RattleIeee.Float", "law gt_zero_refl"],
+      ["different binder type", rt, "x : b2r_float.Float", "x : Bool", "law gt_zero_refl"],
+      ["different Bool term", rt, "gt_zero x ≡ gt_zero x", "gt_zero x ≡ false", "law gt_zero_refl"],
+      ["extra premise", rt, "gt_zero x ≡ gt_zero x", "gt_zero x ≡ false → gt_zero x ≡ gt_zero x", "law gt_zero_refl"],
+      ["non-strict comparison", spec, "b2r_compare.lt", "b2r_compare.le", "gt_zero"],
+      ["negative instead of positive zero", spec, "b2r_float.binary32 0", "b2r_float.binary32 2147483648", "gt_zero"],
+    ] as const) {
+      const original = readFileSync(path, "utf8");
+      const changed = original.replace(from, to);
+      expect(changed, label).not.toBe(original);
+      writeFileSync(path, changed);
+      const report = await check();
+      expect(report.unread.map((p) => p.name), label).toContain(rejected);
+      expect(rejected === "gt_zero" ? report.checkedBy?.gt_zero : report.lawsCheckedBy?.gt_zero_refl, label).toBeUndefined();
+      writeFileSync(path, original);
+    }
+
+    // The same binder may not be used to treat target Float equality as
+    // Bend F32 equality, even when the law's two operands are identical.
+    writeFileSync(laws, sourceLaw.replace(goal, "{x == x : F32}"));
+    const lawRt = readFileSync(rt, "utf8");
+    expect(lawRt).toContain("gt_zero x ≡ gt_zero x");
+    writeFileSync(rt, lawRt.replace("gt_zero x ≡ gt_zero x", "x ≡ x"));
+    const equality = await check();
+    expect(equality.outside).toEqual([{ name: "law gt_zero_refl", reason: expect.stringContaining("NaN") }]);
+    expect(equality.lawsCheckedBy).toEqual({});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

@@ -274,14 +274,15 @@ const IMPORTS: Readonly<Record<string, string>> = {
   "Prim.Native.Nat": "zero suc ◌-◌",
   "std.Path": "refl ◌≡◌",
 };
-const MODULES: Readonly<Record<string, string>> = {
+// Also the order of the subset the writer emits for inline laws.
+export const MODEL_IMPORTS: Readonly<Record<string, string>> = {
   b2r_arith: "RattleIeee.Arithmetic", b2r_bits: "RattleIeee.Bits", b2r_compare: "RattleIeee.Compare", b2r_convert: "RattleIeee.Convert",
   b2r_float: "RattleIeee.Float", b2r_integer: "RattleIntegers.Integer", b2r_numbers: "Rattle.core.specs.Numbers.Int.Conversions", b2r_core: "Rattle.core.specs",
 };
 export function isImport(line: string): boolean {
   const [, from, names] = /^from (\S+) use (.+)$/.exec(line) ?? [];
   const [, module, as] = /^use (\S+) as (\w+)$/.exec(line) ?? [];
-  return names ? names.split(", ").every((n) => IMPORTS[from!]?.split(" ").includes(n)) : as !== undefined && MODULES[as] === module;
+  return names ? names.split(", ").every((n) => IMPORTS[from!]?.split(" ").includes(n)) : as !== undefined && MODEL_IMPORTS[as] === module;
 }
 
 /**

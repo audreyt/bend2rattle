@@ -45,6 +45,8 @@ function read(text: string): Part[] {
     if (ls.slice(from, i).join("\n").length > 8_000) cut(i);
     const l = ls[i]!;
     if (l === "" || /^use core::/.test(l)) { out.push(`KLine{${quote(l)}}`); i++; continue; }
+    const ghost = /^ghost \{ use (\S+) as (\w+) \};$/.exec(l);
+    if (ghost) { out.push(`KGhost{${quote(ghost[1]!)}, ${quote(ghost[2]!)}}`); i++; continue; }
     const clone = /^impl Clone for (\w+) \{$/.exec(l);
     if (clone) { i++; out.push(`KClone{${quote(clone[1]!)}, ${strs(until())}}`); continue; }
     const start = i;

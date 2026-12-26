@@ -12,6 +12,7 @@ type Shape is Data:
   Never{}
 type KItem is Data:
   KLine{s: String}
+  KGhost{mod: String, alias: String}
   KType{attrs: List<&2, String>, shape: Shape, name: String, rows: List<&2, Member>, any: Bool}
   KFn{public: Bool, note: List<&2, String>, rust: String, params: List<&2, Member>, ret: String, guard: Maybe<&2, String>, target: String, body: List<&2, String>}
   KClone{name: String, body: List<&2, String>}
@@ -90,6 +91,7 @@ def show_claim(label: Maybe<&2, String>, claim: List<&2, String>) -> List<&2, St
 def show_kitem(k: KItem) -> List<&2, String>:
   match k:
     case KLine{s}: [s]
+    case KGhost{mod, alias}: [String.concat(["ghost { ", show_imp(ImpUse{mod, alias}), " };"])]
     case KType{attrs, s, n, rs, any}: List.append(&2, String, attrs, show_type(s, n, rs, any))
     case KFn{public, note, rust, +ps, ret, guard, target, body}:
       +given = held(param_names(ps))
@@ -226,6 +228,7 @@ def params_closed(ps: List<&2, Member>) -> Bool:
 def item_closed(k: KItem) -> Bool:
   match k:
     case KLine{s}: str_in(s, ["", "use core::marker::Model;", "use core::convert::Infallible;", "use core::num::MaybeNan;", "use core::num::casts::FloatCast;"])
+    case KGhost{mod, alias}: imp_is_pinned(ImpUse{mod, alias})
     case KType{attrs, _, n, rs, _}: Bool.and(Bool.and(is_name(n), all_str_in(attrs, ["#[derive(Clone, Copy)]", "#[derive(Clone, Drop)]", "#[derive(Drop)]", "#[total]"])), rows_closed(rs))
     case KFn{_, note, rust, +ps, ret, guard, target, body}:
       Bool.and(Bool.and(notes_ok(note), Bool.and(all_names([rust, target, Maybe.default(&2, String, guard, "fits")]), rust_type(ret))),
@@ -238,8 +241,29 @@ def rust_names(ks: List<&2, KItem>) -> List<&2, String>:
     case KFn{_, _, rust, _, _, _, _, _} <> r: rust <> rust_names(r)
     case KLaw{_, rust, _, _} <> r: rust <> rust_names(r)
     case _ <> r: rust_names(r)
+# Ghost models can only follow the Rust imports, in the writer's order.
+def ghost_rank(alias: String) -> Nat:
+  match alias:
+    case "b2r_arith": 1n
+    case "b2r_bits": 2n
+    case "b2r_compare": 3n
+    case "b2r_convert": 4n
+    case "b2r_float": 5n
+    case "b2r_integer": 6n
+    case "b2r_numbers": 7n
+    case "b2r_core": 8n
+    case _: 0n
+def ghost_order_ok(ks: List<&2, KItem>, +last: Nat, +header: Bool) -> Bool:
+  match ks:
+    case Nil{}: True{}
+    case KLine{""} <> r: ghost_order_ok(r, last, header)
+    case KLine{_} <> r: Bool.and(Nat.is_eq(last, 0n), ghost_order_ok(r, last, header))
+    case KGhost{_, alias} <> r:
+      +rank = ghost_rank(alias)
+      Bool.and(header, Bool.and(Nat.is_lt(last, rank), ghost_order_ok(r, rank, header)))
+    case _ <> r: ghost_order_ok(r, last, False{})
 def items_closed(+ks: List<&2, KItem>) -> Bool:
-  Bool.and(no_dups(rust_names(ks)), List.all(&2, KItem, k => item_closed(k), ks))
+  Bool.and(no_dups(rust_names(ks)), Bool.and(ghost_order_ok(ks, 0n, True{}), List.all(&2, KItem, k => item_closed(k), ks)))
 
 # --- An item and the specification ---
 

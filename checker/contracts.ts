@@ -1,4 +1,4 @@
-import { expr, isImport, parseLaw, typeArguments, typeHead, type Claim, type Data, type Definition, type Expr, type Specs, type Statement } from "./antt.ts";
+import { expr, isImport, MODEL_IMPORTS, parseLaw, typeArguments, typeHead, type Claim, type Data, type Definition, type Expr, type Specs, type Statement } from "./antt.ts";
 import { crateName } from "./crate.ts";
 import { reject } from "./source.ts";
 
@@ -35,6 +35,8 @@ function items(text: string): string[] {
 }
 
 const LAW = /^#\[total\] pub fn (\w+)\(\) ensures (?:\w+ )?\{ ([^{}]*) \} \{ ?\}$/;
+const KERNEL_USE = /^use core::(?:marker::Model|num::MaybeNan|num::casts::FloatCast|convert::Infallible);$/;
+const MODEL_GHOSTS = new Map(Object.entries(MODEL_IMPORTS).map(([alias, mod]) => [`ghost { use ${mod} as ${alias} };`, alias]));
 
 /** Normalized ensures body of each law item, using the exact same Rust lexer as contracts.ts. */
 export function lawItemBodies(text: string): Map<string, string> {
@@ -186,7 +188,17 @@ export function contracts(kernel: string) {
   const modelItems: string[] = [];
   const models = new Map<string, string>();
   const adtFields = new Map<string, Map<string, string[]>>();
+  const modelImports: string[] = [];
+  const lawModels = new Set<string>();
+  let header = true;
   for (const item of items(kernel)) {
+    if (KERNEL_USE.test(item) && !modelImports.length) continue;
+    const imported = MODEL_GHOSTS.get(item);
+    if (header && imported !== undefined) {
+      modelImports.push(imported);
+      continue;
+    }
+    header = false;
     const [, kind, type, paramsText = "", body] = /^(?:#\[derive\([\w, ]+\)\] )?(?:#\[total\] )?pub (struct|enum) (\w+)(?:<([^>]+)>)? ?(\{.*\}|;)$/.exec(item) ?? [];
     if (type) types.set(type, { body: `${kind}${body!.replace(/^\{|\}$/g, "")}`, params: splitTopCommas(paramsText) });
     else if (/^impl(?:<[^>]+>)? Model for /.test(item)) {
@@ -219,10 +231,24 @@ export function contracts(kernel: string) {
       if (guard) guarded.set(target!, guard);
       found.set(rust!, target!);
       signatures.set(target!, { typeParams, params: paramTypes, ret: retType });
-    } else if (!LAW.test(item) && !/^use core::(?:marker::Model|num::MaybeNan|num::casts::FloatCast|convert::Infallible);$|^impl(?:<[^>]+>)? Clone for \w+(?:<[^>]+>)? \{|^(?:#\[total\] )?fn \w+(?:<[^>]+>)?\(/.test(item)) {
-      reject(`cannot read "${item.slice(0, 60)}" in src/kernel.rt`);
+    } else {
+      const lawBody = LAW.exec(item)?.[2];
+      if (lawBody !== undefined) {
+        for (const alias of lawBody.match(/(?<![\w.-])(?:specs\.)?b2r_\w+(?=\.\w)/g) ?? []) {
+          // `specs.` names local definitions; it cannot stand in for a pinned ghost alias.
+          if (alias.startsWith("specs.") && Object.hasOwn(MODEL_IMPORTS, alias.slice(6))) {
+            reject(`qualified ghost model "${alias}" in src/kernel.rt`);
+          }
+          lawModels.add(alias);
+        }
+      } else if (!/^impl(?:<[^>]+>)? Clone for \w+(?:<[^>]+>)? \{|^(?:#\[total\] )?fn \w+(?:<[^>]+>)?\(/.test(item)) {
+        reject(`cannot read "${item.slice(0, 60)}" in src/kernel.rt`);
+      }
     }
   }
+  // Match the exact subset used by the inline claims, in the writer's order.
+  const expectedImports = Object.keys(MODEL_IMPORTS).filter((alias) => lawModels.has(alias));
+  if (modelImports.join() !== expectedImports.join()) reject(`wrong ghost imports in src/kernel.rt: expected [${expectedImports.join(", ")}], found [${modelImports.join(", ")}]`);
   const check = (data: Data, defs?: ReadonlyMap<string, Definition>, dataParams?: Specs["dataParams"]) => {
     for (const item of modelItems) model(item, types, data, models, adtFields, dataParams);
     if (defs) {
