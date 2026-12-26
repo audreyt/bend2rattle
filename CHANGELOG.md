@@ -8,13 +8,17 @@
   read-back rejects any fallback. `--check` now compares bytes even when
   two different files decode to the same text.
 * The Bend core checks multiple list and option types in one law, explicit
-  list arguments, both branches of `Bool.pick` and successors inside calls
-  and hypotheses. It can prove closed parts of a large specification while
-  still checking the whole file. Large natural literals use bounded binary
-  proofs. The counted Bend core grew from 2,979 to 3,040 lines.
+  list arguments, both branches of `Bool.pick`, `Nat.is_gt`, successors
+  inside calls and hypotheses, and quotient/remainder pairs passed to a
+  function. It can prove closed parts of a large specification while still
+  checking the whole file. Large natural literals in specifications and laws
+  use bounded binary proofs. The counted Bend core grew from 2,979 to 3,052 lines.
 * `b2r lean` now emits concrete lists and proves all 13 laws of the list
   and tree example with Lean 4.37.1 and `Std`. Removing the sorted-input
-  premise from insertion makes verification fail.
+  premise from insertion makes verification fail. Stateful folds can change
+  the accumulator and the element type. Pure string readers can distinguish
+  exact labels and classify their results. A failed proof reports the first
+  elaboration error before any `sorryAx` introduced by Lean's error recovery.
 * The offline BendHub survey records failures and unattempted stages as
   well as passes. In a paired run on 385 package origins, complete
   read-backs rose from 98 to 103 and core-only read-backs from 51 to 55.

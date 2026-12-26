@@ -86,6 +86,27 @@ proof into AnTT or vice versa.
 
 ## Prove the list and tree laws
 
+For a fold that returns a list **and** a final state, the induction
+hypothesis must work from the state reached after the first element.
+The [stateful example](../scripts/lean-fixtures/stateful) maps requests
+to replies. Its split law starts the suffix from the last state of the
+prefix, not the original state. The length law needs no arithmetic about
+how a reply is computed. Run both after seven scalar laws:
+
+```sh
+fixture=scripts/lean-fixtures/stateful
+fold_work=$(mktemp -d)
+bun src/cli.ts lean --kernel "$fixture/kernel.bend" --laws "$fixture/LAWS.bend" \
+  --out "$fold_work/client" --json
+```
+
+Look for `checkedLaws: 9` in the JSON. A failed proof reports the earliest
+elaboration errors with their locations. An unsolved goal can make Lean
+report a dependency on `sorryAx` later; that is not the original error.
+The verifier still rejects a dependency on that axiom.
+
+### Sorting and reversal
+
 Run the [13 laws](../examples/lists/LAWS.bend) against the
 [original kernel](../examples/lists/kernel.bend) without a Bend proof:
 

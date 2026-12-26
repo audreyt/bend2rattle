@@ -151,14 +151,14 @@ any program does.
 ## Downstream read-back
 
 These are checks of the same inputs with 0.3.0 (`1a7fcc7`) and the
-development checkout (`e79c160`), using Bun 1.4.4 and Bend 2.0.41.
+development checkout (`e404271`), using Bun 1.4.4 and Bend 2.0.41.
 Each fraction counts functions or law statements that Bend checked
 through the core, out of all those read back. Both runs confirmed all
 the equations and all the statements. None were outside or unread.
 
 | Source | Equations | Core functions, before → after | Core laws, before → after |
 | --- | ---: | ---: | ---: |
-| [Pocket Polis](https://github.com/audreyt/pocket-polis/tree/f2e73030068f96342b32acaade29739071e6b0db/core), 14 kernels | 2,128 | 116 → 582 / 825 | 324 → 409 / 536 |
+| [Pocket Polis](https://github.com/audreyt/pocket-polis/tree/f2e73030068f96342b32acaade29739071e6b0db/core), 14 kernels | 2,128 | 116 → 582 / 825 | 324 → 420 / 536 |
 | [BisonFold](https://github.com/audreyt/bisonfold/tree/4d2a73ca8369c6a209918fe82a27b9d1861bd5c4/skeleton), planner only | 102 | 58 → 58 / 58 | 13 → 28 / 28 |
 
 Use the linked revisions. Set `POLIS` and `BISON` to the respective
