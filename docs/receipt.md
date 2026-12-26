@@ -22,7 +22,8 @@ any `--crate-name`, `--wire`, `--laws`, `--laws-module`, `--proof` or
 ## What the transfer example shows
 
 * **Translation.** `Bend2Rattle CHECKED` means the expected text files,
-  including the manifest, matched a fresh translation. In `src/kernel.rt`,
+  including the manifest, matched a fresh translation byte for byte.
+  Decoding as the same UTF-8 text is not sufficient. In `src/kernel.rt`,
   `transfer` requires `transfer_fits` and promises the result specified by
   `transfer` in `specs/Lib.antt`. The receipt does not check that a particular
   call meets the precondition.

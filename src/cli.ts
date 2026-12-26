@@ -288,8 +288,8 @@ export async function runBend2Rattle(args: CliArgs) {
       if (!existsSync(target)) {
         throw new Error(`Generated file missing in --check mode: ${file.relPath}. Re-run without --check to regenerate ${outDir}.`);
       }
-      const existing = readFileSync(target, "utf8");
-      if (existing !== file.content) {
+      const expected = typeof file.content === "string" ? Buffer.from(file.content, "utf8") : file.content;
+      if (!readFileSync(target).equals(expected)) {
         throw new Error(`Generated file differs from emitted bytes: ${file.relPath}. Re-run without --check to update ${outDir}.`);
       }
     }

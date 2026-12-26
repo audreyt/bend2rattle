@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,8 +37,18 @@ function example(source: string, options: Options = {}) {
   }
 }
 
-test("separates core read-back, omitted generics and the absent machine-code proof", () => {
+test("does not call a translated parametric function an omitted generic", () => {
   const result = example(plain + "\ndef same(-A: Type, x: A) -> A:\n  x\n");
+  expect(result.code, result.error).toBe(0);
+  expect(result.out).toContain("CHECKED same: reader");
+  expect(result.out).toContain("CHECKED keep: reader");
+  expect(result.out).toContain("equations=2 confirmed=2 core=0 reader=2");
+  expect(result.out).toContain("Omitted generics: none reported.");
+  expect(result.out).not.toContain("LEFT OUT");
+});
+
+test("separates core read-back, omitted generics and the absent machine-code proof", () => {
+  const result = example(plain + "\ndef same(~f: Nat -> Nat, x: Nat) -> Nat:\n  f(f(x))\n");
   expect(result.code, result.error).toBe(0);
   expect(result.out).toContain("Bend2Rattle CHECKED crate=sample");
   expect(result.out).toContain("CHECKED keep: core");
@@ -60,6 +70,24 @@ test("reading back a false law does not prove it", () => {
   expect(result.out).toContain("CHECKED laws: core=1 reader=0");
   expect(result.out).toContain("unproved laws allowed. No proof claimed.");
   expect(result.out).toContain("Rattle machine-code proof: not run.");
+});
+
+test("refuses different bytes even when both files decode to the same text", () => {
+  const result = example(plain, {
+    laws: "# \uFFFD\nlaw identity:\n  {K.keep(0n) == 0n : Nat}",
+    change(dir) {
+      const path = join(dir, "crate/src/laws.rt");
+      const bytes = readFileSync(path);
+      const i = bytes.indexOf(Buffer.from("\uFFFD"));
+      expect(i).not.toBe(-1);
+      const different = Buffer.concat([bytes.subarray(0, i), Buffer.from([0xff]), bytes.subarray(i + 3)]);
+      expect(different.toString("utf8")).toBe(bytes.toString("utf8"));
+      writeFileSync(path, different);
+    },
+  });
+  expect(result.code).toBe(1);
+  expect(result.error).toContain("differs from emitted bytes: src/laws.rt");
+  expect(result.out).toBe("");
 });
 
 for (const [name, change, reason] of [
