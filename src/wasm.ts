@@ -14,6 +14,7 @@ import { StructuralTypes, telescope } from "./structural.ts";
 import { flatArrays } from "./wasm_arrays.ts";
 import { bangRust, type BangTarget } from "./wasm_bang.ts";
 import { isLink, wireRust } from "./wasm_codec.ts";
+import { scalarRust } from "./wasm_scalar.ts";
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
 export const runtimeTag = (name: string): string => name.slice(name.indexOf(":") + 1);
@@ -148,7 +149,7 @@ function declarations(functions: readonly HostFunction[], adts: readonly IrAdt[]
     const heads = [args.slice(0, arity).join(", "), ...args.slice(arity)];
     return `  readonly ${JSON.stringify(name)}: ${heads.map((h) => `(${h}) => `).join("")}${declared(def.returnType, ir)};\n`;
   });
-  return `// Written by bend2rattle; do not edit.\n${types.join("")}declare const b2r_module: {\n${signatures.join("")}};\nexport default b2r_module;\n${bangs ? GPU_TYPES : ""}`;
+  return `// Written by bend2rattle; do not edit.\n${types.join("")}declare const b2r_module: {\n${signatures.join("")}};\nexport default b2r_module;\n/** The same functions, using the word ABI for every call. */\nexport declare const stock: typeof b2r_module;\n${bangs ? GPU_TYPES : ""}`;
 }
 
 const GPU_TYPES = `
@@ -183,14 +184,17 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: str
     chain: adt.ctors.some((c) => isLink(adt, c)),
     ctors: adt.ctors.map((c) => ({ tag: runtimeTag(c.fullName), link: isLink(adt, c), fields: c.fields.map((f) => [f.name, ref(f.type)]) })),
   }));
+  const targets = marked(ir);
+  const bangs = targets.length > 0;
+  // Leave modules with GPU callbacks, and calls with proof fillers, on the word ABI.
+  const scalar = found.map(({ def, params }, call) =>
+    !bangs && params.every((p) => p !== null) ? scalarRust(def, call) : undefined);
   const functions = found.map(({ name, def, params, arity }, call) =>
     // As a computed key, __proto__ is a name like any other.
-    `  [${JSON.stringify(name)}]: ${JSON.stringify({ name, call, arity, params: params.map(ref), answer: ref(def.returnType) })},\n`);
+    `  [${JSON.stringify(name)}]: ${JSON.stringify({ name, call, arity, params: params.map(ref), answer: ref(def.returnType), scalar: scalar[call] ? true : undefined })},\n`);
   // JavaScript sees the same values either way. Only the Rust differs, where an Array can be one block.
   const flat = flatArrays(bundle, ir);
   const wire = wireRust(ir, found.map((f) => f.def), adts.filter((adt) => !flat?.has(adt.shortName))) + (flat?.wire(adts) ?? "");
-  const targets = marked(ir);
-  const bangs = targets.length > 0;
   const copy = (name: string) => readFileSync(join(import.meta.dir, name), "utf8");
   const js = `// Written by bend2rattle; do not edit.
 import { connect, load } from "./host.js";
@@ -200,9 +204,10 @@ ${types.map((t) => `  ${JSON.stringify(t)},\n`).join("")}]);
 
 const functions = {
 ${functions.join("")}};
-const all = (wait) => Object.fromEntries(Object.entries(functions).map(([name, f]) => [name, define(f, wait)]));
+const all = (wait, forceWire) => Object.fromEntries(Object.entries(functions).map(([name, f]) => [name, define(f, wait, forceWire)]));
 
 export default all();
+export const stock = all(undefined, true);
 ${bangs ? `
 /** The same functions, each with a promise. What Bend marks with \`!\` runs on the GPU if it can, and here if not. */
 export const onGpu = (options) => all((attempt) => withGpu(attempt, kernels, options));
@@ -211,7 +216,7 @@ export const gpu = onGpu();
   return {
     files: [
       { relPath: "wasm/kernel.rs", content: plainRust(emitWasmKernel(ir, { flat, bangs, loops: true })) },
-      { relPath: "wasm/lib.rs", content: wire + bangRust(ir, targets) },
+      { relPath: "wasm/lib.rs", content: wire + scalar.join("") + bangRust(ir, targets) },
       { relPath: "wasm/host.js", content: copy("wasm-host.js") },
       { relPath: "wasm/index.js", content: js },
       { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir, bangs) },

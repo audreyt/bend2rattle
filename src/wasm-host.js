@@ -5,12 +5,12 @@
 // a constructor is {$: "Name", field: value}, a Nat, U32 or F32 is a number, a
 // Char or String is a string, an Array is an array, and a proof is null.
 //
-// They cross as 32-bit words. A type that can hold itself in its last field, such
-// as a list, is a chain: JavaScript sends its length, its end and then its links,
-// last one first. So neither side needs a stack as deep as the list is long.
+// Scalar exports take and return values directly. On the wire, values cross as
+// 32-bit words. A type that can hold itself in its last field, such as a list,
+// is a chain: JavaScript sends its length, its end and then its links, last one
+// first. So neither side needs a stack as deep as the list is long.
 
 const WORD = 2 ** 32;
-const NAT_HIGH_LIMIT = 0x1fffff;
 const float = new DataView(new ArrayBuffer(4));
 
 /** Get the module's bytes, in a browser or from a file, and compile them. */
@@ -31,6 +31,26 @@ class Span { constructor(items, from, to) { this.items = items; this.from = from
 function wrong(wanted, value) {
   const got = value === null ? "null" : typeof value === "object" ? `{$: ${JSON.stringify(value.$)}}` : `${typeof value} ${String(value)}`;
   return new TypeError(`expected ${wanted}, got ${got.slice(0, 80)}`);
+}
+
+function scalarInput(type, value) {
+  switch (type) {
+    case "Bool":
+      if (typeof value !== "boolean") throw wrong("a boolean", value);
+      return value ? 1 : 0;
+    case "Nat":
+      if (!Number.isSafeInteger(value) || value < 0) throw wrong("a Nat, a whole number from 0 to 2^53 - 1", value);
+      return value;
+    case "U32": case "F32":
+      if (typeof value !== "number") throw wrong("a number", value);
+      return type === "U32" ? value >>> 0 : value;
+    default: throw new Error(`unknown scalar type ${type}`);
+  }
+}
+
+function natAnswer(value) {
+  if (value > Number.MAX_SAFE_INTEGER) throw new RangeError("the answer has a Nat above 2^53 - 1, which a JavaScript number cannot hold");
+  return Number(value);
 }
 
 /** The number of a value's constructor, and its fields. */
@@ -71,21 +91,16 @@ function close(type, tag, fields) {
 
 function put(types, type, value, out) {
   switch (type) {
-    case "Bool":
-      if (typeof value !== "boolean") throw wrong("a boolean", value);
-      out.push(value ? 1 : 0);
+    case "Bool": case "U32":
+      out.push(scalarInput(type, value));
       return;
-    case "Nat":
-      if (!Number.isSafeInteger(value) || value < 0) throw wrong("a Nat, a whole number from 0 to 2^53 - 1", value);
-      out.push(value % WORD, Math.floor(value / WORD));
+    case "Nat": {
+      const n = scalarInput(type, value);
+      out.push(n % WORD, Math.floor(n / WORD));
       return;
-    case "U32":
-      if (typeof value !== "number") throw wrong("a number", value);
-      out.push(value >>> 0);
-      return;
+    }
     case "F32":
-      if (typeof value !== "number") throw wrong("a number", value);
-      float.setFloat32(0, value);
+      float.setFloat32(0, scalarInput(type, value));
       out.push(value === value ? float.getUint32(0) : 0x7fc00000);
       return;
     case "Char": {
@@ -117,8 +132,7 @@ function get(types, type, words) {
     case "Nat": {
       const low = words.next().value;
       const high = words.next().value;
-      if (high > NAT_HIGH_LIMIT) throw new RangeError("the answer has a Nat above 2^53 - 1, which a JavaScript number cannot hold");
-      return high * WORD + low;
+      return natAnswer(high * WORD + low);
     }
     case "U32": return words.next().value;
     case "F32":
@@ -154,6 +168,7 @@ const nobody = { wants: () => 0, unfit: () => {}, bang: () => -1 };
 /**
  * Make JavaScript functions of the module's exports. `wait`, if there is one, gets a function that
  * tries the call with a host for those marked calls, and gives a promise of the answer.
+ * `forceWire` keeps even scalar calls on the word ABI.
  */
 export function connect(module, types) {
   let wasm;
@@ -169,14 +184,11 @@ export function connect(module, types) {
     unfit: (kernel) => host.unfit(kernel),
     bang: (kernel, args, length, heap, items) => host.bang(kernel, words(args, length).slice(), words(heap, items).slice(), write),
   } };
-  const attempt = ({ name, call, answer }, args, answering) => {
-    let result;
+  const run = (name, answering, invoke) => {
     host = answering;
     try {
       wasm ??= new WebAssembly.Instance(module, imports).exports;
-      write(args);
-      const length = wasm[`b2r_call${call}`]() >>> 0;
-      result = words(wasm.b2r_answer(), length).values();
+      return invoke(wasm);
     } catch (cause) {
       // What stops halfway leaves its stack and memory as they were. Start afresh next time.
       wasm = undefined;
@@ -185,10 +197,30 @@ export function connect(module, types) {
     } finally {
       host = nobody;
     }
-    return get(types, answer, result);
   };
-  return (f, wait) => collect(f.arity, (...first) => curry(f.params.length - f.arity, (...rest) => {
+  const attempt = ({ name, call, answer }, args, answering) => get(types, answer, run(name, answering, (wasm) => {
+    write(args);
+    const length = wasm[`b2r_call${call}`]() >>> 0;
+    return words(wasm.b2r_answer(), length).values();
+  }));
+  const direct = ({ name, call, params, answer }, args) => {
+    const values = params.map((type, i) => {
+      const value = scalarInput(type, args[i]);
+      return type === "Nat" ? BigInt(value) : value;
+    });
+    const result = run(name, nobody, (wasm) => wasm[`b2r_scalar${call}`](...values));
+    switch (answer) {
+      case "Bool": return result === 1;
+      case "U32": return result >>> 0;
+      case "F32": return result;
+      // WebAssembly exposes i64 as signed; the kernel's Nat is u64.
+      case "Nat": return natAnswer(BigInt.asUintN(64, result));
+      default: throw new Error(`unknown scalar type ${answer}`);
+    }
+  };
+  return (f, wait, forceWire = false) => collect(f.arity, (...first) => curry(f.params.length - f.arity, (...rest) => {
     const args = [...first.slice(0, f.arity), ...rest];
+    if (f.scalar && !wait && !forceWire) return direct(f, args);
     const encode = () => {
       const out = [];
       // A proof says nothing at run time.
