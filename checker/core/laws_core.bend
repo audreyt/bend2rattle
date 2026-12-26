@@ -264,6 +264,7 @@ def show_tpls(ts: List<&2, String>) -> String:
 
 type Instance is Data:
   Templates{ts: List<&2, String>}
+  StaticArgs{values: List<&2, String>}
   PickOf{pre: Sep, ty: String}
   ListOf{pre: Sep, shared: Bool, gap: Sep, ty: String}
 def list_quant(shared: Bool) -> String:
@@ -271,6 +272,7 @@ def list_quant(shared: Bool) -> String:
 def show_instance(i: Instance) -> String:
   match i:
     case Templates{ts}: show_tpls(ts)
+    case StaticArgs{values}: String.append(String.join(values, ", "), ",")
     case PickOf{pre, ty}: cat([show_sep(pre), ty, ","])
     case ListOf{pre, shared, gap, ty}: cat([show_sep(pre), list_quant(shared), ",", show_sep(gap), ty, ","])
 
@@ -399,9 +401,17 @@ def is_bend_type(s: String) -> Bool:
       Bool.and(Bool.or(String.starts_with(r, "List<"), String.starts_with(r, "Maybe<")), is_type_rest(r))
     case SCon{c, r}: Bool.and(Char.is_alpha(c), is_type_rest(r))
 
+def static_value(+s: String) -> Bool:
+  Bool.or(str_in(s, ["&1", "&2"]), is_bend_name(s))
+def static_arg(s: String) -> Bool:
+  match s:
+    case SCon{'~', r}: static_value(r)
+    case SNil{}: False{}
+    case SCon{c, r}: static_value(SCon{c, r})
 def instance_reads(name: String, i: Instance) -> Bool:
   match i:
     case Templates{ts}: Bool.and(Bool.not(String.eq(name, "Bool.pick")), are_bend_names(ts))
+    case StaticArgs{+values}: Bool.and(Bool.not(List.is_empty(&2, String, values)), List.all(&2, String, x => static_arg(x), values))
     case PickOf{_, ty}: Bool.and(String.eq(name, "Bool.pick"), is_bend_type(ty))
     case ListOf{_, _, _, ty}: Bool.and(String.starts_with(name, "List."), is_bend_type(ty))
 
@@ -707,6 +717,7 @@ def tpl_key(ts: List<&2, String>) -> String:
 def instance_key(i: Instance) -> String:
   match i:
     case Templates{ts}: tpl_key(ts)
+    case StaticArgs{values}: String.append("#", String.join(values, "#"))
     case PickOf{_, ty}: cat(["#", ty_name(bend_type_of(ty))])
     case ListOf{_, shared, _, ty}: cat(["#", list_quant(shared), "#", ty_name(bend_type_of(ty))])
 # Closed numerals are literals. Otherwise use the abstract addition at

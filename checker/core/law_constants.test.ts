@@ -30,9 +30,15 @@ test("strict law transport expands imported constants without identifying equal-
     expect((await check()).unread.map(p => p.name)).toContain("law first");
 
     writeFileSync(laws, header + "law parameterized:\n  {K.slot() == C.id(1n) : Nat}\n");
-    const refused = emit(join(dir, "strict"));
-    expect(refused.exitCode).toBe(1);
-    expect(refused.stderr.toString()).toContain("law parameterized: reader");
+    const strict = join(dir, "strict");
+    const accepted = emit(strict);
+    expect(accepted.exitCode, accepted.stderr.toString()).toBe(0);
+    const parameterized = join(strict, "src/laws.rt");
+    const emitted = readFileSync(parameterized, "utf8");
+    expect(emitted).toContain("constants_id 1");
+    writeFileSync(parameterized, emitted.replace("constants_id 1", "1"));
+    const changed = await roundtrip(engine, kernel, strict, { laws });
+    expect(changed.unread.map(p => p.name)).toContain("law parameterized");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

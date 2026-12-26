@@ -2,6 +2,7 @@ import { quote } from "./spec_common.ts";
 
 interface Constructor {
   readonly bname: string;
+  readonly spelling?: string;
   readonly args: readonly string[];
   readonly ret: string;
   readonly kind: "plain" | "scon" | "proof_record";
@@ -22,7 +23,7 @@ export function bendConstructors(constructors: Iterable<Constructor>, kernelPref
   const values: string[] = [];
   for (const c of constructors) {
     if (c.kind !== "plain") continue;
-    const name = c.bname.replace(/^L\./, "").replace(/^K\./, kernelPrefix);
+    const name = c.spelling ?? c.bname.replace(/^L\./, "").replace(/^K\./, kernelPrefix);
     const pat = `${c.ret}{} ${quote(name)}`;
     if (c.args.length) fields.push(`    case ${pat}: ${typeList(c.args)}`);
     values.push(`    case ${pat} ${listPat(c.args)}: Val{${c.ret}{}, ${c.bname}{${fieldsS(c.args.length)}}}`);

@@ -26,6 +26,8 @@ const matches = (key: string, name: string) => {
 // terms from a manifest into a law.
 function calls(source: Source, callers: Map<string, Set<string>>) {
   const found = new Map<string, Term[][]>();
+  const imported = new Set<string>();
+  let bindings = new Map<number, Term>();
   let caller: string | undefined;
   function reference(key: string) {
     if (!caller) return;
@@ -46,8 +48,30 @@ function calls(source: Source, callers: Map<string, Set<string>>) {
       if (h.$ === "Ref") {
         reference(h.k);
         const rows = found.get(h.k) ?? [];
-        rows.push(xs);
+        const actual = xs.map(x => x.$ === "Var" ? bindings.get(x.i) ?? x : x);
+        rows.push(actual);
         found.set(h.k, rows);
+        // Follow closed static arguments forwarded to helpers (for example
+        // List.length(q, A, xs)). Do not evaluate or inline run-time arguments.
+        const decl = source.book.tlds[h.k];
+        if (h.k.includes(":") && !/^[KL]:/.test(h.k) && decl?.$ === "Def" && decl.v && !decl.i && !decl.u) {
+          const fixed = new Map<number, Term>();
+          for (const [i, p] of source.signature(decl.T).params.entries()) {
+            const a = actual[i];
+            if (a && (p.type === "Quant" || typeLevel(p.type)) && (a.$ === "Qua" || a.$ === "Ref" || a.$ === "ADT")) fixed.set(i, a);
+          }
+          const id = JSON.stringify([h.k, ...fixed]);
+          if (!imported.has(id)) {
+            imported.add(id);
+            const outer = bindings;
+            const parent = caller;
+            bindings = fixed;
+            caller = h.k;
+            visit(JSON.parse(source.bend.term_key(source.bend.term_lower(decl.v))));
+            bindings = outer;
+            caller = parent;
+          }
+        }
       } else visit(h);
       xs.forEach(visit);
     } else Object.values(node).forEach(visit);
@@ -369,6 +393,7 @@ export class Catalog extends Types {
     const keys = [`K:${name}`, name, ...Object.keys(book.tlds).filter((k) => k.includes(":") && simple(k) === name)];
     let key = keys.find((k) => book.tlds[k]?.$ === "Def");
     const fixed = new Map<string, string>();
+    let witnessed = false;
     if (!key) {
       // A suffix on an instance records the type parameters but not quantities.
       for (let cut = base.lastIndexOf("."); cut > 0; cut = base.lastIndexOf(".", cut - 1)) {
@@ -400,6 +425,7 @@ export class Catalog extends Types {
             const q = sig.params.find((v) => v.type === "Quant");
             if (q) fixed.set(q.name, "&1");
           } else if (args && !nPoly) {
+            witnessed = true;
             sig.params.forEach((v, n) => { if ((typeLevel(v.type) || v.type === "Quant") && args[n]) fixed.set(v.name, this.source.argument(args[n]!)); });
           } else if (this.byName.has(want)) fixed.set(p.name, want);
           else if (this.byName.has(`K.${want}`)) fixed.set(p.name, `K.${want}`);
@@ -417,8 +443,22 @@ export class Catalog extends Types {
     if (!matches(base, def.name)) reject(`misnamed specification ${name}`);
     if (!key) return;
     const d = book.tlds[key];
-    if (d?.$ !== "Def" || !d.v || d.x) reject(`no checked body for ${key}`);
+    if (d?.$ !== "Def" || !d.v) reject(`no checked body for ${key}`);
     let sig = specialize(this.source.signature(d.T), fixed);
+    const prefix = [...(this.instances.get(key) ?? [])];
+    // A law is erased, so its closed ~ call need not have a live instance
+    // in book.tmps. Reapply only witnessed type/quantity parameters; the
+    // generated spec and law proofs must typecheck that exact application.
+    if (d.x) {
+      if (!witnessed || d.u || d.i || prefix.length || !key.includes(":") || /^[KL]:/.test(key)) reject(`no checked body for ${key}`);
+      for (const p of sig.params.slice(0, d.x)) {
+        const value = fixed.get(p.name);
+        if (!value || !(p.type === "Quant" || typeLevel(p.type))) reject(`unresolved template argument of ${key}`);
+        prefix.push(`~${value}`);
+        fixed.delete(p.name);
+      }
+      sig = { ...sig, params: sig.params.slice(d.x) };
+    }
     let typeParamOf: Map<string, string> | undefined;
     if (def.typeParams?.length) {
       const typParams = sig.params.filter((p) => typeLevel(p.type) && !fixed.has(p.name));
@@ -467,6 +507,6 @@ export class Catalog extends Types {
       if (answer) reject(`expected a step for ${key}`);
       this.register(sig.result, ret);
     }
-    return { ...sig, ...(typeParamOf && { typeParamOf }), def, key, fixed, callee: this.source.name(key.replace(/~\d+$/, "")), prefix: this.instances.get(key) ?? [] };
+    return { ...sig, ...(typeParamOf && { typeParamOf }), def, key, fixed, callee: this.source.name(key.replace(/~\d+$/, "")), prefix };
   }
 }

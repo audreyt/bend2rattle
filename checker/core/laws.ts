@@ -11,6 +11,7 @@ import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
 import { F32_TYPE } from "./f32.ts";
 import { LawConstants } from "./law_constants.ts";
+import { LawImports, staticPrefix } from "./law_imports.ts";
 import { floatInput, floatInputProofs } from "./law_float.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
@@ -340,7 +341,7 @@ type BendLaw = { readonly name: string; readonly body: BLaw };
 
 class BendParser {
   i = 0;
-  constructor(readonly s: string) {}
+  constructor(readonly s: string, readonly source: Source) {}
   eof() { return this.i >= this.s.length; }
   peek(n = 1) { return this.s.slice(this.i, this.i + n); }
   takeWs(): Sep {
@@ -380,6 +381,22 @@ class BendParser {
     return this.s.slice(start, this.i);
   }
   parseInstance(name: string): Instance {
+    const prefix = staticPrefix(this.source, name);
+    if (prefix.length) {
+      const values: string[] = [];
+      for (const p of prefix) {
+        if (values.length) this.expect(" ");
+        if (p.template) this.expect("~");
+        const value = p.quantity ? this.peek(2) : this.takeIdent();
+        if (p.quantity) {
+          if (value !== "&1" && value !== "&2") fallback(`unsupported quantity in ${name}`);
+          this.i += 2;
+        }
+        values.push((p.template ? "~" : "") + value);
+        this.expect(",");
+      }
+      return { tag: "StaticArgs", values };
+    }
     const start = this.i;
     const pre = this.takeWs();
     if (name === "Bool.pick") {
@@ -533,7 +550,7 @@ class BendParser {
   }
 }
 
-function parseBendLaw(block: string, predNames: ReadonlySet<string>): BendLaw {
+function parseBendLaw(block: string, predNames: ReadonlySet<string>, source: Source): BendLaw {
   const lines = block.split("\n");
   const m = /^law\s+(\w+):$/.exec(lines[0] ?? "");
   if (!m) fallback(`bad Bend law header ${lines[0]}`);
@@ -549,7 +566,7 @@ function parseBendLaw(block: string, predNames: ReadonlySet<string>): BendLaw {
     const isProp = tyStr.startsWith("{") || tyStr.startsWith("Or(") || tyStr.includes(" & ") || tyStr.includes(" | ") ||
       [...predNames].some((p) => tyStr.startsWith(p + "("));
     if (isProp) {
-      const p = new BendParser(tyStr);
+      const p = new BendParser(tyStr, source);
       const prop = p.parseBProp();
       if (!p.eof()) fallback(`trailing text in Bend prop binder ${tyStr}`);
       binders.push({ kind: "prop", q, name: vname, prop });
@@ -560,7 +577,7 @@ function parseBendLaw(block: string, predNames: ReadonlySet<string>): BendLaw {
     idx++;
   }
   const rest = lines.slice(idx).join("\n");
-  const p = new BendParser(rest);
+  const p = new BendParser(rest, source);
   const lead = p.takeWs();
   const prop = p.parseBProp();
   if (!p.eof()) fallback(`trailing text in Bend conclusion of ${name}`);
@@ -796,7 +813,10 @@ const CORE_QUALIFIERS = new Set([
   "Pair", "Either", "Word", "Array", "Empty", "Equal", "Cmp", "Result",
 ]);
 
-function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constants: LawConstants) {
+function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
+  const kernelAlias = catalog.source.kernelAlias;
+  const constants = new LawConstants(catalog.source, catalog);
+  const imported = new LawImports(catalog);
   const found = new Map<string, readonly string[]>();
   const listCalls = new Map<string, Set<string>>();
   const pickTypes = new Set<string>();
@@ -804,27 +824,30 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constan
   const claims = new Set<string>();
   let floatBinder = false;
   let usesGt = false;
-  const checkQual = (s: string) => {
+  const checkQual = (s: string, data = false) => {
     for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
+      if (data && imported.note(m[1] ?? "")) continue;
       if (m[1] !== kernelAlias && !CORE_QUALIFIERS.has(m[1]!)) fallback(`non-K module qualifier ${m[1]}`);
     }
   };
   const visitBt = (t: BT) => {
     if (t.tag === "BCall") {
-      if (t.args.tag !== "BTNil" || t.inst.tag !== "Templates" || t.inst.ts.length || !constants.resolve(t.name)) checkQual(t.name);
+      const constant = t.args.tag === "BTNil" && t.inst.tag === "Templates" && !t.inst.ts.length && constants.resolve(t.name);
+      if (!constant && !imported.resolve(t)) checkQual(t.name);
       if (t.name === "Nat.is_gt") usesGt = true;
       switch (t.inst.tag) {
+        case "StaticArgs": break;
         case "Templates":
           for (const ty of t.inst.ts) checkQual(ty);
           if (t.inst.ts.length) found.set(t.name, t.inst.ts);
           break;
         case "PickOf":
-          checkQual(t.inst.ty);
+          checkQual(t.inst.ty, true);
           annotations.add(t.inst.ty);
           pickTypes.add(t.inst.ty);
           break;
         case "ListOf": {
-          checkQual(t.inst.ty);
+          checkQual(t.inst.ty, true);
           annotations.add(t.inst.ty);
           const list = `List<${t.inst.q}, ${t.inst.ty}>`;
           annotations.add(list);
@@ -837,7 +860,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constan
       visitBt(t.args);
     } else if (t.tag === "BSucc") visitBt(t.x);
     else if (t.tag === "BCons") { visitBt(t.h); visitBt(t.t); }
-    else if (t.tag === "BCon") { checkQual(t.name); visitBt(t.args); }
+    else if (t.tag === "BCon") { checkQual(t.name, true); visitBt(t.args); }
     else if (t.tag === "BList") visitBt(t.items);
     else if (t.tag === "BTOne") visitBt(t.x);
     else if (t.tag === "BTMore") { visitBt(t.x); visitBt(t.rest); }
@@ -845,19 +868,19 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constan
   const visitProp = (p: BProp) => {
     switch (p.tag) {
       case "BPPred": checkQual(p.name); visitBt(p.args); break;
-      case "BPEq": case "BPNe": checkQual(p.ty); annotations.add(p.ty); claims.add(p.ty); visitBt(p.l); visitBt(p.r); break;
+      case "BPEq": case "BPNe": checkQual(p.ty, true); annotations.add(p.ty); claims.add(p.ty); visitBt(p.l); visitBt(p.r); break;
       case "BPAnd": case "BPOrBar": case "BPOrCall": visitProp(p.a); visitProp(p.b); break;
     }
   };
   const visitLaw = (b: BLaw) => {
     if (b.tag === "BLawEnd") visitProp(b.prop);
-    else if (b.tag === "BLawForVal") { checkQual(b.ty); annotations.add(b.ty); floatBinder ||= b.ty === "F32"; visitLaw(b.rest); }
+    else if (b.tag === "BLawForVal") { checkQual(b.ty, true); annotations.add(b.ty); floatBinder ||= b.ty === "F32"; visitLaw(b.rest); }
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
   const floatInputOnly = floatBinder && claims.size === 1 && claims.has("Bool") && !pickTypes.has("F32") &&
     [...annotations].every(t => t === "F32" || t === "Bool" || t === "Nat");
-  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, floatInputOnly };
+  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, floatInputOnly, constants, imported };
 }
 
 // ===========================================================================
@@ -948,7 +971,7 @@ interface TypeEntry {
   readonly bend: string;
   readonly el: string;
   readonly realEl: string;
-  readonly kind: "builtin" | "input" | "string" | "kernel" | "laws_adt" | "proof_record" | "list" | "maybe" | "pair";
+  readonly kind: "builtin" | "input" | "string" | "kernel" | "imported" | "laws_adt" | "proof_record" | "list" | "maybe" | "pair";
   readonly elem?: string;
   readonly rec?: ProofRecordInfo;
 }
@@ -995,8 +1018,8 @@ function buildLawsCoreSource(
   const kernelPrefix = `${kernelAlias}.`;
   const stripKernel = (s: string) => (s.startsWith(kernelPrefix) ? s.slice(kernelPrefix.length) : s);
   const toKernelRe = new RegExp(`(?<![\\w.])${kernelAlias}\\.`, "g");
-  const toK = (s: string) => (kernelAlias === "K" ? s : s.replace(toKernelRe, "K."));
-  const fromK = (s: string) => (kernelAlias === "K" ? s : s.replace(/(?<![\w.])K\./g, kernelPrefix));
+  const toK = (s: string) => imported.qualify(kernelAlias === "K" ? s : s.replace(toKernelRe, "K."));
+  const fromK = (s: string) => imported.spelling(kernelAlias === "K" ? s : s.replace(/(?<![\w.])K\./g, kernelPrefix));
 
   // Find every AnTT name and type referenced across the laws to check.
   const usedRtRefs = new Set<string>();
@@ -1020,9 +1043,10 @@ function buildLawsCoreSource(
       }
     }
   }
-  const constants = new LawConstants(source, catalog);
-  const { tplCalls, annotations, listCalls, pickTypes, usesGt, floatInputOnly } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "", constants);
+  const { tplCalls, annotations, listCalls, pickTypes, usesGt, floatInputOnly, constants, imported } =
+    collectBendUses(lawPairs.map(p => p.bend), catalog);
   for (const target of constants.targets.keys()) usedNames.add(target);
+  for (const target of imported.targets.keys()) usedNames.add(target);
 
   // Keep the original spelling for the exact printer, but look up the
   // quantity Bend assigned to List<T>, +List<T> and explicit forms alike.
@@ -1072,6 +1096,13 @@ function buildLawsCoreSource(
   // AnTT drops container quantities. Take them from what this batch uses in
   // Bend: function signatures, law annotations and record fields.
   const batchTypes = [...signatureTypes(catalog, usedNames), ...[...annotations].map((t) => spellings.get(t) ?? toK(t))];
+  const importedData = new Map<string, NonNullable<ReturnType<LawImports["data"]>>>();
+  for (const target of neededTypes) {
+    const data = imported.data(target);
+    if (!data) continue;
+    importedData.set(target, data);
+    for (const v of data.variants) for (const field of v.fields) batchTypes.push(field.type);
+  }
   for (const [ns, adts] of [["K", kernelAdts], ["L", lawsAdts]] as const) {
     for (const tname of neededTypes) {
       const bendAdt = catalog.adtBend.get(tname) ?? tname;
@@ -1114,7 +1145,12 @@ function buildLawsCoreSource(
     if (!ctors) fallback(`unknown AnTT type ${tname}`);
     const ctorNames = [...ctors.keys()];
     const bendAdt = catalog.adtBend.get(tname) ?? tname;
-    if (tname === "Text" && ctorNames.length === 2 && ctors.has("SNil") && ctors.has("SCon")) {
+    const external = importedData.get(tname);
+    if (external) {
+      const code = makeCode(tname);
+      tyByAntt.set(tname, code);
+      types.set(code, { code, antt: tname, bend: fromK(external.type), el: external.type, realEl: external.type, kind: "imported" });
+    } else if (tname === "Text" && ctorNames.length === 2 && ctors.has("SNil") && ctors.has("SCon")) {
       const code = "Txt";
       usedCodes.add(code);
       tyByAntt.set(tname, code);
@@ -1199,7 +1235,7 @@ function buildLawsCoreSource(
   }
 
   // Constructors table
-  const ctrs = new Map<string, { bname: string; args: string[]; ret: string; kind: "plain" | "scon" | "proof_record" }>([
+  const ctrs = new Map<string, { bname: string; spelling?: string; args: string[]; ret: string; kind: "plain" | "scon" | "proof_record" }>([
     ["true", { bname: "True", args: [], ret: "Boo", kind: "plain" }],
     ["false", { bname: "False", args: [], ret: "Boo", kind: "plain" }],
   ]);
@@ -1231,6 +1267,9 @@ function buildLawsCoreSource(
       } else if (info.kind === "maybe") {
         const bname = fcodes.length === 0 ? "None" : "Some";
         ctrs.set(cname, { bname, args: fcodes, ret: code, kind: "plain" });
+      } else if (info.kind === "imported") {
+        const bname = importedData.get(tname)?.variants.find(v => v.tag === cname)?.key ?? reject(`missing ${tname}.${cname}`);
+        ctrs.set(cname, { bname, spelling: fromK(bname), args: fcodes, ret: code, kind: "plain" });
       } else if (info.kind === "kernel") {
         const bendAdt = catalog.adtBend.get(tname) ?? tname;
         const kadts = kernelAdts.get(bendAdt)!;
@@ -1368,7 +1407,10 @@ function buildLawsCoreSource(
     }
     const instance = resolved && listInstance(resolved);
     const constant = constants.targets.get(anttName);
-    if (constant) {
+    const operation = imported.targets.get(anttName);
+    if (operation) {
+      ({ bendKey, realExpr } = operation);
+    } else if (constant) {
       bendKey = constant.name;
       realExpr = `expanded_${anttName}`;
     } else if (instance) {
@@ -2053,7 +2095,12 @@ def real_pick_${t.code}(b, x, y):
 
     // Match each spec CtorDecl to its exact Bend constructor.
     const matched: { anttC: string; bCtor: string; ftypes: string[] }[] = [];
-    if (info.kind === "list") {
+    if (info.kind === "imported") {
+      for (const [anttC, ftypes] of specEntries) {
+        const bCtor = ctrs.get(anttC)?.bname ?? reject(`missing imported constructor ${anttC}`);
+        matched.push({ anttC, bCtor, ftypes });
+      }
+    } else if (info.kind === "list") {
       for (const [anttC, ftypes] of specEntries) matched.push({ anttC, bCtor: ftypes.length === 0 ? "Nil" : "Con", ftypes });
     } else if (info.kind === "maybe") {
       for (const [anttC, ftypes] of specEntries) matched.push({ anttC, bCtor: ftypes.length === 0 ? "None" : "Some", ftypes });
@@ -2269,7 +2316,7 @@ def real_pick_${t.code}(b, x, y):
   const qualify = {
     type: (s: string) => helperTypes.has(s) ? `L.${s}` : toK(s),
     ctor: (s: string) => lawsAdts.has(s) || helperCtors.has(s) ? `L.${s}` : toK(s),
-    call: (s: string) => constants.calls.get(s) ?? (helperDefs.has(s) ? `L.${s}` : toK(s)),
+    call: (s: string) => constants.calls.get(s) ?? imported.calls.get(s) ?? (helperDefs.has(s) ? `L.${s}` : toK(s)),
   };
 
   // Helper to collect which Ops groups a Bend law touches (for grouped Ops unpacking)
@@ -2749,7 +2796,7 @@ export async function checkLawsCore(
         const rt = parseRtLaw(rtInfo.fn, rtInfo.body, rtInfo.label);
         if (/\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);
         if (showRtLaw(rt) !== oneBlank(rtInfo.full)) fallback(`rt verbatim mismatch on ${name}`);
-        const bend = parseBendLaw(bendFull, new Set(preds.keys()));
+        const bend = parseBendLaw(bendFull, new Set(preds.keys()), source);
         if (showBendLaw(bend) !== bendFull) fallback(`bend verbatim mismatch on ${name}`);
         pairs.push({ name, numerals, rt, rtLength: rtInfo.full.length, module: rtInfo.module, bend, bendFull });
       } catch (e) {

@@ -18,6 +18,9 @@
 * Read back nested list patterns with carried counters. The law core can
   expand closed, nonrecursive constants from a third module. Bend checks
   each expansion against the imported definition and the original law.
+* Check imported first-order calls, recursive references and data
+  constructors in laws. Restore closed type and quantity arguments for
+  each specialization, including calls with `~` template arguments.
 * Both inline and separate laws can quantify over `F32` inputs to
   Bool-valued operations. The core checks the pinned IEEE imports and
   binder types. This does not establish equality of floating-point values.
