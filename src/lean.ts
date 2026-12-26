@@ -367,12 +367,34 @@ function emitLawDecl(
 
   // A closed reader can reduce; a symbolic one can reduce after rewriting its
   // tests with the supplied equations. Neither step needs propositional extensionality.
+  const readsText = (def: IrDef) =>
+    def.params.some(({ type }) => type.kind === "Adt" && ir.adtByName.get(type.name)?.fullName === "String");
   const lhs = law.conclusion.kind === "Eq" ? law.conclusion.lhs : undefined;
   const root = lhs?.kind === "Call" ? ir.defByName.get(lhs.fn) : undefined;
-  if (root?.params.some(({ type }) => type.kind === "Adt" && ir.adtByName.get(type.name)?.fullName === "String")) {
+  if (root && readsText(root)) {
     const equations = hypLean.filter((_, i) => law.hypotheses[i]?.kind === "Eq" && !law.hypotheses[i].differs);
     const rewrite = equations.length ? [`| (unfold ${names.defNames.get(root.shortName)}; rw [${equations.join(", ")}] <;> rfl)`] : [];
     proofLines = ["first", "| rfl", ...rewrite, "|", ...proofLines.map((line) => `  ${line}`)];
+  } else if (law.conclusion.kind === "Eq") {
+    // Split the reader first. Splitting the classifier's match first
+    // gives impossible tag equalities instead of the remaining choices.
+    for (const side of [law.conclusion.lhs, law.conclusion.rhs]) {
+      if (side.kind !== "Call" || side.args.length !== 1 ||
+          ir.defByName.get(side.fn)?.body.kind !== "Match") continue;
+      const inner = side.args[0];
+      const reader = inner?.kind === "Call" ? ir.defByName.get(inner.fn) : undefined;
+      if (reader?.body.kind !== "If" || reader.returnType.kind !== "Adt" || !readsText(reader)) continue;
+      const read = names.defNames.get(reader.shortName)!;
+      const classify = names.defNames.get(side.fn)!;
+      proofLines = [
+        "first", "| rfl", "|",
+        `  simp_all only [${read}]`,
+        "  repeat (any_goals split)",
+        `  all_goals simp_all [${classify}]`,
+        "|", ...proofLines.map((line) => `  ${line}`),
+      ];
+      break;
+    }
   }
 
   return [header, `    ${concl} := by`, ...proofLines.map((l) => `  ${l}`)];

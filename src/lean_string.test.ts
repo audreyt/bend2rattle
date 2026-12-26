@@ -46,6 +46,22 @@ function checkClient(source: string, examples: string): void {
   expect(p.exitCode, p.stdout.toString() + p.stderr.toString()).toBe(0);
 }
 
+test.if(hasLean)("an unknown tag may leave two constructors with the same classification", async () => {
+  const kernel = join(fixture, "paint.bend");
+  const source = emitLean(await load(kernel, join(fixture, "paint-law.bend")));
+  expect((await checkLean(source, 1)).checked).toBe(1);
+  checkClient(source, `
+def red := words [114, 101, 100]
+def blue := words [98, 108, 117, 101]
+example : ∀ s, String_eq s red = false → String_eq s blue = false → vivid (hue s) = false := law_muted
+example : String_eq blue red = false ∧ vivid (hue blue) = true := ⟨rfl, rfl⟩
+example : vivid (hue (words [103, 114, 97, 121])) = false := rfl
+example : vivid (hue (words [])) = false := rfl
+`);
+  const missing = emitLean(await load(kernel, join(fixture, "paint-missing.bend")));
+  await expect(checkLean(missing, 1)).rejects.toThrow(/law_muted.*unsolved goals[\s\S]*⊢ False/);
+}, 30_000);
+
 test.if(hasLean)("the published reader has both (and only both) exclusions; blue refutes the one-premise law", () => {
   const out = join(scratch(), "published");
   expect(cli(out, "laws.bend")).toMatchObject({
