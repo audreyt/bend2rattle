@@ -1,6 +1,6 @@
 # bend2rattle (`b2r`)
 
-**0.4.0-rc.1** · [Try it](#try-it) · [What gets proved?](#who-checks-the-translator) · [Run on the web](docs/wasm.md) · [Release notes](CHANGELOG.md)
+**0.4.0** · [Try it](#try-it) · [What gets proved?](#who-checks-the-translator) · [Run on the web](docs/wasm.md) · [Release notes](CHANGELOG.md)
 
 **Can a transfer create money?** In [Bend 2](https://github.com/bendlang/bend)
 you can write both the [function](examples/transfer/kernel.bend) and the
@@ -46,20 +46,20 @@ No proof covers [WebAssembly or GPU kernels](docs/wasm.md#on-a-gpu).
 
 ### Catch a changed translation
 
-Use [Bun](https://bun.sh) 1.4.4 or later. The stable **0.3.0** [package](docs/RELEASING.md#check-a-release)
+Use [Bun](https://bun.sh) 1.4.4 or later. The **0.4.0** [package](docs/RELEASING.md#check-a-release)
 is called `bend2rattle`. Its command is `b2r`. Both `b2r` and `bend2rattle`
 run the same CLI, so existing scripts keep working. On Windows 11 use PowerShell
 for the commands below. The shell scripts in this repository require Bash.
 
 ```sh
-bun install -g bend2rattle@0.3.0
+bun install -g bend2rattle@0.4.0
 b2r setup
 b2r demo
 ```
 
 Version 0.2.0 uses the long command only and has neither `demo` nor `prove`.
-To try **0.4.0-rc.1** instead, run these commands at the root of the
-candidate checkout. Check the version before testing `receipt`:
+To run from a [repository checkout](https://github.com/audreyt/bend2rattle)
+instead, run these commands at its root:
 
 ```sh
 bun install --frozen-lockfile
@@ -344,11 +344,11 @@ In 0.3.0 we reran the [629 language probes](docs/coverage.md): 618 translated
 and matched the Rust projection, 10 were proof-only and one was an intentional
 hole that Bend itself refuses to run. These are not machine-code proofs.
 
-For 0.3.0, Rattle on x86-64 Linux proved the generated contracts for
+For 0.4.0, Rattle on x86-64 Linux proved the generated contracts for
 **785 of 785 test libraries**, plus the transfer and permissions examples.
-On 2026-12-26 we rebuilt the changed libraries after fixing copy equality
-and law binders, then compared all the final sources byte for byte against
-the proved inputs. Libraries have no executable verdict. A proof against a
+On 2026-12-26 we compared all 4,460 proof inputs with those of 0.3.0.
+They matched byte for byte. We reran the typing and theorem checks for all
+787 libraries. Libraries have no executable verdict. A proof against a
 generated specification is not a proof that it says what the Bend source says.
 
 The table below gives **0.2.0 reference results** with Bend 2.0.41.

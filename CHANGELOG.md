@@ -1,12 +1,16 @@
 # Changelog
 
-## 0.4.0-rc.1 (2026-12-26)
+## 0.4.0 (2026-12-26)
 
-This release candidate separates three questions: did the translation
+This release separates three questions: did the translation
 match the source, which checker confirmed it, and did AnTT prove the law?
 On BisonFold's attention planner, the Bend core now checks all 28 law
 statements, up from 13. A separate uncached AnTT run proved all 28.
 Neither result verifies the model's answers or the executable.
+
+On x86-64 Linux, Rattle checked the typing and theorems for all 785 test
+libraries and the transfer and permissions examples. The 4,460 input
+files matched the corresponding 0.3.0 proof inputs byte for byte.
 
 * `b2r receipt` compares an existing translation with fresh source and
   reports which functions and laws needed the fallback reader. Use `--json`
