@@ -184,6 +184,20 @@ in the development checkout. The planner comparison deliberately supplies
 law headers without proofs. It does not check the server, model weights,
 tokenizer or numerical inference. Neither comparison runs Rattle.
 
+To prove the planner laws, keep `work` and `k` from the commands above.
+After `bun run setup:antt`, run a separate [AnTT check](prove.md):
+
+```sh
+bun src/cli.ts prove "$work/bison" --kernel "$k/kernel.bend" \
+  --laws "$k/LAWS.bend" --no-cache --json
+```
+
+On the same planner inputs, AnTT accepted 112 spec declarations and
+proved all 28 laws with no holes or axioms. Both `source.checkedSpec` and
+`source.checkedLaws` were true. This run used the trusted native `nat`
+extension, not a cached proof. It proves the planner laws, not the
+compiled code or the model's answers.
+
 ## Packages from BendHub
 
 For the [paired 385-origin survey](bendhub.md#paired-package-results-2026-12-26),
