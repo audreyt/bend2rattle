@@ -11,7 +11,8 @@ import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
-import { emitInstance, listInstance, qualifyInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
+import { emitInstance, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
+import { groundLaw, proposition, unchanged, type BProp, type BT } from "./law_transport.ts";
 import { isBendData } from "./spec.ts";
 import {
   containerTypes,
@@ -325,22 +326,6 @@ function emitRtLaw(r: RtLaw): string {
 // ---- LAWS.bend AST & parser ----
 
 type BQ = "BQ0" | "BQ1" | "BQ2";
-type BT =
-  | { readonly tag: "BVar" | "BNat" | "BStr"; readonly s: string }
-  | { readonly tag: "BSucc"; readonly x: BT }
-  | { readonly tag: "BCons"; readonly h: BT; readonly s1: Sep; readonly s2: Sep; readonly t: BT }
-  | { readonly tag: "BCon"; readonly name: string; readonly args: BT }
-  | { readonly tag: "BCall"; readonly name: string; readonly inst: Instance; readonly args: BT }
-  | { readonly tag: "BList"; readonly items: BT }
-  | { readonly tag: "BTNil" }
-  | { readonly tag: "BTOne"; readonly pre: Sep; readonly x: BT }
-  | { readonly tag: "BTMore"; readonly pre: Sep; readonly x: BT; readonly rest: BT };
-
-type BProp =
-  | { readonly tag: "BPEq" | "BPNe"; readonly s0: Sep; readonly l: BT; readonly s1: Sep; readonly s2: Sep; readonly r: BT; readonly s3: Sep; readonly s4: Sep; readonly ty: string; readonly s5: Sep }
-  | { readonly tag: "BPAnd" | "BPOrBar"; readonly a: BProp; readonly s1: Sep; readonly s2: Sep; readonly b: BProp }
-  | { readonly tag: "BPOrCall"; readonly a: BProp; readonly s1: Sep; readonly b: BProp }
-  | { readonly tag: "BPPred"; readonly name: string; readonly args: BT };
 
 type BLaw =
   | { readonly tag: "BLawEnd"; readonly lead: Sep; readonly prop: BProp }
@@ -973,46 +958,6 @@ interface LawPair {
   readonly bendFull: string;
 }
 
-function termHasPlusOne(t: Tree): boolean {
-  switch (t.k) {
-    case "Op": return (t.o === "+" && t.y.k === "Nu" && t.y.s === "1") || termHasPlusOne(t.x) || termHasPlusOne(t.y);
-    case "Ap": return termHasPlusOne(t.f) || termHasPlusOne(t.x);
-    case "Pa": return termHasPlusOne(t.t);
-    default: return false;
-  }
-}
-
-function rtHasPlusOne(t: RtBody | RtClaim): boolean {
-  switch (t.tag) {
-    case "CEq": case "CNe": return termHasPlusOne(t.l) || termHasPlusOne(t.r);
-    case "COr": return rtHasPlusOne(t.a) || rtHasPlusOne(t.b);
-    case "CPa": return rtHasPlusOne(t.c);
-    case "LClaim": return rtHasPlusOne(t.c);
-    case "LFor": return rtHasPlusOne(t.rest);
-    case "LCond": return rtHasPlusOne(t.c) || rtHasPlusOne(t.rest);
-  }
-}
-
-function bendHasSucc(b: BendLaw | BLaw | BProp | BT): boolean {
-  if ("body" in b) return bendHasSucc(b.body);
-  switch (b.tag) {
-    case "BSucc": return true;
-    case "BCons": return bendHasSucc(b.h) || bendHasSucc(b.t);
-    case "BCon": return bendHasSucc(b.args);
-    case "BCall": return bendHasSucc(b.args);
-    case "BList": return bendHasSucc(b.items);
-    case "BTOne": return bendHasSucc(b.x);
-    case "BTMore": return bendHasSucc(b.x) || bendHasSucc(b.rest);
-    case "BVar": case "BNat": case "BStr": case "BTNil": return false;
-    case "BPEq": case "BPNe": return bendHasSucc(b.l) || bendHasSucc(b.r);
-    case "BPAnd": case "BPOrBar": case "BPOrCall": return bendHasSucc(b.a) || bendHasSucc(b.b);
-    case "BPPred": return bendHasSucc(b.args);
-    case "BLawEnd": return bendHasSucc(b.prop);
-    case "BLawForVal": return bendHasSucc(b.rest);
-    case "BLawForProp": return bendHasSucc(b.prop) || bendHasSucc(b.rest);
-  }
-}
-
 function buildLawsCoreSource(
   source: Source,
   catalog: Catalog,
@@ -1570,17 +1515,7 @@ function buildLawsCoreSource(
     out.push(`def Ops_${tname}(ops: Ops) -> Data:\n  match ops:\n    case ${pat}: P_${tname}<mk_${h.predName}(${h.usedFields.join(", ")})>\n`);
   }
 
-  if (grouped) {
-    const { g, idx } = fieldLoc.get("o_add")!;
-    const gPat = `OpsG${g}{${groups[g]!.map((_, i) => (i === idx ? "add" : "_")).join(", ")}}`;
-    const oPat = `Ops{${groups.map((_, i) => (i === g ? "gg" : "_")).join(", ")}}`;
-    out.push(`def AddOne_g(gg: OpsG${g}) -> Type:\n  match gg:\n    case ${gPat}: @-n: Nat -> {add(n, 1n) == 1n+n : Nat}\n`);
-    out.push(`def AddOne(ops: Ops) -> Type:\n  match ops:\n    case ${oPat}: AddOne_g(gg)\n`);
-  } else {
-    out.push(`def AddOne(ops: Ops) -> Type:\n  match ops:\n    case ${flatPat({ o_add: "add" })}: @-n: Nat -> {add(n, 1n) == 1n+n : Nat}\n`);
-  }
-
-  // Ty, El, is_bad, bad, mk_num, bend_succ
+  // Ty, El, is_bad, bad, mk_num
   const codes = [...types.keys()];
   out.push(`type Ty is Data:\n  Bad{}\n${codes.map((c) => `  ${c}{}`).join("\n")}\n`);
   out.push(`def El(ops: Ops, t: Ty) -> Type:\n  match t:\n    case Bad{}: Unit\n${codes.map((c) => `    case ${c}{}: ${types.get(c)!.el}`).join("\n")}\n`);
@@ -1594,7 +1529,6 @@ function buildLawsCoreSource(
   );
   out.push(`def bad(-ops: Ops) -> Val<Ty, El(ops)>:\n  Val{Bad{}, Unit{}}\n`);
   out.push(`def mk_num(-ops: Ops, n: Nat) -> Val<Ty, El(ops)>:\n  Val{Num{}, n}\n`);
-  out.push(`def bend_succ(-ops: Ops, v: Val<Ty, El(ops)>) -> Val<Ty, El(ops)>:\n  match v:\n    case Val{Num{}, n}: Val{Num{}, 1n+n}\n    case _: bad(ops)\n`);
 
   // rt_type_of / bend_type_of (via trie)
   const rtTyEntries: [string, string][] = [];
@@ -2241,34 +2175,11 @@ function buildLawsCoreSource(
   out.push("", RULE, "# Laws: verbatim text, parseability, parametric equivalence, and concrete grounding.", RULE);
 
   const helperTypes = new Set([...proofRecords.keys(), ...lawsAdts.keys()]);
-  const qualBt = (t: BT): string => {
-    switch (t.tag) {
-      case "BVar": return t.s;
-      case "BNat": return `${t.s}n`;
-      case "BStr": return quote(t.s);
-      case "BSucc": return `1n+${qualBt(t.x)}`;
-      case "BCons": return `(${qualBt(t.h)} <> ${qualBt(t.t)})`;
-      case "BCon": return `${lawsAdts.has(t.name) || [...lawsAdts.values()].some((cs) => cs.includes(t.name)) ? `L.${t.name}` : toK(t.name)}{${qualBt(t.args)}}`;
-      case "BCall": {
-        const nm = helperDefs.has(t.name) ? `L.${t.name}` : toK(t.name);
-        return `${nm}(${qualifyInstance(t.inst, toK)}${qualBt(t.args)})`;
-      }
-      case "BList": return `[${qualBt(t.items)}]`;
-      case "BTNil": return "";
-      case "BTOne": return qualBt(t.x);
-      case "BTMore": return `${qualBt(t.x)}, ${qualBt(t.rest)}`;
-    }
-  };
-  const qualBp = (p: BProp): string => {
-    switch (p.tag) {
-      case "BPEq": case "BPNe": {
-        const ty = helperTypes.has(p.ty) ? `L.${p.ty}` : toK(p.ty);
-        return `{${qualBt(p.l)} ${p.tag === "BPEq" ? "==" : "!="} ${qualBt(p.r)} : ${ty}}`;
-      }
-      case "BPAnd": return `Pair(${qualBp(p.a)}, ${qualBp(p.b)})`;
-      case "BPOrBar": case "BPOrCall": return `Or(${qualBp(p.a)}, ${qualBp(p.b)})`;
-      case "BPPred": return `${helperDefs.has(p.name) ? `L.${p.name}` : toK(p.name)}(${qualBt(p.args)})`;
-    }
+  const helperCtors = new Set([...lawsAdts.values()].flat());
+  const qualify = {
+    type: (s: string) => helperTypes.has(s) ? `L.${s}` : toK(s),
+    ctor: (s: string) => lawsAdts.has(s) || helperCtors.has(s) ? `L.${s}` : toK(s),
+    call: (s: string) => helperDefs.has(s) ? `L.${s}` : toK(s),
   };
 
   // Helper to collect which Ops groups a Bend law touches (for grouped Ops unpacking)
@@ -2417,7 +2328,6 @@ function buildLawsCoreSource(
     }
     const hasLimits = limSeq > 0;
 
-    const usesSucc = bendHasSucc(bend) && rtHasPlusOne(rt.body);
     const hasAnd = bendBinders.some((b) => b.kind === "and");
     const usedGs = opsGroupsUsed(bend);
 
@@ -2429,7 +2339,7 @@ function buildLawsCoreSource(
     emitText(`bend_${name}`, `show_bend(bend_${name}())`, quote(bendFull), bendFull.length);
     out.push(`law reads_bend_${name}:\n  {is_bend_law(bend_${name}()) == True{} : Bool}\ndef reads_bend_${name}():\n  {==}\n`);
 
-    if (!hasPr && !hasAnd && !usesSucc) {
+    if (!hasPr && !hasAnd) {
       const vlist = bendBinders.map((_, i) => `v${i}`);
       let bodyP: string;
       let bodyG: string;
@@ -2583,224 +2493,33 @@ function buildLawsCoreSource(
         `def to_rattle_${name}(ops, given, ${liveNames.join(", ")}, h):\n` +
         `  match ops:\n    case ${allOpsPat}: ${wrapTo}\n`,
       );
-    } else if (usesSucc) {
-      if (bendConcl.tag !== "BPEq" || bendConcl.r.tag !== "BSucc") fallback(`unsupported succ law ${name}`);
-      const vlist = bendBinders.map((_, i) => `v${i}`);
-      const vmap = new Map(bendBinders.map((b, i) => [b.name, { variable: `v${i}`, shared: shared[i]! }]));
-      const btOps = (t: BT, operand: boolean): string => {
-        switch (t.tag) {
-          case "BVar": {
-            const v = vmap.get(t.s) ?? fallback(`unbound successor variable ${t.s}`);
-            // The concrete proof needs the operand for both succ and the
-            // law itself. It cannot consume a linear variable twice.
-            if (operand && !v.shared) fallback(`linear successor operand in ${name}`);
-            return v.variable;
-          }
-          case "BNat": return `${t.s}n`;
-          // This proof transports only the outer successor on the right.
-          case "BSucc": fallback(`nested successor in ${name}`);
-          case "BCall": {
-            const f = [...funcs.values()].find((x) => x.bendKey === t.name);
-            if (!f) fallback(`unmapped call ${t.name} in succ law`);
-            return `${f.field}(${btOps(t.args, operand)})`;
-          }
-          case "BTOne": return btOps(t.x, operand);
-          case "BTMore": return `${btOps(t.x, operand)}, ${btOps(t.rest, operand)}`;
-          default: fallback(`unsupported term ${t.tag} in succ law`);
-        }
-      };
-      const lhsS = btOps(bendConcl.l, false);
-      const innerS = btOps(bendConcl.r.x, true);
-      const matchAll = (body: string) => {
-        if (!grouped) return `  match ops:\n    case ${flatPat(Object.fromEntries(opsFields.map((f) => [f.name, f.name])))}:\n      ${body}`;
-        const oPat = `Ops{${groups.map((_, g) => `g${g}`).join(", ")}}`;
-        const gNames = groups.map((_, g) => `g${g}`).join(" ");
-        const gPats = groups.map((ch, g) => `OpsG${g}{${ch.map((f) => f.name).join(", ")}}`).join(" ");
-        return `  match ops:\n    case ${oPat}:\n      match ${gNames}:\n        case ${gPats}:\n          ${body}`;
-      };
-      const succProvedArgs = hasLimits
-        ? rtSlots.map((slot) => {
-            if (slot.kind === "val") return `v${bendValIdx.get(slot.name)!}`;
-            if (slot.kind === "limit") return `dom_lim_${slot.helper}(v${bendValIdx.get(slot.varName)!})`;
-            return `v${bendBinders.findIndex((b, idx) => b.kind !== "val" && idx >= 0)}`;
-          })
-        : vlist;
-      const succToParams = hasLimits
-        ? rtSlots.map((slot) => {
-            if (slot.kind === "val") return `v${bendValIdx.get(slot.name)!}`;
-            if (slot.kind === "limit") return slot.limName;
-            return `v${bendBinders.findIndex((b, idx) => b.kind !== "val" && idx >= 0)}`;
-          })
-        : vlist;
-      out.push(
-        `law from_rattle_${name}:\n  for +ops: Ops\n  for add1: AddOne(ops)\n  for proved: says_rt(ops, rt_${name}(), ${qsExpr}, True{})\n  says_bend(ops, bend_${name}(), False{})\n` +
-        `def from_rattle_${name}(ops, add1, proved, ${vlist.join(", ")}):\n` +
-        matchAll(`%add1(${innerS}) : {${lhsS} == _ : Nat}\n          proved(${succProvedArgs.join(", ")})`) + "\n",
-      );
-      out.push(
-        `law to_rattle_${name}:\n  for +ops: Ops\n  for add1: AddOne(ops)\n  for given: says_bend(ops, bend_${name}(), True{})\n  says_rt(ops, rt_${name}(), ${qsExpr}, False{})\n` +
-        `def to_rattle_${name}(ops, add1, given, ${succToParams.join(", ")}):\n` +
-        matchAll(`%Equal.sym(Nat, o_add(${innerS}, 1n), 1n+${innerS}, add1(${innerS})) : {${lhsS} == _ : Nat}\n          given(${vlist.join(", ")})`) + "\n",
-      );
     }
 
     // ---- Concrete grounding at real_ops() ----
-    const cBinders: [string, string, string][] = [];
-    let cCur = bend.body;
-    while (cCur.tag !== "BLawEnd") {
-      const q = cCur.q === "BQ0" ? "-" : cCur.q === "BQ2" ? "+" : "";
-      if (cCur.tag === "BLawForVal") {
-        cBinders.push([q, cCur.name, helperTypes.has(cCur.ty) ? `L.${cCur.ty}` : toK(cCur.ty)]);
-        cCur = cCur.rest;
-      } else {
-        cBinders.push([q, cCur.name, qualBp(cCur.prop)]);
-        cCur = cCur.rest;
-      }
-    }
-    const cConcl = qualBp(cCur.prop);
-    const cArrow = [
-      ...cBinders.map(([q, nm, ty]) => `@${q}${nm}: ${/->| & | \| /.test(ty) ? `(${ty})` : ty}`),
-      cConcl,
-    ].join(" -> ");
-    const cForLines = cBinders.map(([q, nm, ty]) => `  for ${q}${nm}: ${ty}\n`).join("");
-    const cVnames = cBinders.map(([, nm]) => nm);
-    lawTexts.set(name, `law check_core:\n${cForLines}  ${cConcl}\n`);
+    const names = new Map(bendBinders.map((b, i) => [b.name, shared[i] === true]));
+    const ctx = { ...qualify, names };
+    const binders = bendBinders.map((b, i) => ({
+      name: b.name, q: b.q === "BQ0" ? "-" : b.q === "BQ2" ? "+" : "", shared: shared[i] === true,
+      ty: b.prop ? proposition(ctx, b.prop) : unchanged(qualify.type(b.ty ?? reject(`missing binder type in ${name}`))),
+    }));
+    const concrete = groundLaw(name, qsExpr, { binders, goal: proposition(ctx, bendConcl) });
+    lawTexts.set(name, `law check_core:\n${concrete.header}`);
 
     if (hasPr) {
       const tname = bendBinders[0]!.ty!;
       const h = prHelpers.get(tname)!;
       const lv = h.rec.live.map(([fn]) => fn).join(", ");
-      const bn = cVnames[0]!;
+      const bn = bendBinders[0]!.name;
       out.push(
-        `law real_from_rattle_${name}:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${cForLines}  ${cConcl}\n` +
+        `law real_from_rattle_${name}:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${concrete.header}` +
         `def real_from_rattle_${name}(proved, ${bn}):\n  match ${bn}:\n    case L.${h.rec.ctr}{${lv}, r}: from_rattle_${name}(real_ops(), proved, P_${tname}{${lv}, r})\n`,
       );
       out.push(
-        `law real_to_rattle_${name}:\n  for given: ${cArrow}\n  says_rt(real_ops(), rt_${name}(), ${qsExpr}, False{})\n` +
+        `law real_to_rattle_${name}:\n  for given: ${concrete.arrow}\n  says_rt(real_ops(), rt_${name}(), ${qsExpr}, False{})\n` +
         `def real_to_rattle_${name}(given):\n  to_rattle_${name}(real_ops(), b => given(of_P_${tname}(b)))\n`,
       );
-    } else if (usesSucc) {
-      const cLhs = cConcl.slice(1).split(" == ", 1)[0]!;
-      const cRhsInner = cConcl.split(" == 1n+", 2)[1]!.split(" : ", 1)[0]!;
-      const cArgsS = cVnames.join(", ");
-      const realSuccProved = hasLimits
-        ? rtSlots.map((slot) => (slot.kind === "val" ? slot.name : slot.kind === "limit" ? `dom_lim_${slot.helper}(${slot.varName})` : cVnames[cVnames.length - 1]!)).join(", ")
-        : cArgsS;
-      const realSuccToParams = hasLimits
-        ? rtSlots.map((slot) => (slot.kind === "val" ? slot.name : slot.kind === "limit" ? slot.limName : cVnames[cVnames.length - 1]!)).join(", ")
-        : cArgsS;
-      // succ consumes its operand, and the law is applied to the same
-      // variables. So both directions take what can be shared as `+`.
-      const goFor = cBinders.map(([q, nm, ty], i) => `  for ${shared[i] ? "+" : q}${nm}: ${ty}\n`).join("");
-      out.push(
-        `law real_from_rattle_${name}_go:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${goFor}  ${cConcl}\n` +
-        `def real_from_rattle_${name}_go(proved, ${cArgsS}):\n  %succ(${cRhsInner}) : {${cLhs} == _ : Nat}\n  proved(${realSuccProved})\n`,
-      );
-      out.push(
-        `law real_from_rattle_${name}:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${cForLines}  ${cConcl}\n` +
-        `def real_from_rattle_${name}(proved, ${cArgsS}):\n  real_from_rattle_${name}_go(proved, ${cArgsS})\n`,
-      );
-      out.push(
-        `law real_to_rattle_${name}_go:\n  for given: ${cArrow}\n${goFor}  {${cLhs} == Nat.add(${cRhsInner}, 1n) : Nat}\n` +
-        `def real_to_rattle_${name}_go(given, ${cArgsS}):\n  %Equal.sym(Nat, Nat.add(${cRhsInner}, 1n), 1n+${cRhsInner}, succ(${cRhsInner})) : {${cLhs} == _ : Nat}\n  given(${cArgsS})\n`,
-      );
-      out.push(
-        `law real_to_rattle_${name}:\n  for given: ${cArrow}\n  says_rt(real_ops(), rt_${name}(), ${qsExpr}, False{})\n` +
-        `def real_to_rattle_${name}(given, ${realSuccToParams}):\n  real_to_rattle_${name}_go(given, ${cArgsS})\n`,
-      );
-    } else if (cConcl.includes("Nat.is_ge(") || cBinders.some(([, , ty]) => ty.includes("Nat.is_ge("))) {
-      const findGe = (s: string): [string, string, string, string] | undefined => {
-        const idx = s.indexOf("Nat.is_ge(");
-        if (idx < 0) return;
-        let depth = 0, comma = -1, j = idx + 9;
-        while (j < s.length) {
-          const ch = s[j]!;
-          if ("({[<".includes(ch)) depth++;
-          else if (")}]>".includes(ch)) { depth--; if (depth === 0) break; }
-          else if (ch === "," && depth === 1 && comma < 0) comma = j;
-          j++;
-        }
-        return [s.slice(0, idx), s.slice(idx + 10, comma).trim(), s.slice(comma + 1, j).trim(), s.slice(j + 1)];
-      };
-      const goForFrom: string[] = [], goForTo: string[] = [], fromArgs: string[] = [], toArgs: string[] = [];
-      cBinders.forEach(([q, nm, ty], i) => {
-        if (bendBinders[i]!.kind === "val") {
-          goForFrom.push(`  for +${nm}: ${ty}\n`);
-          goForTo.push(`  for +${nm}: ${ty}\n`);
-          fromArgs.push(nm);
-          toArgs.push(nm);
-        } else {
-          const hit = findGe(ty);
-          if (hit) {
-            const [before, a, b, after] = hit;
-            const rhsC = after.split("==", 2)[1]!.split(":", 1)[0]!.trim();
-            goForFrom.push(`  for ${q}${nm}: ${ty}\n`);
-            goForTo.push(`  for ${q}${nm}: ${before}Nat.is_le(${b}, ${a})${after}\n`);
-            fromArgs.push(`cast_ge_to_le(${a}, ${b}, ${rhsC}, ${nm})`);
-            toArgs.push(`cast_le_to_ge(${a}, ${b}, ${rhsC}, ${nm})`);
-          } else {
-            goForFrom.push(`  for ${q}${nm}: ${ty}\n`);
-            goForTo.push(`  for ${q}${nm}: ${ty}\n`);
-            fromArgs.push(nm);
-            toArgs.push(nm);
-          }
-        }
-      });
-      const fromSteps: string[] = [];
-      const leSteps: [string, string, string, string][] = [];
-      let curS = cConcl;
-      for (let hit = findGe(curS); hit; hit = findGe(curS)) {
-        const [before, a, b, after] = hit;
-        fromSteps.push(`  %Equal.sym(Bool, Nat.is_ge(${a}, ${b}), Nat.is_le(${b}, ${a}), ge_eq_le(${a}, ${b})) : ${before}_${after}`);
-        leSteps.push(hit);
-        curS = `${before}Nat.is_le(${b}, ${a})${after}`;
-      }
-      const leConcl = curS;
-      const toSteps: string[] = [];
-      let curT = leConcl;
-      for (let i = leSteps.length - 1; i >= 0; i--) {
-        const [before, a, b] = leSteps[i]!;
-        const target = `Nat.is_le(${b}, ${a})`;
-        const pos = curT.indexOf(target, before.length);
-        const tb = curT.slice(0, pos), ta = curT.slice(pos + target.length);
-        toSteps.push(`  %ge_eq_le(${a}, ${b}) : ${tb}_${ta}`);
-        curT = `${tb}Nat.is_ge(${a}, ${b})${ta}`;
-      }
-      const cArgsS = cVnames.join(", ");
-      const geRtParams = hasLimits
-        ? (() => {
-            const pNames = cBinders.flatMap(([, nm], i) => (bendBinders[i]!.kind === "val" ? [] : [nm]));
-            let pi = 0;
-            return rtSlots.map((slot) => (slot.kind === "val" ? slot.name : slot.kind === "limit" ? slot.limName : pNames[pi++]!)).join(", ");
-          })()
-        : cArgsS;
-      out.push(
-        `law real_from_rattle_${name}_go:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${goForFrom.join("")}  ${cConcl}\n` +
-        `def real_from_rattle_${name}_go(proved, ${cArgsS}):\n${fromSteps.length ? fromSteps.join("\n") + "\n" : ""}  from_rattle_${name}(real_ops(), proved, ${fromArgs.join(", ")})\n`,
-      );
-      out.push(
-        `law real_from_rattle_${name}:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${cForLines}  ${cConcl}\n` +
-        `def real_from_rattle_${name}(proved, ${cArgsS}):\n  real_from_rattle_${name}_go(proved, ${cArgsS})\n`,
-      );
-      out.push(
-        `law real_to_rattle_${name}_go:\n  for given: ${cArrow}\n${goForTo.join("")}  ${leConcl}\n` +
-        `def real_to_rattle_${name}_go(given, ${cArgsS}):\n${toSteps.length ? toSteps.join("\n") + "\n" : ""}  given(${toArgs.join(", ")})\n`,
-      );
-      out.push(
-        `law real_to_rattle_${name}:\n  for given: ${cArrow}\n  says_rt(real_ops(), rt_${name}(), ${qsExpr}, False{})\n` +
-        `def real_to_rattle_${name}(given, ${geRtParams}):\n  real_to_rattle_${name}_go(given, ${cArgsS})\n`,
-      );
     } else {
-      const callArgs = cVnames.length ? `, ${cVnames.join(", ")}` : "";
-      out.push(
-        `law real_from_rattle_${name}:\n  for proved: says_rt(real_ops(), rt_${name}(), ${qsExpr}, True{})\n${cForLines}  ${cConcl}\n` +
-        `def real_from_rattle_${name}(proved${callArgs}):\n  from_rattle_${name}(real_ops(), proved${callArgs})\n`,
-      );
-      const gWrap = cVnames.length ? `${cVnames.join(" => ")} => given(${cVnames.join(", ")})` : "given";
-      out.push(
-        `law real_to_rattle_${name}:\n  for given: ${cArrow}\n  says_rt(real_ops(), rt_${name}(), ${qsExpr}, False{})\n` +
-        `def real_to_rattle_${name}(given):\n  to_rattle_${name}(real_ops(), ${gWrap})\n`,
-      );
+      out.push(concrete.body);
     }
   }
 

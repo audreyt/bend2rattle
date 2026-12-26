@@ -136,3 +136,46 @@ example("nested list type arguments and a linear take", {
     ["change linear take", "List_take_Bool ys n", "List_take_Bool ys 1"],
   ],
 });
+
+example("successors inside conditions, constructors and other successors", {
+  kernel: `type Span is Data:
+  At{pos: Nat, size: Nat}
+
+def same(s: Span, n: Nat) -> Bool:
+  True{}`,
+  laws: `  for n: Nat
+  for +m: Nat
+  for bound: {Nat.is_lt(m, 1n+n) == True{} : Bool}
+  for seen: {R.same(R.At{1n+n, 1n+1n+m}, 1n+Nat.add(n, m)) == True{} : Bool}
+  {R.same(R.At{1n+Nat.min(n, m), 1n+m}, 1n+1n+n) == True{} : Bool}`,
+  mutations: [
+    ["change first condition", "ltb m (n + 1)", "ltb m (n + 2)"],
+    ["remove inner successor in second condition", "((m + 1) + 1)", "(m + 1)"],
+    ["swap operands under successor", "(n + m) + 1", "(m + n) + 1"],
+    ["change constructor position", "(min n m + 1)", "(min m n + 1)"],
+    ["remove outer successor in conclusion", "((n + 1) + 1)", "(n + 1)"],
+  ],
+  forgeries: [
+    {
+      edits: [["v0 => v1 => Nat.add(v0, v1)", "v0 => v1 => Nat.sub(v0, v1)"]],
+      rejectedAt: /Location:\s+real_succ\b/,
+    },
+    {
+      edits: [["cast_succ_to_add(n, b2r_pivot", "cast_succ_to_add(m, b2r_pivot"]],
+      rejectedAt: /Location:\s+real_from_rattle_claim_go\b/,
+    },
+  ],
+});
+
+example("successors on both sides and under reversed comparisons", {
+  kernel: `def id(n: Nat) -> Nat:
+  n`,
+  laws: `  for +x: Nat
+  for +y: Nat
+  for h: {Nat.is_ge(1n+x, 1n+y) == True{} : Bool}
+  {1n+R.id(x) != 1n+y : Nat}`,
+  mutations: [
+    ["flip comparison", "leb (y + 1) (x + 1)", "leb (x + 1) (y + 1)"],
+    ["remove successor on left", "(id x + 1)", "id x"],
+  ],
+});

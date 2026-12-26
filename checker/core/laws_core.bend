@@ -675,6 +675,18 @@ def instance_key(i: Instance) -> String:
   match i:
     case Templates{ts}: tpl_key(ts)
     case ListOf{_, shared, _, ty}: cat(["#", list_quant(shared), "#", ty_name(bend_type_of(ty))])
+# Closed numerals are literals. Otherwise use the abstract addition at
+# every depth; real_succ and both concrete implications justify this step.
+def numeral(t: BT) -> Bool:
+  match t:
+    case BNat{_}: True{}
+    case BSucc{x}: numeral(x)
+    case _: False{}
+def bend_succ(+ops: Ops, literal: Bool, v: Val<Ty, El(ops)>) -> Val<Ty, El(ops)>:
+  match literal v:
+    case True{} Val{Num{}, n}: Val{Num{}, 1n+n}
+    case False{} x: op_val(ops, "+", x, mk_num(ops, 1n))
+    case _ _: bad(ops)
 def expected(ts: List<&2, Ty>) -> Ty:
   match ts:
     case Nil{}: Bad{}
@@ -695,7 +707,7 @@ def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>, +ts: List<&2, T
     case BVar{+s}: [Maybe.default(&2, Val<Ty, El(ops)>, look_env(Ty, El(ops), env, s), bad(ops))]
     case BNat{s}: [mk_num(ops, digits(s, 0n))]
     case BStr{s}: [bend_str(ops, s)]
-    case BSucc{x}: [bend_succ(ops, one_val(ops, eval_bt(ops, x, env, [Num{}])))]
+    case BSucc{+x}: [bend_succ(ops, numeral(x), one_val(ops, eval_bt(ops, x, env, [Num{}])))]
     case BCons{h, _, _, tl}:
       +ty = expected(ts)
       [bend_ctr(ops, ty, "Con", [one_val(ops, eval_bt(ops, h, env, bend_fields(ty, "Con"))), one_val(ops, eval_bt(ops, tl, env, [ty]))])]

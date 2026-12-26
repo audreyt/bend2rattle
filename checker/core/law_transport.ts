@@ -1,0 +1,172 @@
+import { qualifyInstance, type Instance, type Sep } from "./law_instances.ts";
+import { FallbackReason, quote } from "./spec_common.ts";
+import { reject } from "../source.ts";
+
+export type BT =
+  | { readonly tag: "BVar" | "BNat" | "BStr"; readonly s: string }
+  | { readonly tag: "BSucc"; readonly x: BT }
+  | { readonly tag: "BCons"; readonly h: BT; readonly s1: Sep; readonly s2: Sep; readonly t: BT }
+  | { readonly tag: "BCon"; readonly name: string; readonly args: BT }
+  | { readonly tag: "BCall"; readonly name: string; readonly inst: Instance; readonly args: BT }
+  | { readonly tag: "BList"; readonly items: BT }
+  | { readonly tag: "BTNil" }
+  | { readonly tag: "BTOne"; readonly pre: Sep; readonly x: BT }
+  | { readonly tag: "BTMore"; readonly pre: Sep; readonly x: BT; readonly rest: BT };
+
+export type BProp =
+  | { readonly tag: "BPEq" | "BPNe"; readonly s0: Sep; readonly l: BT; readonly s1: Sep; readonly s2: Sep; readonly r: BT; readonly s3: Sep; readonly s4: Sep; readonly ty: string; readonly s5: Sep }
+  | { readonly tag: "BPAnd" | "BPOrBar"; readonly a: BProp; readonly s1: Sep; readonly s2: Sep; readonly b: BProp }
+  | { readonly tag: "BPOrCall"; readonly a: BProp; readonly s1: Sep; readonly b: BProp }
+  | { readonly tag: "BPPred"; readonly name: string; readonly args: BT };
+
+interface Step {
+  readonly forward: string;
+  readonly backward: string;
+  readonly args: string;
+  readonly motive: string;
+}
+interface Part {
+  readonly source: string;
+  readonly model: string;
+  readonly steps: readonly Step[];
+}
+
+export const unchanged = (text: string): Part => ({ source: text, model: text, steps: [] });
+
+// Compose contexts left to right. Each cast changes exactly one occurrence:
+// its left neighbours are already translated, its right neighbours are not.
+function join(...parts: readonly (Part | string)[]): Part {
+  return parts.reduce<Part>((l, part) => {
+    const r = typeof part === "string" ? unchanged(part) : part;
+    return {
+      source: l.source + r.source,
+      model: l.model + r.model,
+      steps: [
+        ...l.steps.map((s) => ({ ...s, motive: s.motive + r.source })),
+        ...r.steps.map((s) => ({ ...s, motive: l.model + s.motive })),
+      ],
+    };
+  }, unchanged(""));
+}
+
+interface Context {
+  readonly names: ReadonlyMap<string, boolean>;
+  readonly type: (name: string) => string;
+  readonly ctor: (name: string) => string;
+  readonly call: (name: string) => string;
+}
+
+function numeral(t: BT): boolean {
+  return t.tag === "BNat" || (t.tag === "BSucc" && numeral(t.x));
+}
+
+// Propose only proof terms. Bend checks their types in both directions
+// against the interpreted tree and the original (unmodified) law header.
+export function proposition(ctx: Context, prop: BProp): Part {
+  let hole = "b2r_pivot";
+  while (ctx.names.has(hole)) hole += "_";
+  const term = (t: BT, operand = false): Part => {
+    const child = (x: BT) => term(x, operand);
+    switch (t.tag) {
+      case "BVar":
+        // The equality lemma consumes its operand as well as the law itself.
+        if (operand && !ctx.names.get(t.s)) throw new FallbackReason(`linear rewrite operand ${t.s}`);
+        return unchanged(t.s);
+      case "BNat": return unchanged(`${t.s}n`);
+      case "BStr": return unchanged(quote(t.s));
+      case "BSucc": {
+        const x = term(t.x, true);
+        const literal = join("1n+", x);
+        if (numeral(t.x)) return literal;
+        return {
+          source: literal.source, model: `Nat.add(${x.model}, 1n)`,
+          steps: [...literal.steps, { forward: "cast_succ_to_add", backward: "cast_add_to_succ", args: x.model, motive: hole }],
+        };
+      }
+      case "BCons": return join("(", child(t.h), " <> ", child(t.t), ")");
+      case "BCon": return join(`${ctx.ctor(t.name)}{`, child(t.args), "}");
+      case "BCall": {
+        const name = ctx.call(t.name);
+        if (name !== "Nat.is_ge") return join(`${name}(${qualifyInstance(t.inst, ctx.type)}`, child(t.args), ")");
+        if (t.args.tag !== "BTMore" || t.args.rest.tag !== "BTOne") reject("wrong Nat.is_ge arity");
+        const a = term(t.args.x, true), b = term(t.args.rest.x, true);
+        const ge = join("Nat.is_ge(", a, ", ", b, ")");
+        return {
+          source: ge.source, model: `Nat.is_le(${b.model}, ${a.model})`,
+          steps: [...ge.steps, { forward: "cast_ge_to_le", backward: "cast_le_to_ge", args: `${a.model}, ${b.model}`, motive: hole }],
+        };
+      }
+      case "BList": return join("[", child(t.items), "]");
+      case "BTNil": return unchanged("");
+      case "BTOne": return child(t.x);
+      case "BTMore": return join(child(t.x), ", ", child(t.rest));
+    }
+  };
+  const claim = (p: BProp): Part => {
+    switch (p.tag) {
+      case "BPEq": case "BPNe": return join("{", term(p.l), p.tag === "BPEq" ? " == " : " != ", term(p.r), ` : ${ctx.type(p.ty)}}`);
+      case "BPAnd": return join("Pair(", claim(p.a), ", ", claim(p.b), ")");
+      case "BPOrBar": case "BPOrCall": return join("Or(", claim(p.a), ", ", claim(p.b), ")");
+      case "BPPred": return join(`${ctx.call(p.name)}(`, term(p.args), ")");
+    }
+  };
+  const result = claim(prop);
+  return { ...result, steps: result.steps.map((s) => ({ ...s, motive: `${hole} => ${s.motive}` })) };
+}
+
+interface Binder {
+  readonly q: string;
+  readonly name: string;
+  readonly ty: Part;
+  readonly shared: boolean;
+}
+
+function forward(p: Part, proof: string) {
+  return p.steps.reduce((h, s) => `${s.forward}(${s.args}, ${s.motive}, ${h})`, proof);
+}
+function backward(p: Part, proof: string) {
+  return p.steps.reduceRight((h, s) => `${s.backward}(${s.args}, ${s.motive}, ${h})`, proof);
+}
+
+export function groundLaw(name: string, qs: string, law: { readonly binders: readonly Binder[]; readonly goal: Part }) {
+  const { binders, goal } = law;
+  const params = binders.map((b) => b.name);
+  const args = params.length ? `, ${params.join(", ")}` : "";
+  const lines = (which: "source" | "model", share = false) =>
+    binders.map((b) => `  for ${share && b.shared ? "+" : b.q}${b.name}: ${b.ty[which]}\n`).join("");
+  const arrow = [...binders.map(({ q, name, ty }) =>
+    `@${q}${name}: ${/->| & | \| /.test(ty.source) ? `(${ty.source})` : ty.source}`), goal.source].join(" -> ");
+  const header = `${lines("source")}  ${goal.source}\n`;
+  const rt = `says_rt(real_ops(), rt_${name}(), ${qs}, `;
+  const proved = `  for proved: ${rt}True{})\n`;
+  const given = `  for given: ${arrow}\n`;
+  const intro = params.length ? `${params.join(" => ")} => ` : "";
+  const cast = goal.steps.length || binders.some((b) => b.ty.steps.length);
+  const fromArgs = binders.map((b) => `, ${forward(b.ty, b.name)}`).join("");
+  const toArgs = binders.map((b) => backward(b.ty, b.name));
+  const fromBody = backward(goal, `from_rattle_${name}(real_ops(), proved${fromArgs})`);
+  const toBody = forward(goal, toArgs.length ? `given(${toArgs.join(", ")})` : "given");
+  // Leave all domain limits, tuple unpacking and binder order to the same
+  // parametric adapters as an ordinary law. Only transport the source side.
+  const helpers = cast ? `law real_from_rattle_${name}_go:
+${proved}${lines("source", true)}  ${goal.source}
+def real_from_rattle_${name}_go(proved${args}):
+  ${fromBody}
+
+law real_to_rattle_${name}_go:
+${given}${lines("model", true)}  ${goal.model}
+def real_to_rattle_${name}_go(given${args}):
+  ${toBody}
+
+` : "";
+  const body = `${helpers}law real_from_rattle_${name}:
+${proved}${header}def real_from_rattle_${name}(proved${args}):
+  ${cast ? `real_from_rattle_${name}_go(proved${args})` : fromBody}
+
+law real_to_rattle_${name}:
+${given}  ${rt}False{})
+def real_to_rattle_${name}(given):
+  to_rattle_${name}(real_ops(), ${intro}${cast ? `real_to_rattle_${name}_go(given${args})` : toBody})
+`;
+  return { header, arrow, body };
+}

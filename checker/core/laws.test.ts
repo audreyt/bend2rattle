@@ -250,7 +250,7 @@ for (const [shape, kernelBody, claim, by] of [
   ["shared list notation", "def keep(xs: +List<Nat>) -> +List<Nat>:\n  xs",
     "for xs: +List<Nat>\n  {K.keep(xs) == xs : +List<Nat>}", "core"],
   ["successor inside a call", "def keep(n: Nat) -> Nat:\n  n",
-    "for +n: Nat\n  {K.keep(1n+n) == 1n+n : Nat}", "reader"],
+    "for +n: Nat\n  {K.keep(1n+n) == 1n+n : Nat}", "core"],
 ] as const) {
   test(`reads back ${shape}`, async () => {
     const dir = mkdtempSync(join(scratch, "law-"));
@@ -754,7 +754,7 @@ test("the law core judges every primitive of its table, Nat.min and a pair", asy
   }
 }, 120_000);
 
-test("the reader gets the laws that the core cannot judge, and still refuses wrong ones", async () => {
+test("the core checks successors alongside other laws and never retries a refused law in the reader", async () => {
   const at = writeLaws("unjudged", `${pull}
 def first(xs: Maybe<&1, Nat>) -> Nat:
   match xs:
@@ -784,17 +784,25 @@ law kept:
 `);
   const core = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
   expect(core.errors).toEqual([]);
-  expect(core.checked.toSorted()).toEqual(["kept", "linear", "quotient", "several"]);
-  expect(core.fallback).toEqual([{ name: "successor", reason: "unsupported succ law successor" }]);
+  expect(core.checked.toSorted()).toEqual(["kept", "linear", "quotient", "several", "successor"]);
+  expect(core.fallback).toEqual([]);
   const all = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
   expect(all.unread).toEqual([]);
   expect(all.laws).toBe(5);
 
   const honest = readFileSync(at.rt, "utf8");
-  for (const [from, to] of [["first (SomeNat 3) ≡ 3", "first (SomeNat 3) ≡ 4"], ["capped 5 4", "capped 5 3"]] as const) {
+  for (const [name, from, to] of [
+    ["linear", "first (SomeNat 3) ≡ 3", "first (SomeNat 3) ≡ 4"],
+    ["several", "capped 5 4", "capped 5 3"],
+    ["successor", "capped (n + 1) 0", "capped (n + 2) 0"],
+  ] as const) {
     expect(honest).toContain(from);
     writeFileSync(at.rt, honest.replace(from, to));
-    expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread.length, to).toBeGreaterThan(0);
+    const bad = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+    expect(bad.unread, to).toEqual([
+      { name: `law ${name}`, reason: expect.stringMatching(new RegExp(`Location:\\s+from_rattle_${name}\\b`)) },
+    ]);
+    expect(bad.lawsCheckedBy).toEqual(Object.fromEntries(core.checked.filter((n) => n !== name).map((n) => [n, "core"])));
   }
 }, 120_000);
 
