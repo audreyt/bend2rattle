@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { emitRattleCrate, toSnakeIdent } from "./emit_rattle.ts";
+import { F32_SPEC_IMPORTS } from "./f32.ts";
 import { extractIrModule } from "./ir.ts";
 import { defaultLock, loadVerifiedBendBundle } from "./loader.ts";
 import {
@@ -70,7 +71,9 @@ export async function reemitExpectedFromBend(opts: {
   const seenImport = new Set<string>();
   for (const line of stripped.text.split("\n")) {
     const trimmed = line.trim();
-    if (!trimmed.startsWith("from ")) continue;
+    // Qualified IEEE names in the expected signature need their pinned
+    // aliases. Take these only from the fresh emission, never the client.
+    if (!trimmed.startsWith("from ") && !F32_SPEC_IMPORTS.includes(trimmed)) continue;
     if (trimmed.includes("Rattle.core.specs.Lemmas.Auto")) continue;
     if (!seenImport.has(trimmed)) {
       seenImport.add(trimmed);

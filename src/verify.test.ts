@@ -79,6 +79,30 @@ for (const [kind, replacement, target, reason] of [
   }, 25_000);
 }
 
+test.if(hasAnTT)("strict verify checks an imported constant and an IEEE binder against the original signatures", () => {
+  const { dir, kernel, laws, receipt, run } = fixture();
+  writeFileSync(join(dir, "constants.bend"), "import Base\n\ndef one() -> Nat:\n  1n\n");
+  writeFileSync(kernel, "import Base\n\ndef slot() -> Nat:\n  1n\n\ndef gt_zero(x: F32) -> Bool:\n  F32.is_gt(x, 0.0)\n");
+  writeFileSync(laws, `import Base
+import ./rule.bend as K
+import ./constants.bend as C
+
+law imported:
+  {K.slot() == C.one() : Nat}
+
+law gt_zero_refl:
+  for +x: F32
+  {K.gt_zero(x) == K.gt_zero(x) : Bool}
+`);
+  const result = run();
+  expect(result.code, result.error).toBe(0);
+  const report: AssuranceV1 = JSON.parse(readFileSync(receipt, "utf8"));
+  expect(report.readBack.lawsCheckedBy).toEqual({ imported: "core", gt_zero_refl: "core" });
+  expect(report.antt.source).toMatchObject({ checkedSpec: true, checkedLaws: true });
+  expect(report.antt.laws).toMatchObject([{ name: "imported", status: "proved" }, { name: "gt_zero_refl", status: "proved" }]);
+  expect(report.antt.trust).toMatchObject({ cacheUsed: false, axioms: [], holes: 0 });
+}, 25_000);
+
 test("strict verify rejects a reader before running the prover and names the fallback", () => {
   const { kernel, laws, run, receipt } = fixture();
   writeFileSync(kernel, "import Base\n\ndef _keep(n: Nat) -> Nat:\n  n\n");
