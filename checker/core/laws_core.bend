@@ -244,6 +244,16 @@ def show_tpls(ts: List<&2, String>) -> String:
     case t <> Nil{}: cat(["~", t, ","])
     case t <> r: cat(["~", t, ", ", show_tpls(r)])
 
+type Instance is Data:
+  Templates{ts: List<&2, String>}
+  ListOf{pre: Sep, shared: Bool, gap: Sep, ty: String}
+def list_quant(shared: Bool) -> String:
+  Bool.pick(String, shared, "&2", "&1")
+def show_instance(i: Instance) -> String:
+  match i:
+    case Templates{ts}: show_tpls(ts)
+    case ListOf{pre, shared, gap, ty}: cat([show_sep(pre), list_quant(shared), ",", show_sep(gap), ty, ","])
+
 # Term and argument list nodes combined to avoid mutual recursion in Bend.
 type BT is Data:
   BVar{s: String}
@@ -252,7 +262,7 @@ type BT is Data:
   BSucc{x: BT}
   BCons{h: BT, s1: Sep, s2: Sep, t: BT}
   BCon{name: String, args: BT}
-  BCall{name: String, tpls: List<&2, String>, args: BT}
+  BCall{name: String, inst: Instance, args: BT}
   BList{items: BT}
   BTNil{}
   BTOne{pre: Sep, x: BT}
@@ -266,7 +276,7 @@ def show_bt(t: BT) -> String:
     case BSucc{x}: cat(["1n+", show_bt(x)])
     case BCons{h, s1, s2, tl}: cat([show_bt(h), show_sep(s1), "<>", show_sep(s2), show_bt(tl)])
     case BCon{name, args}: cat([name, "{", show_bt(args), "}"])
-    case BCall{name, tpls, args}: cat([name, "(", show_tpls(tpls), show_bt(args), ")"])
+    case BCall{name, inst, args}: cat([name, "(", show_instance(inst), show_bt(args), ")"])
     case BList{items}: cat(["[", show_bt(items), "]"])
     case BTNil{}: ""
     case BTOne{pre, x}: cat([show_sep(pre), show_bt(x)])
@@ -369,6 +379,11 @@ def is_bend_type(s: String) -> Bool:
       Bool.and(Bool.or(String.starts_with(r, "List<"), String.starts_with(r, "Maybe<")), is_type_rest(r))
     case SCon{c, r}: Bool.and(Char.is_alpha(c), is_type_rest(r))
 
+def instance_reads(name: String, i: Instance) -> Bool:
+  match i:
+    case Templates{ts}: are_bend_names(ts)
+    case ListOf{_, _, _, ty}: Bool.and(String.starts_with(name, "List."), is_bend_type(ty))
+
 def is_plain(s: String) -> Bool:
   match s:
     case SNil{}: True{}
@@ -403,7 +418,7 @@ def bt_reads(t: BT) -> Bool:
     case BSucc{+x}: Bool.and(is_atom(x), bt_reads(x))
     case BCons{+h, _, _, +tl}: Bool.and(Bool.and(is_atom(h), bt_reads(h)), Bool.and(Bool.not(are_items(tl)), bt_reads(tl)))
     case BCon{name, +args}: Bool.and(is_bend_name(name), Bool.and(are_items(args), bt_reads(args)))
-    case BCall{name, tpls, +args}: Bool.and(Bool.and(is_bend_name(name), are_bend_names(tpls)), Bool.and(are_items(args), bt_reads(args)))
+    case BCall{+name, inst, +args}: Bool.and(Bool.and(is_bend_name(name), instance_reads(name, inst)), Bool.and(are_items(args), bt_reads(args)))
     case BList{+items}: Bool.and(are_items(items), bt_reads(items))
     case BTNil{}: True{}
     case BTOne{_, +x}: Bool.and(Bool.not(are_items(x)), bt_reads(x))
@@ -656,6 +671,10 @@ def tpl_key(ts: List<&2, String>) -> String:
   match ts:
     case Nil{}: ""
     case t <> r: cat(["~", t, tpl_key(r)])
+def instance_key(i: Instance) -> String:
+  match i:
+    case Templates{ts}: tpl_key(ts)
+    case ListOf{_, shared, _, ty}: cat(["#", list_quant(shared), "#", ty_name(bend_type_of(ty))])
 def expected(ts: List<&2, Ty>) -> Ty:
   match ts:
     case Nil{}: Bad{}
@@ -683,8 +702,8 @@ def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>, +ts: List<&2, T
     case BCon{+name, args}:
       +ty = expected(ts)
       [bend_ctr(ops, ty, name, eval_bt(ops, args, env, bend_fields(ty, name)))]
-    case BCall{name, tpls, args}:
-      +key = String.append(name, tpl_key(tpls))
+    case BCall{name, inst, args}:
+      +key = String.append(name, instance_key(inst))
       [bend_call(ops, key, eval_bt(ops, args, env, bend_params(key)))]
     case BList{+items}:
       +ty = expected(ts)

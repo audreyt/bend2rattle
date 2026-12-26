@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { compiler } from "../book.ts";
+import { compiler, Source } from "../book.ts";
 import { roundtrip } from "../roundtrip.ts";
 import { checkLawsCore } from "./laws.ts";
 
@@ -14,6 +14,10 @@ interface Example {
   readonly kernel: string;
   readonly laws: string;
   readonly mutations: readonly (readonly [string, string, string])[];
+  readonly forgeries?: readonly {
+    readonly edits: readonly (readonly [string, string])[];
+    readonly rejectedAt: RegExp;
+  }[];
 }
 
 // Use the real translator, then alter only the target contract. In particular,
@@ -36,6 +40,18 @@ function example(name: string, input: Example) {
     expect(report.unread).toEqual([]);
     expect(report.outside).toEqual([]);
     expect(report.lawsCheckedBy, JSON.stringify(report.fallback)).toEqual({ claim: "core" });
+    for (const { edits, rejectedAt } of input.forgeries ?? []) {
+      const work = join(crate, "roundtrip");
+      let proof = readFileSync(join(work, "LawsCore.bend"), "utf8");
+      for (const [from, to] of edits) {
+        const changed = proof.replace(from, to);
+        expect(changed, from).not.toEqual(proof);
+        proof = changed;
+      }
+      const forged = join(work, "Forged.bend");
+      writeFileSync(forged, proof);
+      await expect(new Source(engine, kernel, laws).checkFile(forged)).rejects.toThrow(rejectedAt);
+    }
     const path = join(crate, "src/laws.rt");
     const honest = readFileSync(path, "utf8");
     for (const [label, from, to] of input.mutations) {
@@ -63,5 +79,60 @@ def accept(x: Inputs) -> Bool:
   mutations: [
     ["other payload under Some", "SomeBool false", "SomeBool true"],
     ["wrong empty list instance", "NilMaybeNat NilMaybeBool", "NilMaybeBool NilMaybeNat"],
+  ],
+});
+
+example("linear and shared list calls with distinct specializations", {
+  kernel: `type Item is Data:
+  Token{n: Nat}
+
+def size(xs: List<Nat>) -> Nat:
+  List.length(&1, Nat, xs)`,
+  laws: `  for a: List<Nat>
+  for b: List<Nat>
+  for +xs: +List<R.Item>
+  for +n: Nat
+  for fits: {List.take(&2, R.Item, xs, n) == xs : +List<R.Item>}
+  {List.length(&1, Nat, List.append(&1, Nat, a, b)) == List.length(&2, R.Item, List.append(&2, R.Item, xs, [R.Token{n}])) : Nat}`,
+  mutations: [
+    ["change linear append order", "List_append_Nat a b", "List_append_Nat b a"],
+    ["wrong length instance", "List_length_Nat (", "List_length_Item ("],
+    ["change shared element", "Token n", "Token 0"],
+    ["change take bound in hypothesis", "List_take_Item xs n", "List_take_Item xs 0"],
+  ],
+  forgeries: [
+    // Change the literal and the tree together: the text and parse proofs
+    // still hold, but the typed call in the hypothesis must no longer work.
+    {
+      edits: [
+        ['ListOf{Em{}, True{}, Sp{1n}, "R.Item"}', 'ListOf{Em{}, False{}, Sp{1n}, "R.Item"}'],
+        ["List.take(&2, R.Item", "List.take(&1, R.Item"],
+      ],
+      rejectedAt: /Location:\s+from_rattle_claim\b/,
+    },
+    {
+      edits: [
+        ['ListOf{Em{}, True{}, Sp{1n}, "R.Item"}', 'ListOf{Em{}, True{}, Sp{1n}, "Nat"}'],
+        ["List.take(&2, R.Item", "List.take(&2, Nat"],
+      ],
+      rejectedAt: /Location:\s+from_rattle_claim\b/,
+    },
+    {
+      edits: [["List.take(&2, K.Item, v0, v1)", "List.drop(&2, K.Item, v0, v1)"]],
+      rejectedAt: /Location:\s+real_from_rattle_claim\b/,
+    },
+  ],
+});
+
+example("nested list type arguments and a linear take", {
+  kernel: `def size(xs: List<&2, List<&2, Nat>>) -> Nat:
+  List.length(&2, List<&2, Nat>, xs)`,
+  laws: `  for +xs: List<&2, List<&2, Nat>>
+  for ys: List<&1, Bool>
+  for n: Nat
+  {R.size(List.append(&2, List<&2, Nat>, xs, [[]])) == List.length(&1, Bool, List.take(&1, Bool, ys, n)) : Nat}`,
+  mutations: [
+    ["drop an inner empty list", "ConListNat NilNat NilListNat", "NilListNat"],
+    ["change linear take", "List_take_Bool ys n", "List_take_Bool ys 1"],
   ],
 });

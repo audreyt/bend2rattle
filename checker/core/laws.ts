@@ -11,6 +11,7 @@ import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
+import { emitInstance, listInstance, qualifyInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
 import { isBendData } from "./spec.ts";
 import {
   containerTypes,
@@ -193,8 +194,6 @@ function quote(s: string): string {
 // 1. Whitespace-preserving ASTs & parsers for `src/laws.rt` and `LAWS.bend`
 // ===========================================================================
 
-type Sep = { readonly tag: "Em" } | { readonly tag: "Sp"; readonly n: number } | { readonly tag: "Nl"; readonly n: number };
-
 function sepFromWs(ws: string): Sep {
   if (ws === "") return { tag: "Em" };
   if (!ws.includes("\n")) {
@@ -331,7 +330,7 @@ type BT =
   | { readonly tag: "BSucc"; readonly x: BT }
   | { readonly tag: "BCons"; readonly h: BT; readonly s1: Sep; readonly s2: Sep; readonly t: BT }
   | { readonly tag: "BCon"; readonly name: string; readonly args: BT }
-  | { readonly tag: "BCall"; readonly name: string; readonly tpls: readonly string[]; readonly args: BT }
+  | { readonly tag: "BCall"; readonly name: string; readonly inst: Instance; readonly args: BT }
   | { readonly tag: "BList"; readonly items: BT }
   | { readonly tag: "BTNil" }
   | { readonly tag: "BTOne"; readonly pre: Sep; readonly x: BT }
@@ -371,6 +370,48 @@ class BendParser {
     if (!m) fallback(`expected Bend ident at ${this.i}`);
     this.i += m[0].length;
     return m[0];
+  }
+  // A closed type argument may itself contain quantities and commas.
+  takeType(): string {
+    const start = this.i;
+    if (this.peek() === "+") this.i++;
+    this.takeIdent();
+    if (this.peek() === "<") {
+      this.i++;
+      this.takeWs();
+      if (this.peek() === "&") {
+        if (!/^&[12]$/.test(this.peek(2))) fallback("unsupported type quantity");
+        this.i += 2;
+        this.expect(",");
+        this.takeWs();
+      }
+      this.takeType();
+      this.expect(">");
+    }
+    return this.s.slice(start, this.i);
+  }
+  parseInstance(name: string): Instance {
+    const start = this.i;
+    const pre = this.takeWs();
+    if (name.startsWith("List.") && this.peek() === "&") {
+      const q = this.peek(2);
+      if (q !== "&1" && q !== "&2") fallback("unsupported list quantity");
+      this.i += 2;
+      this.expect(",");
+      const gap = this.takeWs();
+      const ty = this.takeType();
+      this.expect(",");
+      return { tag: "ListOf", pre, q, gap, ty };
+    }
+    this.i = start;
+    const ts: string[] = [];
+    while (this.peek() === "~") {
+      this.i++;
+      ts.push(this.takeIdent());
+      this.expect(",");
+      if (this.peek(2) === " ~") this.i++;
+    }
+    return { tag: "Templates", ts };
   }
   parseBtList(endChar: string): BT {
     if (this.peek() === endChar) return { tag: "BTNil" };
@@ -435,16 +476,10 @@ class BendParser {
     }
     if (this.peek() === "(") {
       this.i++;
-      const tpls: string[] = [];
-      while (this.peek() === "~") {
-        this.i++;
-        tpls.push(this.takeIdent());
-        this.expect(",");
-        if (this.peek(2) === " ~") this.i++;
-      }
+      const inst = this.parseInstance(name);
       const args = this.parseBtList(")");
       this.expect(")");
-      return { tag: "BCall", name, tpls, args };
+      return { tag: "BCall", name, inst, args };
     }
     return { tag: "BVar", s: name };
   }
@@ -553,10 +588,7 @@ function showBt(t: BT): string {
     case "BSucc": return `1n+${showBt(t.x)}`;
     case "BCons": return showBt(t.h) + showSep(t.s1) + "<>" + showSep(t.s2) + showBt(t.t);
     case "BCon": return `${t.name}{${showBt(t.args)}}`;
-    case "BCall": {
-      const tpls = t.tpls.length ? t.tpls.map((x) => `~${x}`).join(", ") + "," : "";
-      return `${t.name}(${tpls}${showBt(t.args)})`;
-    }
+    case "BCall": return `${t.name}(${showInstance(t.inst, showSep)}${showBt(t.args)})`;
     case "BList": return `[${showBt(t.items)}]`;
     case "BTNil": return "";
     case "BTOne": return showSep(t.pre) + showBt(t.x);
@@ -593,7 +625,7 @@ function emitBt(t: BT): string {
     case "BSucc": return `BSucc{${emitBt(t.x)}}`;
     case "BCons": return `BCons{${emitBt(t.h)}, ${emitSep(t.s1)}, ${emitSep(t.s2)}, ${emitBt(t.t)}}`;
     case "BCon": return `BCon{${quote(t.name)}, ${emitBt(t.args)}}`;
-    case "BCall": return `BCall{${quote(t.name)}, [${t.tpls.map(quote).join(", ")}], ${emitBt(t.args)}}`;
+    case "BCall": return `BCall{${quote(t.name)}, ${emitInstance(t.inst, emitSep)}, ${emitBt(t.args)}}`;
     case "BList": return `BList{${emitBt(t.items)}}`;
     case "BTNil": return "BTNil{}";
     case "BTOne": return `BTOne{${emitSep(t.pre)}, ${emitBt(t.x)}}`;
@@ -772,6 +804,7 @@ const CORE_QUALIFIERS = new Set([
 
 function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
   const found = new Map<string, readonly string[]>();
+  const listCalls = new Map<string, Set<string>>();
   const annotations = new Set<string>();
   const checkQual = (s: string) => {
     for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
@@ -788,8 +821,22 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
       // cond omits the type argument. Ops only has monomorphic calls.
       if (t.name === "Bool.pick") fallback("polymorphic Bool.pick");
       checkQual(t.name);
-      for (const ty of t.tpls) checkQual(ty);
-      if (t.tpls.length) found.set(t.name, t.tpls);
+      switch (t.inst.tag) {
+        case "Templates":
+          for (const ty of t.inst.ts) checkQual(ty);
+          if (t.inst.ts.length) found.set(t.name, t.inst.ts);
+          break;
+        case "ListOf": {
+          checkQual(t.inst.ty);
+          annotations.add(t.inst.ty);
+          const list = `List<${t.inst.q}, ${t.inst.ty}>`;
+          annotations.add(list);
+          const calls = listCalls.get(t.name) ?? new Set<string>();
+          calls.add(list);
+          listCalls.set(t.name, calls);
+          break;
+        }
+      }
       visitBt(t.args);
     } else if (t.tag === "BSucc") visitBt(t.x);
     else if (t.tag === "BCons") { visitBt(t.h); visitBt(t.t); }
@@ -811,7 +858,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
-  return { tplCalls: found, annotations };
+  return { tplCalls: found, annotations, listCalls };
 }
 
 // ===========================================================================
@@ -1012,13 +1059,19 @@ function buildLawsCoreSource(
       }
     }
   }
-  const { tplCalls, annotations } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
+  const { tplCalls, annotations, listCalls } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
 
   // Keep the original spelling for the exact printer, but look up the
   // quantity Bend assigned to List<T>, +List<T> and explicit forms alike.
   const spellings = new Map<string, string>();
   for (const ty of annotations) {
     if (/^\+?(List|Maybe)</.test(ty)) spellings.set(ty, source.normalize(toK(ty), []));
+  }
+  for (const [name, fn] of catalog.functions) {
+    const calls = listCalls.get(fn.key);
+    if (!calls) continue;
+    const instance = listInstance(fn);
+    if (instance && [...calls].some((s) => spellings.get(s) === instance.list)) usedNames.add(name);
   }
 
   // Collect all AnTT types needed.
@@ -1338,7 +1391,15 @@ function buildLawsCoreSource(
     if (resolved?.fixed.size && resolved.key.startsWith("L:") && !helperDefs.has(bname)) {
       fallback(`specialised law helper ${bname}`);
     }
-    if (helperDefs.has(bname)) {
+    const instance = resolved && listInstance(resolved);
+    if (instance) {
+      const first = acodes[0];
+      const list = first && types.get(first);
+      const elem = list && list.elem && types.get(list.elem);
+      if (!list || list.kind !== "list" || list.el !== instance.list || !elem) reject(`wrong list instance for ${anttName}`);
+      bendKey = instance.key + elem.antt;
+      realExpr = instance.realExpr;
+    } else if (helperDefs.has(bname)) {
       bendKey = bname;
       realExpr = `L.${bname}`;
     } else if (bname === "String.eq" || bname === "String.is_empty" || bname in source.engine.base.tlds) {
@@ -2190,8 +2251,7 @@ function buildLawsCoreSource(
       case "BCon": return `${lawsAdts.has(t.name) || [...lawsAdts.values()].some((cs) => cs.includes(t.name)) ? `L.${t.name}` : toK(t.name)}{${qualBt(t.args)}}`;
       case "BCall": {
         const nm = helperDefs.has(t.name) ? `L.${t.name}` : toK(t.name);
-        const tpls = t.tpls.map((x) => `~${toK(x)}, `).join("");
-        return `${nm}(${tpls}${qualBt(t.args)})`;
+        return `${nm}(${qualifyInstance(t.inst, toK)}${qualBt(t.args)})`;
       }
       case "BList": return `[${qualBt(t.items)}]`;
       case "BTNil": return "";
@@ -2218,12 +2278,12 @@ function buildLawsCoreSource(
     const addField = (fld: string) => { const loc = fieldLoc.get(fld); if (loc) gs.add(loc.g); };
     const visitBt = (t: BT) => {
       if (t.tag === "BCall") {
-        const key = t.name + t.tpls.map((x) => `~${x}`).join("");
+        const key = t.name + (t.inst.tag === "Templates" ? t.inst.ts.map((x) => `~${x}`).join("") : "");
         for (const [pn, [bn]] of Object.entries(ANTT_PRIMS)) if (bn === key) addField(`p_${pn}`);
         if (key === "Nat.is_ge") addField("p_leb");
         if (key === "Nat.is_gt") addField("p_ltb");
         for (const [, [bn, , , fn]] of Object.entries(ANTT_OPS)) if (bn === key) addField(fn);
-        for (const f of funcs.values()) if (f.bendKey === key) addField(f.field);
+        for (const f of funcs.values()) if (f.bendKey === key || f.bendKey.startsWith(`${key}#`)) addField(f.field);
         visitBt(t.args);
       } else if (t.tag === "BSucc") { addField("o_add"); visitBt(t.x); }
       else if (t.tag === "BCons") { visitBt(t.h); visitBt(t.t); }
