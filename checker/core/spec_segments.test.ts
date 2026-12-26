@@ -118,3 +118,63 @@ def nested(b: Bool, c: Bool, x: U32) -> U32:
     expect(result.fallback).toEqual([]);
   });
 }, 30_000);
+
+test("Bend proves decimal Nat boundaries, arithmetic and comparisons, and rejects a forged jump", async () => {
+  await fixture(`def limit() -> Nat:
+  65536n
+
+def near(n: Nat) -> Bool:
+  Nat.is_lt(n, 40001n)
+
+def cost(n: Nat) -> Nat:
+  Nat.add(Nat.mul(n, 65537n), 40000n)
+
+def ceiling(n: Nat) -> Nat:
+  Nat.min(n, 65535n)
+`, async (kernel, dir, path) => {
+    const workDir = join(dir, "proof");
+    const good = await checkSpecCore(engine, kernel, dir, { workDir });
+    expect(good.errors, JSON.stringify(good.errors)).toEqual([]);
+    expect(good.wholeFileChecked).toBe(true);
+    expect(good.fallback).toEqual([]);
+    expect(good.checked.toSorted()).toEqual(["ceiling", "cost", "cost_fits", "limit", "near"]);
+    if (!good.proofFile) throw new Error("missing checked proof");
+    const proof = readFileSync(good.proofFile, "utf8");
+    const copy = join(workDir, "Forged.bend");
+    const wrong = proof.replace('literal_step(1n, 65535n, 65536n,', 'literal_step(2n, 65535n, 65536n,');
+    expect(wrong).not.toBe(proof);
+    writeFileSync(copy, wrong);
+    await expect(new Source(engine, kernel).checkFile(copy)).rejects.toThrow(/literal_65536/);
+    const honest = readFileSync(path, "utf8");
+    for (const n of [40001, 65536, 65537]) {
+      const changed = honest.replace(String(n), String(n + 1));
+      expect(changed).not.toBe(honest);
+      writeFileSync(path, changed);
+      const bad = await checkSpecCore(engine, kernel, dir);
+      expect(bad.wholeFileChecked).toBe(false);
+      expect(bad.errors).not.toEqual([]);
+    }
+  });
+}, 30_000);
+
+test("a literal beyond the proof budget and its callers are not core; a changed value is refused", async () => {
+  await fixture(`def boundary() -> Nat:
+  1048576n
+
+def beyond() -> Nat:
+  1048577n
+
+def inherited() -> Nat:
+  beyond()
+`, async (kernel, dir, path) => {
+    const report = await roundtrip(engine, kernel, dir);
+    expect(report.unread, JSON.stringify(report.unread)).toEqual([]);
+    expect(report.checkedBy).toEqual({ boundary: "core", beyond: "reader", inherited: "reader" });
+    expect(report.confirmed).toBe(3);
+    const honest = readFileSync(path, "utf8");
+    const changed = honest.replace("1048577", "1048578");
+    expect(changed).not.toBe(honest);
+    writeFileSync(path, changed);
+    expect((await roundtrip(engine, kernel, dir)).unread).not.toEqual([]);
+  });
+}, 45_000);

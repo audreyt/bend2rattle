@@ -50,7 +50,8 @@ import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range
 import { Guards } from "./guard_proofs.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { segment, segmentCoverage, segmentProofs } from "./spec_segments.ts";
-import { smallChoices } from "./spec_numbers.ts";
+import { binaryResult, smallChoices } from "./spec_numbers.ts";
+import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
 import { decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
@@ -1648,6 +1649,14 @@ def nat_mod_to_bin(a, b):
     Equal.cong(B.Bin, Nat, k => B.bin_to_nat(k), B.bin_mod(B.nat_to_bin(a), B.nat_to_bin(b)), B.nat_to_bin(Nat.mod(a, b)),
       Equal.sym(B.Bin, B.nat_to_bin(Nat.mod(a, b)), B.bin_mod(B.nat_to_bin(a), B.nat_to_bin(b)), BL.bin_mod_nat(a, b))),
     BL.bin_to_nat_nat_to_bin(Nat.mod(a, b)))
+
+def nat_min_to_bin(+a: Nat, +b: Nat) -> {B.bin_to_nat(B.bin_min(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.min(a, b) : Nat}:
+  %BL.bin_min_nat(a, b) : {B.bin_to_nat(_) == Nat.min(a, b) : Nat}
+  BL.bin_to_nat_nat_to_bin(Nat.min(a, b))
+
+def nat_max_to_bin(+a: Nat, +b: Nat) -> {B.bin_to_nat(B.bin_max(B.nat_to_bin(a), B.nat_to_bin(b))) == Nat.max(a, b) : Nat}:
+  %BL.bin_max_nat(a, b) : {B.bin_to_nat(_) == Nat.max(a, b) : Nat}
+  BL.bin_to_nat_nat_to_bin(Nat.max(a, b))
 
 def word_bit_diff(d: Nat, n: Nat, a: Word(n), b: Word(n)) -> Bool:
   match d n:
@@ -3765,7 +3774,7 @@ function rewriteRhsSteps(
         const [, [pickA, pickC, pickT, pickF], afterPick] = pickCall;
         // p_cond chooses in Nat when both branch values are Num. A binary
         // comparison in the condition alone does not change that choice.
-        if (encFn === "B.nat_to_bin" && !/\b(?:U32\.to_nat|B\.bin_to_nat)\(|\b\d{5,}n\b/.test(`${pickT}, ${pickF}`)) continue;
+        if (encFn === "B.nat_to_bin" && !binaryResult(pickT ?? "", isCalledCrateFn) && !binaryResult(pickF ?? "", isCalledCrateFn)) continue;
         const after = afterPick.slice(1);
         steps.push(`%pick(${pickA}, ${elTy}, ${pickC}, ${encFn}, ${pickT}, ${pickF}) : ${makeMotive(`${before}_${after}`)}`);
         const tExp = tyCode ? expandEncPattern(bendTy, tyCode, pickT!, typeByCode, typeByAnTT) : `${encFn}(${pickT})`;
@@ -3793,8 +3802,11 @@ function rewriteRhsSteps(
       ["Nat.mul", "B.bin_mul", "BL.bin_mul_nat"],
       ["Nat.div", "B.bin_div", "BL.bin_div_nat"],
       ["Nat.mod", "B.bin_mod", "BL.bin_mod_nat"],
+      ["Nat.min", "B.bin_min", "BL.bin_min_nat"],
+      ["Nat.max", "B.bin_max", "BL.bin_max_nat"],
     ];
     for (const [natOp, binOp, lemName] of natToBinHoms) {
+      if (isCalledCrateFn(natOp)) continue;
       let pos = 0;
       while (true) {
         const idx = rhs.indexOf(`B.nat_to_bin(${natOp}(`, pos);
@@ -3802,7 +3814,7 @@ function rewriteRhsSteps(
         const inner = findCall(rhs.slice(idx + "B.nat_to_bin(".length), natOp);
         if (!inner || inner[1].length !== 2 || !inner[2].startsWith(")")) { pos = idx + 1; continue; }
         const [a, bArg] = inner[1] as [string, string];
-        if (!a.includes("U32.to_nat(") && !bArg.includes("U32.to_nat(") && !a.includes("B.bin_to_nat(") && !bArg.includes("B.bin_to_nat(") && !/\b\d{5,}n\b/.test(a) && !/\b\d{5,}n\b/.test(bArg)) { pos = idx + 1; continue; }
+        if (!binaryResult(a, isCalledCrateFn) && !binaryResult(bArg, isCalledCrateFn)) { pos = idx + 1; continue; }
         const before = rhs.slice(0, idx);
         const after = inner[2].slice(1);
         const orig = `B.nat_to_bin(${natOp}(${a}, ${bArg}))`;
@@ -3954,7 +3966,24 @@ function rewriteRhsSteps(
     }
 
     // Lift `B.bin_to_nat` (and five-digit Nat literals parsed as `Big`) out of `Nat` arithmetic & comparisons.
+    for (const op of ["min", "max"]) {
+      const head = `Nat.${op}`;
+      if (isCalledCrateFn(head)) continue;
+      let pos = 0;
+      while (true) {
+        const hit = findCall(rhs.slice(pos), head);
+        if (!hit || hit[1].length !== 2) break;
+        const [prefix, [a, b], after] = hit;
+        const before = rhs.slice(0, pos) + prefix;
+        if (a && b && (/^\d{5,}n$/.test(a) || /^\d{5,}n$/.test(b))) {
+          steps.push(`%nat_${op}_to_bin(${a}, ${b}) : ${makeMotive(`${before}_${after}`)}`);
+          rhs = `${before}B.bin_to_nat(B.bin_${op}(B.nat_to_bin(${a}), B.nat_to_bin(${b})))${after}`;
+          pos = 0;
+        } else pos = before.length + head.length + 1;
+      }
+    }
     for (const [natOp, binOp, lemL, lemR, lemBB, lemNN] of natBinArith) {
+      if (isCalledCrateFn(natOp)) continue;
       let pos = 0;
       while (true) {
         const hit = findCall(rhs.slice(pos), natOp);
@@ -4277,7 +4306,8 @@ function rewriteRhsSteps(
     if (rhs !== prevRhs) outerChanged = true;
   }
 
-  return smallChoices(rhs, findCall, (proof, context) => steps.push(`%${proof} : ${makeMotive(context)}`));
+  const rewrite = (proof: string, context: string) => steps.push(`%${proof} : ${makeMotive(context)}`);
+  return rewriteLiterals(smallChoices(rhs, findCall, rewrite), rewrite);
 }
 
 function extractLivePatterns(f: FnEntry, allPats: string[]): string[] {
@@ -4730,7 +4760,7 @@ function buildCaseProof(
     }
 
     const rhsSteps: string[] = [];
-    if (curLeft && b.body !== "{==}") {
+    if (curLeft && (b.body !== "{==}" || /\b\d{5,}n\b/.test(curRight))) {
       rhsSteps.push(
         `%sym(${curResultBend}, ${curLeft}, ${curRight}, ${b.law}(${curVars.join(", ")})) : {__LHS__ == Ok{${outResCode}{}, ${wrapRes("_")}} : Val}`,
       );
@@ -5326,6 +5356,7 @@ export async function checkSpecCore(
       hints = new Catalog(source, spec, rows);
       hints.models.delete(unpackName);
     }
+    const literals = new LiteralProofs();
     const known = new Map<string, BackLaw[]>();
     for (const f of fns) {
       const catFn = catalog.functions.get(f.antt)!;
@@ -5343,12 +5374,7 @@ export async function checkSpecCore(
         if (laws.length > 300 && laws.some((bl) => bl.binders.some((v) => wordWidthOf(v.type) !== null))) {
           return await runWholeFileOnly(`large Word bit-split table (${laws.length} cases in ${f.antt})`);
         }
-        if (laws.some((bl) => {
-          const ms = [...bl.right.matchAll(/\b(\d{5,})n\b/g)];
-          return ms.some((m) => BigInt(m[1]!) > 40_000n);
-        })) {
-          return await runWholeFileOnly(`large unary Nat literal in Bend source (${f.antt})`);
-        }
+        for (const law of laws) literals.include(law.right, f.antt);
         const defAst = defsByName.get(f.antt);
         if (
           defAst &&
@@ -5405,7 +5431,14 @@ export async function checkSpecCore(
       fns.some((f) => (defsByName.get(f.antt)?.eqs ?? []).some((eq) => findLargeNumeral(eq.r, 9_999n) !== null)) ||
       lits.some((l) => l.resCode === "Big");
     const usesWordHelper = unpackName !== null || packName !== null;
-    const usesBin = usesU32 || usesChar || hasLargeNum || usesWordHelper || f32 !== undefined;
+    let literalProofs: string;
+    try {
+      literalProofs = literals.emit();
+    } catch (e) {
+      if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
+      throw e;
+    }
+    const usesBin = usesU32 || usesChar || hasLargeNum || usesWordHelper || f32 !== undefined || !!literalProofs;
     const needU32Lemmas = usesBin;
 
     let tableRendered: ReturnType<typeof renderTable>;
@@ -5457,6 +5490,7 @@ export async function checkSpecCore(
       RULE,
       CORE_LEMMAS,
       needU32Lemmas ? CORE_BIN_LEMMAS : "",
+      literalProofs,
       f32 ? F32_LEMMAS : "",
       mirrorLemmasText,
       allBackLawText,

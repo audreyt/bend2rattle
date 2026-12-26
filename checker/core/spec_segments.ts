@@ -4,6 +4,7 @@
 import type { Catalog } from "../catalog.ts";
 import { reject } from "../source.ts";
 import { TAKEN_APART } from "./f32.ts";
+import { expensiveLiterals } from "./spec_literals.ts";
 import {
   bendList, collectDefs, collectTreeNames, emitTrieHelper, MAX_CORE_SPEC_BYTES,
   quote, type SpecFileAst,
@@ -21,10 +22,11 @@ export interface Segment {
 export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segment | undefined {
   const large = bytes > MAX_CORE_SPEC_BYTES;
   const bits = [...catalog.models].filter(([, model]) => model === "bits").map(([name]) => name);
-  if (!large && !bits.length) return { file: sf, omitted: new Set(), reason: "" };
   if (bytes > 2 * MAX_CORE_SPEC_BYTES) return;
   const defs = collectDefs(sf);
   if (large && defs.some(d => d.name.startsWith("lit_"))) return;
+  const expensive = expensiveLiterals(catalog, defs);
+  if (!large && !bits.length && !expensive.length) return { file: sf, omitted: new Set(), reason: "" };
 
   const users = new Map<string, Set<string>>();
   const edge = (from: string, to: string) => {
@@ -60,6 +62,7 @@ export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segme
     }
   };
   for (const name of bits) cut(name);
+  for (const name of expensive) cut(name);
   // Prefer removing a single large payload over many unrelated small ones.
   for (const [name] of [...weights].sort((a, b) => b[1] - a[1])) {
     if (remaining <= MAX_CORE_SPEC_BYTES) break;
@@ -69,7 +72,8 @@ export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segme
   if (remaining > MAX_CORE_SPEC_BYTES || !functions.some(n => !omitted.has(n)) || !functions.some(n => omitted.has(n))) return;
   const file = { imports: sf.imports, items: sf.items.filter(it => it.k !== "IDef" || !omitted.has(it.d.name)) };
   if (collectDefs(file).some(d => omitted.has(d.name))) return;
-  return { file, omitted, reason: bits.length ? TAKEN_APART : "the specification is too large for the core" };
+  const reason = bits.length ? TAKEN_APART : expensive.length ? "large Nat proof budget" : "the specification is too large for the core";
+  return { file, omitted, reason };
 }
 
 // The very same Boolean function selects the declarations and forbids

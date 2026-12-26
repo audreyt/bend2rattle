@@ -1,3 +1,17 @@
+import { splitCommas } from "./spec_common.ts";
+
+// A primitive propagates Big from its operands. A table call, in contrast,
+// decodes the operands and returns the declared type. Searching for a large
+// numeral anywhere inside that call would lift the caller's arithmetic too.
+export function binaryResult(expression: string, mapped: (callee: string) => boolean): boolean {
+  if (/^\d{5,}n$/.test(expression) || expression.startsWith("B.bin_to_nat(")) return true;
+  const m = /^(Nat\.(?:add|sub|mul|div|mod|min|max)|U32\.to_nat|Bool\.pick)\((.*)\)$/.exec(expression);
+  if (!m || !m[1] || !m[2] || mapped(m[1])) return false;
+  if (m[1] === "U32.to_nat") return true;
+  const args = splitCommas(m[2]);
+  return args.slice(m[1] === "Bool.pick" ? 2 : 0).some(x => binaryResult(x, mapped));
+}
+
 // parse_num returns Num for up to four digits. A subtree choosing between
 // such literals stays a Nat even inside an expression that returns U32.
 // Rejoin those choices after lowering U32 operations. Bend checks the two
