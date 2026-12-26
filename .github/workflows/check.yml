@@ -46,8 +46,8 @@ jobs:
         env:
           MATHLIB_NO_CACHE_ON_UPDATE: "1"
         run: |
-          bun src/cli.ts lean --kernel examples/transfer/kernel.bend \
-            --laws examples/transfer/LAWS.bend --proof examples/transfer/PROOF.bend \
+          bun src/cli.ts lean --kernel examples/transfer/batch.bend \
+            --laws examples/transfer/BatchLaws.bend \
             --out examples/generated-transfer --check
           cd examples/lean-mathlib
           lake exe cache get Mathlib.Algebra.BigOperators.Group.Finset.Basic

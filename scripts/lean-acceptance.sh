@@ -775,6 +775,17 @@ verify_transfer_receipt() {
   ' "$1" "$2"
 }
 json_out="$work/transfer_json"
+run_b2r "$B2R_TIMEOUT" "req_failed_receipt" --json --kernel "$work/missing.bend" --out "$work/not-emitted"
+if [[ $LAST_RC -ne 2 || -e "$work/not-emitted" ]] || ! bun -e '
+  const r = await Bun.file(process.argv[1]).json();
+  if (r.ok !== false || r.claims?.leanElaborated !== false ||
+      r.claims?.axiomsChecked !== false || !r.note.startsWith("No successful Lean verification"))
+    throw Error("failure receipt must not claim success");
+' "$LAST_OUT"; then
+  fail_req "req_failed_receipt" "misleading failure receipt or unexpected output" "$LAST_OUT"
+else
+  pass_req "req_failed_receipt" "no verification claim on failed input"
+fi
 run_b2r "$B2R_TIMEOUT" "req_transfer_json_emit" \
   --kernel "$REPO_ROOT/examples/transfer/kernel.bend" \
   --laws "$REPO_ROOT/examples/transfer/LAWS.bend" \

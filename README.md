@@ -32,9 +32,9 @@ handwritten copy of `transfer`.
 
 **Already using Lean?** [`b2r lean`](docs/lean.md) generates a Lake library
 and checks the law with Lean 4.37.1. A separate Mathlib project imports the
-result and proves that a whole batch preserves the total. The example also
-shows why a theorem about the total alone cannot tell you whether any
-money moved.
+result and proves that a whole batch preserves the total. Run the
+[same Bend batch on Metal or CUDA](docs/lean.md#run-the-same-batch-on-metal-or-cuda)
+to check both balances. The total alone cannot tell you whether any money moved.
 
 Translation and read-back run on **macOS and Linux** (ARM64 or x86-64)
 and **Windows 11** (tested on ARM64 with x64 Bun). Standalone AnTT proofs

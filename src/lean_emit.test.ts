@@ -514,6 +514,34 @@ law sub_add_without_hyp_is_false:
     );
   });
 
+  test("matches is syntax, even when the neutral local is already taken", async () => {
+    await withTempBend({
+      "kernel.bend": `import Base
+
+def compare_bits(matches: Bool, v: Bool) -> Bool:
+  Bool.and(matches, v)
+`,
+      "LAWS.bend": `import Base
+import ./kernel.bend as K
+
+law gate_ok:
+  for +matches: Bool
+  for +v: Bool
+  {K.compare_bits(matches, v) == Bool.and(matches, v) : Bool}
+`,
+    }, async (dir) => {
+      const ir = await loadIr({
+        kernelPath: join(dir, "kernel.bend"),
+        lawsPath: join(dir, "LAWS.bend"),
+        allowUnprovedLaws: true,
+        structural: true,
+      });
+      const lean = emitLean(ir);
+      const thms = assertLeanModuleHygiene(lean, 1);
+      assertLeanProvesCleanly(lean, thms);
+    });
+  });
+
   test("neutral safe names handle reserved Lean keywords, audit words, and duplicate ADT names", async () => {
     await withTempBend(
       {

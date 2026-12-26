@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,8 +10,8 @@ import { parseExprTree, renderTree } from "./spec_common.ts";
 const REPO = resolve(import.meta.dir, "../..");
 const engine = await compiler();
 
-/** The honest proof file of a kernel, and a way to ask Bend about a changed copy of it. */
-async function withProof(kernelCode: string, check: typeof checkSpecCore, fn: (proof: string, ask: (file: string) => Promise<void>) => Promise<void>) {
+/** Generate and check the unmodified proof before posing additional queries. */
+async function prepareProof(kernelCode: string, check: typeof checkSpecCore) {
   const root = mkdtempSync(join(tmpdir(), "b2r-core-ranges-"));
   try {
     const [kernel, crate, workDir] = [join(root, "numbers.bend"), join(root, "crate"), join(root, "work")];
@@ -23,13 +23,27 @@ async function withProof(kernelCode: string, check: typeof checkSpecCore, fn: (p
     const honest = await check(engine, kernel, crate, { workDir });
     expect(honest.errors).toEqual([]);
     expect(honest.fallback).toEqual([]);
-    await fn(readFileSync(honest.proofFile!, "utf8"), async (file) => {
+    const ask = async (file: string) => {
       const path = join(workDir, "Asked.bend");
       writeFileSync(path, file);
       await new Source(engine, kernel).checkFile(path);
-    });
-  } finally {
+    };
+    return {
+      proof: readFileSync(honest.proofFile!, "utf8"), ask,
+      dispose: () => rmSync(root, { recursive: true, force: true }),
+    };
+  } catch (e) {
     rmSync(root, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+async function withProof(kernelCode: string, check: typeof checkSpecCore, fn: (proof: string, ask: (file: string) => Promise<void>) => Promise<void>) {
+  const fixture = await prepareProof(kernelCode, check);
+  try {
+    await fn(fixture.proof, fixture.ask);
+  } finally {
+    fixture.dispose();
   }
 }
 
@@ -188,11 +202,16 @@ def one() -> Nat:
   });
 }, 60_000);
 
-test("unpacking a U32 takes a Nat width but only a 32-bit value", async () => {
-  await withProof(`def larger(a: U32, b: U32) -> U32:
+describe("unpacking a U32", () => {
+  let fixture: Awaited<ReturnType<typeof prepareProof>>;
+  beforeAll(async () => {
+    fixture = await prepareProof(`def larger(a: U32, b: U32) -> U32:
   U32.max(a, b)
-`, checkSpecCore, async (proof, ask) => {
-    await ask(proof + answers([
+`, checkSpecCore);
+  });
+  afterAll(() => fixture?.dispose());
+  test("takes a Nat width but only a 32-bit value", async () => {
+    await fixture.ask(fixture.proof + answers([
       [true, "larger a b", "(U32_to_word (32) (4294967295))"],
       [false, "larger a b", "(U32_to_word (32) (4294967296))"],
     ]));

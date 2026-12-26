@@ -1136,7 +1136,9 @@ export async function leanCli(argv: string[]): Promise<number> {
       elapsedSec: (performance.now() - t0) / 1000,
       error: failure.message,
       ...(failure.hint ? { hint: failure.hint } : {}),
-      note: LEAN_NOTE,
+      note: elaboratedOk
+        ? "Lean checked the fresh source, but the requested operation failed. See the error and claims."
+        : "No successful Lean verification. See the error and claims.",
     });
   }
 }

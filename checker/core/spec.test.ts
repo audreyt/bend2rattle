@@ -865,6 +865,34 @@ def flip(d: Nat, m: Nat) -> Nat:
   });
 }, 30_000);
 
+test("correct equations do not excuse an unproved oversized specification", async () => {
+  const kernel = `import Base\n\ndef text() -> String:\n  "${"abcdefghij".repeat(600)}"\n`;
+  await withInlineCrate("large_bad_import", kernel, async (dir, path) => {
+    const specPath = join(dir, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    // A foreign module is refused by the reader itself. Swapping two
+    // otherwise permitted names needs the independent imports_ok proof.
+    const foreign = spec.replace("from RattleGenerated.Prelude use", "from Other.Prelude use");
+    expect(foreign).not.toBe(spec);
+    writeFileSync(specPath, foreign);
+    const { roundtrip } = await import("../roundtrip.ts");
+    const early = await roundtrip(engine, path, dir);
+    expect(early.confirmed).toBe(0);
+    expect(early.unread.length).toBeGreaterThan(0);
+    const tampered = spec.replace("Bool, List, None", "List, Bool, None");
+    expect(tampered).not.toBe(spec);
+    expect(Buffer.byteLength(tampered)).toBeGreaterThan(100_000);
+    writeFileSync(specPath, tampered);
+    const phases: string[] = [];
+    const report = await roundtrip(engine, path, dir, { progress: p => phases.push(p) });
+    expect(phases).toContain("text");
+    expect(phases.indexOf("effects core")).toBeGreaterThan(phases.indexOf("text"));
+    expect(report.confirmed).toBe(0);
+    expect(report.unread.some(x => x.name === "whole-file")).toBe(true);
+    expect(readFileSync(join(dir, "roundtrip/Back.bend"), "utf8")).toStartWith("# Unconfirmed:");
+  });
+}, 10_000);
+
 test("bails out of core on specifications over 50 KB instead of timing out in whole-file proofs", async () => {
   const big = "abcdefghij".repeat(600);
   const kernel = `import Base

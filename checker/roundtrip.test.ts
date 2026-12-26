@@ -195,8 +195,9 @@ test("a law and its translation follow from each other", async () => {
   expect(back).toContain("given(L.Digit{v, digit_small})");
 });
 
-test("notices any difference between a law and its translation", async () => {
-  for (const [law, from, to] of [
+// Each mutation loads and verifies a fresh crate. Keep a separate deadline
+// and diagnostic for each one, even when an earlier mutation fails.
+for (const [law, from, to] of [
     ["named", " → n ≢ 3", ""],
     ["named", "n ≢ 3 →", "n ≢ 3 → b ≡ true →"],
     ["named", "ltb n 10", "ltb n 11"],
@@ -211,14 +212,15 @@ test("notices any difference between a law and its translation", async () => {
     ["computed", "false 3", "false 4"],
     ["computed", "specs.pick false 3", "0"],
   ] as const) {
+  test(`notices any difference between a law and its translation: ${law}, ${from} → ${to}`, async () => {
     const right = { named, inside, computed };
     const wrong = right[law].replace(from, to);
     expect(wrong).not.toBe(right[law]);
     const { report } = await readLaws({ ...right, [law]: wrong });
     expect(report.unread.map((p) => p.name)).toEqual([`law ${law}`]);
     expect(report.laws).toBe(2);
-  }
-});
+  });
+}
 
 test("no law can be left out, or be about something else", async () => {
   expect((await readLaws({ named, computed })).report.unread.map((p) => p.name)).toEqual(["law inside"]);

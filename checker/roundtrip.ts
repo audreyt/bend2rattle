@@ -12,7 +12,7 @@ import { crateName } from "./crate.ts";
 import { checkEffectsCore, type EffectsCoreResult } from "./core/effects_core.ts";
 import { checkLawsCore, type CoreLawsResult } from "./core/laws.ts";
 import { checkSpecCore } from "./core/spec.ts";
-import { readerStringHelpersOk } from "./core/spec_common.ts";
+import { MAX_CORE_SPEC_BYTES, readerStringHelpersOk } from "./core/spec_common.ts";
 import { checkGuards } from "./guards.ts";
 import { LawLimitVerifier, LIMIT_IMPORTS } from "./law_limits.ts";
 import { checkPredicate, readLaw } from "./laws.ts";
@@ -797,6 +797,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     if (c.functions.size) report.checkedBy = {};
     let coreConfirmedAll = false;
     let coreProofFile: string | undefined;
+    let pendingSyntax: (() => Promise<EffectsCoreResult>) | undefined;
     const hasPolySpecs = Boolean(spec.dataParams?.size) || Boolean(spec.predicates?.size) || [...spec.defs.values()].some((d) => d.typeParams?.length);
     const hasImports = /^from |^use /m.test(text);
     if (hasImports && hasPolySpecs && !readerStringHelpersOk(text)) {
@@ -812,18 +813,26 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       });
       let syntaxChecked = coreSpec.wholeFileChecked;
       if (!coreSpec.errors.length && !coreSpec.outside.length && coreSpec.fallback.length) {
-        progress?.("effects core");
-        const effSpec = await checkEffectsCore(engine, kernel, out, {
+        const checkEffects = () => checkEffectsCore(engine, kernel, out, {
           lawsPath: laws,
           workDir: dirname(back),
           wholeFileAlreadyChecked: coreSpec.wholeFileChecked,
           preloaded: { read, manifest, rows, specText: text, spec, source, catalog: new Catalog(source, spec, rows) },
         });
-        syntaxChecked ||= effSpec.wholeFileChecked;
-        if (effSpec.errors.length || effSpec.outside.length || (effSpec.wholeFileChecked && !effSpec.fallback.length && effSpec.checked.length)) {
-          coreSpec = effSpec;
-        } else if (effSpec.fallback.length && !effSpec.fallback.every((p) => /U32 wrap|Word|F32 float/.test(p.reason))) {
-          coreSpec = effSpec;
+        // Above both cores' shared size limit, effects can only check syntax.
+        // Try the reader equations first: a counterexample already rejects
+        // the crate. Never publish a proof before discharging the syntax gate.
+        if (!syntaxChecked && Buffer.byteLength(text) > MAX_CORE_SPEC_BYTES) {
+          pendingSyntax = checkEffects;
+        } else {
+          progress?.("effects core");
+          const effSpec = await checkEffects();
+          syntaxChecked ||= effSpec.wholeFileChecked;
+          if (effSpec.errors.length || effSpec.outside.length || (effSpec.wholeFileChecked && !effSpec.fallback.length && effSpec.checked.length)) {
+            coreSpec = effSpec;
+          } else if (effSpec.fallback.length && !effSpec.fallback.every((p) => /U32 wrap|Word|F32 float/.test(p.reason))) {
+            coreSpec = effSpec;
+          }
         }
       }
       if (coreSpec.errors.length) {
@@ -836,7 +845,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
           const fn = c.functions.get(p.name);
           if (fn) outsideKeys.set(fn.key, c.source.name(fn.key));
         }
-      } else if (!syntaxChecked && ![...spec.defs.keys(), ...spec.guards.keys()].some((name) => name.startsWith("_"))) {
+      } else if (!syntaxChecked && !pendingSyntax && ![...spec.defs.keys(), ...spec.guards.keys()].some((name) => name.startsWith("_"))) {
         // A preferred diagnostic can come from the first core even when
         // the second proved syntax. Never infer a proof from that reason.
         report.unread.push({ name: "whole-file", reason: "neither core checked the whole specification" });
@@ -910,6 +919,22 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         } else {
           incomplete.add(fn.key);
         }
+      }
+    }
+    if (pendingSyntax) {
+      if (!report.unread.length) {
+        progress?.("effects core");
+        const result = await pendingSyntax();
+        report.unread.push(...result.errors);
+        if (!result.wholeFileChecked || result.outside.length) {
+          report.unread.push({ name: "whole-file", reason: "missing whole-file proof for oversized specification" });
+        }
+      }
+      if (report.unread.length) {
+        report.confirmed = 0;
+        delete report.checkedBy;
+        writeFileSync(back, "# Unconfirmed: oversized specification failed verification\n");
+        return report;
       }
     }
     const outsideDeps = new Map(outsideKeys);

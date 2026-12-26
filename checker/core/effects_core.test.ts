@@ -184,7 +184,7 @@ def probe(f: F, x: Nat) -> Nat:
   });
 });
 
-test("verifies IO.try, File.open, and Hidden across IO, and refuses mutated IO.try halt", async () => {
+test("verifies IO.try and refuses mutated IO.try halt", async () => {
   const tryKernel = `import Base
 
 def probe(x0: IO(Result<&1, &1, Pair(U32, String), Nat>)) -> IO(Nat):
@@ -206,7 +206,9 @@ def probe(x0: IO(Result<&1, &1, Pair(U32, String), Nat>)) -> IO(Nat):
     const r = await checkEffectsCore(engine, kernelPath, crateDir);
     expect(r.errors.length).toBeGreaterThan(0);
   });
+});
 
+test("verifies File.open across IO", async () => {
   const fileKernel = `import Base
 
 def probe(x0: String, x1: String) -> IO(Result<&1, &1, Pair(U32, String), File>):
@@ -219,6 +221,9 @@ def probe(x0: String, x1: String) -> IO(Result<&1, &1, Pair(U32, String), File>)
     expect(honest.errors).toEqual([]);
   });
 
+});
+
+test("verifies Hidden across IO", async () => {
   const hiddenKernel = `import Base
 
 type Pack is Type:

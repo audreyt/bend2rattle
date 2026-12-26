@@ -48,7 +48,7 @@ const LEAN_RESERVED: ReadonlySet<string> = new Set([
   "catch", "class", "coinductive", "def", "deriving", "do", "elab", "else",
   "end", "example", "export", "extends", "extern", "for", "from", "fun",
   "have", "hiding", "if", "import", "in", "inductive", "infix", "infixl",
-  "infixr", "instance", "is", "let", "local", "macro", "macro_rules", "match",
+  "infixr", "instance", "is", "let", "local", "macro", "macro_rules", "match", "matches",
   "meta", "mutual", "namespace", "nomatch", "noncomputable", "notation", "of",
   "on", "opaque", "open", "partial", "postfix", "prefix", "prelude", "private",
   "protected", "rec", "renaming", "return", "scoped", "section", "set_option",

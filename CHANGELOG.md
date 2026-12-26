@@ -19,7 +19,10 @@ translation and a deliberate change that does not.
   prove those laws.
 * `b2r lean` checks a generated Lean 4.37.1 library and reports the axioms
   used by its theorems. The library imports only `Std`. A separate Mathlib
-  client uses its transfer theorem to prove conservation for a batch.
+  client uses its transfer theorem to prove conservation for a batch
+  and for the binary tree that Bend sends to a GPU with `!`. We checked
+  the balances of 16,384 transfers on Metal, CUDA and CPU. The proof is
+  about the Lean functions, not execution on any of those devices.
   Start with `Nat`, `Bool`, pairs and monomorphic data types. Lists,
   strings, machine words, floats and IO are not supported by this backend.
 * A transfer that does nothing still preserves the total. A separate
