@@ -1,5 +1,5 @@
 import { expect, onTestFinished, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extractIrModule } from "./ir.ts";
@@ -128,6 +128,36 @@ test("Lean rejects restarting the suffix from the initial state", async () => {
   const stale = laws.replace("K.scan(ys, K.finish(K.scan(xs, s)))", "K.scan(ys, s)");
   const lean = await translate(instrument, stale);
   await expect(checkLean(lean, 2)).rejects.toThrow(/law_split_stream.*sorryAx|unsolved goals/);
+}, 30_000);
+
+const fixture = join(import.meta.dir, "..", "scripts", "lean-fixtures", "stateful");
+const requests = readFileSync(join(fixture, "kernel.bend"), "utf8");
+const [imports, ...clauses] = readFileSync(join(fixture, "LAWS.bend"), "utf8").split(/(?=^law )/m);
+const split = "law_split_requests";
+const length = "law_one_reply_per_request";
+const pair = clauses.slice(-2);
+
+for (const [label, selected, count, expected] of [
+  ["append alone", pair.slice(0, 1), 1, [split]],
+  ["length alone", pair.slice(1), 1, [length]],
+  ["append then length", pair, 2, [split, length]],
+  ["both after seven scalar laws", clauses, 9, [split, length]],
+] as const) {
+  test(`Request to Reply history: ${label}`, async () => {
+    const lean = await translate(requests, [imports, ...selected].join(""));
+    const result = await checkLean(lean, count);
+    expect(result.checked).toBe(count);
+    const theorems = [...lean.matchAll(/^theorem (\w+)/gm)].map((m) => m[1]);
+    expect(theorems.slice(-2)).toEqual([...expected]);
+    const proofs = lean.slice(lean.indexOf(`theorem ${expected[0]} `));
+    expect(proofs).not.toMatch(/\b(step|outcomeAfter|bonus|Nat_mod)\b/);
+  }, 30_000);
+}
+
+test("Request to Reply history rejects using the original state for the suffix", async () => {
+  const stale = [imports, ...pair].join("").replace("K.last(K.walk(xs, start))", "start");
+  const lean = await translate(requests, stale);
+  await expect(checkLean(lean, 2)).rejects.toThrow(/law_split_requests.*sorryAx|unsolved goals/);
 }, 30_000);
 
 test("a wrapper hiding recursion on the only list still generalizes scalar state", async () => {
