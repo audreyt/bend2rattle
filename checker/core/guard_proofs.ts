@@ -143,7 +143,7 @@ def never_${guard}_${constructor}(${params.join(", ")}):\n  {==}\n`;
     return `{${this.run(guard, `no_false_eqs(d_${guard}())`, args)} == ${this.run(guard, `d_${guard}()`, args)} : Val}`;
   }
 
-  proofs(): string[] {
+  proofs(scope = "spec()"): string[] {
     if (this.deadOwner) throw new FallbackReason(`unused let binding in guarded function ${this.deadOwner}`);
     const missing = [...this.open.keys()][0];
     if (missing) throw new FallbackReason(`the guard of ${missing} rules out an input`);
@@ -152,7 +152,7 @@ def never_${guard}_${constructor}(${params.join(", ")}):\n  {==}\n`;
     return [
       ...this.last,
       `def file_guards_ok() -> {guards_ok(spec(), functions(kernel()), required(kernel())) == True{} : Bool}:\n  {==}\n`,
-      `def file_rules_out() -> {rules_out(spec(), functions(kernel())) == ${strings(this.order)} : List<&2, String>}:\n  {==}\n`,
+      `def file_rules_out() -> {rules_out(${scope}, functions(kernel())) == ${strings(this.order)} : List<&2, String>}:\n  {==}\n`,
     ];
   }
 }

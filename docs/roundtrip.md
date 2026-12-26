@@ -184,7 +184,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,783 lines), `effects_core.ts` (6,916 lines), `laws.ts` (2,823 lines),
+`spec.ts` (5,852 lines), `effects_core.ts` (6,916 lines), `laws.ts` (2,823 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (200 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -280,7 +280,16 @@ proof stops read-back. The reader checks the equations against the original
 Bend source and Bend checks the resulting proof file. The output names the
 reader and gives the reason for the fallback.
 
-Specifications over 100,000 bytes skip the semantic core, not the syntax proof.
+For a large structural specification the core can prove a closed subset of
+functions. It still prints and checks the **whole file**, including imports.
+The generator in `checker/core/spec_segments.ts` picks a candidate within
+the 100,000-byte budget. Bend checks on the same tree that the selected
+functions do not call excluded definitions, that each guard stays with its
+owner, and that the selected public names match the kernel. The reader
+checks the remainder, including callers that rely on excluded definitions.
+This is not a proof about a shortened input file. As with the other
+generated obligations, you must trust the choice of statement to prove.
+
 For a multi-line step, Bend checks the parenthesized right side with the same
 line-break rules as a definition. It also checks the single-line grammar after
 joining those applications. The printer still has to reproduce the original

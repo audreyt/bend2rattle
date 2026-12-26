@@ -796,6 +796,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     }
     if (c.functions.size) report.checkedBy = {};
     let coreConfirmedAll = false;
+    let component: ReadonlySet<string> | undefined;
     let coreProofFile: string | undefined;
     let pendingSyntax: (() => Promise<EffectsCoreResult>) | undefined;
     const hasPolySpecs = Boolean(spec.dataParams?.size) || Boolean(spec.predicates?.size) || [...spec.defs.values()].some((d) => d.typeParams?.length);
@@ -805,14 +806,17 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     }
     if (!report.unread.length && !hasPolySpecs && hasImports) {
       progress?.("spec core");
-      let coreSpec: EffectsCoreResult = await checkSpecCore(engine, kernel, out, {
+      const direct = await checkSpecCore(engine, kernel, out, {
         lawsPath: laws,
         workDir: dirname(back),
         deferWholeFile: true,
         preloaded: { read, manifest, rows, specText: text, spec, source, catalog: new Catalog(source, spec, rows) },
       });
+      let coreSpec: EffectsCoreResult = direct;
       let syntaxChecked = coreSpec.wholeFileChecked;
-      if (!coreSpec.errors.length && !coreSpec.outside.length && coreSpec.fallback.length) {
+      if (direct.wholeFileChecked && direct.component && !direct.errors.length && !direct.outside.length) {
+        component = new Set(direct.component);
+      } else if (!coreSpec.errors.length && !coreSpec.outside.length && coreSpec.fallback.length) {
         const checkEffects = () => checkEffectsCore(engine, kernel, out, {
           lawsPath: laws,
           workDir: dirname(back),
@@ -915,7 +919,10 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         }
         if (report.confirmed > before && report.unread.length === failures && report.outside.length === outsideBefore) {
           checked.add(fn.key);
-          report.checkedBy![name] = "reader";
+          // In mixed files the entire reader (guards and auxiliary accounting
+          // included) is still mandatory. CoreSpec.bend independently proved
+          // the closed component against the *same* whole file.
+          report.checkedBy![name] = component?.has(name) ? "core" : "reader";
         } else {
           incomplete.add(fn.key);
         }

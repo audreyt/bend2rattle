@@ -40,7 +40,7 @@ const builtin: Range[] = [
   { name: "suc", args: [WHOLE], fields: [WHOLE], ret: WHOLE },
 ];
 
-export function rangeProofs(source: string, ranges: readonly Range[], checked?: Iterable<string>): string[] {
+export function rangeProofs(source: string, ranges: readonly Range[], checked?: Iterable<string>, scope = "spec()"): string[] {
   const out: string[] = [];
   const [types, rest] = source.split("# --- Widths");
   const [rules, f32] = rest!.split("# --- F32 ---");
@@ -55,9 +55,9 @@ export function rangeProofs(source: string, ranges: readonly Range[], checked?: 
       const eqs = name.endsWith("-calls") ? `def_eqs(spec(), ${quote(name)})` : `d_${name}()`;
       return `Rd{${quote(name)}, ${eqs}}`;
     });
-    out.push(`def file_ranges_ok() -> {ranges_f32_ok(spec(), [${rows.join(", ")}]) == True{} : Bool}:\n  {==}\n`);
+    out.push(`def file_ranges_ok() -> {ranges_f32_ok(${scope}, [${rows.join(", ")}]) == True{} : Bool}:\n  {==}\n`);
   } else {
-    out.push("def file_ranges_ok() -> {ranges_ok(spec()) == True{} : Bool}:\n  {==}\n");
+    out.push(`def file_ranges_ok() -> {ranges_ok(${scope}) == True{} : Bool}:\n  {==}\n`);
   }
   return out;
 }

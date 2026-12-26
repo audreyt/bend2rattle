@@ -49,6 +49,8 @@ import {
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { Guards } from "./guard_proofs.ts";
 import { kernelProofs } from "./kernel_items.ts";
+import { segment, segmentCoverage, segmentProofs } from "./spec_segments.ts";
+import { smallChoices } from "./spec_numbers.ts";
 import { decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
@@ -60,6 +62,7 @@ export interface CoreSpecResult {
   readonly errors: { name: string; reason: string }[];
   readonly equations?: number;
   readonly proofFile?: string;
+  readonly component?: readonly string[];
 }
 
 export interface CoreSpecPreloaded {
@@ -1845,6 +1848,23 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       }
     }
   }
+
+  // A closed law may be the only origin of a List and its size helper.
+  // Use the checked equality's type, never a quantity guessed from the
+  // constructor suffix. The usual variants, signatures and size proofs follow.
+  const lawLists = new Map<string, string>();
+  for (const [key, decl] of Object.entries(catalog.source.book.tlds)) {
+    if (!key.startsWith("L:") || decl.$ !== "Def" || !decl.l) continue;
+    const claim = catalog.source.bend.term_lower(decl.T);
+    if (claim.$ !== "Eql") continue;
+    const ty = catalog.source.show(claim.T);
+    if (!ty.startsWith("List<")) continue;
+    const name = catalog.label(ty);
+    if (catalog.byTarget.has(name) || !catalog.specs.data.has(name)) continue;
+    if (lawLists.has(name) && lawLists.get(name) !== ty) throw new FallbackReason(`different Bend types for ${name}`);
+    lawLists.set(name, ty);
+  }
+  for (const [name, ty] of lawLists) catalog.register(ty, name);
 
   for (const [anttType] of catalog.specs.data.entries()) {
     if (anttType === "Bool" || anttType === "ℕ") continue;
@@ -3743,6 +3763,9 @@ function rewriteRhsSteps(
         const pickCall = findCall(rhs.slice(idx + encFn.length + 1), "Bool.pick");
         if (!pickCall || pickCall[1].length !== 4 || !pickCall[2].startsWith(")")) continue;
         const [, [pickA, pickC, pickT, pickF], afterPick] = pickCall;
+        // p_cond chooses in Nat when both branch values are Num. A binary
+        // comparison in the condition alone does not change that choice.
+        if (encFn === "B.nat_to_bin" && !/\b(?:U32\.to_nat|B\.bin_to_nat)\(|\b\d{5,}n\b/.test(`${pickT}, ${pickF}`)) continue;
         const after = afterPick.slice(1);
         steps.push(`%pick(${pickA}, ${elTy}, ${pickC}, ${encFn}, ${pickT}, ${pickF}) : ${makeMotive(`${before}_${after}`)}`);
         const tExp = tyCode ? expandEncPattern(bendTy, tyCode, pickT!, typeByCode, typeByAnTT) : `${encFn}(${pickT})`;
@@ -4254,7 +4277,7 @@ function rewriteRhsSteps(
     if (rhs !== prevRhs) outerChanged = true;
   }
 
-  return rhs;
+  return smallChoices(rhs, findCall, (proof, context) => steps.push(`%${proof} : ${makeMotive(context)}`));
 }
 
 function extractLivePatterns(f: FnEntry, allPats: string[]): string[] {
@@ -5061,7 +5084,9 @@ const WRAPPING = new Map<string, Callee[]>(["add", "sub", "mul", "div", "mod", "
 function hoistSplit(row: { pats: string[]; body: string }): { pats: string[]; body: string }[] {
   const name = /^match (\w+):\n/.exec(row.body)?.[1];
   const col = row.pats.findIndex((p) => p === `+${name}` || p === name);
-  if (col < 0 || row.pats.slice(col + 1).every((p) => /^\+?\w+$/.test(p))) return [row];
+  // Even a row of variables may have to inspect an earlier column after
+  // this one. Put both splits in the pattern matrix, in binder order.
+  if (col < 0 || (row.pats.slice(col + 1).every((p) => /^\+?\w+$/.test(p)) && !/\n +match \w+:/.test(row.body))) return [row];
   const lines = row.body.split("\n").slice(1);
   const pad = /^ */.exec(lines[0]!)![0];
   const out: { pats: string[]; body: string }[] = [];
@@ -5209,7 +5234,10 @@ export async function checkSpecCore(
     };
     // 1. Parse whole specs/Lib.antt into the SpecFile AST.
     const sf = parseSpecFile(specText);
-    if (Buffer.byteLength(specText) > MAX_CORE_SPEC_BYTES) return tooLarge();
+    const bytes = Buffer.byteLength(specText);
+    const part = segment(sf, catalog, bytes);
+    if (!part && bytes > MAX_CORE_SPEC_BYTES) return tooLarge();
+    const selected = part?.file ?? sf;
     const unread = unreadName(sf);
     if (unread) {
       for (const r of rows.rows) fallback.push({ name: r.antt_name, reason: unread });
@@ -5259,12 +5287,12 @@ export async function checkSpecCore(
 
     // 3. Collect names referenced in equations and check semantic eligibility.
     try {
-      f32 = F32Spec.read(sf);
+      f32 = F32Spec.read(selected);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
-    const read = f32?.file ?? sf;
+    const read = f32?.file ?? selected;
     const allDefs = collectDefs(read);
     const calledNames = new Set<string>();
     for (const d of allDefs) {
@@ -5281,14 +5309,28 @@ export async function checkSpecCore(
       throw e;
     }
 
-    const { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const { types, typeByAnTT, typeByCode, ctors, lits, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const fns = tableData.fns.filter(f => !part?.omitted.has(f.antt));
 
     // 4. Discover Bend equations in-memory for each function.
+    // bind() splits even opaque F32 inputs when the crate contains an unpack
+    // model. Don't suggest a bit pattern to a component that never unpacks.
+    // Leave the real model, its meaning proof and the reader catalog intact.
+    let hints = catalog;
+    if (part?.omitted.size && f32 && unpackName && !allDefs.some(d => {
+      if (d.name === unpackName) return false;
+      const names = new Set<string>();
+      for (const e of d.eqs) collectTreeNames(e.r, names);
+      return names.has(unpackName);
+    })) {
+      hints = new Catalog(source, spec, rows);
+      hints.models.delete(unpackName);
+    }
     const known = new Map<string, BackLaw[]>();
     for (const f of fns) {
       const catFn = catalog.functions.get(f.antt)!;
       try {
-        const laws = discoverFnLaws(catalog, f.antt, catFn);
+        const laws = discoverFnLaws(hints, f.antt, catFn);
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
@@ -5341,6 +5383,7 @@ export async function checkSpecCore(
     }
 
     // Account for omitted kernel functions.
+    // A mixed file still goes through the complete reader, including account().
     const checkedKeys = new Set([...catalog.functions.values()].map((fn) => fn.key));
     const omitErrors = checkAccountOmitted(catalog, checkedKeys);
     if (omitErrors.length) {
@@ -5423,8 +5466,16 @@ export async function checkSpecCore(
     ];
 
     const rangeNames = f32 ? [...eqRefs, ...allDefs.filter((d) => d.name.endsWith("-calls")).map((d) => d.name)] : undefined;
-    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(tableData, sf), rangeNames));
-    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name));
+    const scope = part?.omitted.size ? "segment()" : "spec()";
+    if (part) out.push(...segmentProofs(part));
+    const ranges = tableRanges(tableData, sf);
+    // kernel_ok still checks the private model's Rust signature. It has
+    // no semantic entry: segment_closed forbids even indirect uses of it.
+    for (const [name, model] of catalog.models) {
+      if (model === "bits" && part?.omitted.has(name)) ranges.push({ name, args: [FREE], ret: LOW });
+    }
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), ranges, rangeNames, scope));
+    const guarded = new Guards(selected, rows.rows.map((r) => r.antt_name));
     out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
 
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
@@ -5760,19 +5811,37 @@ def guard_or_cong(a, b, c, d, pa, pb):
 
     try {
       out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(rows.rows.map((r) => r.antt_name))));
-      out.push(...guarded.proofs());
+      out.push(...guarded.proofs(scope));
+      if (part) out.push(...segmentCoverage(part, kernelText, checked));
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
     writeFileSync(proofFile, out.join("\n"), "utf8");
     try {
-      await source.checkFile(proofFile);
+      const book = await source.checkFile(proofFile);
+      if (part?.omitted.size) {
+        for (const name of checked) {
+          for (const theorem of ["sig_match", "def_eqs", "mean"]) {
+            const key = `${theorem}_${name}`;
+            const d = book.tlds[key];
+            if (d?.$ !== "Def" || !d.v) reject(`missing component theorem ${key}`);
+          }
+        }
+      }
     } catch (e) {
       if (message(e) === TOO_LARGE) return tooLarge();
       throw e;
     }
     const equations = [...known.values()].reduce((n, ls) => n + ls.length, 0);
+    if (part?.omitted.size) {
+      for (const name of catalog.functions.keys()) {
+        if (part.omitted.has(name)) fallback.push({ name, reason: part.reason });
+      }
+      if (!fallback.length) reject("missing reader component");
+      return { wholeFileChecked: true, checked, fallback, outside, errors, equations,
+        component: fns.map(f => f.antt), proofFile: ownedTmp ? undefined : proofFile };
+    }
     return { wholeFileChecked: true, checked, fallback, outside, errors, equations, proofFile: ownedTmp ? undefined : proofFile };
   } catch (e) {
     errors.push({ name: "core", reason: message(e) });
