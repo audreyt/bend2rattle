@@ -5,7 +5,7 @@ import { expr, parseSpecs, type Clause, type Expr, type Specs } from "../antt.ts
 import { Source, subst, TOO_LARGE, type Engine } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
 import { file } from "../pins.ts";
-import { arms, bind, cases, obligation, possible, select } from "../clauses.ts";
+import { arms, bind, cases, ctor, obligation, possible, select } from "../clauses.ts";
 import { links } from "../contracts.ts";
 import { crateName } from "../crate.ts";
 import { infer } from "../primitives.ts";
@@ -49,7 +49,7 @@ import {
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { Guards } from "./guard_proofs.ts";
 import { kernelProofs } from "./kernel_items.ts";
-import { segment, segmentCoverage, segmentProofs } from "./spec_segments.ts";
+import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { binaryResult, smallChoices } from "./spec_numbers.ts";
 import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
 import { decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
@@ -3404,89 +3404,90 @@ function expandEncPattern(
   return encExpr(bendType, ti.antt, trimmed, typeByAnTT);
 }
 
-function fitClauseEnv(
-  lTree: Tree,
-  fnName: string,
-  livePats: string[],
-  argCodes: string[],
-  liveParamTypes: string[],
-  ctorByAnTT: Map<string, CtorEntry>,
-  typeByCode: Map<string, TypeInfo>,
-  typeByAnTT: Map<string, TypeInfo>,
-): { name: string; valExpr: string; bendPat: string; code: string; bendType: string }[] | null {
-  const spine: Tree[] = [];
-  let cur: Tree = lTree;
-  while (cur.k === "Pa" || cur.k === "Ap") {
-    if (cur.k === "Pa") cur = cur.t;
-    else { spine.unshift(cur.x); cur = cur.f; }
-  }
-  if (cur.k !== "Nm" || cur.s !== fnName || spine.length !== livePats.length) return null;
+type PatternSlot = {
+  readonly bendPat: string;
+  readonly code: string;
+  readonly bendType: string;
+};
 
-  const binds: { name: string; valExpr: string; bendPat: string; code: string; bendType: string }[] = [];
-  function fitOne(patTree: Tree, bendPat: string, bendType: string, code: string): boolean {
-    if (patTree.k === "Pa") return fitOne(patTree.t, bendPat, bendType, code);
-    if (patTree.k === "Nm") {
-      const c = ctorByAnTT.get(patTree.s);
-      if (c) {
-        if (c.args.length !== 0) return false;
-        const trimmed = bendPat.trim();
-        return trimmed === `${c.bend}{}` || (c.bend === "Zero" && trimmed === "0n");
-      }
-      if (patTree.s !== "_") {
+type ClauseBinding = PatternSlot & {
+  readonly name: string;
+  readonly valExpr: string;
+};
+
+type PatternCall = {
+  readonly name: string;
+  readonly args: readonly PatternSlot[];
+};
+
+type PatternTable = {
+  readonly ctorByAnTT: ReadonlyMap<string, CtorEntry>;
+  readonly typeByCode: Map<string, TypeInfo>;
+  readonly typeByAnTT: Map<string, TypeInfo>;
+};
+
+/** A matching environment, a variable that blocks `fit`, or a definite mismatch. */
+function fitClauseEnv(lTree: Tree, call: PatternCall, table: PatternTable): ClauseBinding[] | PatternSlot | null {
+  const { ctorByAnTT, typeByCode, typeByAnTT } = table;
+  const lhs = unwindApp(lTree, "pattern");
+  if (!lhs || lhs.head !== call.name || lhs.args.length !== call.args.length) return null;
+
+  const binds: ClauseBinding[] = [];
+  function fitOne(patTree: Tree, slot: PatternSlot): true | PatternSlot | null {
+    const pat = unwindApp(patTree, "pattern");
+    if (!pat) return null;
+    const { bendPat, bendType, code } = slot;
+    const c = ctorByAnTT.get(pat.head);
+    if (!c) {
+      if (pat.args.length) return null;
+      if (pat.head !== "_") {
         const val = expandEncPattern(bendType, code, bendPat, typeByCode, typeByAnTT);
-        binds.push({ name: patTree.s, valExpr: `Ok{${code}{}, ${val}}`, bendPat: bendPat.trim(), code, bendType });
+        binds.push({ ...slot, name: pat.head, valExpr: `Ok{${code}{}, ${val}}` });
       }
       return true;
     }
-    if (patTree.k === "Ap") {
-      const subPats: Tree[] = [];
-      let h: Tree = patTree;
-      while (h.k === "Pa" || h.k === "Ap") {
-        if (h.k === "Pa") h = h.t;
-        else { subPats.unshift(h.x); h = h.f; }
-      }
-      if (h.k !== "Nm") return false;
-      const c = ctorByAnTT.get(h.s);
-      if (!c || c.args.length !== subPats.length) return false;
-      const trimmed = bendPat.trim();
-      if (c.antt === "suc" && subPats.length === 1) {
-        const sucHit = findSucc(trimmed);
-        if (sucHit && !sucHit[0] && !sucHit[2]) return fitOne(subPats[0]!, sucHit[1], "Nat", "Num");
-        return false;
-      }
-      const ti = typeByCode.get(code)!;
-      const v = ti.variants.find((x) => x.antt === c.antt);
-      if (!v) return false;
-      if (!trimmed.startsWith(v.bend + "{") || !trimmed.endsWith("}")) return false;
-      const inner = trimmed.slice(v.bend.length + 1, -1).trim();
-      const rawFields = inner ? splitCommas(inner) : [];
-      if (rawFields.length !== v.allFields.length) return false;
-      const width = ti.widthParam ? extractWidthArg(bendType) : null;
-      let liveIdx = 0;
-      const liveFields: { raw: string; fb: string; fc: string }[] = [];
-      for (let i = 0; i < v.allFields.length; i++) {
-        if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
-        const ft = v.liveFieldAnTTs[liveIdx]!;
-        let fb = v.liveFieldBends[liveIdx]!;
-        if (fb.includes("$p") && width) {
-          const peeled = peelSuccWidth(width);
-          if (peeled) fb = fb.replace("$p", peeled);
-        } else if (fb.includes("$k") && width) {
-          fb = fb.replace("$k", width);
-        }
-        liveIdx++;
-        liveFields.push({ raw: rawFields[i]!, fb, fc: fb === "U32" || fb === "Char" ? "Big" : typeByAnTT.get(ft)!.code });
-      }
-      for (let i = subPats.length - 1; i >= 0; i--) {
-        if (!fitOne(subPats[i]!, liveFields[i]!.raw, liveFields[i]!.fb, liveFields[i]!.fc)) return false;
-      }
-      return true;
+    if (c.args.length !== pat.args.length) return null;
+    if (/^[a-zA-Z_]\w*$/.test(bendPat)) return slot;
+    if (!pat.args.length) {
+      const zero = c.bend === "Zero" && bendPat === "0n";
+      return zero || bendPat === `${c.bend}{}` ? true : null;
     }
-    return false;
+    if (c.antt === "suc" && code === "Num" && pat.args[0]) {
+      const hit = findSucc(bendPat);
+      return hit && !hit[0] && !hit[2] ? fitOne(pat.args[0], { ...slot, bendPat: hit[1] }) : null;
+    }
+
+    // In meaning.bend, `last` consumes the actual fields from the right.
+    // Even a different constructor tag is only compared *after* its fields.
+    const ti = typeByCode.get(code);
+    const v = ti?.variants.find((x) => bendPat.startsWith(`${x.bend}{`));
+    if (!ti || !v || !bendPat.endsWith("}")) return null;
+    const fields = splitCommas(bendPat.slice(v.bend.length + 1, -1));
+    if (fields.length !== v.allFields.length) return null;
+    const live = fields.filter((_, i) => !v.allFields[i]?.erased && !v.allFields[i]?.proof);
+    const actual = ctorByAnTT.get(v.antt);
+    const width = ti.widthParam ? extractWidthArg(bendType) : null;
+    for (const [i, sub] of pat.args.toReversed().entries()) {
+      const pos = live.length - 1 - i;
+      const raw = live[pos];
+      const fc = actual?.args[pos];
+      let fb = v.liveFieldBends[pos];
+      if (raw === undefined || !fc || !fb) return null;
+      if (fb.includes("$p") && width) {
+        const peeled = peelSuccWidth(width);
+        if (peeled) fb = fb.replace("$p", peeled);
+      } else if (fb.includes("$k") && width) fb = fb.replace("$k", width);
+      const fit = fitOne(sub, { bendPat: raw, code: fc, bendType: fb });
+      if (fit !== true) return fit;
+    }
+    return v.antt === c.antt && live.length === pat.args.length ? true : null;
   }
 
-  for (let i = spine.length - 1; i >= 0; i--) {
-    if (!fitOne(spine[i]!, livePats[i]!, liveParamTypes[i]!, argCodes[i]!)) return null;
+  for (const [i, arg] of lhs.args.toReversed().entries()) {
+    const slot = call.args.at(-1 - i);
+    if (!slot) return null;
+    const fit = fitOne(arg, slot);
+    if (fit !== true) return fit;
   }
   return binds;
 }
@@ -4427,10 +4428,10 @@ function extractTreeStringLit(t: Tree, defsByName: Map<string, DefAst>): number[
   return null;
 }
 
-function unwindApp(t: Tree): { head: string; args: Tree[] } | null {
+function unwindApp(t: Tree, mode: "expression" | "pattern" = "expression"): { head: string; args: Tree[] } | null {
   const xs: Tree[] = [];
   let cur: Tree = t;
-  while (cur.k === "Ap" || cur.k === "ApNl" || cur.k === "Pa") {
+  while (cur.k === "Ap" || (mode === "expression" && cur.k === "ApNl") || cur.k === "Pa") {
     if (cur.k === "Pa") cur = cur.t;
     else { xs.unshift(cur.x); cur = cur.f; }
   }
@@ -4439,7 +4440,7 @@ function unwindApp(t: Tree): { head: string; args: Tree[] } | null {
 
 function buildBitSplitProof(
   matchedR: Tree,
-  matchedEnv: { name: string; valExpr: string; bendPat: string; code: string; bendType: string }[],
+  matchedEnv: ClauseBinding[],
   toReify: { ti: TypeInfo; mVar: string }[],
   rhsVal: string,
   useValToBin: boolean,
@@ -4601,6 +4602,7 @@ function buildCaseProof(
 ): string {
   const typeByAnTT = new Map<string, TypeInfo>();
   for (const ti of typeByCode.values()) if (ti.code !== "Big") typeByAnTT.set(ti.antt, ti);
+  const patternTable = { ctorByAnTT, typeByCode, typeByAnTT };
   const wrapVal = (e: string) => (useValToBin ? `val_to_bin(${e})` : e);
   const outResCode = useValToBin && f.resultCode === "Num" ? "Big" : f.resultCode;
 
@@ -4678,57 +4680,52 @@ function buildCaseProof(
     return wrapVal(`${runFn}(d_${f.antt}(), ${quote(f.antt)}, [${revArgs}])`);
   };
 
-  /** `fit` compares the last argument first. This is the variable that an earlier equation makes it wait for. */
-  const waitingFor = (pats: string[]): string | null => {
-    for (const { l } of eqTrees) {
-      if (fitClauseEnv(l, f.antt, pats, f.argCodes, liveTypesFor(pats), ctorByAnTT, typeByCode, typeByAnTT)) return null;
-      const want = unwindLhs(l).map((p) => { let u = peelPa(p); while (u.k === "Ap") u = peelPa(u.f); return u.k === "Nm" ? ctorByAnTT.get(u.s)?.bend : undefined; });
-      for (let j = want.length - 1; j >= 0; j--) {
-        if (!want[j]) continue;
-        if (/^\w+$/.test(pats[j]!)) return pats[j]!;
-        if (!pats[j]!.startsWith(`${want[j]}{`)) break;
-      }
-    }
-    return null;
-  };
-
   const buildInner = (curPats: string[], curLeft: string, curRight: string, curVars: string[], indent = "      "): string => {
     const curLiveTypes = liveTypesFor(curPats);
     const curResultBend = resultBendFor(curPats);
     const wrapRes = (e: string) => wrapResFor(curPats, e);
 
-    let matchedEnv: ReturnType<typeof fitClauseEnv> = null;
+    const call: PatternCall = {
+      name: f.antt,
+      args: curPats.map((p, i) => ({
+        bendPat: p.trim(),
+        code: f.argCodes[i] ?? reject(`missing argument code for ${f.antt} at ${i}`),
+        bendType: curLiveTypes[i] ?? reject(`missing argument type for ${f.antt} at ${i}`),
+      })),
+    };
+    let waits: PatternSlot | null = null;
+    let matchedEnv: ClauseBinding[] | null = null;
     let matchedR: Tree | null = null;
     for (const { l, r } of eqTrees) {
-      const env = fitClauseEnv(l, f.antt, curPats, f.argCodes, curLiveTypes, ctorByAnTT, typeByCode, typeByAnTT);
-      if (env) { matchedEnv = env; matchedR = r; break; }
+      const fit = fitClauseEnv(l, call, patternTable);
+      if (Array.isArray(fit)) {
+        matchedEnv = fit;
+        matchedR = r;
+        break;
+      }
+      waits ??= fit;
     }
     const topSubs = subLawsByBase.get(b.suffix) ?? [];
 
-    // Strict-eval support for `Map_get_skip`-style untaken `elim (s) [...]` branches:
-    // if `matchedR` contains an `elim` over an unsplit variable `v` whose Bend type is a
-    // Data/String ADT, split on `v` here so `open(v)` reduces even in untaken `cond` branches!
+    // First let `fit` rule out earlier equations. Strict evaluation may also
+    // need to open an `elim` scrutinee even in an untaken `cond` branch.
     if (topSubs.length === 0 && matchedEnv && matchedR) {
       const elimNames = new Set<string>();
       collectElimScrutineeNames(matchedR, elimNames);
-      const waits = waitingFor(curPats);
-      const unsplit = matchedEnv.find(
-        (e) =>
-          (elimNames.has(e.name) || e.bendPat === waits) &&
-          /^\w+$/.test(e.bendPat) &&
-          (typeByCode.get(e.code)!.variants.length > 0 || (e.code === "Boo" && e.bendPat === waits)) &&
-          !typeByCode.get(e.code)!.widthParam &&
-          !toReify.some((r) => r.binder.name === e.bendPat),
-      );
-      if (unsplit) {
-        const ti = typeByCode.get(unsplit.code)!;
-        const vName = unsplit.bendPat;
+      const candidates: PatternSlot[] = matchedEnv.filter((e) => elimNames.has(e.name));
+      if (waits) candidates.unshift(waits);
+      for (const { bendPat: vName, code } of candidates) {
+        const ti = typeByCode.get(code);
+        if (!ti || ti.widthParam || !/^\w+$/.test(vName) || toReify.some((r) => r.binder.name === vName)) continue;
+        const variants = vName === waits?.bendPat && (code === "Boo" || code === "Num")
+          ? catalog.variants(ti.bend, ti.antt).map(({ key, fields }) => ({ bend: key, allFields: fields }))
+          : ti.variants;
+        if (!variants.length) continue;
         const branches: string[] = [];
-        const variants = unsplit.code === "Boo" ? ["True", "False"].map((bend) => ({ bend, allFields: [] as (typeof ti.variants)[number]["allFields"] })) : ti.variants;
         for (const v of variants) {
           const fNames = v.allFields.map((_, i) => `es_${vName}_${i}`);
           const patF = v.allFields.map((fld, i) => (fld.erased || fld.proof ? fNames[i]! : isBendData(catalog, fld.type) ? `+${fNames[i]}` : fNames[i]!));
-          const bendCtor = `${v.bend}{${fNames.join(", ")}}`;
+          const bendCtor = ctor(v.bend, fNames);
           const bendPat = `${v.bend}{${patF.join(", ")}}`;
           const subPats = curPats.map((p) => substVar(p, vName, bendCtor));
           const subLeft = substVar(curLeft, vName, bendCtor);
@@ -5113,16 +5110,19 @@ const WRAPPING = new Map<string, Callee[]>(["add", "sub", "mul", "div", "mod", "
  */
 function hoistSplit(row: { pats: string[]; body: string }): { pats: string[]; body: string }[] {
   const name = /^match (\w+):\n/.exec(row.body)?.[1];
-  const col = row.pats.findIndex((p) => p === `+${name}` || p === name);
-  // Even a row of variables may have to inspect an earlier column after
-  // this one. Put both splits in the pattern matrix, in binder order.
-  if (col < 0 || (row.pats.slice(col + 1).every((p) => /^\+?\w+$/.test(p)) && !/\n +match \w+:/.test(row.body))) return [row];
+  if (!name) return [row];
+  const binder = new RegExp(`(?<![\\w.])\\+?${name}\\b(?!\\{)`);
+  const col = row.pats.findIndex((p) => binder.test(p));
+  const target = row.pats[col];
+  // A later match may bind an earlier column or a sibling field. Put
+  // nested splits back into the pattern so Bend sees them in binder order.
+  if (!target || (row.pats.slice(col).every((p) => /^\+?\w+$/.test(p)) && !/\n +match \w+:/.test(row.body))) return [row];
   const lines = row.body.split("\n").slice(1);
   const pad = /^ */.exec(lines[0]!)![0];
   const out: { pats: string[]; body: string }[] = [];
   for (const line of lines) {
     const pat = line.startsWith(`${pad}case `) ? line.slice(pad.length + 5, -1) : null;
-    if (pat) out.push({ pats: row.pats.with(col, pat), body: "" });
+    if (pat) out.push({ pats: row.pats.with(col, target.replace(binder, pat)), body: "" });
     else out.at(-1)!.body += out.at(-1)!.body ? `\n${line}` : line.trim();
   }
   return out.flatMap(hoistSplit);
@@ -5860,29 +5860,13 @@ def guard_or_cong(a, b, c, d, pa, pb):
     writeFileSync(proofFile, out.join("\n"), "utf8");
     try {
       const book = await source.checkFile(proofFile);
-      if (part?.omitted.size) {
-        for (const name of checked) {
-          for (const theorem of ["sig_match", "def_eqs", "mean"]) {
-            const key = `${theorem}_${name}`;
-            const d = book.tlds[key];
-            if (d?.$ !== "Def" || !d.v) reject(`missing component theorem ${key}`);
-          }
-        }
-      }
+      const attribution = part?.omitted.size ? verifiedSegment(part, catalog, { book, names: checked }) : { fallback };
+      const equations = [...known.values()].reduce((n, ls) => n + ls.length, 0);
+      return { wholeFileChecked: true, checked, ...attribution, outside, errors, equations, proofFile: ownedTmp ? undefined : proofFile };
     } catch (e) {
       if (message(e) === TOO_LARGE) return overflow();
       throw e;
     }
-    const equations = [...known.values()].reduce((n, ls) => n + ls.length, 0);
-    if (part?.omitted.size) {
-      for (const name of catalog.functions.keys()) {
-        if (part.omitted.has(name)) fallback.push({ name, reason: part.reason });
-      }
-      if (!fallback.length) reject("missing reader component");
-      return { wholeFileChecked: true, checked, fallback, outside, errors, equations,
-        component: fns.map(f => f.antt), proofFile: ownedTmp ? undefined : proofFile };
-    }
-    return { wholeFileChecked: true, checked, fallback, outside, errors, equations, proofFile: ownedTmp ? undefined : proofFile };
   } catch (e) {
     errors.push({ name: "core", reason: message(e) });
     return { wholeFileChecked: false, checked: [], fallback, outside, errors };

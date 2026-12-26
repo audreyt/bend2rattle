@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expr, parseSpecs, type Clause, type Definition, type Expr, type Specs } from "../antt.ts";
-import { Source, subst, TOO_LARGE, type Engine, type Term } from "../book.ts";
+import { Source, subst, TOO_LARGE, type Book, type Engine, type Term } from "../book.ts";
 import { Catalog, message, type Function as CatalogFn } from "../catalog.ts";
 import { file } from "../pins.ts";
 import { arms, bind, cases, obligation, possible, reduce, select, type Scope } from "../clauses.ts";
@@ -28,6 +28,8 @@ import {
 } from "./spec_common.ts";
 import { Guards } from "./guard_proofs.ts";
 import { kernelProofs } from "./kernel_items.ts";
+import { effectCalls, effectScope } from "./effects_segments.ts";
+import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
@@ -1895,7 +1897,7 @@ function discoverFnLaws(c: Catalog, name: string, fn: CatalogFn, used: Set<strin
 // 11. Build Extended Table & Analyze Crates
 // ---------------------------------------------------------------------------
 
-interface CrateModel {
+export interface CrateModel {
   types: ExtTypeInfo[];
   typeByAnTT: Map<string, ExtTypeInfo>;
   typeByCode: Map<string, ExtTypeInfo>;
@@ -1991,8 +1993,9 @@ function inferArrowOrIOBendType(
   return null;
 }
 
-function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>): CrateModel {
+function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   const allDefs = collectDefs(sf);
+  const calledNames = effectCalls(sf);
   const defsByName = new Map(allDefs.map((d) => [d.name, d]));
 
   // Reject mutual data cycles (Rose, Chain, Row with IMutData) cleanly if Bend cannot represent without mutual recursion.
@@ -2961,23 +2964,21 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst, calledNames: Set<
       throw new FallbackReason(`branching Bool elim inside ${af.resumeDefName}`);
     }
   }
-  if (lits.length >= 2 && lits.reduce((n, l) => n + l.valExpr.length, 0) > 4000) {
-    throw new FallbackReason("large pooled list literal");
-  }
-  if (closures.size > 0 && allDefs.some((d) => d.eqs.some((eq) => treeMaxDepth(eq.r) > 22))) {
-    throw new FallbackReason("deeply nested closure expansion");
-  }
-
   const usesU32OrChar =
     fns.some((f) => f.resultBend === "U32" || f.resultBend === "Char" || f.liveParamTypes.some((t) => t === "U32" || t === "Char" || t === "String")) ||
     types.some((t) => t.bend === "String" || t.antt === "Text" || t.variants.some((v) => v.liveFieldBends.some((fb) => fb === "U32" || fb === "Char" || fb === "String"))) ||
     steps.size > 0;
 
-  return {
+  const full: CrateModel = {
     types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers,
     steps, afters, frames, closures, defsByName, usesF32Pass, usesU32OrChar, usesBig,
     hasHidden: typeByAnTT.has("Hidden"),
   };
+  const { model, part } = effectScope(sf, catalog, full);
+  if (closures.size > 0 && allDefs.some((d) => d.eqs.some((eq) => treeMaxDepth(eq.r) > 22))) {
+    throw new FallbackReason("deeply nested closure expansion");
+  }
+  return { full, model, part, calledNames: part ? effectCalls(part.file) : calledNames };
 }
 
 // ---------------------------------------------------------------------------
@@ -6012,6 +6013,8 @@ export async function checkEffectsCore(
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
 
     const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
+      // Some emitters can decline after staging names, before Bend checks them.
+      checked.length = 0;
       if (reason && opts?.deferWholeFile) {
         for (const r of rows.rows) fallback.push({ name: r.antt_name, reason });
         return { wholeFileChecked: false, checked, fallback, outside, errors };
@@ -6051,23 +6054,19 @@ export async function checkEffectsCore(
     if (taken) return await runWholeFileOnly(`${taken} has another meaning in Base`);
 
     // 2. Collect referenced names & build extended crate model.
-    const allDefs = collectDefs(sf);
-    const calledNames = new Set<string>();
-    for (const d of allDefs) {
-      if (isStrHelperDef(d) || isLawLimitHelper(d.name)) continue;
-      for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
-    }
-
-    const guarded = new Guards(sf, rows.rows.map((r) => r.antt_name));
-    let model: CrateModel;
+    const functions = rows.rows.map(r => r.antt_name);
+    const allGuards = new Guards(sf, functions);
+    let plan: ReturnType<typeof buildExtendedModel>;
     try {
       containerTypes(catalog, signatureTypes(catalog));
-      model = buildExtendedModel(catalog, sf, calledNames);
+      plan = buildExtendedModel(catalog, sf);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
 
+    const { full, model, calledNames, part: partition } = plan;
+    const guarded = partition ? new Guards(partition.file, functions) : allGuards;
     for (const cl of model.closures.values()) {
       if (cl.argAnTTs.includes("Empty")) return await runWholeFileOnly(`a function value that takes Empty (${cl.antt})`);
     }
@@ -6773,6 +6772,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
       maybeIOHelpers,
       mirrorLemmas.join("\n"),
       ...emitWholeFileProofs(sf, specText, eqRefs),
+      ...(partition ? segmentProofs(partition) : []),
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
     ];
 
@@ -6877,7 +6877,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
       for (const g of model.guards) checked.push(g.antt);
     }
 
-    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(model, out.join("\n"), sf)), ...typedOut);
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(full, out.join("\n"), sf)), ...typedOut);
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
     for (const [genName, origin] of catalog.generated.entries()) {
@@ -6895,8 +6895,9 @@ def guard_or_cong(a, b, c, d, pa, pb):
     }
 
     try {
-      out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(rows.rows.map((r) => r.antt_name))));
-      out.push(...guarded.proofs());
+      out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(functions)));
+      out.push(...guarded.proofs(partition ? "segment()" : "spec()"));
+      if (partition) out.push(...segmentCoverage(partition, kernelText, checked));
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
@@ -6904,18 +6905,27 @@ def guard_or_cong(a, b, c, d, pa, pb):
 
     // 8. Check the unified proof file with Bend!
     writeFileSync(proofFile, out.join("\n"), "utf8");
+    let book: Book;
     try {
-      await source.checkFile(proofFile);
+      book = await source.checkFile(proofFile);
     } catch (e) {
-      if (message(e) === TOO_LARGE) return await runWholeFileOnly("the specification is too large for the core");
+      if (message(e) === TOO_LARGE) {
+        rmSync(proofFile);
+        return await runWholeFileOnly("the specification is too large for the core");
+      }
       throw e;
     }
     const equations = [...knownLaws.values()].reduce((n, ls) => n + ls.length, 0);
+    // Generated dispatches have per-arm or inlined proofs audited above.
+    // Only ordinary functions can receive component attribution.
+    const attribution = partition
+      ? verifiedSegment(partition, catalog, { book, names: checked.filter(name => !catalog.generated.has(name)) })
+      : { fallback };
     return {
       wholeFileChecked: true,
+      ...attribution,
       checked: [...new Set(checked)],
       used: [...coveredArms],
-      fallback,
       outside,
       errors,
       equations,

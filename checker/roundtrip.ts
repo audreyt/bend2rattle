@@ -814,9 +814,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       });
       let coreSpec: EffectsCoreResult = direct;
       let syntaxChecked = coreSpec.wholeFileChecked;
-      if (direct.wholeFileChecked && direct.component && !direct.errors.length && !direct.outside.length) {
-        component = new Set(direct.component);
-      } else if (!coreSpec.errors.length && !coreSpec.outside.length && coreSpec.fallback.length) {
+      if (!(direct.wholeFileChecked && direct.component) && !direct.errors.length && !direct.outside.length && direct.fallback.length) {
         const checkEffects = () => checkEffectsCore(engine, kernel, out, {
           lawsPath: laws,
           workDir: dirname(back),
@@ -832,7 +830,8 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
           progress?.("effects core");
           const effSpec = await checkEffects();
           syntaxChecked ||= effSpec.wholeFileChecked;
-          if (effSpec.errors.length || effSpec.outside.length || (effSpec.wholeFileChecked && !effSpec.fallback.length && effSpec.checked.length)) {
+          const hasMeanings = effSpec.wholeFileChecked && (effSpec.component !== undefined || (!effSpec.fallback.length && effSpec.checked.length > 0));
+          if (effSpec.errors.length || effSpec.outside.length || hasMeanings) {
             coreSpec = effSpec;
           } else if (effSpec.fallback.length && !effSpec.fallback.every((p) => /U32 wrap|Word|F32 float/.test(p.reason))) {
             coreSpec = effSpec;
@@ -875,6 +874,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
           }
         }
       } else if (coreSpec.fallback.length) {
+        if (coreSpec.wholeFileChecked && coreSpec.component) component = new Set(coreSpec.component);
         (report.fallback ??= []).push(...coreSpec.fallback);
       }
     }
@@ -920,7 +920,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         if (report.confirmed > before && report.unread.length === failures && report.outside.length === outsideBefore) {
           checked.add(fn.key);
           // In mixed files the entire reader (guards and auxiliary accounting
-          // included) is still mandatory. CoreSpec.bend independently proved
+          // included) is still mandatory. The selected core independently proved
           // the closed component against the *same* whole file.
           report.checkedBy![name] = component?.has(name) ? "core" : "reader";
         } else {

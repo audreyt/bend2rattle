@@ -1,7 +1,8 @@
 // A segment is a closed set of definitions, NOT a new input file. Its table
 // has no call entries for the remainder. Bend checks the cut on the same tree
 // it prints, before the caller can attribute any of the meanings to the core.
-import type { Catalog } from "../catalog.ts";
+import type { Book } from "../book.ts";
+import type { Catalog, Problem } from "../catalog.ts";
 import { reject } from "../source.ts";
 import { TAKEN_APART } from "./f32.ts";
 import { expensiveLiterals } from "./spec_literals.ts";
@@ -27,7 +28,21 @@ export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segme
   if (large && defs.some(d => d.name.startsWith("lit_"))) return;
   const expensive = expensiveLiterals(catalog, defs);
   if (!large && !bits.length && !expensive.length) return { file: sf, omitted: new Set(), reason: "" };
+  const reason = bits.length ? TAKEN_APART : expensive.length ? "large Nat proof budget" : "the specification is too large for the core";
+  return closedSegment(sf, catalog, { roots: [...bits, ...expensive], reason, bytes });
+}
 
+interface Cut {
+  readonly roots: Iterable<string>;
+  readonly reason: string;
+  // Only the spec core can request further byte-driven cuts. The effects
+  // core enforces the byte limit on the complete file before building a model.
+  readonly bytes?: number;
+}
+
+// The caller decides which budget failed. The same dependency and guard
+// closure, checked again by segmentProofs, applies to either evaluator.
+export function closedSegment(sf: SpecFileAst, catalog: Catalog, cut: Cut): Segment | undefined {
   const users = new Map<string, Set<string>>();
   const edge = (from: string, to: string) => {
     let names = users.get(from);
@@ -35,7 +50,7 @@ export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segme
     names.add(to);
   };
   const weights = new Map<string, number>();
-  for (const d of defs) {
+  for (const d of collectDefs(sf)) {
     const deps = new Set<string>();
     let size = 0;
     for (const e of d.eqs) {
@@ -51,8 +66,8 @@ export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segme
     }
   }
   const omitted = new Set<string>();
-  let remaining = bytes;
-  const cut = (name: string) => {
+  let remaining = cut.bytes ?? 0;
+  const omit = (name: string) => {
     const queue = new Set([name]);
     for (const n of queue) {
       if (omitted.has(n)) continue;
@@ -61,19 +76,43 @@ export function segment(sf: SpecFileAst, catalog: Catalog, bytes: number): Segme
       for (const user of users.get(n) ?? []) queue.add(user);
     }
   };
-  for (const name of bits) cut(name);
-  for (const name of expensive) cut(name);
+  for (const name of cut.roots) omit(name);
   // Prefer removing a single large payload over many unrelated small ones.
-  for (const [name] of [...weights].sort((a, b) => b[1] - a[1])) {
-    if (remaining <= MAX_CORE_SPEC_BYTES) break;
-    if (catalog.functions.has(name) || catalog.specs.guards.has(name)) cut(name);
+  if (remaining > MAX_CORE_SPEC_BYTES) {
+    for (const [name] of [...weights].sort((a, b) => b[1] - a[1])) {
+      if (remaining <= MAX_CORE_SPEC_BYTES) break;
+      if (catalog.functions.has(name) || catalog.specs.guards.has(name)) omit(name);
+    }
   }
   const functions = [...catalog.functions.keys()];
   if (remaining > MAX_CORE_SPEC_BYTES || !functions.some(n => !omitted.has(n)) || !functions.some(n => omitted.has(n))) return;
   const file = { imports: sf.imports, items: sf.items.filter(it => it.k !== "IDef" || !omitted.has(it.d.name)) };
   if (collectDefs(file).some(d => omitted.has(d.name))) return;
-  const reason = bits.length ? TAKEN_APART : expensive.length ? "large Nat proof budget" : "the specification is too large for the core";
-  return { file, omitted, reason };
+  return { file, omitted, reason: cut.reason };
+}
+
+// Account for every mapped function against the checked book, not just the
+// planned table. A partial proof must never look like a full-core result.
+export function verifiedSegment(part: Segment, catalog: Catalog,
+  proof: { readonly book: Book; readonly names: readonly string[] }) {
+  const proved = new Set(proof.names);
+  for (const name of proved) {
+    if (part.omitted.has(name)) reject(`unexpected component theorem for ${name}`);
+    for (const theorem of ["sig_match", "def_eqs", "mean"]) {
+      const key = `${theorem}_${name}`;
+      const d = proof.book.tlds[key];
+      if (d?.$ !== "Def" || !d.v) reject(`missing component theorem ${key}`);
+    }
+  }
+  const fallback: Problem[] = [];
+  const component: string[] = [];
+  for (const name of catalog.functions.keys()) {
+    if (part.omitted.has(name)) fallback.push({ name, reason: part.reason });
+    else if (proved.has(name)) component.push(name);
+    else reject(`missing component proof for ${name}`);
+  }
+  if (!fallback.length || !component.length) reject("incomplete component partition");
+  return { component, fallback };
 }
 
 // The very same Boolean function selects the declarations and forbids
