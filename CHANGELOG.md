@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.4.0-rc.1 (2026-12-26)
+
+This release candidate separates three questions: did the translation
+match the source, which checker confirmed it, and did AnTT prove the law?
+On BisonFold's attention planner, the Bend core now checks all 28 law
+statements, up from 13. A separate uncached AnTT run proved all 28.
+Neither result verifies the model's answers or the executable.
 
 * `b2r receipt` compares an existing translation with fresh source and
   reports which functions and laws needed the fallback reader. Use `--json`
