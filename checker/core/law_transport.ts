@@ -85,13 +85,20 @@ export function proposition(ctx: Context, prop: BProp): Part {
       case "BCon": return join(`${ctx.ctor(t.name)}{`, child(t.args), "}");
       case "BCall": {
         const name = ctx.call(t.name);
-        if (name !== "Nat.is_ge") return join(`${name}(${qualifyInstance(t.inst, ctx.type)}`, child(t.args), ")");
-        if (t.args.tag !== "BTMore" || t.args.rest.tag !== "BTOne") reject("wrong Nat.is_ge arity");
+        if (name !== "Nat.is_ge" && name !== "Nat.is_gt") return join(`${name}(${qualifyInstance(t.inst, ctx.type)}`, child(t.args), ")");
+        if (t.args.tag !== "BTMore" || t.args.rest.tag !== "BTOne") reject(`wrong ${name} arity`);
         const a = term(t.args.x, true), b = term(t.args.rest.x, true);
-        const ge = join("Nat.is_ge(", a, ", ", b, ")");
+        // Transport the operands first. The comparison lemma then sees their
+        // model forms, even when a successor itself contains a comparison.
+        const cmp = join(`${name}(`, a, ", ", b, ")");
+        const strict = name === "Nat.is_gt";
+        const model = `${strict ? "Nat.is_lt" : "Nat.is_le"}(${b.model}, ${a.model})`;
+        const eq = `${strict ? "BL.nat_is_gt_lt" : "ge_eq_le"}(${a.model}, ${b.model})`;
         return {
-          source: ge.source, model: `Nat.is_le(${b.model}, ${a.model})`,
-          steps: [...ge.steps, { forward: "cast_ge_to_le", backward: "cast_le_to_ge", args: `${a.model}, ${b.model}`, motive: hole }],
+          source: cmp.source, model,
+          steps: [...cmp.steps, {
+            forward: "cast_cmp", backward: "cast_cmp_back", args: `${cmp.model}, ${model}, ${eq}`, motive: hole,
+          }],
         };
       }
       case "BList": return join("[", child(t.items), "]");

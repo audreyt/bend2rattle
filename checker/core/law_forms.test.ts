@@ -180,6 +180,48 @@ example("successors on both sides and under reversed comparisons", {
   ],
 });
 
+example("strict comparisons in a paired hypothesis and a choice over nested successors", {
+  kernel: `def id(n: Nat) -> Nat:
+  n`,
+  laws: `  for +x: Nat
+  for +y: Nat
+  for h: {Nat.is_gt(x, y) == True{} : Bool} & {Nat.is_ge(x, y) == True{} : Bool}
+  {R.id(x) == Bool.pick(Nat, Nat.is_gt(1n+1n+x, 1n+y), x, y) : Nat}`,
+  mutations: [
+    ["swap the hypothesis", "ltb y x", "ltb x y"],
+    ["weaken the hypothesis", "ltb y x", "leb y x"],
+    ["swap the selector", "ltb (y + 1) ((x + 1) + 1)", "ltb ((x + 1) + 1) (y + 1)"],
+    ["weaken the selector", "ltb (y + 1)", "leb (y + 1)"],
+    ["lose an inner successor", "((x + 1) + 1)", "(x + 1)"],
+  ],
+  forgeries: [
+    // Keep the printed Bend hypothesis and its tree in agreement. Only
+    // the comparison with the Rattle interpretation should now fail.
+    {
+      edits: [
+        ['BTMore{Em{}, BVar{"x"}, BTOne{Sp{1n}, BVar{"y"}}}', 'BTMore{Em{}, BVar{"y"}, BTOne{Sp{1n}, BVar{"x"}}}'],
+        ["Nat.is_gt(x, y)", "Nat.is_gt(y, x)"],
+      ],
+      rejectedAt: /Location:\s+from_rattle_claim\b/,
+    },
+    {
+      edits: [
+        ['BCall{"Nat.is_gt"', 'BCall{"Nat.is_ge"'],
+        ["Nat.is_gt(x, y)", "Nat.is_ge(x, y)"],
+      ],
+      rejectedAt: /Location:\s+from_rattle_claim\b/,
+    },
+    {
+      edits: [["BL.nat_is_gt_lt(x, y)", "BL.nat_is_gt_lt(y, x)"]],
+      rejectedAt: /Location:\s+real_from_rattle_claim_go\b/,
+    },
+    {
+      edits: [["cast_cmp_back(Nat.is_gt(x, y)", "cast_cmp_back(Nat.is_ge(x, y)"]],
+      rejectedAt: /Location:\s+real_to_rattle_claim_go\b/,
+    },
+  ],
+});
+
 example("successors over two linear list arguments and a dependent condition", {
   kernel: `def size(xs: List<Nat>) -> Nat:
   List.length(&1, Nat, xs)`,

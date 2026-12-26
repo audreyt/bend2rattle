@@ -123,6 +123,9 @@ and `Nat` against the specialization. The name `ListNat` alone does not
 say how many times Bend permits the caller to use the elements.
 For `Bool.pick(T, condition, yes, no)`, the core checks `T` against
 both branches of AnTT's `cond`, even when the condition is a constant.
+The core proves that `Nat.is_gt(x, y)` and `Nat.is_lt(y, x)` agree,
+including when the comparison occurs in a hypothesis. The order matters:
+equality satisfies neither strict comparison.
 Laws that need different readings of one AnTT type cannot share a table, so each group gets a
 file of its own (`LawsCore.bend`, `LawsCore2.bend` and so on), and Bend checks
 every file.
@@ -354,7 +357,7 @@ The following counts describe the earlier library sample:
   hypotheses, constructors and function arguments. A linear list whose
   elements are `Data` is consumed once by induction, not made shareable.
   Erased inputs and unsupported linear types still need the reader.
-* **Other laws**: `Nat.is_gt` and floats.
+* **Other laws**: comparisons on floats.
 * **A program that uses a name of Base for something of its own**, without `import Base`.
 
 ## What the fallback reader checks

@@ -797,6 +797,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
   const listCalls = new Map<string, Set<string>>();
   const pickTypes = new Set<string>();
   const annotations = new Set<string>();
+  let usesGt = false;
   const checkQual = (s: string) => {
     for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
       if (m[1] !== kernelAlias && !CORE_QUALIFIERS.has(m[1]!)) fallback(`non-K module qualifier ${m[1]}`);
@@ -810,6 +811,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
     if (t.tag === "BNat" && Number(t.s) > 4000) fallback("large unary Nat in law");
     if (t.tag === "BCall") {
       checkQual(t.name);
+      if (t.name === "Nat.is_gt") usesGt = true;
       switch (t.inst.tag) {
         case "Templates":
           for (const ty of t.inst.ts) checkQual(ty);
@@ -852,7 +854,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
-  return { tplCalls: found, annotations, listCalls, pickTypes };
+  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt };
 }
 
 // ===========================================================================
@@ -982,6 +984,7 @@ function buildLawsCoreSource(
   source: string;
   used: string[];
   lawTexts: Map<string, string>;
+  lemmaFiles: readonly string[];
   limitHelpers: readonly { readonly name: string; readonly clauses: number }[];
 } {
   const { helperDefs, preds, proofRecords } = extractLawsHelpers(lawsText);
@@ -1013,7 +1016,7 @@ function buildLawsCoreSource(
       }
     }
   }
-  const { tplCalls, annotations, listCalls, pickTypes } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
+  const { tplCalls, annotations, listCalls, pickTypes, usesGt } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
 
   // Keep the original spelling for the exact printer, but look up the
   // quantity Bend assigned to List<T>, +List<T> and explicit forms alike.
@@ -1396,9 +1399,9 @@ function buildLawsCoreSource(
   const limitHelperByName = new Map(limitHelpers.map((h) => [h.name, h]));
 
   // ---- Emit Bend code ----
-  const imports = ["import Base"];
-  for (const imp of source.imports) if (imp !== "import Base") imports.push(imp);
+  const imports = ["import Base", ...source.imports.filter((imp) => imp !== "import Base")];
   imports.push("import ./bin.bend as B");
+  if (usesGt) imports.push("import ./bin_lemmas.bend as BL");
   if (limitHelpers.length) imports.push("import ./law_limit_lemmas.bend as LL");
   const [trees, meaning] = core("laws_core.bend").split("# --- What src/laws.rt says ---");
 
@@ -2277,10 +2280,11 @@ def real_pick_${t.code}(b, x, y):
 
   // Emit `match ops:` (unpacking only needed groups when grouped) around `body`.
   const wrapMatchOps = (usedGs: readonly number[], body: string, indent = "  "): string => {
+    const block = (extra: string) => body.replace(/^/gm, indent + extra);
     if (!grouped) {
-      return `${indent}match ops:\n${indent}  case ${flatPat({})}:\n${indent}    ${body}`;
+      return `${indent}match ops:\n${indent}  case ${flatPat({})}:\n${block("    ")}`;
     }
-    if (!usedGs.length) return `${indent}${body}`;
+    if (!usedGs.length) return block("");
     const oPat = `Ops{${groups.map((_, g) => (usedGs.includes(g) ? `g${g}` : "_")).join(", ")}}`;
     const gNames = usedGs.map((g) => `g${g}`).join(" ");
     const gPats = usedGs.map((g) => `OpsG${g}{${groups[g]!.map(() => "_").join(", ")}}`).join(" ");
@@ -2288,8 +2292,7 @@ def real_pick_${t.code}(b, x, y):
       `${indent}match ops:\n` +
       `${indent}  case ${oPat}:\n` +
       `${indent}    match ${gNames}:\n` +
-      `${indent}      case ${gPats}:\n` +
-      `${indent}        ${body}`
+      `${indent}      case ${gPats}:\n${block("        ")}`
     );
   };
 
@@ -2489,7 +2492,7 @@ def real_pick_${t.code}(b, x, y):
           }
         }
       }
-      const andMatch = `match ${andVars.join(" ")}:\n      case ${andVars.map((v) => `Tuple{${v}_a, ${v}_b}`).join(" ")}:\n        proved(${pCalls.join(", ")})`;
+      const andMatch = `match ${andVars.join(" ")}:\n  case ${andVars.map((v) => `Tuple{${v}_a, ${v}_b}`).join(" ")}:\n    proved(${pCalls.join(", ")})`;
       out.push(
         `law from_rattle_${name}:\n  for +ops: Ops\n  for proved: says_rt(ops, rt_${name}(), ${qsExpr}, True{})\n  says_bend(ops, bend_${name}(), False{})\n` +
         `def from_rattle_${name}(ops, proved, ${pParams.join(", ")}):\n${wrapMatchOps(usedGs, andMatch)}\n`,
@@ -2590,6 +2593,7 @@ def real_pick_${t.code}(b, x, y):
     source: out.join("\n") + "\n",
     used: [...literals.keys(), ...limitHelpers.map((h) => h.name)],
     lawTexts,
+    lemmaFiles: limitHelpers.length ? ["bin_lemmas.bend", "word_lemmas.bend", "law_limit_lemmas.bend"] : usesGt ? ["bin_lemmas.bend"] : [],
     limitHelpers: limitHelpers.map((h) => ({ name: h.name, clauses: h.clauses.length })),
   };
 }
@@ -2714,7 +2718,6 @@ export async function checkLawsCore(
         if (/\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);
         if (showRtLaw(rt) !== oneBlank(rtInfo.full)) fallback(`rt verbatim mismatch on ${name}`);
         const bend = parseBendLaw(bendFull, new Set(preds.keys()));
-        if (/\bNat\.is_gt\(/.test(bendFull)) fallback(`Nat.is_gt in ${name}`);
         if (showBendLaw(bend) !== bendFull) fallback(`bend verbatim mismatch on ${name}`);
         pairs.push({ name, rt, rtLength: rtInfo.full.length, module: rtInfo.module, bend, bendFull });
       } catch (e) {
@@ -2728,14 +2731,7 @@ export async function checkLawsCore(
     const manifestDefs = new Map(rows.rows.map((r) => [r.antt_name, r.bend_name]));
     const kernelAlias = source.kernelAlias ?? "K";
     copyFileSync(join(import.meta.dir, "bin.bend"), join(dirname(proofPath), "bin.bend"));
-    let copiedLimitLemmas = false;
-    const ensureLimitLemmas = () => {
-      if (copiedLimitLemmas) return;
-      for (const f of ["bin_lemmas.bend", "word_lemmas.bend", "law_limit_lemmas.bend"]) {
-        copyFileSync(join(import.meta.dir, f), join(dirname(proofPath), f));
-      }
-      copiedLimitLemmas = true;
-    };
+    const copiedLemmas = new Set<string>();
 
     let lawsFile: string[] | undefined;
     let kernelFile: string[] | undefined;
@@ -2772,7 +2768,11 @@ export async function checkLawsCore(
       // One table has one reading of e.g. ListNat. Laws that need different
       // ones get a file each, and each proof stays exactly as Bend saw it.
       if (typeof built === "string") return halves(batch);
-      if (built.limitHelpers.length) ensureLimitLemmas();
+      for (const f of built.lemmaFiles) {
+        if (copiedLemmas.has(f)) continue;
+        copyFileSync(join(import.meta.dir, f), join(dirname(proofPath), f));
+        copiedLemmas.add(f);
+      }
       const path = files ? join(dirname(proofPath), `LawsCore${files + 1}.bend`) : proofPath;
       writeFileSync(path, built.source);
       try {

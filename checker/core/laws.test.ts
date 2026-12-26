@@ -720,6 +720,8 @@ test("the law core judges every primitive of its table, Nat.min and a pair", asy
     equal: "{Nat.is_eq(n, m) == Nat.is_eq(n, m) : Bool}",
     at_least: "{Nat.is_ge(n, m) == True{} : Bool}",
     above: "{Nat.is_gt(n, m) == True{} : Bool}",
+    flipped: "{Nat.is_gt(n, m) == Nat.is_lt(m, n) : Bool}",
+    tied: "{Nat.is_gt(n, n) == False{} : Bool}",
     negated: "{Bool.not(Nat.is_le(n, m)) == True{} : Bool}",
     least: "{Nat.min(n, 0n) == Nat.min(n, 0n) : Nat}",
     greatest: "{Nat.max(n, m) == Nat.max(n, m) : Nat}",
@@ -734,12 +736,17 @@ test("the law core judges every primitive of its table, Nat.min and a pair", asy
   const at = writeLaws("shapes", pull, text.join("\n"));
   const good = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
   expect(good.errors).toEqual([]);
-  expect(good.fallback.map((f) => f.name)).toEqual(["above"]);
-  expect([...good.checked, "above"].toSorted()).toEqual([...Object.keys(laws), "paired"].toSorted());
-  expect((await roundtrip(engine, at.kernel, at.crate, { laws: at.laws })).unread).toEqual([]);
+  expect(good.fallback).toEqual([]);
+  expect(good.checked.toSorted()).toEqual([...Object.keys(laws), "paired"].toSorted());
+  const report = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
+  expect(report.unread).toEqual([]);
+  expect(report.lawsCheckedBy).toEqual(Object.fromEntries(good.checked.map((name) => [name, "core"])));
 
   const honest = readFileSync(at.rt, "utf8");
-  for (const [label, from, to] of [
+  for (const [label, from, to, strictLaw] of [
+    ["swap strict arguments", "ltb m n ≡ true", "ltb n m ≡ true", "above"],
+    ["allow equality", "ltb m n ≡ true", "leb m n ≡ true", "above"],
+    ["weaken a strict tie", "ltb n n ≡ false", "leb n n ≡ false", "tied"],
     ["max for min", "min n 0 ≡", "max n 0 ≡"],
     ["another number under min", "min n 0 ≡", "min n 1 ≡"],
     ["a swapped pair", "pair p ≡", "swap p ≡"],
@@ -748,11 +755,25 @@ test("the law core judges every primitive of its table, Nat.min and a pair", asy
     expect(honest, label).toContain(from);
     writeFileSync(at.rt, honest.replace(from, to));
     const core = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+    expect(core.fallback, label).toEqual([]);
     expect(core.errors.length, `${label} is an error of the core`).toBeGreaterThan(0);
     const all = await roundtrip(engine, at.kernel, at.crate, { laws: at.laws });
     expect(all.unread.length, `${label} is refused`).toBeGreaterThan(0);
+    if (strictLaw) {
+      expect(core.errors.map((e) => e.name), label).toEqual([strictLaw]);
+      expect(all.unread.map((e) => e.name), label).toContain(`law ${strictLaw}`);
+      expect(all.lawsCheckedBy?.[strictLaw], label).toBeUndefined();
+    }
   }
 }, 120_000);
+
+test("a reversed comparison does not admit an unsupported unary literal into the core", async () => {
+  const at = writeLaws("large_gt", "def id(n: Nat) -> Nat:\n  n\n",
+    "law large:\n  {Nat.is_gt(4001n, 0n) == True{} : Bool}\n");
+  const result = await checkLawsCore(engine, at.kernel, at.laws, at.crate);
+  expect(result.checked).toEqual([]);
+  expect(result.fallback).toEqual([{ name: "large", reason: "large unary Nat in law" }]);
+});
 
 test("the core checks successors alongside other laws and never retries a refused law in the reader", async () => {
   const at = writeLaws("unjudged", `${pull}

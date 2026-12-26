@@ -67,24 +67,24 @@ def ge_eq_le(a, b):
     case 1n+p 0n: {==}
     case 1n+p 1n+q: ge_eq_le(p, q)
 
-law cast_ge_to_le:
-  for a: Nat
-  for b: Nat
+law cast_cmp:
+  for -a: Bool
+  for -b: Bool
+  for eq: {a == b : Bool}
   for -P: @-x: Bool -> Type
-  for h: P(Nat.is_ge(a, b))
-  P(Nat.is_le(b, a))
-def cast_ge_to_le(a, b, P, h):
-  %ge_eq_le(a, b) : P(_)
+  P(a) -> P(b)
+def cast_cmp(a, b, eq, P, h):
+  %eq : P(_)
   h
 
-law cast_le_to_ge:
-  for a: Nat
-  for b: Nat
+law cast_cmp_back:
+  for -a: Bool
+  for -b: Bool
+  for eq: {a == b : Bool}
   for -P: @-x: Bool -> Type
-  for h: P(Nat.is_le(b, a))
-  P(Nat.is_ge(a, b))
-def cast_le_to_ge(a, b, P, h):
-  %Equal.sym(Bool, Nat.is_ge(a, b), Nat.is_le(b, a), ge_eq_le(a, b)) : P(_)
+  P(b) -> P(a)
+def cast_cmp_back(a, b, eq, P, h):
+  %Equal.sym(Bool, a, b, eq) : P(_)
   h
 
 law box_case:
