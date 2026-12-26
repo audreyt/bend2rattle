@@ -1,6 +1,55 @@
 # bend2rattle (`b2r`)
 
-**0.4.0** · [Try it](#try-it) · [What gets proved?](#who-checks-the-translator) · [Run on the web](docs/wasm.md) · [Release notes](CHANGELOG.md)
+**0.5 development** · [Try it](#try-it) · [Verify a rule](docs/verify.md) · [Run on the web](docs/wasm.md) · [Release notes](CHANGELOG.md)
+
+**When a rule changes, how many programs do you have to edit?**
+If Python does the analysis, Rust runs the service, JavaScript powers the
+calculator and Lean describes the math, a change to the rule can mean
+four edits. Which version did you prove something about?
+
+Change the rule once in Bend. Run it natively, ship it to the browser via
+WebAssembly, and check its properties against definitions generated from
+the same source. Keep the Rust service. Give it the same rule as the
+calculator.
+
+### The second month's bill
+
+A library has 120 to spend, but must keep 80 in reserve. The
+[rule](examples/reserve/finance.bend) pays a bill in full or skips it.
+The first bill is 40. Should the library pay another 1 next month?
+
+| Rule | Native Bend | Rust | Wasm |
+| --- | ---: | ---: | ---: |
+| Carry the reserve into month two | 80 | 80 | 80 |
+| [Forget it in month two](examples/reserve/mutants/mutations.json) | 79 | 79 | 79 |
+
+All three implementations agree **even on the bug**. And the three
+[automatic laws](examples/reserve/LAWS.bend) still hold. The missing
+question is whether *both* months end with at least the reserve, provided
+the library started with enough. An [external AnTT proof](examples/reserve/proofs/Reserve.antt)
+establishes that for the original generated definitions. With the bug,
+the proof no longer type-checks. The run that returns 79 supplies a
+concrete counterexample.
+
+From this development checkout, with Bun, Clang and Rust installed:
+
+```sh
+bun install --frozen-lockfile
+bun src/cli.ts setup --antt
+rustup target add wasm32-unknown-unknown
+cd examples/reserve
+bun ../../src/cli.ts verify finance.bend --proof antt --require-core \
+  --clients proofs/ --mutations mutants/ --compare native,wasm,rust \
+  --receipt assurance.json
+```
+
+Choose a new receipt path on each run. [Read the receipt](docs/verify.md)
+to see which functions and law statements Bend checked, which propositions
+AnTT proved, and what each target returned on the 13 test cases. The
+comparisons **do not prove binary equivalence**. To keep a browser module
+instead of a test build, follow the [Wasm instructions](docs/verify.md#use-the-same-rule-in-a-browser).
+
+### Translation or proof?
 
 **Can a transfer create money?** In [Bend 2](https://github.com/bendlang/bend)
 you can write both the [function](examples/transfer/kernel.bend) and the
