@@ -134,6 +134,9 @@ export class Source {
   get kernelAlias() {
     return Object.keys(this.lawImports).find((name) => this.lawImports[name] === "K");
   }
+  lawImport(alias: string): string | undefined {
+    return Object.hasOwn(this.lawImports, alias) ? this.lawImports[alias] : undefined;
+  }
   private closed: Book | undefined;
   constructor(readonly engine: Engine, kernel: string, laws?: string) {
     this.bend = engine.bend;

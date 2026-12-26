@@ -10,6 +10,7 @@ import { reject } from "../source.ts";
 import { NAN_PAYLOAD_REASON, NaNPayload } from "../tables.ts";
 import { args, live } from "../types.ts";
 import { F32_TYPE } from "./f32.ts";
+import { LawConstants } from "./law_constants.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
 import { emitInstance, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
@@ -794,7 +795,7 @@ const CORE_QUALIFIERS = new Set([
   "Pair", "Either", "Word", "Array", "Empty", "Equal", "Cmp", "Result",
 ]);
 
-function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
+function collectBendUses(trees: readonly BendLaw[], kernelAlias: string, constants: LawConstants) {
   const found = new Map<string, readonly string[]>();
   const listCalls = new Map<string, Set<string>>();
   const pickTypes = new Set<string>();
@@ -807,7 +808,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
   };
   const visitBt = (t: BT) => {
     if (t.tag === "BCall") {
-      checkQual(t.name);
+      if (t.args.tag !== "BTNil" || t.inst.tag !== "Templates" || t.inst.ts.length || !constants.resolve(t.name)) checkQual(t.name);
       if (t.name === "Nat.is_gt") usesGt = true;
       switch (t.inst.tag) {
         case "Templates":
@@ -1014,7 +1015,9 @@ function buildLawsCoreSource(
       }
     }
   }
-  const { tplCalls, annotations, listCalls, pickTypes, usesGt } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
+  const constants = new LawConstants(source, catalog);
+  const { tplCalls, annotations, listCalls, pickTypes, usesGt } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "", constants);
+  for (const target of constants.targets.keys()) usedNames.add(target);
 
   // Keep the original spelling for the exact printer, but look up the
   // quantity Bend assigned to List<T>, +List<T> and explicit forms alike.
@@ -1351,7 +1354,11 @@ function buildLawsCoreSource(
       fallback(`specialised law helper ${bname}`);
     }
     const instance = resolved && listInstance(resolved);
-    if (instance) {
+    const constant = constants.targets.get(anttName);
+    if (constant) {
+      bendKey = constant.name;
+      realExpr = `expanded_${anttName}`;
+    } else if (instance) {
       const first = acodes[0];
       const list = first && types.get(first);
       const elem = list && list.elem && types.get(list.elem);
@@ -1412,6 +1419,7 @@ function buildLawsCoreSource(
 
   const out: string[] = [imports.join("\n"), "", core("syntax.bend"), core("contracts.bend").split("# --- An item and the specification ---")[0]!, trees!, ...files, RULE, "# Crate table (abstract Ops, types, and trie-dispatched name lookup).", RULE];
 
+  out.push(...constants.proofs());
   const etaWrap = (expr: string, n: number) => {
     if (expr.includes("=>")) return expr;
     if (n === 0) return `${expr}()`;
@@ -2243,7 +2251,7 @@ def real_pick_${t.code}(b, x, y):
   const qualify = {
     type: (s: string) => helperTypes.has(s) ? `L.${s}` : toK(s),
     ctor: (s: string) => lawsAdts.has(s) || helperCtors.has(s) ? `L.${s}` : toK(s),
-    call: (s: string) => helperDefs.has(s) ? `L.${s}` : toK(s),
+    call: (s: string) => constants.calls.get(s) ?? (helperDefs.has(s) ? `L.${s}` : toK(s)),
   };
 
   // Helper to collect which Ops groups a Bend law touches (for grouped Ops unpacking)

@@ -110,6 +110,16 @@ counts a run of blanks there as one. The core proves exact printing and readabil
 follow from each other parametrically over opaque operations before grounding
 them at the real module.
 
+For a call such as `C.one()` in a law, the core resolves `C` from the
+imports of `LAWS.bend`. The declaration must have no parameters and a
+unique counterpart in the specification. The core accepts closed data
+expressions built from literals, constructors, other acyclic constants
+and calls to Base. It keeps each declaration distinct in the abstract
+proof, even when two constants have the same value. At `real_ops`, Bend
+checks the expansion against the imported definition by definitional
+equality. Both directions of transport still use the original law header.
+An imported function with arguments does not get this treatment.
+
 AnTT has one `ListNat` for `List<&1, Nat>` and `List<&2, Nat>`. The law core
 takes the quantity from Bend: from the signatures of the functions a law calls,
 from the fields of the records it uses and from the types the law writes down.
@@ -153,12 +163,12 @@ reader, nor the proofs that the generators write. You trust:
 | **Total trusted Bend core** | **3,076** | **All eight trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/crate.ts` | 280 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
-| `checker/book.ts` | 413 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
+| `checker/book.ts` | 416 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
 
 On Windows, `checker/bend-paths.ts` checks the pinned `bend.ts` digest and adapts
 the compiler's path handling in memory. The installed compiler stays unchanged.
 
-These two TypeScript files import others. Together that is 5 files with 854 lines, for both
+These two TypeScript files import others. Together that is 5 files with 857 lines, for both
 functions and laws. This count excludes the generated table in each proof file.
 Bend itself reads `src/kernel.rt`, `src/laws.rt`, and the imports and `pub data` blocks of
 `specs/Lib.antt`: `contracts.bend` and `laws_core.bend` print each file in full from its items,
@@ -187,7 +197,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,917 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,829 lines),
+`spec.ts` (5,917 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,837 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (202 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -678,7 +688,7 @@ The comparison applies where the target preconditions hold.
 For crates checked by the Bend core (`core`), trust the 3,076-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin_spec.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `contracts.bend`, `laws_core.bend`), the per-crate table of names, `checker/crate.ts`,
-and `checker/book.ts` (854 lines with their imports). For crates that fall
+and `checker/book.ts` (857 lines with their imports). For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text
