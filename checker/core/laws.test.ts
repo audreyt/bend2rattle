@@ -236,7 +236,7 @@ for (const [shape, kernelBody, claim, by] of [
   ["minimum", "def cap(n: Nat) -> Nat:\n  Nat.min(n, 3n)",
     "for n: Nat\n  {K.cap(n) == Nat.min(n, 3n) : Nat}", "core"],
   ["polymorphic choice", "def bit(b: Bool) -> Nat:\n  Bool.pick(Nat, b, 1n, 0n)",
-    "for b: Bool\n  {K.bit(b) == Bool.pick(Nat, b, 1n, 0n) : Nat}", "reader"],
+    "for b: Bool\n  {K.bit(b) == Bool.pick(Nat, b, 1n, 0n) : Nat}", "core"],
   ["split string literal", 'def label() -> String:\n  "abcdefghijklmnopqrstuvwxyz"',
     '{K.label() == "abcdefghijklmnopqrstuvwxyz" : String}', "core"],
   ["large natural", "def keep(n: Nat) -> Nat:\n  n",

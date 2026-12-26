@@ -378,6 +378,11 @@ class BendParser {
   parseInstance(name: string): Instance {
     const start = this.i;
     const pre = this.takeWs();
+    if (name === "Bool.pick") {
+      const ty = this.takeType();
+      this.expect(",");
+      return { tag: "PickOf", pre, ty };
+    }
     if (name.startsWith("List.") && this.peek() === "&") {
       const q = this.peek(2);
       if (q !== "&1" && q !== "&2") fallback("unsupported list quantity");
@@ -790,6 +795,7 @@ const CORE_QUALIFIERS = new Set([
 function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
   const found = new Map<string, readonly string[]>();
   const listCalls = new Map<string, Set<string>>();
+  const pickTypes = new Set<string>();
   const annotations = new Set<string>();
   const checkQual = (s: string) => {
     for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
@@ -803,13 +809,16 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
     // The reader hands Bend the literal itself.
     if (t.tag === "BNat" && Number(t.s) > 4000) fallback("large unary Nat in law");
     if (t.tag === "BCall") {
-      // cond omits the type argument. Ops only has monomorphic calls.
-      if (t.name === "Bool.pick") fallback("polymorphic Bool.pick");
       checkQual(t.name);
       switch (t.inst.tag) {
         case "Templates":
           for (const ty of t.inst.ts) checkQual(ty);
           if (t.inst.ts.length) found.set(t.name, t.inst.ts);
+          break;
+        case "PickOf":
+          checkQual(t.inst.ty);
+          annotations.add(t.inst.ty);
+          pickTypes.add(t.inst.ty);
           break;
         case "ListOf": {
           checkQual(t.inst.ty);
@@ -843,7 +852,7 @@ function collectBendUses(trees: readonly BendLaw[], kernelAlias: string) {
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
-  return { tplCalls: found, annotations, listCalls };
+  return { tplCalls: found, annotations, listCalls, pickTypes };
 }
 
 // ===========================================================================
@@ -1004,7 +1013,7 @@ function buildLawsCoreSource(
       }
     }
   }
-  const { tplCalls, annotations, listCalls } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
+  const { tplCalls, annotations, listCalls, pickTypes } = collectBendUses(lawPairs.map((p) => p.bend), source.kernelAlias ?? "");
 
   // Keep the original spelling for the exact printer, but look up the
   // quantity Bend assigned to List<T>, +List<T> and explicit forms alike.
@@ -1035,6 +1044,10 @@ function buildLawsCoreSource(
       const fs = ctors.get(name);
       if (fs) { addType(tname); for (const f of fs) addType(f); }
     }
+  }
+  for (const ty of pickTypes) {
+    const target = catalog.label(spellings.get(ty) ?? toK(ty));
+    if (spec.data.has(target)) addType(target);
   }
 
   // Classify Bend ADTs from the real loaded book.
@@ -1410,6 +1423,20 @@ function buildLawsCoreSource(
   }
   const plainFuncs = [...funcs.values()].filter((f) => !f.usesPr);
   const prFuncs = [...funcs.values()].filter((f) => f.usesPr);
+  // Even cond true x y must retain y in the abstract proof. Give each
+  // instance a separate operation, grounded only at real_ops().
+  const picks = new Set<TypeEntry>();
+  for (const ty of pickTypes) {
+    const t = [...types.values()].find((v) => v.bend === ty || v.el === spellings.get(ty));
+    if (!t || t.kind === "proof_record") fallback(`unsupported Bool.pick type ${ty}`);
+    picks.add(t);
+  }
+  for (const t of picks) {
+    opsFields.push({
+      name: `pick_${t.code}`, sig: `Bool -> ${t.el} -> ${t.el} -> ${t.el}`,
+      real: `b => x => y => Bool.pick(${t.realEl}, b, x, y)`,
+    });
+  }
   for (const f of plainFuncs) {
     const sig = [...f.args.map((a) => types.get(a)!.el), types.get(f.ret)!.el].join(" -> ");
     opsFields.push({ name: f.field, sig, real: etaWrap(f.realExpr, f.args.length) });
@@ -1648,6 +1675,34 @@ function buildLawsCoreSource(
     addRtEntry(f.antt, hname);
     bendCallEntries.push([f.bendKey, `${hname}(ops, xs)`]);
     bendParams.push([f.bendKey, typeList(f.args)]);
+  }
+
+  // Rattle erases the type. Dispatch by the branch tag, then check the
+  // selector, both branches and exact arity, just as for the typed call.
+  if (picks.size) {
+    if (funcs.has("cond")) reject("ambiguous cond in law");
+    const cases: string[] = [];
+    for (const t of picks) {
+      const field = `pick_${t.code}`;
+      const signature = ["Boo", t.code, t.code];
+      emitOpsFn(field, field, signature, t.code);
+      const key = `Bool.pick#${t.antt}`;
+      bendCallEntries.push([key, `${field}(ops, xs)`]);
+      bendParams.push([key, typeList(signature)]);
+      cases.push(`    case Con{_, Con{Val{${t.code}{}, _}, _}}: ${field}(ops, xs)`);
+    }
+    out.push(`def p_cond(+ops: Ops, +xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  match xs:\n${cases.join("\n")}\n    case _: bad(ops)\n`);
+    rtEntries.push(["cond", "p_cond(ops, xs)"]);
+    for (const t of picks) {
+      out.push(`law real_pick_${t.code}:
+  for b: Bool
+  for x: ${t.realEl}
+  for y: ${t.realEl}
+  {p_cond(real_ops(), [Val{Boo{}, b}, Val{${t.code}{}, x}, Val{${t.code}{}, y}]) == Val{${t.code}{}, Bool.pick(${t.realEl}, b, x, y)} : Val<Ty, El(real_ops())>}
+def real_pick_${t.code}(b, x, y):
+  {==}
+`);
+    }
   }
 
   // name_val via trie
@@ -2193,6 +2248,7 @@ function buildLawsCoreSource(
         for (const [pn, [bn]] of Object.entries(ANTT_PRIMS)) if (bn === key) addField(`p_${pn}`);
         if (key === "Nat.is_ge") addField("p_leb");
         if (key === "Nat.is_gt") addField("p_ltb");
+        if (t.inst.tag === "PickOf") for (const pick of picks) addField(`pick_${pick.code}`);
         for (const [, [bn, , , fn]] of Object.entries(ANTT_OPS)) if (bn === key) addField(fn);
         for (const f of funcs.values()) if (f.bendKey === key || f.bendKey.startsWith(`${key}#`)) addField(f.field);
         visitBt(t.args);

@@ -179,3 +179,37 @@ example("successors on both sides and under reversed comparisons", {
     ["remove successor on left", "(id x + 1)", "id x"],
   ],
 });
+
+example("typed choices in a hypothesis, an unused branch and a list", {
+  kernel: `type Mark is Data:
+  On{}
+  Off{}
+
+def accept(m: Mark, n: Nat, xs: +List<Mark>) -> Bool:
+  True{}`,
+  laws: `  for +b: Bool
+  for +n: Nat
+  for +xs: +List<R.Mark>
+  for enabled: {Bool.pick(Bool, b, True{}, False{}) == True{} : Bool}
+  {R.accept(Bool.pick(R.Mark, b, R.On{}, R.Off{}), Bool.pick(Nat, True{}, 1n+n, n), Bool.pick(+List<R.Mark>, b, [], xs)) == True{} : Bool}`,
+  mutations: [
+    ["reverse the condition", "cond b true false", "cond b false true"],
+    ["swap ADT branches", "cond b On Off", "cond b Off On"],
+    ["change even the unselected value", "cond true (n + 1) n", "cond true (n + 1) 0"],
+    ["mismatch branch types", "cond true (n + 1) n", "cond true (n + 1) false"],
+    ["change list decision", "cond b NilMark xs", "cond true NilMark xs"],
+  ],
+  forgeries: [
+    {
+      edits: [
+        ['PickOf{Em{}, "Bool"}', 'PickOf{Em{}, "Nat"}'],
+        ["Bool.pick(Bool, b, True{}, False{})", "Bool.pick(Nat, b, True{}, False{})"],
+      ],
+      rejectedAt: /Location:\s+from_rattle_claim\b/,
+    },
+    {
+      edits: [["b => x => y => Bool.pick(Nat, b, x, y)", "b => x => y => Bool.pick(Nat, b, y, x)"]],
+      rejectedAt: /Location:\s+real_pick_Num\b/,
+    },
+  ],
+});
