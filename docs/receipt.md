@@ -19,6 +19,11 @@ crate or save a second manifest. Repeat the original `--kernel`, `--out` and
 any `--crate-name`, `--wire`, `--laws`, `--laws-module`, `--proof` or
 `--allow-unproved-laws` options. Choose at most one of the last two.
 
+For generation, add `--require-core` to `--structural --read-back` to refuse
+any function **or law** attributed to the TypeScript reader. A refusal leaves
+the output directory untouched. This tightens the read-back policy only;
+it does not prove a law or run a target prover.
+
 ## What the transfer example shows
 
 * **Translation.** `Bend2Rattle CHECKED` means the expected text files,

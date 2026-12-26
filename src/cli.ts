@@ -7,6 +7,7 @@ import { extractIrModule } from "./ir.ts";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
 import { formatProveResult, parseProveArgs, proveCrate } from "./prove.ts";
+import { requireReadBack } from "./receipt_readback.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
 import { compileWasm, wasmModule } from "./wasm.ts";
@@ -55,6 +56,7 @@ lean emits dependency-free Lean 4.37.1 (B2R.lean), runs elaboration and axiom ch
 Translation options:
   --structural            translate the whole language; without it, only a small part
   --read-back             have Bend prove that the result says the same, or write nothing
+  --require-core          with --read-back, refuse any reader-attributed function or law
   --laws FILE.bend        translate these laws too
   --laws-module           put the laws in src/laws.rt, one function for each
   --proof FILE.bend       check the proofs of the laws first
@@ -85,10 +87,11 @@ interface CliArgs {
   lawsModule?: boolean;
   structural?: boolean;
   readBack?: boolean;
+  requireCore?: boolean;
   wasm?: boolean;
 }
 
-const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back", "--wasm"]);
+const switches = new Set(["--allow-unproved-laws", "--check", "--validate-scalars", "--recursive", "--closures", "--dependent", "--laws-module", "--structural", "--read-back", "--require-core", "--wasm"]);
 const options = new Set(["--compiler-lock", "--compiler-cache", "--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire", "--implementation"]);
 
 function defaultCrateName(kernelPath: string): string {
@@ -147,6 +150,7 @@ function parseArgs(argv: string[]): CliArgs {
     lawsModule: flags.has("--laws-module"),
     structural: flags.has("--structural"),
     readBack: flags.has("--read-back"),
+    requireCore: flags.has("--require-core"),
     wasm: flags.has("--wasm"),
   };
 }
@@ -164,6 +168,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     wireSource,
     lawsSource: args.lawsModule && args.laws ? readFileSync(resolve(args.laws), "utf8") : undefined,
   });
+  let validation: string | undefined;
   if (args.validateScalars) {
     const digest = bundle.inputHashes[basename(args.kernel)];
     if (!digest) throw new TypeError("scalar validation requires a self-contained sibling kernel");
@@ -171,11 +176,11 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
       compilerLockPath: args.compilerLock, compilerCacheDir: args.compilerCache,
     });
     emitted.files.push(...validated.files);
-    console.log(`VALIDATED scalar=${validated.checked.length} ${validated.checked.join(",")}`);
+    validation = `VALIDATED scalar=${validated.checked.length} ${validated.checked.join(",")}`;
   }
 
   const kernel = emitted.files.find((f) => f.relPath === "src/kernel.rt")!.content;
-  return { files: emitted.files, wasm: args.wasm ? wasmModule(bundle, ir, kernel) : undefined, counts: {
+  return { files: emitted.files, validation, wasm: args.wasm ? wasmModule(bundle, ir, kernel) : undefined, counts: {
     lawCount: emitted.manifest.laws.length,
     defCount: emitted.manifest.runtime_defs.length,
     adtCount: emitted.manifest.adts.length,
@@ -192,33 +197,28 @@ function write(files: readonly OutputFile[], dir: string): void {
 }
 
 /** Let the reader turn the specs back into laws about the source. Return them, if Bend proves them all. */
-async function readBack(files: readonly OutputFile[], kernel: string, laws: string | undefined, proved: boolean): Promise<OutputFile[]> {
+async function readBack(files: readonly OutputFile[], args: CliArgs, proved: boolean) {
   const { compiler } = await import("../checker/book.ts");
   const { formatAttribution, roundtrip, summary } = await import("../checker/roundtrip.ts");
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
   try {
     write(files, dir);
-    const report = await roundtrip(await compiler(), kernel, dir, { laws, proved });
-    const open = [...report.unread, ...report.outside];
-    if (open.length || report.confirmed !== report.equations) {
-      throw new Error([
-        "--read-back wrote nothing. Bend did not confirm:",
-        ...open.map((p) => `  ${p.name}: ${p.reason.replace(/\s+/g, " ").slice(0, 300)}`),
-        "Re-run without --read-back to emit without Bend's check, or see docs/roundtrip.md.",
-      ].join("\n"));
-    }
-    for (const line of formatAttribution(report)) console.log(line);
-    console.log(summary(report));
-    return readdirSync(join(dir, "roundtrip")).sort().map((name) => {
+    const report = await roundtrip(await compiler(), args.kernel, dir, { laws: args.laws, proved });
+    requireReadBack(report, Boolean(args.requireCore));
+    const proofFiles = readdirSync(join(dir, "roundtrip")).sort().map((name) => {
       const relPath = `roundtrip/${name}`;
       return { relPath, content: readFileSync(join(dir, relPath), "utf8") };
     });
+    return { report, files: proofFiles, lines: [...formatAttribution(report), summary(report)] };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-export async function runBend2Rattle(args: CliArgs) {
+async function translate(args: CliArgs) {
+  if (args.requireCore && !(args.structural && args.readBack)) {
+    throw new TypeError("--require-core requires --structural --read-back.");
+  }
   if (args.readBack && !args.structural) {
     throw new TypeError("--read-back requires --structural. Add --structural to your command.");
   }
@@ -274,9 +274,10 @@ export async function runBend2Rattle(args: CliArgs) {
       "Add a top-level function with WebAssembly-supported types (or remove --wasm). See docs/wasm.md.",
     ].join("\n"));
   }
+  const back = args.readBack ? await readBack(emitted.files, args, bundle.lawsProved) : undefined;
   const rawFiles: OutputFile[] = [
     ...emitted.files,
-    ...(args.readBack ? await readBack(emitted.files, args.kernel, args.laws, bundle.lawsProved) : []),
+    ...(back?.files ?? []),
     ...(wasm?.files ?? []),
   ];
   const files = withGeneratedFiles(rawFiles, Boolean(wasm));
@@ -300,7 +301,14 @@ export async function runBend2Rattle(args: CliArgs) {
     ({ kept } = commitOutputFiles(outDir, files, inputs));
   }
 
-  return { fileCount: files.length, wasm, kept, ...emitted.counts };
+  const lines = [...(emitted.validation ? [emitted.validation] : []), ...(back?.lines ?? [])];
+  return { fileCount: files.length, wasm, kept, readBack: back?.report, lines, ...emitted.counts };
+}
+
+export async function runBend2Rattle(args: CliArgs) {
+  const result = await translate(args);
+  for (const line of result.lines) console.log(line);
+  return result;
 }
 
 if (import.meta.main) {
