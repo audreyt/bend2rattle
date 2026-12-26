@@ -1,6 +1,7 @@
 import type { IrDef, IrExpr, IrLaw, IrLawBinder, IrModule, IrProp, IrType } from "./ir.ts";
 import type { LeanLocalScope, LeanNameTable } from "./lean_emit_names.ts";
 import type { ValidatedLeanIr } from "./lean_emit_validate.ts";
+import { collectTransitiveDefs, listProof } from "./lean_emit_induction.ts";
 
 export interface LawProofContext {
   readonly law: IrLaw;
@@ -292,23 +293,6 @@ function computeScrutinizedParams(ir: IrModule): {
   }
 
   return { scrutinized, natMatched, bodyInfo };
-}
-
-function collectTransitiveDefs(
-  roots: ReadonlySet<string>,
-  actualCalls: ReadonlyMap<string, ReadonlySet<string>>,
-): Set<string> {
-  const seen = new Set<string>();
-  const queue = [...roots];
-  while (queue.length > 0) {
-    const cur = queue.pop()!;
-    if (seen.has(cur)) continue;
-    seen.add(cur);
-    for (const next of actualCalls.get(cur) ?? []) {
-      if (!seen.has(next)) queue.push(next);
-    }
-  }
-  return seen;
 }
 
 function collectCallsInExpr(expr: IrExpr, bound: ReadonlySet<string>, out: Extract<IrExpr, { kind: "Call" }>[]): void {
@@ -682,6 +666,9 @@ export function emitLawProof(ctx: LawProofContext): string[] {
     recReachable.length > 0
       ? chooseInductionBinder(law, ir, validated, scrutinized, conclCalls)
       : undefined;
+
+  const listSteps = listProof(ctx, { roots: lawInfo.directCalls, reachable, induction: indBinder });
+  if (listSteps) return listSteps;
 
   if (indBinder && intros.length === 0) {
     const indLean = binderLean.get(indBinder.name)!;

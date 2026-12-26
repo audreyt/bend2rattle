@@ -84,6 +84,32 @@ This is **native Lean**. The separate [`b2r mathlib`](mathlib.md) command
 checks an **AnTT** project. Neither command translates an existing Lean
 proof into AnTT or vice versa.
 
+## Prove the list and tree laws
+
+Run the [13 laws](../examples/lists/LAWS.bend) against the
+[original kernel](../examples/lists/kernel.bend) without a Bend proof:
+
+```sh
+list_work=$(mktemp -d)
+args=(--kernel examples/lists/kernel.bend --laws examples/lists/LAWS.bend
+      --out "$list_work/client")
+bun src/cli.ts lean "${args[@]}" --json
+bun src/cli.ts lean "${args[@]}" --check --json
+```
+
+Look for `"expectedLaws": 13` and `"checkedLaws": 13` in each receipt.
+You can pass a Lean `List Nat` to `B2R.sort`. `B2R.law_sort_sorted`
+proves the result is ordered. `B2R.law_times_sort` proves that each
+number occurs as often as it did in the input, including duplicates.
+The insertion step needs a sorted input: inserting `0` into `[2, 1]`
+gives `[0, 2, 1]`.
+
+For structural induction, put helper laws before the laws that use them.
+In `law_reverse_onto_twice`, the induction hypothesis quantifies over the
+other lists so it still applies after the accumulator changes.
+`law_reverse_twice` uses that theorem with empty lists. In the tree proof,
+`law_mirror_twice` uses an induction hypothesis for each child.
+
 ## Run the same batch on Metal or CUDA
 
 This optional step uses **Bend 2.0.41's native compiler**, not Lean or
@@ -133,13 +159,14 @@ not this Lean module. Neither check proves that a binary implements it.
 
 ## Limits
 
-Start with pure functions over `Nat`, `Bool`, pairs and monomorphic
+Start with pure functions over `Nat`, `Bool`, pairs, lists and monomorphic
 algebraic data types. The [permissions example](../examples/permissions)
-uses pattern matching and three laws. Some structural recursion works;
-the finite audit has a narrower domain and rejects recursive data types.
-Do not assume the coverage of the Rattle backend: lists, strings, `U32`,
-`Word`, `F32` and IO are outside this Lean fragment. A valid law can also
-be beyond the generated tactics. Failure to find a proof is not a refutation.
+uses pattern matching and three laws. The translator maps concrete Base
+lists to Lean `List` when it can translate the element type independently.
+Strings, `Char`, `U32`, `Word`, `F32`, arrays, maps and IO remain outside
+this fragment, including inside lists. The finite audit rejects lists and
+other recursive data types. A valid law can also be beyond the generated
+tactics. Failure to find a proof is not a refutation.
 
 Exit `1` means rejection, a mismatch or failed verification; `2` means
 usage or a missing input/tool; `3` means a resource limit. The separate

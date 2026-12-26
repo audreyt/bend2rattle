@@ -6,36 +6,12 @@ import type {
   IrModule,
   IrPattern,
   IrProp,
-  IrType,
 } from "./ir.ts";
 import { buildLeanNames, type LeanLocalScope, type LeanNameTable } from "./lean_emit_names.ts";
 import { emitLawProof } from "./lean_emit_proof.ts";
+import { emitCtor, emitType } from "./lean_emit_types.ts";
 import { validateLeanIr, type ValidatedLeanIr } from "./lean_emit_validate.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
-
-function emitType(type: IrType, names: LeanNameTable): string {
-  switch (type.kind) {
-    case "Bool":
-      return "Bool";
-    case "Nat":
-      return "Nat";
-    case "Adt": {
-      const leanName = names.adtNames.get(type.name);
-      if (!leanName) {
-        throw new Bend2RattleUnsupportedError(
-          type.name,
-          `unregistered ADT '${type.name}' in Lean emission`,
-        );
-      }
-      return leanName;
-    }
-    default:
-      throw new Bend2RattleUnsupportedError(
-        type.kind,
-        `type '${type.kind}' is unsupported in Lean emission`,
-      );
-  }
-}
 
 function emitAdtDecl(adt: IrAdt, names: LeanNameTable): string[] {
   const adtLean = names.adtNames.get(adt.shortName)!;
@@ -72,17 +48,10 @@ function emitExpr(
     case "NatLit":
       return `(${expr.value.toString()} : Nat)`;
     case "Ctor": {
-      const adtLean = names.adtNames.get(expr.adt);
-      const ctorLean = names.ctorNames.get(expr.adt)?.get(expr.ctor);
-      if (!adtLean || !ctorLean) {
-        throw new Bend2RattleUnsupportedError(
-          `${expr.adt}.${expr.ctor}`,
-          `unregistered constructor '${expr.adt}.${expr.ctor}' in Lean emission`,
-        );
-      }
-      if (expr.args.length === 0) return `${adtLean}.${ctorLean}`;
+      const ctor = emitCtor(expr.adt, expr.ctor, names);
+      if (expr.args.length === 0) return ctor;
       const args = expr.args.map((a) => emitExpr(a, ir, names, localScope, env));
-      return `(${adtLean}.${ctorLean} ${args.join(" ")})`;
+      return `(${ctor} ${args.join(" ")})`;
     }
     case "Call": {
       const defLean = names.defNames.get(expr.fn);
@@ -412,11 +381,12 @@ function emitBlockGroup(blocks: readonly (readonly string[])[]): string[] {
  */
 export function emitLean(ir: IrModule): string {
   const validated = validateLeanIr(ir);
-  const names = buildLeanNames(ir);
+  const names = buildLeanNames(ir, validated.lists);
 
   const lines: string[] = ["import Std", "", "namespace B2R", ""];
 
   for (const group of validated.adtGroups) {
+    if (group.some((adt) => validated.lists.has(adt.shortName))) continue;
     lines.push(...emitBlockGroup(group.map((adt) => emitAdtDecl(adt, names))));
   }
 

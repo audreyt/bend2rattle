@@ -417,6 +417,66 @@ describe("emitLean language surface, hypotheses, arithmetic, and naming", () => 
     assertLeanProvesCleanly(lean, theorems);
   });
 
+  test("examples/lists proves the original laws over native lists and a binary tree", async () => {
+    const dir = join(REPO_ROOT, "examples", "lists");
+    const ir = await loadIr({ kernelPath: join(dir, "kernel.bend"), lawsPath: join(dir, "LAWS.bend") });
+    const lean = emitLean(ir);
+    const theorems = assertLeanModuleHygiene(lean, 13);
+    expect(theorems).toEqual(ir.laws.map((law) => `law_${law.shortName}`));
+    // Independent client: e.g. a constant count, identity mirror or always-true
+    // ordering test could satisfy the corresponding preservation law.
+    assertLeanProvesCleanly(lean + `
+example : B2R.reverse_onto [2, 5] [3, 4] = [5, 2, 3, 4] := rfl
+example : B2R.count [4, 1, 4] = 3 := rfl
+example : B2R.sorted [4, 1, 4] = false := rfl
+example : B2R.sort [4, 1, 4, 0] = [0, 1, 4, 4] := rfl
+example : B2R.times 4 (B2R.sort [4, 1, 4, 0]) = 2 := rfl
+example : B2R.mirror (.Node .Leaf 7 (.Node .Leaf 2 .Leaf)) =
+    .Node (.Node .Leaf 2 .Leaf) 7 .Leaf := rfl
+example (x : Nat) (xs : List Nat) (h : B2R.sorted xs = true) :
+    B2R.sorted (B2R.insert x xs) = true := B2R.law_insert_sorted x xs h
+`, theorems, true);
+  });
+
+  test("induction generalizes a law's first binder when the second Bool list decreases", async () => {
+    await withTempBend({
+      "kernel.bend": `import Base
+
+def move(bits: List<&2, Bool>, acc: List<&2, Bool>) -> List<&2, Bool>:
+  match bits:
+    case Nil{}:
+      acc
+    case bit <> rest:
+      move(rest, bit <> acc)
+
+def size(bits: List<&2, Bool>) -> Nat:
+  match bits:
+    case Nil{}:
+      0n
+    case bit <> rest:
+      1n+size(rest)
+
+def wrap(bits: List<&2, Bool>) -> List<&2, List<&2, Bool>>:
+  bits <> Nil{}
+`,
+      "LAWS.bend": `import Base
+import ./kernel.bend as K
+
+law movement:
+  for +start: List<&2, Bool>
+  for +input: List<&2, Bool>
+  {K.size(K.move(input, start)) == Nat.add(K.size(start), K.size(input)) : Nat}
+`,
+    }, async (dir) => {
+      const ir = await loadIr({ kernelPath: join(dir, "kernel.bend"), lawsPath: join(dir, "LAWS.bend") });
+      const lean = emitLean(ir);
+      const theorems = assertLeanModuleHygiene(lean, 1);
+      assertLeanProvesCleanly(lean + `
+example : B2R.wrap (B2R.move [true, false] [true]) = [[false, true, true]] := rfl
+`, theorems, true);
+    });
+  });
+
   test("Nat truncated subtraction, comparison argument order, and preserved hypotheses", async () => {
     await withTempBend(
       {
@@ -960,16 +1020,22 @@ def id_f32(x: F32) -> F32:
     expect(() => emitLean(ir)).toThrow(Bend2RattleUnsupportedError);
   });
 
-  test("rejects List collection (examples/lists)", async () => {
-    const dir = join(REPO_ROOT, "examples", "lists");
-    const ir = await loadIr({
-      kernelPath: join(dir, "kernel.bend"),
-      lawsPath: join(dir, "LAWS.bend"),
-      allowUnprovedLaws: true,
-      structural: true,
-    });
-    expect(() => emitLean(ir)).toThrow(Bend2RattleUnsupportedError);
-  });
+  test.each(["String", "Char", "U32", "F32", "Word(4n)", "Array<Nat>", "Map<&2, Nat>", "List<&2, String>"])(
+    "a list does not admit unsupported element type %s",
+    async (element) => {
+      const list = `List<${element === "Array<Nat>" ? "&1" : "&2"}, ${element}>`;
+      await withTempBend({
+        "kernel.bend": `import Base
+
+def keep(xs: ${list}) -> ${list}:
+  xs
+`,
+      }, async (dir) => {
+        const ir = await loadIr({ kernelPath: join(dir, "kernel.bend") });
+        expect(() => emitLean(ir)).toThrow(Bend2RattleUnsupportedError);
+      });
+    },
+  );
 
   test("rejects Array and Map collections", async () => {
     await withTempBend(

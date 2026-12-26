@@ -11,9 +11,11 @@ import type {
   IrProp,
   IrType,
 } from "./ir.ts";
+import { nativeLists, type LeanList } from "./lean_emit_types.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 export interface ValidatedLeanIr {
+  readonly lists: ReadonlyMap<string, LeanList>;
   readonly adtGroups: readonly (readonly IrAdt[])[];
   readonly recursiveAdts: ReadonlySet<string>;
   readonly defGroups: readonly (readonly IrDef[])[];
@@ -31,7 +33,6 @@ const REJECTED_BASE_ADTS: ReadonlySet<string> = new Set([
   "Word.Nil",
   "Word.Con",
   "String",
-  "List",
   "Array",
   "Map",
   "U32",
@@ -437,7 +438,7 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
   ) {
     throw new Bend2RattleUnsupportedError(
       "Lean",
-      "String and List collections are unsupported in Lean emission",
+      "String and non-structural collection operations are unsupported in Lean emission",
     );
   }
 
@@ -621,6 +622,7 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
   }
 
   return {
+    lists: nativeLists(adtGroups, ir.structural === true),
     adtGroups,
     recursiveAdts,
     defGroups,

@@ -1,4 +1,5 @@
 import type { IrAdt, IrModule } from "./ir.ts";
+import type { LeanList } from "./lean_emit_types.ts";
 import { Names } from "./names.ts";
 
 /**
@@ -153,6 +154,7 @@ function neutralBase(
 }
 
 export interface LeanNameTable {
+  readonly lists: ReadonlyMap<string, LeanList>;
   readonly topLevel: Names;
   readonly adtNames: ReadonlyMap<string, string>;
   readonly ctorNames: ReadonlyMap<string, ReadonlyMap<string, string>>;
@@ -183,14 +185,20 @@ export class LeanLocalScope {
   }
 }
 
-export function buildLeanNames(ir: IrModule): LeanNameTable {
+export function buildLeanNames(ir: IrModule, lists: ReadonlyMap<string, LeanList>): LeanNameTable {
   const topLevel = new Names(LEAN_RESERVED);
   const adtNames = new Map<string, string>();
-  const ctorNames = new Map<string, Map<string, string>>();
+  const ctorNames = new Map<string, ReadonlyMap<string, string>>();
   const defNames = new Map<string, string>();
   const lawNames: string[] = [];
 
   for (const adt of ir.adts) {
+    const list = lists.get(adt.shortName);
+    if (list) {
+      adtNames.set(adt.shortName, "List");
+      ctorNames.set(adt.shortName, list.ctors);
+      continue;
+    }
     const base = neutralBase(adt.shortName, "adt", LEAN_RESERVED);
     const leanAdt = topLevel.claim(base, "_", 2);
     adtNames.set(adt.shortName, leanAdt);
@@ -212,6 +220,7 @@ export function buildLeanNames(ir: IrModule): LeanNameTable {
   }
 
   return {
+    lists,
     topLevel,
     adtNames,
     ctorNames,
