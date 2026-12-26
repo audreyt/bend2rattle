@@ -5,6 +5,7 @@ import { proveCrate, type ProveResult } from "./prove.ts";
 import { isRecord } from "./prove_input.ts";
 import type { Receipt } from "./receipt.ts";
 import type { compareTargets } from "./verify_compare.ts";
+import { caseValue, sameScalar, scalar } from "./verify_compare_scalars.ts";
 import { clientOutcome, type loadClients } from "./verify_clients.ts";
 import { planJson } from "./verify_json.ts";
 
@@ -47,7 +48,7 @@ function parseMutation(value: unknown) {
   }
   if (Object.keys(expect).length === 5 && nonempty(expect.file) && nonempty(expect.theorem) &&
       expect.rejection === "TypeMismatch" && typeof expect.case === "number" && Number.isSafeInteger(expect.case) &&
-      expect.case > 0 && typeof expect.changed === "number" && Number.isSafeInteger(expect.changed) && expect.changed >= 0) {
+      expect.case > 0 && caseValue(expect.changed)) {
     return { name, find, replace, target: {
       kind: "rejection", file: expect.file, theorem: expect.theorem, rejection: expect.rejection,
       case: expect.case, changed: expect.changed,
@@ -107,7 +108,9 @@ function evidence(original: ProveResult, mutant: ProveResult, edit: Edit) {
 async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string; readonly crate: string }) {
   if (edit.target.kind !== "rejection") return;
   const original = trial.comparison?.[edit.target.case - 1];
-  if (!original || original.expected === edit.target.changed) {
+  const first = original && scalar(original.resultType, original.expected);
+  const next = original && scalar(original.resultType, edit.target.changed);
+  if (!original || !first || !next || sameScalar(first, next)) {
     throw new TypeError(`Mutation ${edit.name}: a rejection needs a compared case with a different answer.`);
   }
   const casesFile = join(dirname(copy.crate), "witness.json");
@@ -115,6 +118,9 @@ async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string;
   const { compareTargets } = await import("./verify_compare.ts");
   const [changed] = await compareTargets({ ...copy, casesFile });
   if (!changed) throw new TypeError(`Missing witness for ${edit.name}.`);
+  if (changed.resultType !== original.resultType || changed.argTypes.join() !== original.argTypes.join()) {
+    throw new TypeError(`Mutation ${edit.name}: a witness cannot change the function signature.`);
+  }
   return { original, changed };
 }
 

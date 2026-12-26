@@ -1,22 +1,23 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import manifest from "../package.json" with { type: "json" };
 import { ANTT_LOCK_PATH } from "./antt_lock.ts";
 import type { Translation } from "./cli.ts";
-import { defaultLock, sha256Hex } from "./loader.ts";
-import { formatProveResult, proveCrate, type ProveResult } from "./prove.ts";
-import { makeReceipt, receiptRefusal } from "./receipt.ts";
+import { defaultLock } from "./loader.ts";
+import { proveCrate } from "./prove.ts";
+import { makeReceipt } from "./receipt.ts";
 import type { CliArgs } from "./receipt_args.ts";
 import { parseVerify, verifyUsage, type VerifyOptions } from "./verify_args.ts";
-import { auditClients, loadClients } from "./verify_clients.ts";
+import { auditClients } from "./verify_clients.ts";
+import type { AssuranceV1 } from "./verify_report.ts";
+import { captureBendSource, captureFile, captureOutput, stageClients } from "./verify_report_inputs.ts";
+import {
+  anttEvidence, classifyFailure, integrityFailure, normalizeReadBack, requireProof, VerifyFailure, verifyStage,
+} from "./verify_report_refusal.ts";
 
 type Translate = (args: CliArgs) => Promise<Translation>;
 type Inputs = Pick<VerifyOptions, "kernel" | "laws" | "requireCore" | "crateName">;
-
-function digest(path: string): string {
-  return sha256Hex(readFileSync(path));
-}
 
 function settings(inputs: Inputs, out: string, wasm: boolean): CliArgs {
   return {
@@ -28,80 +29,127 @@ function settings(inputs: Inputs, out: string, wasm: boolean): CliArgs {
 
 /** Never take proof inputs, expected files or checksums from a user-supplied crate. */
 async function emit(translate: Translate, args: CliArgs) {
+  const kernel = captureBendSource(args.kernel);
+  const laws = args.laws ? captureBendSource(args.laws) : undefined;
   const { source, readBack } = await translate(args);
-  if (!readBack || (args.laws && !readBack.laws)) throw new TypeError("No laws found in the supplied laws module.");
-  const binary = join(args.out, "wasm/index.wasm");
-  const wasmSha256 = args.wasm ? digest(binary) : undefined;
+  if (!readBack) {
+    throw new VerifyFailure({ stage: "translation", kind: "missing-read-back" }, "Translation returned no read-back verdict.");
+  }
+  if (args.laws && !readBack.laws) {
+    throw new VerifyFailure({ stage: "translation", kind: "no-laws" }, "No laws found in the supplied laws module.");
+  }
+  for (const input of laws ? [kernel, laws] : [kernel]) {
+    input.assertUnchanged();
+    input.assertInGraph(source.inputHashes);
+  }
+  const output = captureOutput(args.out);
   return {
-    readBack, wasmSha256, bendInputs: source.inputHashes,
+    readBack: normalizeReadBack(readBack),
+    wasmSha256: output.wasmSha256,
+    sourceInputs: { kernel: kernel.input, laws: laws?.input ?? null },
+    bendInputs: source.inputHashes,
     async check() {
+      // Recheck against the original emission after the last evidence consumer has run.
+      kernel.assertUnchanged();
+      laws?.assertUnchanged();
       const check = { ...args, check: true };
-      const receipt = makeReceipt(check, await translate(check));
-      if (JSON.stringify(receipt.translation.bendInputs) !== JSON.stringify(source.inputHashes)) {
-        throw new TypeError("Bend inputs changed during verification.");
+      const fresh = await translate(check).catch((error: unknown) => {
+        output.assertUnchanged();
+        throw error;
+      });
+      const receipt = makeReceipt(check, fresh);
+      kernel.assertUnchanged();
+      laws?.assertUnchanged();
+      const freshInputs = receipt.translation.bendInputs;
+      if (Object.keys(freshInputs).length !== Object.keys(source.inputHashes).length ||
+          Object.entries(source.inputHashes).some(([key, sha256]) => freshInputs[key] !== sha256)) {
+        throw integrityFailure("bend-graph", "Bend inputs changed during verification.");
       }
-      if (args.wasm && digest(binary) !== wasmSha256) throw new TypeError("Wasm binary changed during verification.");
-      return receipt;
+      return { ...receipt, files: output.check(receipt.translation.files, Boolean(args.wasm)) };
     },
   };
 }
 
-function requireProof(readBack: NonNullable<Translation["readBack"]>, proof: ProveResult): void {
-  const names = new Set(Object.keys(readBack.lawsCheckedBy ?? {}));
-  if (proof.exitCode || !proof.spec.ok || !proof.source.checkedSpec || proof.trust.axioms.length ||
-      proof.trust.holes || proof.trust.cacheUsed || (readBack.laws && !proof.source.checkedLaws) ||
-      (!proof.laws.length && !proof.theorems.length) ||
-      [...proof.laws, ...proof.theorems].some(row => row.status !== "proved")) {
-    throw new TypeError(formatProveResult(proof));
-  }
-  if (proof.laws.length !== (readBack.laws ?? 0) || names.size !== proof.laws.length ||
-      proof.laws.some(law => !names.delete(law.name))) {
-    throw new TypeError("The AnTT laws do not match the Bend read-back inventory.");
-  }
-}
-
-async function verify(options: VerifyOptions, translate: Translate, work: string) {
+async function verify(options: VerifyOptions, translate: Translate, work: string): Promise<AssuranceV1> {
   const { kernel, laws, requireCore, casesFile, crateName } = options;
   const dir = join(work, "original");
+  const bendLock = captureFile(defaultLock, "compiler-locks");
+  const anttLock = captureFile(ANTT_LOCK_PATH, "compiler-locks");
   const args = settings({ kernel, laws, requireCore, crateName }, dir, Boolean(casesFile));
-  const original = await emit(translate, args);
-  const clients = options.clients ? loadClients(options.clients) : undefined;
-  const proof = await proveCrate({ dir, kernel, laws, proofs: clients?.paths, bindings: clients?.bindings, noCache: true });
-  requireProof(original.readBack, proof);
-  const modules = clients ? auditClients(clients, proof) : [];
-  const casesSha256 = casesFile ? digest(casesFile) : undefined;
+  const original = await verifyStage("translation", () => emit(translate, args));
+  const clientDir = options.clients;
+  const staged = clientDir
+    ? await verifyStage("clients", () => stageClients(clientDir, join(work, "clients")))
+    : undefined;
+  const clients = staged?.clients;
+  const proof = await verifyStage("antt", async () => {
+    const result = await proveCrate({ dir, kernel, laws, proofs: clients?.paths, bindings: clients?.bindings, noCache: true });
+    requireProof(original.readBack, result);
+    return result;
+  });
+  const modules = clients ? await verifyStage("clients", () => auditClients(clients, proof), proof) : [];
+
   const comparison = casesFile
-    ? await (await import("./verify_compare.ts")).compareTargets({ kernel, crate: dir, casesFile })
-    : null;
-  const mutations = options.mutations
-    ? await (await import("./verify_mutations.ts")).runMutations({
-        directory: options.mutations, work, proof, clients, comparison,
-        input: { kernel, laws, bendInputs: original.bendInputs },
-        emit: (copy, out, wasm) => emit(translate, settings({ ...copy, requireCore, crateName }, out, wasm)),
+    ? await verifyStage("comparison", async () => {
+        const cases = captureFile(casesFile, "comparison-cases");
+        const { compareTargets } = await import("./verify_compare.ts");
+        const results = await compareTargets({ kernel, crate: dir, casesFile });
+        cases.assertUnchanged();
+        return { receipt: { casesSha256: cases.sha256, results }, assertUnchanged: cases.assertUnchanged };
       })
     : null;
 
-  // Recheck the source and all emitted text after the last consumer has run.
-  const { translation, readBack, sourceProof, omittedGenerics, wasm } = await original.check();
-  if (casesFile && casesSha256 !== digest(casesFile)) throw new TypeError("Comparison cases changed during verification.");
-  clients?.assertUnchanged();
+  const mutationDir = options.mutations;
+  const mutations = mutationDir
+    ? await verifyStage("mutations", async () => {
+        const path = join(mutationDir, "mutations.json");
+        const plan = captureFile(path, "mutation-plan");
+        const { runMutations } = await import("./verify_mutations.ts");
+        const receipt = await runMutations({
+          directory: mutationDir, work, proof, clients, comparison: comparison?.receipt.results ?? null,
+          input: { kernel, laws, bendInputs: original.bendInputs },
+          emit: (copy, out, wasm) => emit(translate, settings({ ...copy, requireCore, crateName }, out, wasm)),
+        });
+        plan.assertUnchanged();
+        if (plan.sha256 !== receipt.planSha256) {
+          throw integrityFailure("mutation-plan", "The mutation plan bytes did not match the checked plan.", path);
+        }
+        return { receipt, assertUnchanged: plan.assertUnchanged };
+      })
+    : null;
+
+  const { translation, readBack, sourceProof, omittedGenerics, wasm, files } =
+    await verifyStage("integrity", original.check);
+  comparison?.assertUnchanged();
+  mutations?.assertUnchanged();
+  staged?.assertUnchanged();
+  bendLock.assertUnchanged();
+  anttLock.assertUnchanged();
   const bound = new Map(clients?.bindings?.map(row => [row.law, row]));
-  const coverage = proof.laws.map(row => ({
-    law: row.name, declaration: row.declName, readBack: readBack.lawsCheckedBy[row.name],
-    proof: bound.get(row.name) ?? "generated",
-  }));
-  const files = Object.fromEntries(translation.files.map(file => [file, digest(join(dir, file))]));
+  const coverage = proof.laws.map(row => {
+    const attribution = readBack.lawsCheckedBy[row.name];
+    if (!Object.hasOwn(readBack.lawsCheckedBy, row.name) || !attribution) {
+      throw integrityFailure("bend-graph", `Missing final read-back attribution for law ${row.name}.`);
+    }
+    return { law: row.name, declaration: row.declName, readBack: attribution, proof: bound.get(row.name) ?? "generated" as const };
+  });
+  let wasmEvidence: AssuranceV1["wasm"];
+  if (wasm.binary === "not-requested") wasmEvidence = wasm;
+  else {
+    const { wasmSha256: sha256 } = original;
+    if (!sha256) throw integrityFailure("wasm-binary", "No digest for the tested Wasm binary.");
+    wasmEvidence = { sha256, exported: wasm.exported, leftOut: wasm.leftOut, gpuExecution: wasm.gpuExecution };
+  }
   return {
     format: "b2r-assurance-v1", status: "passed", version: manifest.version,
-    locks: { bend: digest(defaultLock), antt: digest(ANTT_LOCK_PATH) },
-    translation: { kernel, crateName: translation.crateName, status: translation.status, bendInputs: translation.bendInputs, files },
+    locks: { bend: bendLock.sha256, antt: anttLock.sha256 },
+    translation: { kernel, crateName: translation.crateName, status: translation.status,
+      bendInputs: translation.bendInputs, sourceInputs: original.sourceInputs, files },
     requireCore, readBack, sourceProof, omittedGenerics,
-    antt: { spec: proof.spec, source: proof.source, trust: proof.trust, laws: proof.laws, theorems: proof.theorems },
-    coverage, clients: modules, mutations, comparison: comparison ? { casesSha256, results: comparison } : null,
-    wasm: wasm.binary === "present-unchecked"
-      ? { sha256: original.wasmSha256, exported: wasm.exported, leftOut: wasm.leftOut, gpuExecution: wasm.gpuExecution }
-      : wasm,
-    rattle: "not-run", binaryEquivalence: "not-proved",
+    antt: anttEvidence(proof),
+    coverage, clients: modules, clientsManifestSha256: staged?.manifestSha256 ?? null,
+    mutations: mutations?.receipt ?? null, comparison: comparison?.receipt ?? null,
+    wasm: wasmEvidence, rattle: "not-run", binaryEquivalence: "not-proved",
   };
 }
 
@@ -110,16 +158,16 @@ export async function verifyCli(argv: readonly string[], translate: Translate): 
     console.log(verifyUsage);
     return 0;
   }
-  let options: VerifyOptions;
+  let stage: "usage" | "workspace" | "receipt" = "usage";
   try {
-    options = parseVerify(argv);
-  } catch (error) {
-    console.error(JSON.stringify(receiptRefusal(error)));
-    return 2;
-  }
-  const work = mkdtempSync(join(tmpdir(), "b2r-verify-"));
-  try {
-    const report = await verify(options, translate, work);
+    const options = parseVerify(argv);
+    stage = "workspace";
+    let report: AssuranceV1;
+    {
+      using work = mkdtempDisposableSync(join(tmpdir(), "b2r-verify-"));
+      report = await verify(options, translate, work.path);
+    }
+    stage = "receipt";
     const text = JSON.stringify(report, null, 2);
     if (options.receipt) {
       writeFileSync(options.receipt, `${text}\n`, { flag: "wx", mode: 0o600 });
@@ -128,9 +176,8 @@ export async function verifyCli(argv: readonly string[], translate: Translate): 
     } else console.log(text);
     return 0;
   } catch (error) {
-    console.error(JSON.stringify(receiptRefusal(error)));
-    return 1;
-  } finally {
-    rmSync(work, { recursive: true, force: true });
+    const failure = classifyFailure(stage, error);
+    console.error(JSON.stringify(failure.diagnostic()));
+    return failure.details.stage === "usage" ? 2 : 1;
   }
 }

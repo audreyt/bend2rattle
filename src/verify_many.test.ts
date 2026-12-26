@@ -74,8 +74,31 @@ function refuse(variant: Exclude<Variant, "mapped">) {
   expect(code, error).toBe(1);
   expect(out).toBe("");
   expect(existsSync(receipt)).toBe(false);
-  const { reason, status }: { readonly status: string; readonly reason: string } = JSON.parse(error);
+  const failed: import("./verify_report.ts").AssuranceRefusalV1 = JSON.parse(error);
+  const { reason, status } = failed;
   expect(status).toBe("refused");
+  expect(failed.format).toBe("b2r-assurance-refusal-v1");
+  if (variant === "duplicate") {
+    expect(failed).toMatchObject({ stage: "clients", kind: "clients-invalid" });
+  } else {
+    if (!("antt" in failed) || !failed.antt) throw new Error(`No per-law evidence: ${error}`);
+    const { spec, laws, theorems, trust } = failed.antt;
+    expect(spec.ok).toBe(true);
+    expect(trust).toMatchObject({ holes: 0, axioms: [], cacheUsed: false });
+    expect(laws).toHaveLength(26);
+    const notProved = laws.filter(row => row.status !== "proved");
+    if (variant === "unbound") {
+      expect(notProved).toHaveLength(14);
+      expect(notProved.every(row => row.status === "not found")).toBe(true);
+    } else {
+      expect(notProved).toMatchObject([{
+        name: "trace_7_keeps_debt", status: "unproved",
+        diagnostic: { kind: "declaration-rejected", anttKind: variant === "weak" ? "TypeMismatch" : "Scope" },
+      }]);
+    }
+    expect(theorems).toHaveLength(variant === "missing" ? 13 : 14);
+    expect(theorems.every(row => row.status === "proved")).toBe(true);
+  }
   return { automatic, reason };
 }
 

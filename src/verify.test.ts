@@ -1,8 +1,10 @@
 import { expect, onTestFinished, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveAnTT } from "./antt_lock.ts";
+import type { AssuranceRefusalV1, AssuranceV1 } from "./verify_report.ts";
 
 const cli = join(import.meta.dir, "cli.ts");
 const hasAnTT = Boolean(resolveAnTT());
@@ -41,15 +43,20 @@ law keep_one:
 }
 
 test.if(hasAnTT)("verify preserves a proved baseline and requires a refutation of the named changed rule", () => {
-  const { kernel, receipt, dir, mutate } = fixture();
+  const { kernel, laws, receipt, dir, mutate } = fixture();
   const original = readFileSync(kernel);
   const result = mutate("  Nat.sub(n, 1n)\n", "keep_one");
   expect(result.code, result.error).toBe(0);
-  const report = JSON.parse(readFileSync(receipt, "utf8"));
+  const report: AssuranceV1 = JSON.parse(readFileSync(receipt, "utf8"));
+  expect(report).toMatchObject({ format: "b2r-assurance-v1", status: "passed", clientsManifestSha256: null });
+  expect(report.translation.sourceInputs).toEqual({
+    kernel: { path: kernel, sha256: createHash("sha256").update(original).digest("hex") },
+    laws: { path: laws, sha256: createHash("sha256").update(readFileSync(laws)).digest("hex") },
+  });
   expect(report.readBack.lawsCheckedBy).toEqual({ keep_zero: "core", keep_one: "core" });
   expect(report.antt.source).toMatchObject({ checkedSpec: true, checkedLaws: true });
   expect(report.antt.trust).toMatchObject({ cacheUsed: false, axioms: [], holes: 0 });
-  expect(report.mutations.results[0].refuted).toMatchObject([{ name: "keep_one", status: "refuted" }]);
+  expect(report.mutations?.results[0]?.refuted).toMatchObject([{ name: "keep_one", status: "refuted" }]);
   expect(report.binaryEquivalence).toBe("not-proved");
   expect(readFileSync(kernel)).toEqual(original);
   expect(readdirSync(dir).sort()).toEqual(["LAWS.bend", "assurance.json", "mutations.json", "rule.bend"]);
@@ -66,6 +73,7 @@ for (const [kind, replacement, target, reason] of [
     const result = mutate(replacement, target);
     expect(result.code, result.error).toBe(1);
     expect(result.error).toMatch(reason);
+    expect(JSON.parse(result.error)).toMatchObject({ stage: "mutations", kind: "mutation-failed" });
     expect(result.out).toBe("");
     expect(existsSync(receipt)).toBe(false);
   }, 25_000);
@@ -77,16 +85,48 @@ test("strict verify rejects a reader before running the prover and names the fal
   writeFileSync(laws, readFileSync(laws, "utf8").replaceAll("K.keep", "K._keep"));
   const result = run();
   expect(result.code).toBe(1);
-  expect(JSON.parse(result.error).readerFunctions).toHaveLength(1);
+  const diagnostic = JSON.parse(result.error);
+  expect(diagnostic.readerFunctions).toHaveLength(1);
+  expect(diagnostic).toMatchObject({
+    stage: "read-back", kind: "read-back-refused",
+    readBack: { checkedBy: { [diagnostic.readerFunctions[0]]: "reader" } },
+  });
   expect(existsSync(receipt)).toBe(false);
 });
 
 test("verify never replaces a previous report or an input", () => {
   const { run, receipt } = fixture();
   writeFileSync(receipt, "prior evidence");
-  expect(run()).toMatchObject({ code: 2, error: expect.stringContaining("Refusing to overwrite") });
+  const result = run();
+  expect(result.code, result.error).toBe(2);
+  expect(result.out).toBe("");
+  expect(result.error).toContain("Refusing to overwrite");
+  expect(JSON.parse(result.error)).toMatchObject({
+    format: "b2r-assurance-refusal-v1", status: "refused", stage: "usage", kind: "receipt-exists",
+  });
   expect(readFileSync(receipt, "utf8")).toBe("prior evidence");
 });
+
+test.if(hasAnTT)("a false original law reports the AnTT outcome on stderr and writes no success receipt", () => {
+  const { laws, run, receipt } = fixture();
+  writeFileSync(laws, readFileSync(laws, "utf8").replace("K.keep(1n) == 1n", "K.keep(1n) == 2n"));
+  const result = run();
+  expect(result.code, result.error).toBe(1);
+  expect(result.out).toBe("");
+  const refusal: AssuranceRefusalV1 = JSON.parse(result.error);
+  expect(refusal).toMatchObject({
+    stage: "antt", kind: "antt-declaration-failed",
+    antt: {
+      source: { checkedSpec: true },
+      trust: { cacheUsed: false, axioms: [], holes: 0 },
+    },
+  });
+  if (refusal.stage !== "antt" || !("antt" in refusal)) throw new Error("Expected an AnTT refusal with evidence.");
+  expect(refusal.antt.laws.find(row => row.name === "keep_one")).toMatchObject({
+    declName: "law-keep_one", status: "refuted", reason: expect.any(String),
+  });
+  expect(existsSync(receipt)).toBe(false);
+}, 25_000);
 
 test.if(hasAnTT)("six automatic proofs and one named induction cover exactly seven source laws", () => {
   const locked = join(import.meta.dir, "../examples/locked");
@@ -95,10 +135,12 @@ test.if(hasAnTT)("six automatic proofs and one named induction cover exactly sev
     cwd: locked, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000,
   });
   expect(p.exitCode, p.stderr.toString()).toBe(0);
-  const report = JSON.parse(p.stdout.toString());
+  const report: AssuranceV1 = JSON.parse(p.stdout.toString());
   expect(report.antt.source.checkedLaws).toBe(true);
+  expect(report.clientsManifestSha256)
+    .toBe(createHash("sha256").update(readFileSync(join(locked, "proofs/clients.json"))).digest("hex"));
   expect(report.coverage).toHaveLength(7);
-  expect(report.coverage.filter((row: { proof: unknown }) => row.proof !== "generated")).toEqual([{
+  expect(report.coverage.filter(row => row.proof !== "generated")).toEqual([{
     law: "locked_trace_keeps_debt", declaration: "law-locked_trace_keeps_debt", readBack: "core",
     proof: { file: "debt.antt", theorem: "law-locked_trace_keeps_debt", law: "locked_trace_keeps_debt" },
   }]);
