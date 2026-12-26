@@ -47,6 +47,8 @@ function emitExpr(
       return expr.value ? "true" : "false";
     case "NatLit":
       return `(${expr.value.toString()} : Nat)`;
+    case "U32Lit":
+      return `(${expr.value} : UInt32)`;
     case "Ctor": {
       const ctor = emitCtor(expr.adt, expr.ctor, names);
       if (expr.args.length === 0) return ctor;
@@ -92,6 +94,9 @@ function emitExpr(
           return `(max (${a[0]!} : Nat) ${a[1]!})`;
         case "Nat.is_eq":
           return `((${a[0]!} : Nat) == ${a[1]!})`;
+        case "U32.is_eq":
+          // Compare the exact word values without UInt32's classical BEq instance.
+          return `(Nat.beq (UInt32.toNat ${a[0]!}) (UInt32.toNat ${a[1]!}))`;
         case "Nat.is_lt":
           return `(Nat.blt ${a[0]!} ${a[1]!})`;
         case "Nat.is_le":
@@ -350,7 +355,7 @@ function emitLawDecl(
       ? `theorem ${lawLean} ${allParams.join(" ")} :`
       : `theorem ${lawLean} :`;
 
-  const proofLines = emitLawProof({
+  let proofLines = emitLawProof({
     law,
     ir,
     validated,
@@ -359,6 +364,16 @@ function emitLawDecl(
     binderLean: env,
     hypLean,
   });
+
+  // A closed reader can reduce; a symbolic one can reduce after rewriting its
+  // tests with the supplied equations. Neither step needs propositional extensionality.
+  const lhs = law.conclusion.kind === "Eq" ? law.conclusion.lhs : undefined;
+  const root = lhs?.kind === "Call" ? ir.defByName.get(lhs.fn) : undefined;
+  if (root?.params.some(({ type }) => type.kind === "Adt" && ir.adtByName.get(type.name)?.fullName === "String")) {
+    const equations = hypLean.filter((_, i) => law.hypotheses[i]?.kind === "Eq" && !law.hypotheses[i].differs);
+    const rewrite = equations.length ? [`| (unfold ${names.defNames.get(root.shortName)}; rw [${equations.join(", ")}] <;> rfl)`] : [];
+    proofLines = ["first", "| rfl", ...rewrite, "|", ...proofLines.map((line) => `  ${line}`)];
+  }
 
   return [header, `    ${concl} := by`, ...proofLines.map((l) => `  ${l}`)];
 }

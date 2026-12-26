@@ -163,8 +163,17 @@ Start with pure functions over `Nat`, `Bool`, pairs, lists and monomorphic
 algebraic data types. The [permissions example](../examples/permissions)
 uses pattern matching and three laws. The translator maps concrete Base
 lists to Lean `List` when it can translate the element type independently.
-Strings, `Char`, `U32`, `Word`, `F32`, arrays, maps and IO remain outside
-this fragment, including inside lists. The finite audit rejects lists and
+For [pure string readers](../scripts/lean-fixtures/colors), the emitter
+translates the checked Base `String.eq` and `Char.is_eq` bodies. Each
+`SCon` holds a `UInt32`, not a Lean Unicode `Char`: every Bend character
+value is representable. Literals use their numeric constructor fields.
+The `UInt32` field enforces the IR's per-character bound. Only the exact
+recursive bound on a top-level string binder is discharged; the two
+`String.eq … = false` hypotheses in `unknown` remain separate.
+
+General string operations, strings inside other ADTs (including lists),
+standalone `Char` and `U32`, `Word`, `F32`, arrays, maps and IO remain
+outside this fragment. The finite audit rejects lists and
 other recursive data types. A valid law can also be beyond the generated
 tactics. Failure to find a proof is not a refutation.
 

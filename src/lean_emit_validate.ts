@@ -11,6 +11,7 @@ import type {
   IrProp,
   IrType,
 } from "./ir.ts";
+import { checkStringLawLimits, isText, rejectString, stringReader, stringWord, type LeanStringReader } from "./lean_emit_string.ts";
 import { nativeLists, type LeanList } from "./lean_emit_types.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
@@ -32,7 +33,6 @@ const REJECTED_BASE_ADTS: ReadonlySet<string> = new Set([
   "Word",
   "Word.Nil",
   "Word.Con",
-  "String",
   "Array",
   "Map",
   "U32",
@@ -96,14 +96,18 @@ function validateType(type: IrType, ir: IrModule, ctx: string, adtDeps?: Set<str
     case "U32":
     case "Char":
     case "F32":
-    case "String":
     case "Maybe":
     case "List":
     case "TypeVar":
+      if (ir.adts.some((adt) => adt.fullName === "String")) {
+        rejectString(ctx, `type '${type.kind}' is outside the pure reader fragment`);
+      }
       throw new Bend2RattleUnsupportedError(
         ctx,
         `type '${type.kind}' is unsupported in Lean emission`,
       );
+    case "String":
+      rejectString(ctx, "non-structural String has no checked constructor layout");
   }
 }
 
@@ -129,7 +133,9 @@ function validateExpr(
   scope: ReadonlySet<string>,
   ctx: string,
   callsOut: Set<string>,
+  stringOp?: "String.eq" | "Char.is_eq",
 ): void {
+  const visit = (child: IrExpr, bound = scope) => validateExpr(child, ir, bound, ctx, callsOut, stringOp);
   switch (expr.kind) {
     case "Var":
       if (!scope.has(expr.name)) {
@@ -176,7 +182,16 @@ function validateExpr(
           `constructor '${expr.adt}.${expr.ctor}' expects ${ctor.fields.length} argument(s), got ${expr.args.length}`,
         );
       }
-      for (const arg of expr.args) validateExpr(arg, ir, scope, ctx, callsOut);
+      if (adt.fullName === "String" && ctor.fullName === "SCon") {
+        const [head, tail] = expr.args;
+        if (!stringWord(head) || !tail || !(tail.kind === "Ctor" && tail.adt === adt.shortName ||
+            tail.kind === "Call" && tail.args.length === 0 && isText(ir.defByName.get(tail.fn)?.returnType, adt))) {
+          rejectString(ctx, "expected a literal UInt32 character and a constant string tail");
+        }
+        visit(tail);
+      } else {
+        for (const arg of expr.args) visit(arg);
+      }
       return;
     }
     case "Call": {
@@ -188,6 +203,9 @@ function validateExpr(
       }
       const callee = ir.defByName.get(expr.fn);
       if (!callee) {
+        if (ir.limitDefByName?.has(expr.fn)) {
+          rejectString(ctx, "nested or misplaced domain limits cannot be discharged as top-level String binder bounds");
+        }
         throw new Bend2RattleUnsupportedError(
           ctx,
           `call to unregistered definition '${expr.fn}'`,
@@ -199,13 +217,17 @@ function validateExpr(
           `call to '${expr.fn}' expects ${callee.params.length} argument(s), got ${expr.args.length}`,
         );
       }
+      if (callee.fullName === "Char.is_eq" && stringOp !== "String.eq") {
+        rejectString(ctx, "Char.is_eq is internal to checked Base.String.eq");
+      }
       callsOut.add(expr.fn);
-      for (const arg of expr.args) validateExpr(arg, ir, scope, ctx, callsOut);
+      for (const arg of expr.args) visit(arg);
       return;
     }
     case "Prim": {
-      const arity = SUPPORTED_LEAN_PRIMS[expr.op];
+      const arity = stringOp === "Char.is_eq" && expr.op === "U32.is_eq" ? 2 : SUPPORTED_LEAN_PRIMS[expr.op];
       if (arity === undefined) {
+        if (expr.op.startsWith("String.")) rejectString(ctx, `primitive '${expr.op}' is not a checked Base definition`);
         throw new Bend2RattleUnsupportedError(
           ctx,
           `primitive operation '${expr.op}' is unsupported in Lean emission`,
@@ -217,32 +239,32 @@ function validateExpr(
           `primitive '${expr.op}' expects ${arity} argument(s), got ${expr.args.length}`,
         );
       }
-      for (const arg of expr.args) validateExpr(arg, ir, scope, ctx, callsOut);
+      for (const arg of expr.args) visit(arg);
       return;
     }
     case "If":
       validateType(expr.resultType, ir, ctx);
-      validateExpr(expr.cond, ir, scope, ctx, callsOut);
-      validateExpr(expr.thenBranch, ir, scope, ctx, callsOut);
-      validateExpr(expr.elseBranch, ir, scope, ctx, callsOut);
+      visit(expr.cond);
+      visit(expr.thenBranch);
+      visit(expr.elseBranch);
       return;
     case "Let": {
       if (expr.parallel) {
         const nextScope = new Set(scope);
         for (const b of expr.bindings) {
           if (b.type) validateType(b.type, ir, ctx);
-          validateExpr(b.value, ir, scope, ctx, callsOut);
+          visit(b.value);
           if (b.name !== "_") nextScope.add(b.name);
         }
-        validateExpr(expr.body, ir, nextScope, ctx, callsOut);
+        visit(expr.body, nextScope);
       } else {
         const curScope = new Set(scope);
         for (const b of expr.bindings) {
           if (b.type) validateType(b.type, ir, ctx);
-          validateExpr(b.value, ir, curScope, ctx, callsOut);
+          visit(b.value, curScope);
           if (b.name !== "_") curScope.add(b.name);
         }
-        validateExpr(expr.body, ir, curScope, ctx, callsOut);
+        visit(expr.body, curScope);
       }
       return;
     }
@@ -250,7 +272,7 @@ function validateExpr(
       if (expr.arms.length === 0) {
         throw new Bend2RattleUnsupportedError(ctx, "match expression has no arms");
       }
-      validateExpr(expr.scrutinee, ir, scope, ctx, callsOut);
+      visit(expr.scrutinee);
       let expectedDomain: string | undefined;
       for (const arm of expr.arms) {
         const pat = arm.pattern;
@@ -272,6 +294,9 @@ function validateExpr(
                 ctx,
                 `match pattern references unregistered ADT '${pat.adt}'`,
               );
+            }
+            if (adt.fullName === "String" && stringOp !== "String.eq") {
+              rejectString(ctx, "only checked Base.String.eq may inspect string constructors");
             }
             const ctor = adt.ctors.find((c) => c.shortName === pat.ctor);
             if (!ctor) {
@@ -310,7 +335,7 @@ function validateExpr(
             );
           }
         }
-        validateExpr(arm.body, ir, armScope, ctx, callsOut);
+        visit(arm.body, armScope);
       }
       return;
     }
@@ -372,7 +397,7 @@ function validateProp(
   }
 }
 
-function validateLaw(law: IrLaw, ir: IrModule): void {
+function validateLaw(law: IrLaw, ir: IrModule, reader?: LeanStringReader): void {
   const ctx = `law ${law.shortName}`;
   if (law.typeParams && law.typeParams.length > 0) {
     throw new Bend2RattleUnsupportedError(
@@ -380,7 +405,9 @@ function validateLaw(law: IrLaw, ir: IrModule): void {
       "polymorphic laws are unsupported in Lean emission",
     );
   }
-  if (law.limits && law.limits.length > 0) {
+  if (reader) {
+    checkStringLawLimits(law, reader);
+  } else if (law.limits && law.limits.length > 0) {
     throw new Bend2RattleUnsupportedError(
       ctx,
       "law requires domain limits (U32, Char, Word, or indexed families), which are unsupported in Lean emission",
@@ -417,7 +444,8 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
       "mutable cell stores and shared arrays are unsupported in Lean emission",
     );
   }
-  if (ir.limitDefs && ir.limitDefs.length > 0) {
+  const reader = stringReader(ir);
+  if (!reader && (ir.limitDefs?.length || ir.limitDefByName?.size)) {
     throw new Bend2RattleUnsupportedError(
       "Lean",
       "domain-limit helpers (U32, Char, Word, or indexed families) are unsupported in Lean emission",
@@ -429,8 +457,8 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
       "spec-only Type 0 predicates are unsupported in Lean emission",
     );
   }
+  if (ir.stringLiterals.size) rejectString("Lean", "non-structural string literals lack checked constructor fields");
   if (
-    ir.stringLiterals.size > 0 ||
     ir.usesListLastStr ||
     ir.usesListContainsStr ||
     ir.listGetElems.size > 0 ||
@@ -438,7 +466,7 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
   ) {
     throw new Bend2RattleUnsupportedError(
       "Lean",
-      "String and non-structural collection operations are unsupported in Lean emission",
+      "non-structural collection operations are unsupported in Lean emission",
     );
   }
 
@@ -527,6 +555,10 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
         );
       }
       for (const field of ctor.fields) {
+        if (reader && adt === reader.text && field.type.kind === "Char") continue;
+        if (reader && adt !== reader.text && isText(field.type, reader.text)) {
+          rejectString(`${adt.shortName}.${field.name}`, "String fields in other ADTs and their domain limits are not supported");
+        }
         validateType(field.type, ir, `${adt.shortName}.${ctor.shortName}.${field.name}`, deps);
       }
     }
@@ -577,6 +609,13 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
 
   const actualCalls = new Map<string, Set<string>>();
   for (const def of ir.defs) {
+    const stringOp = def === reader?.eq ? "String.eq" : def === reader?.charEq ? "Char.is_eq" : undefined;
+    if (reader && def.fullName.startsWith("String.") && def !== reader.eq) {
+      rejectString(def.shortName, `Base operation '${def.fullName}' is outside exact equality`);
+    }
+    if (reader && isText(def.returnType, reader.text) && (def.params.length || def.body.kind !== "Ctor")) {
+      rejectString(def.shortName, "string results other than closed constructor literals are not supported");
+    }
     const paramScope = new Set<string>();
     for (const param of def.params) {
       if (paramScope.has(param.rustName)) {
@@ -585,12 +624,12 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
           `duplicate parameter identifier '${param.rustName}'`,
         );
       }
-      validateType(param.type, ir, `${def.shortName}(${param.name})`);
+      if (stringOp !== "Char.is_eq") validateType(param.type, ir, `${def.shortName}(${param.name})`);
       paramScope.add(param.rustName);
     }
     validateType(def.returnType, ir, `${def.shortName} return`);
     const calls = new Set<string>();
-    validateExpr(def.body, ir, paramScope, def.shortName, calls);
+    validateExpr(def.body, ir, paramScope, def.shortName, calls, stringOp);
     actualCalls.set(def.shortName, calls);
   }
 
@@ -618,7 +657,7 @@ export function validateLeanIr(ir: IrModule): ValidatedLeanIr {
   });
 
   for (const law of ir.laws) {
-    validateLaw(law, ir);
+    validateLaw(law, ir, reader);
   }
 
   return {

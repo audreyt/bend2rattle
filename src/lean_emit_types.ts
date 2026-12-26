@@ -45,6 +45,10 @@ export function emitType(type: IrType, names: LeanNameTable): string {
     case "Bool":
     case "Nat":
       return type.kind;
+    case "Char":
+      // Only the head of structural Base.String and its checked equality helper.
+      // Bend Chr wraps *any* U32, not just Lean Char's Unicode scalar values.
+      return "UInt32";
     case "Adt": {
       const list = names.lists.get(type.name);
       if (list) return `(List ${emitType(list.element, names)})`;
