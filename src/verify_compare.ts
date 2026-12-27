@@ -156,6 +156,8 @@ async function loadKernel(dir: string, kernel: string) {
   return loadVerifiedBendBundle({ kernelPath, compilerLockPath: defaultLock });
 }
 
+const ANSWERS_PER_BLOCK = 100;
+
 async function runNative(dir: string, compilerDir: string, calls: Calls, entry: string) {
   if (!/^[\w./-]+\.bend$/.test(entry) || entry.split("/").includes("..")) throw new TypeError("Unsafe comparison entry path.");
   const answers = calls.map(({ bend, args, resultType }) => {
@@ -168,11 +170,25 @@ async function runNative(dir: string, compilerDir: string, calls: Calls, entry: 
       default: return resultType satisfies never;
     }
   });
+  // The C backend refuses a definition with an arity over 247. Give each block
+  // of answers its own definition, and join the blocks in the same order.
+  const lines = (parts: readonly string[]) => parts.join(' ++ "\\n" ++ ');
+  const blocks: string[] = [];
+  let parts: readonly string[] = answers;
+  while (parts.length > ANSWERS_PER_BLOCK) {
+    const next: string[] = [];
+    for (let i = 0; i < parts.length; i += ANSWERS_PER_BLOCK) {
+      const name = `block_${blocks.length}`;
+      blocks.push(`def ${name}() -> String:\n  ${lines(parts.slice(i, i + ANSWERS_PER_BLOCK))}\n\n`);
+      next.push(`${name}()`);
+    }
+    parts = next;
+  }
   const main = `import Base
 import ./${entry} as K
 
-def main() -> IO(Unit):
-  IO.print(${answers.join(' ++ "\\n" ++ ')})
+${blocks.join("")}def main() -> IO(Unit):
+  IO.print(${lines(parts)})
 `;
   writeFileSync(join(dir, "main.bend"), main);
   await run(dir, "Bend C build", [process.execPath, join(compilerDir, "bend2/main.ts"), "main.bend", "-o", "native"]);

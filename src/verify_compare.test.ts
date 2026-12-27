@@ -239,6 +239,35 @@ for (const [changed, results] of [
   }, 60_000);
 }
 
+// Bend's C backend refuses a definition with an arity over 247, so one
+// expression cannot hold the answers to a full table of spreadsheet columns.
+test.if(hasWasm)("702 cases keep their order and number on all three backends", async () => {
+  const program = `import Base
+
+def pack(q: Nat, r: Nat) -> Nat:
+  match q:
+    case 0n:
+      Nat.add(65n, r)
+    case 1n+p:
+      Nat.add(Nat.mul(256n, Nat.add(65n, p)), Nat.add(65n, r))
+
+def letters(+index: Nat) -> Nat:
+  pack(Nat.div(index, 26n), Nat.mod(index, 26n))
+`;
+  const cases = Array.from({ length: 702 }, (_, i) => ({
+    fn: "letters", args: [i], expected: (i < 26 ? 0 : (64 + Math.floor(i / 26)) * 256) + 65 + i % 26,
+  }));
+  const files = fixture(cases, program);
+  emit(files, true);
+  const results = await compareTargets(files);
+  expect(results.map(({ args, native, rust, wasm }) => [args, native, rust, wasm]))
+    .toEqual(cases.map(({ args, expected }) => [args, expected, expected, expected]));
+
+  const wrong = cases.map((row, i) => (i === 650 ? { ...row, expected: row.expected + 1 } : row));
+  writeFileSync(files.casesFile, JSON.stringify(wrong));
+  await expect(compareTargets(files)).rejects.toMatchObject({ caseNumber: 651, result: { args: [650] } });
+}, 120_000);
+
 test.if(hasWasm)("a missing emitted binary cannot pass on native and Rust answers alone", async () => {
   const files = fixture([month]);
   emit(files, true);
