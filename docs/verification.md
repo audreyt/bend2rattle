@@ -333,6 +333,13 @@ executable matched its verdict byte for byte. `scripts/checkin.sh --rattle`
 repeats that. Two libraries with one false law each were refused. These are
 our own runs. CI does not run Rattle.
 
+On the same Linux machine we ran the README's commands from an empty cache,
+from `setup` to `verify`. They passed, and AnTT refuted the transfer without
+its balance check. The library's receipt had the same 364 values as on macOS,
+except for the hash of the WebAssembly file, which depends on the version of
+`rustc`. In the WebAssembly comparison, all 24,747 answers from 785 probes
+matched Bend's.
+
 **0.4.0.** Rattle on x86-64 Linux proved the generated contracts for
 785 of 785 test libraries, plus the transfer and permissions examples. On
 2026-12-26 we compared all 4,460 proof inputs with those of 0.3.0. They
