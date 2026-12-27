@@ -62,6 +62,8 @@ are byte for byte those of 0.4.0. The proofs from that release still apply.
   `--require-core` still refuse equality between two `F32` values.
 * Functions that match several list items at once while counting now read
   back in the core. So do laws written without empty lines between them.
+* A large product such as `Nat.mul(Nat.add(65n, p), 256n)` now reads back in
+  about a second. Before, it did not finish.
 * The Bend core that you trust grew from 3,052 to 3,105 lines, and the
   TypeScript with it from 854 to 872.
 
@@ -82,6 +84,10 @@ are byte for byte those of 0.4.0. The proofs from that release still apply.
 * With `--require-core`, a law that passes a function to another module needs
   a small named function for that case. A law also can't write a pair as
   `(x, y)`. Call a function that returns the pair.
+* In a program with `IO`, read-back of `Nat.mul(Nat.add(65n, p), 256n)` still
+  does not finish. Put the constant first: `Nat.mul(256n, Nat.add(65n, p))`.
+  If you add `U32.to_nat(x)` to a product that large, read-back can fail in
+  either order. [Read why](docs/roundtrip.md#binary-numbers).
 
 ## 0.4.0 (2026-12-26)
 

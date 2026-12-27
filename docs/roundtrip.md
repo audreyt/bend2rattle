@@ -234,7 +234,9 @@ a product on binary numbers, and Bend checks each step of that proof. The equati
 of the function itself still counts: about 8,000 passed in each form that we tried,
 but from about 12,000 Bend can run out of stack, depending on the form and even
 between two runs. You then see `UNREAD` with `a value here is too large for Bend to
-compare`, which does not say that the translation is wrong.
+compare`, which does not say that the translation is wrong. Programs with `IO`
+use `effects_core.ts`, which still states such a guard on `Nat`. There, and in a
+sum with `U32.to_nat(x)`, the example above does not finish.
 
 Bend counts a `Nat` up from zero, and `2^64` is too much for that. So the core computes with
 binary numbers. `bin.bend` has the operations, and `bin_spec.bend` says what each of them
