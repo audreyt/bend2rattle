@@ -734,6 +734,15 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
         }
         const binding = bindings?.byDecl.get(declName);
         const item = classifyDeclaration(displayName, entry.report, entry.decl, tainted, specOk, binding ? "theorem" : "law");
+        if (binding && item.status === "unproved" && !item.diagnostic && entry.decl.depends_on_unadmitted.length) {
+          const report = theoremReports.find(t => t.file === binding.client)?.report;
+          const blocked = entry.decl.depends_on_unadmitted.every(dep =>
+            dep === binding.theorem || dep === `${report?.module}.${binding.theorem}`);
+          if (report?.module && !report.stopped && blocked) {
+            outcomes.push({ ...item, blockedBy: { file: binding.client.label, theorem: binding.theorem } });
+            continue;
+          }
+        }
         const theorem = binding && verifiedTheorem(binding, theoremReports, tainted);
         if (binding && item.status === "proved" && (!theorem || !entry.decl.depends_on.includes(theorem))) {
           outcomes.push({ name: displayName, declName, status: "unproved",

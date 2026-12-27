@@ -110,6 +110,7 @@ export interface AssuranceLawOutcome {
   readonly declName: string;
   readonly status: "proved" | "refuted" | "not found" | "unproved" | "limit";
   readonly detail?: string;
+  readonly blockedBy?: { readonly file: string; readonly theorem: string };
   readonly diagnostic?:
     | { readonly kind: "missing-declaration" }
     | { readonly kind: "declaration-rejected"; readonly anttKind: string }
@@ -150,6 +151,9 @@ export interface AssuranceMutation {
   readonly kernelSha256: string;
   readonly specSha256: string;
   readonly refuted: readonly (AssuranceLawOutcome | AssuranceTheoremOutcome)[];
+  readonly rejected?: readonly (AssuranceLawOutcome | AssuranceTheoremOutcome)[];
+  readonly notFound?: readonly (AssuranceLawOutcome | AssuranceTheoremOutcome)[];
+  readonly blocked?: readonly AssuranceLawOutcome[];
   readonly rejection?: AssuranceLawOutcome | AssuranceTheoremOutcome;
   readonly witness?: { readonly original: AssuranceCase; readonly changed: AssuranceCase };
 }

@@ -81,8 +81,9 @@ function outcome(proof: ProveResult, { name, target }: Edit) {
 /** A rejected proof is not a refutation. Require a separate executable witness for that mode. */
 function evidence(original: ProveResult, mutant: ProveResult, edit: Edit) {
   const rows = [...mutant.laws, ...mutant.theorems];
-  if (!mutant.spec.ok || !mutant.source.checkedSpec || mutant.trust.holes || mutant.trust.axioms.length ||
-      mutant.trust.cacheUsed || mutant.exitCode > 1 || rows.some(row => row.status === "limit")) {
+  if (!mutant.spec.ok || mutant.spec.verdict !== "accepted" || !mutant.source.checkedSpec ||
+      mutant.trust.holes || mutant.trust.axioms.length || mutant.trust.cacheUsed || mutant.exitCode > 1 ||
+      rows.some(row => !row.declName || row.status === "limit" || row.diagnostic?.kind === "missing-declaration")) {
     throw new TypeError(`Mutation ${edit.name}: invalid or inconclusive check: ${mutant.message ?? mutant.spec.verdict}`);
   }
   const actual = outcome(mutant, edit);
@@ -98,11 +99,23 @@ function evidence(original: ProveResult, mutant: ProveResult, edit: Edit) {
     ...proof.laws.map(law => ["law", law.name, law.declName]),
     ...proof.theorems.map(th => ["client", th.file, th.declName]),
   ];
+  const others = rows.filter(row => row !== actual);
+  const rejected = others.filter(row => row.status === "unproved" && row.diagnostic?.kind === "declaration-rejected");
+  const notFound = others.filter(row => row.status === "not found");
+  // A generated binding depends on a client declaration. A rejection of
+  // that exact client blocks its wrapper; neither row is a refutation.
+  const blocked = mutant.laws.filter(row => {
+    if (row === actual || row.status !== "unproved" || !row.blockedBy) return false;
+    const dependency = clientOutcome(mutant, row.blockedBy.file, row.blockedBy.theorem);
+    return dependency.status === "unproved" && dependency.diagnostic?.kind === "declaration-rejected";
+  });
   if (JSON.stringify(inventory(original)) !== JSON.stringify(inventory(mutant)) ||
-      rows.some(row => row !== actual && row.status !== "proved" && row.status !== "refuted")) {
+      others.some(row => row.status === "unproved" && !rejected.includes(row) && !blocked.includes(row))) {
     throw new TypeError(`Mutation ${edit.name}: missing, changed or inconclusive declaration.`);
   }
-  return { refuted: rows.filter(row => row.status === "refuted"), rejection: reject ? actual : undefined };
+  return { refuted: rows.filter(row => row.status === "refuted"), rejection: reject ? actual : undefined,
+    rejected: rejected.length ? rejected : undefined, notFound: notFound.length ? notFound : undefined,
+    blocked: blocked.length ? blocked : undefined };
 }
 
 async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string; readonly crate: string }) {

@@ -75,6 +75,7 @@ export interface LawOutcome {
   readonly declName: string;
   readonly status: LawVerdictStatus;
   readonly detail?: string;
+  readonly blockedBy?: { readonly file: string; readonly theorem: string };
   readonly diagnostic?:
     | { readonly kind: "missing-declaration" }
     | { readonly kind: "declaration-rejected"; readonly anttKind: string }
