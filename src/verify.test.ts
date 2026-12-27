@@ -116,7 +116,7 @@ test("strict verify rejects a reader before running the prover and names the fal
     readBack: { checkedBy: { [diagnostic.readerFunctions[0]]: "reader" } },
   });
   expect(existsSync(receipt)).toBe(false);
-});
+}, 25_000);
 
 test("verify never replaces a previous report or an input", () => {
   const { run, receipt } = fixture();

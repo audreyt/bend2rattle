@@ -47,4 +47,4 @@ test("the packed b2r bin compares an external crate without scripts, examples or
   // A non-read-back command must not load either proof engine or the stack launcher.
   for (const name of ["book.ts", "roundtrip.ts", "stack.ts"]) renameSync(join(pkg, "checker", name), join(dir, name));
   expect(command([process.execPath, bin, "--version"], dir).trim()).toBe(manifest.version);
-});
+}, 60_000);

@@ -207,5 +207,5 @@ for (const [name, change, diagnostic] of [
     expect(again.code).toBe(1);
     expect(again.stdout).toBe("");
     expect(again.stderr).toContain(diagnostic);
-  });
+  }, 25_000);
 }

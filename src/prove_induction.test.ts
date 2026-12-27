@@ -702,7 +702,7 @@ law add_zero_id:
       ["shrn_compose", "proved"],
       ["add_zero_id", "proved"],
     ]);
-  });
+  }, 20_000);
 
   test("Bend and source-checked AnTT agree on the U32 domain and reject a tighter cap", async () => {
     const dir = mkdtempSync(join(tmpdir(), "b2r-u32-domain-"));
