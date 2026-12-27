@@ -50,6 +50,7 @@ import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range
 import { Guards } from "./guard_proofs.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
+import { binaryGuard, GUARD_LEMMAS, natArithmetic, type GuardExpr } from "./spec_guards.ts";
 import { binaryResult, smallChoices } from "./spec_numbers.ts";
 import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
 import { decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
@@ -764,12 +765,6 @@ function replaceVarInPat(p: Tree, vName: string, rep: Tree): [Tree, boolean] {
   return [p, false];
 }
 
-interface GuardExpr {
-  code: string;
-  isBin: boolean;
-  ty?: string;
-}
-
 function guardToBin(e: GuardExpr): string {
   return e.isBin ? e.code : `B.nat_to_bin(${e.code})`;
 }
@@ -788,16 +783,17 @@ function renderGuardExpr(
   typeByCode: Map<string, TypeInfo>,
   fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
   guardMap: Map<string, GuardEntry>,
+  binary = false,
 ): GuardExpr {
   const float = f32Literal(t);
   if (float) return { code: float, isBin: false, ty: "F32" };
-  const rec = (u: Tree) => renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap);
+  const rec = (u: Tree) => renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap, binary);
   switch (t.k) {
     case "Pa": return rec(t.t);
     case "Nu":
       return t.s.length > 4
         ? { code: `B.dec_to_bin(${quote(t.s)})`, isBin: true, ty: "B.Bin" }
-        : { code: `${t.s}n`, isBin: false, ty: "Nat" };
+        : { code: `${t.s}n`, isBin: false, ty: "Nat", lead: { n: Number(t.s), closed: true } };
     case "Nm": {
       const sub = letSubst.get(t.s);
       if (sub !== undefined) return sub;
@@ -828,6 +824,7 @@ function renderGuardExpr(
       if (lx.isBin || ly.isBin) {
         return { code: `${ao[1]}(${guardToBin(lx)}, ${guardToBin(ly)})`, isBin: true, ty: "B.Bin" };
       }
+      if (binary) return natArithmetic(t.o, ao, lx, ly);
       return { code: `${ao[0]}(${lx.code}, ${ly.code})`, isBin: false, ty: "Nat" };
     }
     case "Ap":
@@ -909,7 +906,7 @@ function renderGuardExpr(
       const val = rec(t.x);
       const nextSubst = new Map(letSubst);
       nextSubst.set(t.v, val);
-      return renderGuardExpr(t.t, varTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap);
+      return renderGuardExpr(t.t, varTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap, binary);
     }
     case "El": {
       const firstCtor = t.arms[0] && ctorByAnTT.get(t.arms[0].c);
@@ -959,7 +956,7 @@ function emitGuardDefAndProof(
   fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
   guardMap: Map<string, GuardEntry>,
   eqsOf: (name: string) => string,
-): { defCode: string; proofCode: string } {
+): { defCode: string; proofCode: string; binary: boolean } {
   const params = g.argCodes.map((c, i) => `+a${i}: ${typeByCode.get(c)!.elType}`);
   const pNames = g.argCodes.map((_, i) => `a${i}`);
 
@@ -968,9 +965,22 @@ function emitGuardDefAndProof(
     varTypes: Map<string, string>;
     body: Tree;
     bodyCode: string;
+    binaryProof?: string;
   }
 
-  function expandClause(patTrees: Tree[], body: Tree): { pats: string[]; varTypes: Map<string, string>; body: Tree }[] {
+  /** What `run` binds: the name in the specification, and its value as a pattern. */
+  type Bound = { name: string; code: string; pat: Tree };
+  const boundBy = (p: Tree, code: string): Bound[] => {
+    const app = unwindApp(p, "pattern");
+    if (!app) throw new FallbackReason(`unsupported pattern in guard ${g.antt}`);
+    const { head, args } = app;
+    const c = ctorByAnTT.get(head);
+    if (c) return args.flatMap((a, i) => boundBy(a, c.args[i]!));
+    return head === "_" ? [] : [{ name: head, code, pat: { k: "Nm", s: head } }];
+  };
+
+  type OpenClause = { pats: string[]; varTypes: Map<string, string>; body: Tree; bound: Bound[] };
+  function expandClause(patTrees: Tree[], body: Tree, bound: Bound[]): OpenClause[] {
     const cur = peelPa(body);
     if (cur.k === "El") {
       const sx = peelPa(cur.x);
@@ -981,12 +991,13 @@ function emitGuardDefAndProof(
           if (hit) { hitIdx = i; break; }
         }
         if (hitIdx >= 0) {
-          const out: { pats: string[]; varTypes: Map<string, string>; body: Tree }[] = [];
+          const out: OpenClause[] = [];
           for (const arm of cur.arms) {
             let armPat: Tree = { k: "Nm", s: arm.c };
             for (const v of arm.vs) armPat = { k: "Ap", f: armPat, x: { k: "Nm", s: v } };
             const [newPat] = replaceVarInPat(patTrees[hitIdx]!, sx.s, armPat);
-            out.push(...expandClause(patTrees.with(hitIdx, newPat), arm.body));
+            const opened = bound.map((b) => ({ ...b, pat: replaceVarInPat(b.pat, sx.s, armPat)[0] }));
+            out.push(...expandClause(patTrees.with(hitIdx, newPat), arm.body, [...boundBy(armPat, ""), ...opened]));
           }
           return out;
         }
@@ -994,14 +1005,60 @@ function emitGuardDefAndProof(
     }
     const varTypes = new Map<string, string>();
     const pats = patTrees.map((p, i) => renderGuardPat(p, g.argCodes[i]!, ctorByAnTT, typeByCode, varTypes));
-    return [{ pats, varTypes, body }];
+    return [{ pats, varTypes, body, bound }];
   }
 
+  const patternTable = { ctorByAnTT, typeByCode, typeByAnTT: new Map([...typeByCode.values()].map(t => [t.antt, t])) };
+  const patternSlots = (pats: readonly string[]): PatternSlot[] => pats.map((pat, i) => {
+    const code = g.argCodes[i]!;
+    return { code, bendType: typeByCode.get(code)!.bend, bendPat: pat.replaceAll("+", "") };
+  });
+  const codeOf = (type: string) => [...typeByCode.values()].find((ti) => ti.elType === type)?.code;
+  const proofHelpers: string[] = [];
+
+  // Keep the body abstract while `run` selects it: only then can the proof
+  // of the body meet the goal without a second evaluation of its Nats.
+  const proveBinary = ({ pats, varTypes, body, bound }: OpenClause, eqIndex: number, id: number): { code: string; proof: string } | undefined => {
+    const args = patternSlots(pats);
+    const undecided = g.def.eqs.slice(0, eqIndex + 1).some(({ l }) => {
+      const fit = fitClauseEnv(l, { name: g.antt, args }, patternTable);
+      return fit !== null && !Array.isArray(fit);
+    });
+    if (undecided || new Set(bound.map((b) => b.name)).size !== bound.length) return;
+    const bindings = bound.map(({ name, code, pat }) => `Bind{${quote(name)}, Ok{${code}{}, ${renderGuardPat(pat, code, ctorByAnTT, typeByCode, new Map()).replaceAll("+", "")}}}`);
+    const guard = binaryGuard(body, bindings, {
+      render: (t, lets) => renderGuardExpr(t, varTypes, new Map(lets), ctorByAnTT, typeByCode, fnCallMap, guardMap, true),
+      codeOf,
+    });
+    if (!guard) return;
+    const hole = (t: Tree): Tree => {
+      if (t === body) return { k: "Nm", s: "b2r_body" };
+      if (t.k === "Pa") return { ...t, t: hole(t.t) };
+      return t.k === "El" ? { ...t, arms: t.arms.map((a) => ({ ...a, body: hole(a.body) })) } : t;
+    };
+    const eqs = g.def.eqs.map(({ l, r }, i) => `Eq{${renderTree(l)}, ${renderTree(i === eqIndex ? hole(r) : r)}}`);
+    const name = `${g.antt}_${id}`;
+    const vars = [...varTypes].map(([v, ty]) => `, +${v}: ${ty}`).join("");
+    const inputs = bendList(args.map((a) => `Ok{${a.code}{}, ${a.bendPat}}`).reverse());
+    const run = (es: string) => `run(${es}, ${quote(g.antt)}, ${inputs})`;
+    proofHelpers.push(
+      `def guard_eqs_${name}(b2r_body: T) -> List<&2, Eq>:\n  ${bendList(eqs).replace('Nm{"b2r_body"}', "b2r_body")}\n`,
+      `def guard_run_${name}(+b2r_body: T${vars}, +b2r_c: Bool, h: {eval(b2r_body, ${bendList(bindings)}, Nil{}) == Ok{Boo{}, b2r_c} : Val}) -> {${run(`guard_eqs_${name}(b2r_body)`)} == Ok{Boo{}, b2r_c} : Val}:\n  h\n`,
+      `def guard_same_${name}() -> {guard_eqs_${name}(${renderTree(body)}) == d_${g.antt}() : List<&2, Eq>}:\n  {==}\n`,
+    );
+    const goal = `Ok{Boo{}, fits_${g.antt}(${args.map((a) => a.bendPat).join(", ")})}`;
+    const opened = `guard_run_${name}(${[renderTree(body), ...varTypes.keys(), guard.code, guard.proof].join(", ")})`;
+    const proof = `%guard_same_${name}() : {${run("_")} == ${goal} : Val}\ntrans(Val, ${run(`guard_eqs_${name}(${renderTree(body)})`)}, Ok{Boo{}, ${guard.code}}, ${goal}, ${opened}, {==})`;
+    return { code: guard.code, proof };
+  };
+
   const branches: GuardBranch[] = [];
-  for (const eq of g.def.eqs) {
-    for (const raw of expandClause(unwindLhs(eq.l), eq.r)) {
-      const bodyCode = renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
-      branches.push({ ...raw, bodyCode });
+  for (const [i, eq] of g.def.eqs.entries()) {
+    const patTrees = unwindLhs(eq.l);
+    for (const raw of expandClause(patTrees, eq.r, patTrees.flatMap((p, j) => boundBy(p, g.argCodes[j]!)))) {
+      const binary = proveBinary(raw, i, branches.length);
+      const bodyCode = binary?.code ?? renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
+      branches.push({ ...raw, bodyCode, binaryProof: binary?.proof });
     }
   }
 
@@ -1018,7 +1075,6 @@ function emitGuardDefAndProof(
     defLines.push("");
   }
 
-  const proofHelpers: string[] = [];
   const sigArgs = bendList(g.argCodes.map((c) => `${c}{}`));
   const revVals = g.argCodes.map((c, i) => `Ok{${c}{}, a${i}}`).reverse().join(", ");
   const binders = g.argCodes.map((c, i) => `  for +a${i}: ${typeByCode.get(c)!.elType}\n`).join("");
@@ -1150,7 +1206,6 @@ function emitGuardDefAndProof(
   // `fit` tests the last field first, even when an earlier Bool field
   // already determines the source branch. Split only a variable needed to
   // rule out a preceding equation. Leave the guard itself unchanged.
-  const patternTable = { ctorByAnTT, typeByCode, typeByAnTT: new Map([...typeByCode.values()].map(t => [t.antt, t])) };
   let splits = 0;
   const proveGuardCase = (args: readonly PatternSlot[], proof: string): string => {
     for (const { l } of g.def.eqs) {
@@ -1175,17 +1230,11 @@ function emitGuardDefAndProof(
     return proof;
   };
   const renderBranchProof = (br: GuardBranch): string => {
-    const scope: ScopeVar[] = [...br.varTypes.entries()].map(([n, ty]) => {
-      const code = [...typeByCode.values()].find((ti) => ti.elType === ty)!.code;
-      return { bend: n, code, elType: ty };
-    });
+    if (br.binaryProof) return br.binaryProof;
+    const scope: ScopeVar[] = [...br.varTypes.entries()].map(([n, ty]) => ({ bend: n, code: codeOf(ty)!, elType: ty }));
     const envItems = scope.map((v) => `Bind{${quote(v.bend)}, Ok{${v.code}{}, ${v.bend}}}`);
     const proof = proveNode(br.body, scope, new Map(), envItems, true);
-    const args = br.pats.map((pat, i) => {
-      const code = g.argCodes[i]!;
-      return { code, bendType: typeByCode.get(code)!.bend, bendPat: pat.replaceAll("+", "") };
-    });
-    return proveGuardCase(args, proof);
+    return proveGuardCase(patternSlots(br.pats), proof);
   };
 
   if (pNames.length === 0) {
@@ -1207,7 +1256,7 @@ function emitGuardDefAndProof(
     );
   }
 
-  return { defCode: defLines.join("\n"), proofCode: proofLines.join("\n") };
+  return { defCode: defLines.join("\n"), proofCode: proofLines.join("\n"), binary: branches.some((br) => br.binaryProof !== undefined) };
 }
 
 // ---------------------------------------------------------------------------
@@ -2413,7 +2462,7 @@ function renderTable(
   packName: string | null,
   f32Src: string | null,
   eqsOf: (name: string) => string,
-): { tableText: string; mirrorLemmasText: string; guardProofsText: string; sizeProofsText: string } {
+): { tableText: string; mirrorLemmasText: string; guardProofsText: string; sizeProofsText: string; binaryGuards: boolean } {
   const out: string[] = ["", RULE, "# Crate table (constructors, signatures, and bijections proved against spec()).", RULE];
   const mirrorLemmas: string[] = [];
 
@@ -3248,6 +3297,7 @@ type Val is Data:
     out.push("def app_el(-A: Data, -B: Type, x: A, f: A -> B) -> B:\n  f(x)\n");
   }
   const guardProofs: string[] = [];
+  let binaryGuards = false;
   if (guards.length) {
     guardProofs.push(
       `law u64_limit_exact:\n  {B.dec_to_bin(${quote(U64_LIMIT)}) == B.bin_pow2(64n) : B.Bin}\ndef u64_limit_exact():\n  {==}\n`,
@@ -3255,7 +3305,8 @@ type Val is Data:
     );
   }
   for (const g of guards) {
-    const { defCode, proofCode } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap, eqsOf);
+    const { defCode, proofCode, binary } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap, eqsOf);
+    binaryGuards ||= binary;
     out.push(defCode);
     guardProofs.push(proofCode);
   }
@@ -3389,6 +3440,7 @@ type Val is Data:
     mirrorLemmasText: mirrorLemmas.join("\n"),
     guardProofsText: guardProofs.join("\n"),
     sizeProofsText: sizeProofs.join("\n"),
+    binaryGuards,
   };
 }
 
@@ -5498,17 +5550,19 @@ export async function checkSpecCore(
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
-    const { tableText, mirrorLemmasText, guardProofsText, sizeProofsText } = tableRendered;
+    const { tableText, mirrorLemmasText, guardProofsText, sizeProofsText, binaryGuards } = tableRendered;
 
     // Copy core Bend modules directly into `workDir` (never symlink; Bend refuses symlinks).
     copyFileSync(join(CORE_DIR, "bin.bend"), join(workDir, "bin.bend"));
     const coreImports = ["import ./bin.bend as B"];
-    if (needU32Lemmas) {
+    if (needU32Lemmas || binaryGuards) {
       copyFileSync(join(CORE_DIR, "bin_lemmas.bend"), join(workDir, "bin_lemmas.bend"));
+      coreImports.push("import ./bin_lemmas.bend as BL");
+    }
+    if (needU32Lemmas) {
       copyFileSync(join(CORE_DIR, "word_lemmas.bend"), join(workDir, "word_lemmas.bend"));
       copyFileSync(join(CORE_DIR, "u32_lemmas.bend"), join(workDir, "u32_lemmas.bend"));
       coreImports.push(
-        "import ./bin_lemmas.bend as BL",
         "import ./word_lemmas.bend as WL",
         "import ./u32_lemmas.bend as UL",
       );
@@ -5886,7 +5940,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
   %sym(Val, b, Ok{Boo{}, d}, pb) : {op("||", Ok{Boo{}, c}, _) == Ok{Boo{}, Bool.or(c, d)} : Val}
   {==}
 `;
-      out.push(RULE, "# `_fits` guard proofs read directly from spec() using exact fits_u64.", RULE, guardCong, guardProofsText);
+      out.push(RULE, "# `_fits` guard proofs read directly from spec() using exact fits_u64.", RULE, guardCong, binaryGuards ? GUARD_LEMMAS : "", guardProofsText);
       for (const g of guards) checked.push(g.antt);
     }
 

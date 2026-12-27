@@ -214,7 +214,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,917 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,902 lines),
+`spec.ts` (5,971 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,902 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (202 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
@@ -227,6 +227,14 @@ the natural and the binary sides, then proves that the two results agree.
 The chain covers values up to 1,048,576 within a budget of 576 steps.
 Exceeding the budget can move a function to the reader. This does not
 change how the law checker handles literals.
+
+A product such as `Nat.mul(Nat.add(65n, p), 256n)` counts up 65 × 256 = 16,640
+times before Bend reaches `p`. `spec_guards.ts` states the overflow guard of such
+a product on binary numbers, and Bend checks each step of that proof. The equation
+of the function itself still counts: about 8,000 passed in each form that we tried,
+but from about 12,000 Bend can run out of stack, depending on the form and even
+between two runs. You then see `UNREAD` with `a value here is too large for Bend to
+compare`, which does not say that the translation is wrong.
 
 Bend counts a `Nat` up from zero, and `2^64` is too much for that. So the core computes with
 binary numbers. `bin.bend` has the operations, and `bin_spec.bend` says what each of them
