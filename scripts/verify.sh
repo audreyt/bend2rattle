@@ -15,7 +15,9 @@ esac
 pkg=${work##*/}
 echo "Artifacts: $work"
 
-bun run test
+# Bun stops a test after 5 seconds by default. On a CI runner, a few that start
+# Bend take longer. A limit in the test itself still counts.
+bun run test --timeout 30000
 bun run prove:example
 emit() {
   local name=$1
@@ -48,7 +50,7 @@ bash scripts/prefix.sh "$mode"
 bash scripts/checkin.sh "$mode"
 bun scripts/trusted-lines.ts --check
 bun scripts/coverage.ts --check
-bun test ./checker
+bun test --timeout 30000 ./checker
 bun scripts/readback.ts --sample --mutate
 bash scripts/higher.sh "$mode"
 bash scripts/recursive.sh "$mode"

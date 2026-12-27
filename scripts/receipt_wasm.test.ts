@@ -43,4 +43,4 @@ test("a Wasm receipt compares bindings, but checks only that the binary is a non
     expect(refused.stdout.length).toBe(0);
     expect(JSON.parse(refused.stderr.toString())).toMatchObject({ status: "refused", reason: expect.stringContaining("nonempty file") });
   }
-});
+}, 30_000);
