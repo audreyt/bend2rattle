@@ -11,6 +11,7 @@ export const verifyUsage = `usage: b2r verify FILE.bend --proof antt [options]
   --clients DIR              check clients.json and the named external AnTT declarations
   --mutations DIR            check the expected rejections in mutations.json
   --compare native,wasm,rust compare actual outputs on the supplied cases
+  --compare-harness FILE.bend run scalar probes importing the verified kernel
   --cases FILE.json          default with --compare: cases.json alongside FILE.bend
   --receipt NEW.json         save the successful report in a new file (default: stdout)
 
@@ -27,7 +28,7 @@ export function parseVerify(argv: readonly string[]) {
     usageFailure("invalid-kernel", "Expected a Bend kernel. Run b2r verify --help.");
   }
   const options = new Map<string, string>();
-  const valued = ["--proof", "--laws", "--clients", "--mutations", "--compare", "--cases", "--receipt", "--crate-name"];
+  const valued = ["--proof", "--laws", "--clients", "--mutations", "--compare", "--compare-harness", "--cases", "--receipt", "--crate-name"];
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i];
     if (!flag || (flag !== "--require-core" && !valued.includes(flag))) usageFailure("unknown-option", `Unknown verify option: ${flag}`);
@@ -42,6 +43,8 @@ export function parseVerify(argv: readonly string[]) {
     usageFailure("invalid-targets", "Specify all three targets once: --compare native,wasm,rust.");
   }
   if (!compare && options.has("--cases")) usageFailure("cases-without-comparison", "--cases requires --compare.");
+  const harness = options.get("--compare-harness");
+  if (harness && (!compare || !harness.endsWith(".bend"))) usageFailure("usage-error", "--compare-harness requires a .bend file and --compare.");
   const receipt = options.get("--receipt");
   if (receipt && lstatSync(receipt, { throwIfNoEntry: false })) {
     usageFailure("receipt-exists", `Refusing to overwrite ${receipt}. Choose a new --receipt path.`);
@@ -55,7 +58,7 @@ export function parseVerify(argv: readonly string[]) {
     usageFailure("invalid-crate-name", `Invalid --crate-name '${crateName}': expected lowercase ASCII letters, digits and '_', starting with a letter.`);
   }
   return {
-    kernel, laws, receipt, clients, requireCore: options.has("--require-core"),
+    kernel, laws, receipt, clients, harness, requireCore: options.has("--require-core"),
     crateName,
     mutations: options.get("--mutations"),
     casesFile: compare ? options.get("--cases") ?? join(dirname(kernel), "cases.json") : undefined,

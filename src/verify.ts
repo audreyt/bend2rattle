@@ -10,6 +10,7 @@ import { makeReceipt } from "./receipt.ts";
 import type { CliArgs } from "./receipt_args.ts";
 import { parseVerify, verifyUsage, type VerifyOptions } from "./verify_args.ts";
 import { auditClients } from "./verify_clients.ts";
+import { comparisonHarness } from "./verify_harness.ts";
 import type { AssuranceV1 } from "./verify_report.ts";
 import { captureBendSource, captureFile, captureOutput, stageClients } from "./verify_report_inputs.ts";
 import {
@@ -75,7 +76,7 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   const dir = join(work, "original");
   const bendLock = captureFile(defaultLock, "compiler-locks");
   const anttLock = captureFile(ANTT_LOCK_PATH, "compiler-locks");
-  const args = settings({ kernel, laws, requireCore, crateName }, dir, Boolean(casesFile));
+  const args = settings({ kernel, laws, requireCore, crateName }, dir, Boolean(casesFile && !options.harness));
   const original = await verifyStage("translation", () => emit(translate, args));
   const clientDir = options.clients;
   const staged = clientDir
@@ -89,13 +90,20 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   });
   const modules = clients ? await verifyStage("clients", () => auditClients(clients, proof), proof) : [];
 
+  const input = { kernel, laws, bendInputs: original.bendInputs };
+  const harness = options.harness
+    ? await verifyStage("comparison", () => comparisonHarness(options.harness ?? "", input,
+        (entry, out) => emit(translate, settings({ kernel: entry, laws: undefined, requireCore, crateName }, out, true))))
+    : undefined;
   const comparison = casesFile
     ? await verifyStage("comparison", async () => {
         const cases = captureFile(casesFile, "comparison-cases");
         const { compareTargets } = await import("./verify_compare.ts");
-        const results = await compareTargets({ kernel, crate: dir, casesFile });
+        const probes = await harness?.run(join(work, "probe"), casesFile);
+        const results = probes?.results ?? await compareTargets({ kernel, crate: dir, casesFile });
         cases.assertUnchanged();
-        return { receipt: { casesSha256: cases.sha256, results }, assertUnchanged: cases.assertUnchanged };
+        return { receipt: { casesSha256: cases.sha256, results, harness: probes?.evidence },
+          wasm: probes?.wasm, assertUnchanged: cases.assertUnchanged };
       })
     : null;
 
@@ -107,7 +115,7 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
         const { runMutations } = await import("./verify_mutations.ts");
         const receipt = await runMutations({
           directory: mutationDir, work, proof, clients, comparison: comparison?.receipt.results ?? null,
-          input: { kernel, laws, bendInputs: original.bendInputs },
+          input, harness,
           emit: (copy, out, wasm) => emit(translate, settings({ ...copy, requireCore, crateName }, out, wasm)),
         });
         plan.assertUnchanged();
@@ -121,6 +129,7 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   const { translation, readBack, sourceProof, omittedGenerics, wasm, files } =
     await verifyStage("integrity", original.check);
   comparison?.assertUnchanged();
+  harness?.assertUnchanged();
   mutations?.assertUnchanged();
   staged?.assertUnchanged();
   bendLock.assertUnchanged();
@@ -134,7 +143,8 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
     return { law: row.name, declaration: row.declName, readBack: attribution, proof: bound.get(row.name) ?? "generated" as const };
   });
   let wasmEvidence: AssuranceV1["wasm"];
-  if (wasm.binary === "not-requested") wasmEvidence = wasm;
+  if (comparison?.wasm) wasmEvidence = comparison.wasm;
+  else if (wasm.binary === "not-requested") wasmEvidence = wasm;
   else {
     const { wasmSha256: sha256 } = original;
     if (!sha256) throw integrityFailure("wasm-binary", "No digest for the tested Wasm binary.");

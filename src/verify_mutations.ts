@@ -6,6 +6,7 @@ import { proveCrate, type ProveResult } from "./prove.ts";
 import { isRecord } from "./prove_input.ts";
 import type { Receipt } from "./receipt.ts";
 import type { compareTargets } from "./verify_compare.ts";
+import type { Harness } from "./verify_harness.ts";
 import { caseValue, sameScalar, scalar } from "./verify_compare_scalars.ts";
 import { clientOutcome, type loadClients } from "./verify_clients.ts";
 import { planJson } from "./verify_json.ts";
@@ -24,6 +25,7 @@ interface Trial {
   readonly proof: ProveResult;
   readonly clients?: ReturnType<typeof loadClients>;
   readonly comparison: Awaited<ReturnType<typeof compareTargets>> | null;
+  readonly harness?: Harness;
   readonly emit: (source: Sources, out: string, wasm: boolean) => Promise<{
     readonly bendInputs: Snapshot["bendInputs"];
     readonly check: () => Promise<Receipt>;
@@ -119,7 +121,7 @@ function evidence(original: ProveResult, mutant: ProveResult, edit: Edit) {
     blocked: blocked.length ? blocked : undefined };
 }
 
-async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string; readonly crate: string }) {
+async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string; readonly crate: string; readonly text: string }) {
   if (edit.target.kind !== "rejection") return;
   const original = trial.comparison?.[edit.target.case - 1];
   const first = original && scalar(original.resultType, original.expected);
@@ -130,12 +132,13 @@ async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string;
   const casesFile = join(dirname(copy.crate), "witness.json");
   writeFileSync(casesFile, JSON.stringify([{ fn: original.fn, args: original.args, expected: edit.target.changed }]));
   const { compareTargets } = await import("./verify_compare.ts");
-  const [changed] = await compareTargets({ ...copy, casesFile });
+  const probe = await trial.harness?.run(join(dirname(copy.crate), "probe"), casesFile, copy.text);
+  const [changed] = probe?.results ?? await compareTargets({ kernel: copy.kernel, crate: copy.crate, casesFile });
   if (!changed) throw new TypeError(`Missing witness for ${edit.name}.`);
   if (changed.resultType !== original.resultType || changed.argTypes.join() !== original.argTypes.join()) {
     throw new TypeError(`Mutation ${edit.name}: a witness cannot change the function signature.`);
   }
-  return { original, changed };
+  return { original, changed, harness: probe?.evidence };
 }
 
 export async function runMutations(trial: Trial) {
@@ -157,13 +160,13 @@ export async function runMutations(trial: Trial) {
     const input = join(root, "input");
     const { kernel, laws, bendInputs } = source.stage(input, changed);
     const dir = join(root, "crate");
-    const fresh = await trial.emit({ kernel, laws }, dir, edit.target.kind === "rejection");
+    const fresh = await trial.emit({ kernel, laws }, dir, edit.target.kind === "rejection" && !trial.harness);
     checkGraph(bendInputs, fresh.bendInputs);
     const result = await proveCrate({ kernel, laws, dir, proofs: trial.clients?.paths,
       bindings: trial.clients?.bindings, noCache: true });
     trial.clients?.assertUnchanged();
     const observed = evidence(proof, result, edit);
-    const witness = await replay(edit, trial, { kernel, crate: dir });
+    const witness = await replay(edit, trial, { kernel, crate: dir, text: changed });
     await fresh.check();
     results.push({ name: edit.name, target: edit.target, kernelSha256: sha256Hex(changed),
       specSha256: sha256Hex(readFileSync(join(dir, "specs/Lib.antt"))), ...observed, witness });

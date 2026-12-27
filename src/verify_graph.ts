@@ -45,9 +45,10 @@ export function snapshot(input: GraphInput) {
     assertUnchanged() {
       for (const file of files.values()) file.assertUnchanged();
     },
-    stage(directory: string, changed = text) {
+    stage(directory: string, changed = text, probe?: { readonly path: string; readonly bytes: Buffer }) {
+      const base = probe ? commonAncestralDir([...paths, probe.path]) : root;
       const dest = (file: string) => {
-        const rel = key(file);
+        const rel = relative(base, file).split(sep).join("/");
         if (isAbsolute(rel) || rel.split("/").some(p => !p || p === "." || p === "..")) {
           throw new TypeError(`Invalid source path: ${rel}`);
         }
@@ -64,8 +65,19 @@ export function snapshot(input: GraphInput) {
         mkdirSync(dirname(out), { recursive: true });
         writeFileSync(out, body, { flag: "wx" });
       }
+      if (probe) {
+        const out = dest(probe.path);
+        const imports = importedPaths(probe.bytes.toString("utf8"));
+        if (imports.length !== 1 || resolve(dirname(probe.path), imports[0] ?? "") !== kernel) {
+          throw new TypeError("The comparison harness must directly import only the verified kernel and Base.");
+        }
+        assertLocalImportsOnly(probe.path, probe.bytes.toString("utf8"), out, new Set([dest(kernel)]));
+        mkdirSync(dirname(out), { recursive: true });
+        writeFileSync(out, probe.bytes, { flag: "wx" });
+      }
       return {
         kernel: dest(kernel), laws: laws ? dest(laws) : undefined,
+        probe: probe && dest(probe.path), allowed,
         bendInputs: { ...hashes, [key(kernel)]: sha256Hex(changed) },
       };
     },

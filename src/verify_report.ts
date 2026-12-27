@@ -43,6 +43,7 @@ export interface AssuranceV1 {
   } | null;
   readonly comparison: {
     readonly casesSha256: string;
+    readonly harness?: AssuranceHarness;
     readonly results: readonly AssuranceCase[];
   } | null;
   readonly wasm: { readonly binary: "not-requested" } | {
@@ -53,6 +54,13 @@ export interface AssuranceV1 {
   };
   readonly rattle: "not-run";
   readonly binaryEquivalence: "not-proved";
+}
+
+export interface AssuranceHarness extends AssuranceSourceInput {
+  readonly kernelSha256: string;
+  readonly bendInputs: Readonly<Record<string, string>>;
+  readonly files: Readonly<Record<string, string>>;
+  readonly wasmSha256: string;
 }
 
 export interface AssuranceSourceInput {
@@ -155,7 +163,7 @@ export interface AssuranceMutation {
   readonly notFound?: readonly (AssuranceLawOutcome | AssuranceTheoremOutcome)[];
   readonly blocked?: readonly AssuranceLawOutcome[];
   readonly rejection?: AssuranceLawOutcome | AssuranceTheoremOutcome;
-  readonly witness?: { readonly original: AssuranceCase; readonly changed: AssuranceCase };
+  readonly witness?: { readonly original: AssuranceCase; readonly changed: AssuranceCase; readonly harness?: AssuranceHarness };
 }
 
 export type AssuranceUsageKind = "invalid-kernel" | "unknown-option" | "repeated-option" | "missing-value"

@@ -299,6 +299,8 @@ export interface LoadOptions {
    * what a program imports: accept `@unsafe`, other files and foreign effects.
    */
   structural?: boolean;
+  /** A private, prevalidated graph for the restricted comparison driver. */
+  localInputs?: ReadonlySet<string>;
 }
 
 export interface LoadedBendBundle {
@@ -495,6 +497,15 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     }
     const bytes = readFileSync(file);
     modules.set(file, bytes);
+    if (opts.localInputs) {
+      assertLocalImportsOnly(file, bytes.toString("utf8"), file, new Set(opts.localInputs));
+      for (const path of importedPaths(bytes.toString("utf8"))) {
+        const target = resolve(dirname(file), path);
+        if (!opts.localInputs.has(target)) throw new TypeError(`Undeclared comparison input: ${path}`);
+        queue.push(target);
+      }
+      continue;
+    }
     if (!opts.structural) continue;
     for (const path of importedPaths(bytes.toString("utf8"))) {
       const target = packageFile(path) ?? resolve(dirname(file), path);

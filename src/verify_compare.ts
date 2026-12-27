@@ -1,6 +1,6 @@
 import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { plainRust } from "./plain-rust.ts";
@@ -19,6 +19,7 @@ type CompareOptions = {
   readonly kernel: string;
   readonly crate: string;
   readonly casesFile: string;
+  readonly probe?: { readonly bundle: LoadedBendBundle; readonly directory: string };
 };
 
 type Case = {
@@ -155,7 +156,8 @@ async function loadKernel(dir: string, kernel: string) {
   return loadVerifiedBendBundle({ kernelPath, compilerLockPath: defaultLock });
 }
 
-async function runNative(dir: string, compilerDir: string, calls: Calls) {
+async function runNative(dir: string, compilerDir: string, calls: Calls, entry: string) {
+  if (!/^[\w./-]+\.bend$/.test(entry) || entry.split("/").includes("..")) throw new TypeError("Unsafe comparison entry path.");
   const answers = calls.map(({ bend, args, resultType }) => {
     const call = `K.${bend}(${args.map(bendArg).join(", ")})`;
     switch (resultType) {
@@ -167,7 +169,7 @@ async function runNative(dir: string, compilerDir: string, calls: Calls) {
     }
   });
   const main = `import Base
-import ./kernel.bend as K
+import ./${entry} as K
 
 def main() -> IO(Unit):
   IO.print(${answers.join(' ++ "\\n" ++ ')})
@@ -240,13 +242,14 @@ function answers(target: string, output: string, count: number) {
 }
 
 /** Run a fresh structural read-back crate on these cases only. This is not a binary proof. */
-export async function compareTargets({ kernel, crate, casesFile }: CompareOptions) {
+export async function compareTargets({ kernel, crate, casesFile, probe }: CompareOptions) {
   const cases = readCases(casesFile);
   using work = mkdtempDisposableSync(join(tmpdir(), "b2r-compare-"));
-  const bundle = await loadKernel(work.path, kernel);
+  const bundle = probe?.bundle ?? await loadKernel(work.path, kernel);
   const bound = bind(cases, bundle, crate);
   const calls = bound.map(({ call }) => call);
-  const native = answers("Bend native", await runNative(work.path, bundle.compilerDir, calls), cases.length);
+  const entry = probe ? relative(probe.directory, kernel).split(sep).join("/") : "kernel.bend";
+  const native = answers("Bend native", await runNative(probe?.directory ?? work.path, bundle.compilerDir, calls, entry), cases.length);
   const rust = answers("Rust projection", await runRust(work.path, crate, calls), cases.length);
   const wasm = answers("Wasm", await runWasm(work.path, crate, calls), cases.length);
   return bound.map(({ row, call: { argTypes, resultType }, answer }, i) => {
