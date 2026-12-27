@@ -1,6 +1,6 @@
 // Prove specs/Lib.antt and laws of a translated bend2rattle crate using AnTT alone.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempDisposableSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
@@ -43,6 +43,8 @@ import { checkSourceFreshness, collectTheoremFiles, type UserTheoremFile } from 
 
 export interface ProveOptions {
   readonly dir: string;
+  readonly clients?: string;
+  readonly onlyTheorems?: boolean;
   readonly proofs?: readonly string[];
   /** Explicit proof file label, AnTT declaration name and original Bend short name. */
   readonly bindings?: readonly { readonly file: string; readonly theorem: string; readonly law: string }[];
@@ -84,6 +86,7 @@ export interface ProveResult {
     readonly error?: string;
   };
   readonly laws: readonly LawOutcome[];
+  readonly lawsSkipped?: true;
   readonly theorems: readonly TheoremOutcome[];
   readonly trust: {
     readonly nativeExtensions: readonly AnTTNativeExt[];
@@ -215,6 +218,26 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     message,
   });
 
+  if (options.onlyTheorems && (options.clients !== undefined || options.bindings || !options.proofs?.length)) {
+    return failUsage("--only-theorems requires --proof and cannot be combined with client bindings.");
+  }
+  if (options.clients !== undefined) {
+    if (options.proofs?.length || options.bindings) return failUsage("--clients cannot be combined with explicit proofs or bindings.");
+    const { stageClients } = await import("./verify_report_inputs.ts");
+    const { auditClients } = await import("./verify_clients.ts");
+    using scratch = mkdtempDisposableSync(join(tmpdir(), "b2r-prove-clients-"));
+    try {
+      const staged = stageClients(options.clients, join(scratch.path, "clients"));
+      const { paths, bindings } = staged.clients;
+      const result = await proveCrate({ ...options, clients: undefined, proofs: paths, bindings, noCache: true });
+      staged.assertUnchanged();
+      if (result.exitCode === 0) auditClients(staged.clients, result);
+      return result;
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return failUsage(error.message, 1);
+    }
+  }
   if (options.bindings !== undefined && (!Array.isArray(options.bindings) || !options.bindings.length ||
       !options.kernel || !options.laws || !options.proofs?.length)) {
     return failUsage("Law bindings require a nonempty list, --kernel, --laws and explicit AnTT proof files.");
@@ -253,7 +276,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
 
   let expectedSource: ExpectedBendSource | undefined;
   if (options.kernel) {
-    const staleError = manifest.inputs && Object.keys(manifest.inputs).length > 0
+    const staleError = options.onlyTheorems || (manifest.inputs && Object.keys(manifest.inputs).length > 0)
       ? checkSourceFreshness(manifest, dir, { kernel: options.kernel, laws: options.laws })
       : undefined;
     try {
@@ -292,7 +315,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
   const theoremLibrary = `${runTag}_theorems`;
 
   const proofsPath = join(dir, "proofs/Lib.antt");
-  const rawProofs = existsSync(proofsPath) ? readFileSync(proofsPath, "utf8") : undefined;
+  const rawProofs = !options.onlyTheorems && existsSync(proofsPath) ? readFileSync(proofsPath, "utf8") : undefined;
   let stripped = rawProofs !== undefined
     ? stripProofsForAnTT(rawProofs, crateName, "specs")
     : undefined;
@@ -327,7 +350,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     stripped!.lawDeclNames.length > 0 ||
     manifestLaws.some((l) => l.placement === "laws_module")
   );
-  if (manifestLaws.length > 0 && !isStructuralCrate) {
+  if (!options.onlyTheorems && manifestLaws.length > 0 && !isStructuralCrate) {
     return failUsage(
       `${dir} lists ${manifestLaws.length} law(s) in bend2rattle.manifest.json, but proofs/Lib.antt has no standalone AnTT law proofs (re-translate with --structural).`,
     );
@@ -428,7 +451,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     let verifiedLawsClean = false;
 
     const presentLawDecls = stripped ? new Set(stripped.lawDeclNames) : undefined;
-    const expectedLawList: { displayName: string; declName: string }[] = expectedSource && options.laws
+    const expectedLawList: { displayName: string; declName: string }[] = options.onlyTheorems ? [] : expectedSource && options.laws
       ? expectedSource.laws.map((l) => ({ displayName: l.displayName, declName: l.declName }))
       : manifestLaws.length > 0
         ? manifestLaws.map((l) => ({ displayName: l.name, declName: expectedLawDeclName(l, stripped?.goalToLaw, presentLawDecls) }))
@@ -776,6 +799,9 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
         theorems.push({ file: file.label, name: "(file)", declName: "", status: "unproved", detail: report.stopped.message });
         continue;
       }
+      if (options.onlyTheorems && !report.declarations.some(d => d.kind === "definition")) {
+        theorems.push({ file: file.label, name: "(file)", declName: "", status: "unproved", detail: "No theorem definitions in file." });
+      }
       for (const decl of report.declarations) {
         const keep = decl.kind === "definition" || decl.kind === "axiom" || decl.status !== "admitted" || decl.goals.length > 0;
         if (!keep) continue;
@@ -805,6 +831,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
         error: specErr,
       },
       laws: outcomes,
+      ...(options.onlyTheorems && { lawsSkipped: true as const }),
       theorems,
       trust: {
         nativeExtensions: exts,
@@ -816,7 +843,9 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
       source: sourceCheck(specOk && expectedLawList.length > 0 &&
         expectedLawList.every((law) => statementVerifyDecls.has(`verify-${law.declName}`))),
       elapsedSec: (performance.now() - t0) / 1000,
-      note: DISCLAIMER,
+      note: options.onlyTheorems
+        ? "Note: checked specs and external theorems only. Generated laws were skipped. No executable was proved."
+        : DISCLAIMER,
     };
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -854,8 +883,9 @@ export function formatProveResult(res: ProveResult): string {
   const thSummary = res.theorems.length > 0
     ? ` theorems=${count(res.theorems, "proved")}/${res.theorems.length} proved`
     : "";
+  const lawSummary = res.lawsSkipped ? "skipped" : `${count(res.laws, "proved")}/${res.laws.length} proved`;
   lines.push(
-    `Summary: spec=${res.spec.ok ? "ok" : "failed"} laws=${count(res.laws, "proved")}/${res.laws.length} proved` +
+    `Summary: spec=${res.spec.ok ? "ok" : "failed"} laws=${lawSummary}` +
       ` (${count(res.laws, "refuted")} refuted, ${count(res.laws, "not found")} not found, ${count(res.laws, "unproved")} unproved` +
       `${count(res.laws, "limit") ? `, ${count(res.laws, "limit")} limit` : ""})${thSummary} time=${res.elapsedSec.toFixed(2)}s`,
   );
@@ -875,6 +905,8 @@ export function formatProveResult(res: ProveResult): string {
 
 export function parseProveArgs(argv: string[]): ProveOptions {
   let dir: string | undefined;
+  let clients: string | undefined;
+  let onlyTheorems = false;
   const proofs: string[] = [];
   let kernel: string | undefined;
   let laws: string | undefined;
@@ -891,6 +923,14 @@ export function parseProveArgs(argv: string[]): ProveOptions {
       nativeExtensions = [];
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--only-theorems") {
+      if (onlyTheorems) throw new TypeError("Repeated --only-theorems");
+      onlyTheorems = true;
+    } else if (arg === "--clients") {
+      if (clients) throw new TypeError("Repeated --clients");
+      const val = argv[++i];
+      if (!val?.trim() || val.startsWith("--")) throw new TypeError("Missing value for --clients");
+      clients = val;
     } else if (arg === "--proof") {
       const val = argv[++i];
       if (!val || val.startsWith("--")) throw new TypeError("Missing value for --proof");
@@ -925,8 +965,10 @@ export function parseProveArgs(argv: string[]): ProveOptions {
   }
   if (!dir) {
     throw new TypeError(
-      "usage: b2r prove DIR [--proof FILE|DIR]... [--kernel FILE.bend] [--laws FILE.bend] [--no-native | --native-ext EXT,...] [--no-cache] [--json]",
+      "usage: b2r prove DIR [--clients DIR | --proof FILE|DIR ... [--only-theorems]] [--kernel FILE.bend] [--laws FILE.bend] [--no-native | --native-ext EXT,...] [--no-cache] [--json]",
     );
   }
-  return { dir, proofs, kernel, laws, nativeExtensions, noCache, stepLimit, memoryLimit, json };
+  if (clients && proofs.length) throw new TypeError("--clients and --proof are mutually exclusive.");
+  if (onlyTheorems && !proofs.length) throw new TypeError("--only-theorems requires --proof.");
+  return { dir, proofs, clients, onlyTheorems, kernel, laws, nativeExtensions, noCache, stepLimit, memoryLimit, json };
 }

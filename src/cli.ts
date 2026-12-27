@@ -19,7 +19,8 @@ import manifest from "../package.json" with { type: "json" };
 const usage = `usage: b2r setup [--antt]
        b2r demo
        b2r verify FILE.bend --proof antt [--require-core] [--clients DIR] [--mutations DIR]
-                  [--laws FILE.bend] [--compare native,wasm,rust] [--cases FILE.json] [--receipt NEW.json]
+                  [--laws FILE.bend] [--compare native,wasm,rust] [--compare-harness FILE.bend]
+                  [--cases FILE.json] [--receipt NEW.json]
        b2r receipt --kernel FILE.bend --out DIR [--json] [--require-core] [source options]
        b2r prove DIR [options]
        b2r mathlib PROJECT --mathlib DIR --crate DIR [options]
@@ -43,6 +44,8 @@ receipt compares an existing structural read-back crate with a fresh translation
 
 prove checks specs/Lib.antt and proves the laws in DIR with AnTT alone (macOS and Linux, ARM and x86-64).
   --proof FILE|DIR        also check your own AnTT theorem file(s) against DIR/specs/Lib.antt
+  --clients DIR           instead use clients.json, including law bindings, without a cache
+  --only-theorems         with --proof, check specs and external declarations, skip generated laws
   --kernel FILE.bend      re-emit from FILE.bend and verify DIR/specs/Lib.antt matches
   --laws FILE.bend        with --kernel, also verify law statements in DIR/proofs/Lib.antt match
   --native-ext EXT,...    native extensions (default: nat; char and string are off)
