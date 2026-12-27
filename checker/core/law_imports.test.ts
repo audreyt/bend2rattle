@@ -14,7 +14,22 @@ function fixture(module: string, claims: string, other?: string) {
   const kernel = join(dir, "kernel.bend");
   const laws = join(dir, "LAWS.bend");
   const crate = join(dir, "crate");
-  writeFileSync(kernel, "import Base\n\ndef slot() -> Nat:\n  1n\n");
+  writeFileSync(kernel, `import Base
+
+type Slot is Data:
+  Free{}
+  Held{n: Nat}
+
+def slot(n: Nat) -> Slot:
+  Held{n}
+
+def both(n: Nat) -> Nat & Nat:
+  (n, 7n)
+
+def first(p: Nat & Nat) -> Nat:
+  (a, b) = p
+  a
+`);
   writeFileSync(join(dir, "ops.bend"), `import Base\n\n${module}\n`);
   if (other) writeFileSync(join(dir, "extra.bend"), `import Base\n\n${other}\n`);
   writeFileSync(laws, `import Base\nimport ./kernel.bend as K\nimport ./ops.bend as M\n` +
@@ -72,6 +87,33 @@ law items:
   {M.keep(M.Token{1n} <> xs) == xs : +List<M.Item>}`);
   await f.rejectEdit("Token 0", "Token 1");
 }, 60_000);
+
+for (const [what, module, claim, from, to] of [
+  ["takes a Maybe", `def get(m: Maybe<&2, Nat>) -> Nat:
+  match m:
+    case None{}: 0n
+    case Some{n}: n`, "M.get(Some{x}) == x : Nat", "≡ x", "≡ 0"],
+  ["takes a type of the kernel", `import ./kernel.bend as K
+
+def held(s: K.Slot) -> Nat:
+  match s:
+    case K.Free{}: 0n
+    case K.Held{n}: n`, "M.held(K.Held{x}) == x : Nat", "≡ x", "≡ 0"],
+  ["returns a type of the kernel", `import ./kernel.bend as K
+
+def hold(n: Nat) -> K.Slot:
+  K.Held{n}`, "M.hold(x) == K.Held{x} : K.Slot", "≡ Held x", "≡ Held 0"],
+  ["takes a pair", `def left(p: Nat & Nat) -> Nat:
+  (a, b) = p
+  a`, "M.left(K.both(x)) == x : Nat", "≡ x", "≡ 7"],
+  ["returns a pair", `def twin(n: Nat) -> Nat & Nat:
+  (n, 7n)`, "K.first(M.twin(x)) == x : Nat", "≡ x", "≡ 7"],
+] as const) {
+  test(`the core checks a law about an import that ${what}`, async () => {
+    const f = fixture(module, `  for +x: Nat\n  {${claim}}`);
+    await f.rejectEdit(from, to);
+  }, 60_000);
+}
 
 for (const [binder, prefix] of [["-A", ""], ["~A", "~"]] as const) {
   test(`different ${binder} specializations in a nested call remain separate operations`, async () => {

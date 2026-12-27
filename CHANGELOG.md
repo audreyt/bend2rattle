@@ -80,7 +80,8 @@ are byte for byte those of 0.4.0. The proofs from that release still apply.
 * `--mutations` and `--compare-harness` follow local imports, not packages
   from the Bend package store.
 * With `--require-core`, a law that passes a function to another module needs
-  a small named function for that case.
+  a small named function for that case. A law also can't write a pair as
+  `(x, y)`. Call a function that returns the pair.
 
 ## 0.4.0 (2026-12-26)
 

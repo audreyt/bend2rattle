@@ -322,7 +322,9 @@ go straight to the reader, without a whole-file proof from the Bend core.
 The reader checks the imported prelude's string helpers, compares type arguments
 in Rust contracts and AnTT signatures, and asks Bend to check each predicate
 equation. It also handles laws with
-quantified types and compound propositions outside the law core.
+quantified types and compound propositions outside the law core, and laws that
+write a pair as `(x, y)`. To keep such a law in the core, call a function that
+returns the pair.
 
 When the spec core cannot handle a crate, `roundtrip` tries the effects core.
 It can defer the whole-file syntax proof until that second pass. A failed
