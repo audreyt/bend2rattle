@@ -87,6 +87,8 @@ export interface ProveResult {
   };
   readonly laws: readonly LawOutcome[];
   readonly lawsSkipped?: true;
+  /** A definite failure can mask a separate resource limit in exitCode. */
+  readonly inconclusive?: true;
   readonly theorems: readonly TheoremOutcome[];
   readonly trust: {
     readonly nativeExtensions: readonly AnTTNativeExt[];
@@ -554,6 +556,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
           }),
         );
         const admRun = await runAnTTReport(resolved, join(admDir, "src/Lib.antt"), cacheDir, reportOpts);
+        if (admRun.exitCode === 3 || (admRun.report && isIndeterminateVerdict(admRun.report.verdict))) indeterminate = true;
         if (!admRun.report || reportHasAxiomsOrHoles(admRun.report) || admRun.report.stopped !== null) {
           return false;
         }
@@ -629,9 +632,9 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
             }),
           );
           const retryRun = await runAnTTReport(resolved, join(retryDir, "src/Lib.antt"), cacheDir, reportOpts);
+          if (retryRun.exitCode === 3 || (retryRun.report && isIndeterminateVerdict(retryRun.report.verdict))) indeterminate = true;
           if (!retryRun.report || reportHasAxiomsOrHoles(retryRun.report)) break;
           allReports.push(retryRun.report);
-          if (isIndeterminateVerdict(retryRun.report.verdict)) indeterminate = true;
 
           const newlyAdmitted = new Set<string>();
           for (const d of retryRun.report.declarations) {
@@ -832,6 +835,8 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
       },
       laws: outcomes,
       ...(options.onlyTheorems && { lawsSkipped: true as const }),
+      ...((indeterminate || unsafe || allReports.some(r => r.stopped ||
+        r.declarations.some(d => d.errors.some(error => error.kind === "ResourceLimit")))) && { inconclusive: true as const }),
       theorems,
       trust: {
         nativeExtensions: exts,

@@ -84,7 +84,7 @@ function outcome(proof: ProveResult, { name, target }: Edit) {
 /** A rejected proof is not a refutation. Require a separate executable witness for that mode. */
 function evidence(original: ProveResult, mutant: ProveResult, edit: Edit) {
   const rows = [...mutant.laws, ...mutant.theorems];
-  if (!mutant.spec.ok || mutant.spec.verdict !== "accepted" || !mutant.source.checkedSpec ||
+  if (mutant.inconclusive || !mutant.spec.ok || mutant.spec.verdict !== "accepted" || !mutant.source.checkedSpec ||
       mutant.trust.holes || mutant.trust.axioms.length || mutant.trust.cacheUsed || mutant.exitCode > 1 ||
       rows.some(row => !row.declName || row.status === "limit" || row.diagnostic?.kind === "missing-declaration")) {
     throw new TypeError(`Mutation ${edit.name}: invalid or inconclusive check: ${mutant.message ?? mutant.spec.verdict}`);
