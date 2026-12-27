@@ -150,16 +150,23 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
     });
 
   const body: string[] = [];
+  // The checker reads one item up to its empty line. LAWS.bend need not have
+  // any between two laws, or between a law and the comment of the next one.
+  const endLaw = () => {
+    if (body.at(-1) === "{}") body.push("");
+  };
   const printed = new Set<string>();
   for (const line of source.split("\n")) {
     const [, word, name = ""] = /^(law|def)\s+([^\s:(]+)/.exec(line) ?? [];
     const law = printed.has(name) ? undefined : laws.get(name);
     if (law) {
       printed.add(name);
+      endLaw();
       body.push(...printLaw(law, short));
     } else if (word === "law") {
       throw new Error(`law ${name} is not in the translated module`);
     } else if (line.startsWith("#")) {
+      endLaw();
       body.push(`//${line.slice(1)}`);
     } else if (line.trim() === "") {
       if (body.at(-1) !== "") body.push("");
