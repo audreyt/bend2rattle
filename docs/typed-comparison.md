@@ -25,8 +25,11 @@ Duplicate keys, fractional or exponent-form number literals, missing fields,
 and wrong arity or types are rejected. Existing Nat-only case files still work.
 Only exported, fully applied functions with scalar runtime arguments and a
 scalar result are supported; generic, erased, higher-order, and other
-non-scalar signatures are not. The native driver uses the restricted loader,
-so the kernel must be self-contained apart from `import Base`.
+non-scalar signatures are not. Direct mode accepts only `import Base`.
+For an ADT or list, use a [separate comparison harness](verify.md#probe-a-list-or-an-algebraic-data-type).
+The probe builds the data inside Bend and exports a scalar result. Native
+execution uses the restricted loader on the staged local graph. This does
+not add constructor JSON to the scalar wire format.
 
 For example, for `keep(Nat) -> Nat` and `select(Bool, F32, F32) -> F32`:
 

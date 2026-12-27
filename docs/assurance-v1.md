@@ -33,9 +33,17 @@ answer different questions:
 | `requireCore`, `readBack`, `omittedGenerics` | Policy, equation counts, function/law attribution (`core` or `reader`), fallback and expansion records, and templates not instantiated. |
 | `sourceProof`, `antt`, `coverage` | Bend source-proof status, standalone AnTT results and trust, and one row per Bend law. A coverage row identifies a generated proof or an explicit client binding; do not add the separate client theorem count to measure law coverage. |
 | `clients`, `clientsManifestSha256` | Listed modules, their file hashes and declaration inventories, plus the hash of the exact `clients.json` bytes. Without `--clients` these are `[]` and `null`. |
-| `mutations` | `null` if not requested; otherwise the mutation-plan digest and results. A `rejection` and its concrete `witness` are distinct from `refuted` declarations. |
+| `mutations` | `null` if not requested; otherwise the mutation-plan digest and results. A `rejection` and its concrete `witness` are distinct from `refuted` declarations. Optional `rejected`, `notFound` and `blocked` arrays describe collateral outcomes, not extra refutations. A `blockedBy` reference identifies the file and theorem of a rejected binding. |
 | `comparison` | `null` if not requested; otherwise the cases-file digest and the ordered cases with expected and observed answers and backend labels. `argTypes` and `resultType` identify the scalar types on new runs. Preserve [F32 bit objects](typed-comparison.md) including negative zero. Do not coerce strings, numbers or Booleans. |
 | `wasm`, `rattle`, `binaryEquivalence` | `wasm` is `{ "binary": "not-requested" }` or has the SHA-256 of the tested binary and its export boundary. `gpuExecution` is `not-tested` when Wasm is present. `rattle` is `not-run`; `binaryEquivalence` is `not-proved`. |
+
+With `--compare-harness`, `comparison.harness` contains the supplied
+`path`, its `sha256`, the tested `kernelSha256`, the probe's `bendInputs`,
+the generated text `files` and `wasmSha256`. The top-level `wasm` describes
+that tested binary; `translation`, `coverage` and `antt` still describe
+the original kernel and laws. A mutation's `witness.harness` records the
+same probe digest and the changed kernel and build digests. Without a
+harness these optional objects are absent.
 
 Digests are lowercase hexadecimal SHA-256 of file bytes. `sourceInputs`
 labels preserve the spelling supplied to the command (or the selected

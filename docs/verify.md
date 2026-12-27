@@ -78,8 +78,8 @@ The cases file is a nonempty JSON array, for example:
 [{"fn":"after_two_months","args":[120,80,40,1],"expected":80}]
 ```
 
-The comparison interface takes self-contained kernels importing only
-Base. Arguments and results can mix `Nat`, `U32`, `Bool` and `F32`.
+Direct comparison takes a self-contained kernel importing only Base.
+Arguments and results can mix `Nat`, `U32`, `Bool` and `F32`.
 For `Nat` supply unsigned integer literals from 0 through `2^48 - 1`,
 without fractions or exponents, and stay inside the arithmetic bounds
 throughout. Write binary32 as `{"f32":"0x80000000"}` for negative zero,
@@ -88,6 +88,29 @@ for example. NaNs compare as a class; signed zeros differ. See
 Wrong arity, unsupported types, missing targets or any mismatch fail
 the comparison. The [broader Wasm interface](wasm.md) supports more types
 than this test driver.
+
+### Probe a list or an algebraic data type
+
+Keep the kernel exports unchanged. Put scalar probes in a separate
+`.bend` file that imports the kernel directly. For example, the
+[locked probe](../examples/locked/probe.bend) builds a list of edits and
+returns the pending flag:
+
+```sh
+bun src/cli.ts verify examples/locked/kernel.bend --proof antt --require-core \
+  --crate-name locked --clients examples/locked/proofs \
+  --compare native,wasm,rust --compare-harness examples/locked/probe.bend
+```
+
+The [cases](../examples/locked/cases.json) name the probe, not the imported
+function. The default `cases.json` stays next to the kernel. Only Base and
+one direct local import of the verified kernel are allowed in the harness.
+The restricted loader rejects unsafe and foreign implementations. Use
+simple filenames (letters, digits, `_`, `-` and `.`) for the probe path.
+The harness and kernel run from a private source snapshot. The harness
+gets a separate read-back crate under the same `--require-core` policy.
+AnTT checks the original crate, not the probes. Review the probe itself:
+its answers establish only what that code observed on these inputs.
 
 ## Bind a handwritten proof to a law
 
@@ -157,7 +180,10 @@ bun ../../src/cli.ts verify kernel.bend --proof antt --require-core \
 [`mutations.json`](../examples/one_story/mutants/mutations.json) gives
 each edit a name, a literal `find` that occurs exactly once, its `replace`
 text and a target. Edits start from separate copies of the original kernel.
-This mode supports a self-contained kernel and optional sibling laws.
+Local imports, subdirectories and relative paths between modules are
+supported. The verifier stages the entire hashed input graph for each
+trial. Only the kernel may change; its imports must remain the same.
+Package-store imports are not staged. Use a self-contained local tree.
 The original must pass first. Each changed program must still translate,
 pass read-back under the same policy and have an accepted specification.
 
@@ -173,8 +199,15 @@ pass read-back under the same policy and have an accepted specification.
   returns 80 originally and 79 after removing the second month's reserve.
   The rejection is **not** reported as an AnTT refutation.
 
-A syntax error, unmatched edit, missing declaration, timeout or failure of
-an unrelated check cannot satisfy the requested outcome.
+A syntax error, unmatched edit, missing declaration, timeout or failure
+of an unrelated check cannot satisfy the requested outcome. Other
+declarations may lose their proofs when the targeted rule changes.
+`rejected`, `notFound` and `blocked` record those outcomes separately;
+only actual refutations appear in `refuted`. A blocked binding must point
+to the exact rejected client declaration. Unexplained failures still stop
+the trial. For a `TypeMismatch` witness the unchanged harness, if supplied,
+is rebuilt against the changed kernel and runs the same case on all three
+backends. A different answer on just one backend fails the check.
 
 ## Use the same rule in a browser
 

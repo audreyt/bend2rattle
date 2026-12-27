@@ -1,0 +1,4 @@
+[
+  {"fn":"trace_pending","args":[7,false],"expected":true},
+  {"fn":"trace_pending","args":[19,true],"expected":true}
+]

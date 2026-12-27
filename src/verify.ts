@@ -91,8 +91,9 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   const modules = clients ? await verifyStage("clients", () => auditClients(clients, proof), proof) : [];
 
   const input = { kernel, laws, bendInputs: original.bendInputs };
-  const harness = options.harness
-    ? await verifyStage("comparison", () => comparisonHarness(options.harness ?? "", input,
+  const harnessPath = options.harness;
+  const harness = harnessPath
+    ? await verifyStage("comparison", () => comparisonHarness(harnessPath, input,
         (entry, out) => emit(translate, settings({ kernel: entry, laws: undefined, requireCore, crateName }, out, true))))
     : undefined;
   const comparison = casesFile

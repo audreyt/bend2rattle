@@ -9,6 +9,12 @@
 * Test a rule change against a named law or a client proof. A rejected
   proof term is not a refutation: a `TypeMismatch` mutation also needs
   a concrete changed answer on all three execution paths.
+  Replay edits against a hashed local module graph and distinguish
+  collateral proof failures from the named result.
+* `verify --compare-harness` tests lists and ADTs through scalar probes
+  without adding kernel exports. `prove --clients` checks a client
+  manifest. `prove --only-theorems --proof FILE` skips generated laws
+  for external probes; `verify` never skips them.
 * Compare mixed `Nat`, `Bool`, `U32` and `F32` cases across native Bend,
   the Rust projection and Wasm. Compare non-NaNs bit for bit, including
   the sign of zero. These tests do not establish binary equivalence.

@@ -413,7 +413,7 @@ export function assertLocalImportsOnly(
   fileLabel: string,
   source: string,
   fileInScratch: string,
-  allowedInScratch: Set<string>,
+  allowedInScratch: ReadonlySet<string>,
 ): void {
   for (const line of source.split("\n")) {
     if (!/^\s*import\b/.test(line)) continue;
@@ -498,7 +498,7 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
     const bytes = readFileSync(file);
     modules.set(file, bytes);
     if (opts.localInputs) {
-      assertLocalImportsOnly(file, bytes.toString("utf8"), file, new Set(opts.localInputs));
+      assertLocalImportsOnly(file, bytes.toString("utf8"), file, opts.localInputs);
       for (const path of importedPaths(bytes.toString("utf8"))) {
         const target = resolve(dirname(file), path);
         if (!opts.localInputs.has(target)) throw new TypeError(`Undeclared comparison input: ${path}`);

@@ -256,6 +256,26 @@ exit status `1`. Your own crate's spec, laws, and theorem files are always check
 fresh by AnTT's kernel, so an old proof never passes by accident after the program
 changes.
 
+### Client manifests and isolated probes
+
+```sh
+b2r prove out --kernel kernel.bend --laws LAWS.bend --clients proofs/ --json
+b2r prove out --kernel kernel.bend --laws LAWS.bend --proof probes.antt \
+  --only-theorems --no-cache --json
+```
+
+`--clients` uses the same [client manifest and binding rules](verify.md#bind-a-handwritten-proof-to-a-law)
+as `verify`. The files are staged privately, checked without a cache and
+audited against the complete declaration inventory. Supply `--kernel` and
+`--laws` for bindings. Do not combine `--clients` with `--proof`.
+
+For mutant sweeps, `--only-theorems` requires an explicit `--proof` and
+does not apply bindings. It checks `specs/Lib.antt`, compares the supplied
+sources for freshness and checks external declarations. It does not run
+AnTT on `proofs/Lib.antt`. A successful result has `lawsSkipped: true`,
+`laws: []` and `source.checkedLaws: false`. It is not evidence for the
+generated laws. Empty probe files fail. `verify` rejects this option.
+
 ## Reading the output and exit codes
 
 Each law or theorem gets one status:
@@ -291,7 +311,7 @@ Exit statuses for scripts (add `--json` for machine-readable output):
 
 | Exit status | Meaning |
 | --- | --- |
-| `0` | `specs/Lib.antt` accepted, every law and theorem `proved`, 0 axioms, 0 holes |
+| `0` | `specs/Lib.antt` accepted, every requested law and theorem `proved`, 0 axioms, 0 holes. With `--only-theorems` no generated laws were checked. |
 | `1` | At least one law or theorem failed, was refuted, or rested on an axiom/hole; or `specs/Lib.antt` failed; or `--kernel`/`--laws` is stale |
 | `2` | Invalid arguments, missing directory or `specs/Lib.antt`, AnTT not installed, or crate has no standalone law proofs |
 | `3` | Resource limit or indeterminate checker result |
