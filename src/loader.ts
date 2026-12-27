@@ -395,7 +395,7 @@ export function verifyCompilerTree(compilerDir: string, lock: CompilerLock): voi
   }
 }
 
-function commonAncestralDir(paths: string[]): string {
+export function commonAncestralDir(paths: string[]): string {
   const resolved = paths.map((p) => dirname(resolve(p)).split(sep));
   const first = resolved[0]!;
   let commonLen = first.length;
@@ -407,7 +407,7 @@ function commonAncestralDir(paths: string[]): string {
   return first.slice(0, commonLen).join(sep) || sep;
 }
 
-function assertLocalImportsOnly(
+export function assertLocalImportsOnly(
   fileLabel: string,
   source: string,
   fileInScratch: string,
@@ -430,7 +430,7 @@ function assertLocalImportsOnly(
 }
 
 /** The paths that the lines at the top of a module import, as Bend reads them. */
-function importedPaths(source: string): string[] {
+export function importedPaths(source: string): string[] {
   const paths: string[] = [];
   for (const line of source.split("\n").map((l) => l.trim())) {
     if (line === "" || line.startsWith("#")) continue;

@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { checkGraph, snapshot } from "./verify_graph.ts";
 import { sha256Hex } from "./loader.ts";
 import { proveCrate, type ProveResult } from "./prove.ts";
 import { isRecord } from "./prove_input.ts";
@@ -137,20 +138,6 @@ async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string;
   return { original, changed };
 }
 
-function snapshot({ kernel, laws, bendInputs }: Snapshot) {
-  const files = [kernel, ...(laws ? [laws] : [])];
-  if (files.length !== Object.keys(bendInputs).length ||
-      files.some(file => resolve(dirname(file)) !== resolve(dirname(kernel)))) {
-    throw new TypeError("Mutation checks require a self-contained kernel and optional sibling laws.");
-  }
-  const source = (file: string) => {
-    const text = readFileSync(file, "utf8");
-    if (sha256Hex(text) !== bendInputs[basename(file)]) throw new TypeError(`Input changed: ${file}`);
-    return text;
-  };
-  return { kernel: source(kernel), laws: laws ? source(laws) : undefined };
-}
-
 export async function runMutations(trial: Trial) {
   const planPath = join(trial.directory, "mutations.json");
   const text = readFileSync(planPath, "utf8");
@@ -168,19 +155,10 @@ export async function runMutations(trial: Trial) {
     const changed = source.kernel.slice(0, start) + edit.replace + source.kernel.slice(start + edit.find.length);
     const root = join(work, `mutation-${index}`);
     const input = join(root, "input");
-    mkdirSync(input, { recursive: true });
-    const kernel = join(input, basename(baseline.kernel));
-    const laws = baseline.laws ? join(input, basename(baseline.laws)) : undefined;
-    writeFileSync(kernel, changed);
-    if (laws && source.laws !== undefined) writeFileSync(laws, source.laws);
+    const { kernel, laws, bendInputs } = source.stage(input, changed);
     const dir = join(root, "crate");
     const fresh = await trial.emit({ kernel, laws }, dir, edit.target.kind === "rejection");
-    const { bendInputs } = fresh;
-    if (Object.keys(bendInputs).length !== Object.keys(baseline.bendInputs).length ||
-        bendInputs[basename(kernel)] !== sha256Hex(changed) ||
-        (laws && bendInputs[basename(laws)] !== baseline.bendInputs[basename(laws)])) {
-      throw new TypeError(`Mutation ${edit.name}: unexpected change in source graph.`);
-    }
+    checkGraph(bendInputs, fresh.bendInputs);
     const result = await proveCrate({ kernel, laws, dir, proofs: trial.clients?.paths,
       bindings: trial.clients?.bindings, noCache: true });
     trial.clients?.assertUnchanged();
@@ -190,6 +168,7 @@ export async function runMutations(trial: Trial) {
     results.push({ name: edit.name, target: edit.target, kernelSha256: sha256Hex(changed),
       specSha256: sha256Hex(readFileSync(join(dir, "specs/Lib.antt"))), ...observed, witness });
   }
+  source.assertUnchanged();
   if (text !== readFileSync(planPath, "utf8")) throw new TypeError("Mutation plan changed during verification.");
   return { planSha256: sha256Hex(text), results };
 }
