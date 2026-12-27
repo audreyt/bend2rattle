@@ -49,9 +49,7 @@ const documents: Record<string, Rule[]> = {
     [/\(([\d,]+) lines with their imports\)/g, () => sum(typescript)],
   ],
   "README.md": [
-    [/`(?:checker\/core\/)?(\w+\.bend)`\s([\d,]+)\s+lines/g, inCore],
     [/you trust the \*\*([\d,]+)-line Bend core\*\*/g, () => sum(bend)],
-    [/—\s([\d,]+) lines for specs —/g, () => sum(SPECS)],
     [/([\d,]+) lines of TypeScript with all that they import/g, () => sum(typescript)],
   ],
 };

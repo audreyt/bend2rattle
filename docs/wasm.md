@@ -5,7 +5,7 @@ import. You need [Rust](https://rustup.rs) with one more target:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-bend2rattle --structural --wasm --kernel examples/lists/kernel.bend --crate-name lists --out out/lists
+b2r --structural --wasm --kernel examples/lists/kernel.bend --crate-name lists --out out/lists
 ```
 
 ```js

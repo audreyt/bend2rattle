@@ -1,35 +1,86 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-27)
 
-* `b2r verify` checks a fresh translation and its AnTT proofs. Bind an
-  external theorem to a source law by file and declaration. The generated
-  signature must accept the proof. Count the law once, even if the client
-  also proves it separately. Success and refusal records have v1 formats.
-* Test a rule change against a named law or a client proof. A rejected
-  proof term is not a refutation: a `TypeMismatch` mutation also needs
-  a concrete changed answer on all three execution paths.
-  Replay edits against a hashed local module graph and distinguish
-  collateral proof failures from the named result.
-* `verify --compare-harness` tests lists and ADTs through scalar probes
-  without adding kernel exports. `prove --clients` checks a client
-  manifest. `prove --only-theorems --proof FILE` skips generated laws
-  for external probes; `verify` never skips them.
-* Compare mixed `Nat`, `Bool`, `U32` and `F32` cases across native Bend,
-  the Rust projection and Wasm. Compare non-NaNs bit for bit, including
-  the sign of zero. These tests do not establish binary equivalence.
-* Wasm modules expose the original word codec as `stock`, use direct
-  scalar exports where possible and offer `batch` for typed columns.
-  `bun run bench:abi` measures all three paths on the same inputs.
-* Read back nested list patterns with carried counters. The law core can
-  expand closed, nonrecursive constants from a third module. Bend checks
-  each expansion against the imported definition and the original law.
-* Check imported first-order calls, recursive references and data
-  constructors in laws. Restore closed type and quantity arguments for
-  each specialization, including calls with `~` template arguments.
-* Both inline and separate laws can quantify over `F32` inputs to
-  Bool-valued operations. The core checks the pinned IEEE imports and
-  binder types. This does not establish equality of floating-point values.
+The new `b2r verify` takes a rule from source to receipt in one command. Bend
+reads the translation back and AnTT proves the laws. If you ask, the command
+also breaks the rule on purpose and compares native Bend, Rust and WebAssembly
+on your cases. The receipt keeps what was proved apart from what was tested.
+
+`verify` does not run Rattle, so it proves nothing about machine code.
+Agreement on the cases you supply does not prove that the programs are
+equivalent.
+
+The commands and options of 0.4.0 are all still there. The pinned Bend and
+AnTT have not changed, so you do not have to run `setup` again. `verify` needs
+AnTT, so run `b2r setup --antt` once if you never have. We generated the 787
+test libraries and examples once more, and all 4,460 files that Rattle reads
+are byte for byte those of 0.4.0. The proofs from that release still apply.
+
+### Verify a rule
+
+* **Bring your own proof.** List your AnTT proofs in `clients.json`. To use
+  one for a law, name that law under `bindings`. The proof has to prove
+  exactly the law in your source. A weaker statement, an extra assumption, a
+  second binding for the same law or a name that does not exist is rejected.
+  A proof that names no law is an extra check and adds nothing to the count
+  of proved laws.
+* **Test the proof.** `--mutations` edits a copy of the rule, and AnTT has to
+  refute the law you named. "Not found" does not count. If you named a proof
+  that no longer type-checks, that is not enough either: you also give a case
+  whose answer changes on all three backends. The receipt lists other laws
+  and proofs that the edit broke.
+* **Compare the programs.** `--compare native,wasm,rust` takes cases that mix
+  `Nat`, `Bool`, `U32` and `F32`. Floats compare bit for bit, including the
+  sign of zero, and all NaNs count as one. For lists and data types, or a
+  program that imports your own files, add `--compare-harness FILE.bend`. It
+  runs small probes without adding exports to your program.
+* **Read the result from another program.** Success and refusal have
+  [documented JSON formats](docs/assurance-v1.md). A success also has the
+  hashes of the inputs and outputs. Version 1 can gain fields and new kinds
+  of refusal, but will not change the ones it has.
+
+### Prove from scripts
+
+* `b2r prove CRATE --clients DIR` checks the same list of proofs and proves
+  everything again each time. If the list binds proofs to laws, add `--kernel`
+  and `--laws`.
+* `b2r prove CRATE --proof FILE --only-theorems` checks your theorems and the
+  specification, and skips the generated laws. The result says that they
+  were skipped. `b2r verify` has no such option.
+
+### More laws stay in the Bend core
+
+* A law can call functions from other modules: nested and recursive calls,
+  data constructors and generic functions whose types you write out. Two
+  functions with the same name in different modules stay apart. If two uses
+  of a function differ only in how often a list may be used and the
+  translation merges them, `--require-core` refuses the law.
+* A law can use a constant from another module. Bend checks its value
+  against the imported definition.
+* A law can take `F32` inputs and compare `Bool` results. `verify` and
+  `--require-core` still refuse equality between two `F32` values.
+* Functions that match several list items at once while counting now read
+  back in the core. So do laws written without empty lines between them.
+* The Bend core that you trust grew from 3,052 to 3,105 lines, and the
+  TypeScript with it from 854 to 872.
+
+### WebAssembly
+
+* You call the module as before. In a program without `!`, functions that take
+  and return only `Bool`, `Nat`, `U32` and `F32` now skip an encoding step.
+  The module also exports `stock`, which keeps the earlier path for comparison,
+  and `batch`, which runs those same functions on whole columns in one call if
+  they take an argument. `bun run bench:abi`
+  [measures all three](docs/abi-benchmark.md) in a checkout.
+
+### Known limits
+
+* A program and its `LAWS.bend` cannot define helpers with the same name.
+* `--mutations` and `--compare-harness` follow local imports, not packages
+  from the Bend package store.
+* With `--require-core`, a law that passes a function to another module needs
+  a small named function for that case.
 
 ## 0.4.0 (2026-12-26)
 

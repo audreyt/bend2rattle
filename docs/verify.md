@@ -1,8 +1,11 @@
 # Verify one rule
 
-`b2r verify` is in the 0.5 development checkout. It builds a fresh private
+`b2r verify` is new in 0.5.0. It builds a fresh private
 crate, runs independent checks and removes the crate. To inspect a crate
 that already exists, use [`b2r receipt`](receipt.md) instead.
+
+The commands on this page run from a checkout. With the installed package,
+write `b2r` in place of `bun src/cli.ts` or `bun ../../src/cli.ts`.
 
 ## Run the example
 

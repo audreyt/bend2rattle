@@ -320,6 +320,54 @@ verify `adapter.info.vendor` and `adapter.info.isFallbackAdapter` (see
 [Checking the adapter](wasm.md#checking-the-adapter)) before trusting a real-GPU run. The tests that expect
 no WebGPU adapter pass `--disable-gpu`, which disables WebGPU on both macOS and Linux.
 
+## Results by version
+
+Each result names the version that measured it. Later versions did not
+repeat every run.
+
+**0.5.0.** On 2026-12-27 we generated the 785 test libraries and the transfer
+and permissions examples again. All 4,460 files that Rattle reads matched
+those of 0.4.0 byte for byte, so its proofs still apply. On x86-64 Linux,
+Rattle also proved the whole check-in program with its 31 laws, and the
+executable matched its verdict byte for byte. `scripts/checkin.sh --rattle`
+repeats that. Two libraries with one false law each were refused. These are
+our own runs. CI does not run Rattle.
+
+**0.4.0.** Rattle on x86-64 Linux proved the generated contracts for
+785 of 785 test libraries, plus the transfer and permissions examples. On
+2026-12-26 we compared all 4,460 proof inputs with those of 0.3.0. They
+matched byte for byte. We reran the typing and theorem checks for all 787
+libraries. Libraries have no executable verdict. A proof against a generated
+specification does not show that the specification says what the Bend source
+says.
+
+**0.3.0.** We reran the [629 language probes](coverage.md): 618 translated and
+matched the Rust projection, 10 were proof-only and one was an intentional
+hole that Bend itself refuses to run. These are not machine-code proofs.
+
+**0.2.0**, with Bend 2.0.41. The Rattle rows distinguish the original runs
+from the smaller reruns on libraries whose translations changed.
+
+| Tried | Result |
+| --- | --- |
+| [Every form in Bend's syntax reference and every definition in its library](coverage.md), 629 in all | None is refused. 618 give the same answers as Bend, 10 hold only proofs, and 1 is an unfinished program that Bend refuses to run too |
+| [Every program in Bend's own repository](official.md) that has something to run, 1,388 in all | 1,372 are translated. The other 16 cannot be shown to terminate, or need endlessly many types |
+| The 1,089 of these that have a plain `main` | 1,036 gave the same answer as Bend, and none gave another. 53 could not be compared |
+| Rattle on Linux, with 778 small test libraries, on 2026-12-24 | It proved all of them, with no axioms. Rattle also proved the 11 that 0.2.0 translated differently |
+| Rattle on Linux, with 1,372 libraries made from Bend's programs, on 2026-12-24 | It proved 1,354. For 16 its tactic found no proof, and 2 ran out of memory. Of the 34 that 0.2.0 translated differently, Rattle proved 29 again. The same 5 remained unproved in both versions |
+| The 778 small libraries, each with one change in its specification, on 2026-12-24 | Rattle rejected 777. The other one still means the same |
+| 49 libraries with one false equation or law | Rattle rejected all of them |
+| [`--read-back`](roundtrip.md#results) on the 778 small libraries | It confirmed 730, 665 of them with the Bend core alone, and refused a changed copy of each of the 730 |
+| `--read-back` on the 1,372 programs, with 20 seconds for each | It confirmed 1,033, 374 of them with the Bend core alone |
+| [385 packages](#packages-from-bendhub) from [BendHub](https://hub.bend-lang.com), on 2026-12-24 | 199 are translated, and 45 more have nothing that runs. Bend 2.0.41 itself refuses 65, and we refuse 66. The other 10 miss a file, or are too large or slow for this test |
+| `--read-back` on these 199 | It confirms 81 |
+| Rattle on Linux, with these 199 | It proved 144, among them 27 of the 49 that have laws. For most of the others its tactic finds no proof |
+
+**0.1.0.** We made [28,884 changes](#changed-specifications) to the
+translations of the 1,032 programs that passed read-back then. Bend accepted
+532 changes and 13 timed out. On inspection, none of the 532 changed what the
+program did.
+
 ## Reference results
 
 Run `bun run check` and `bun run verify:local` after setup. The following

@@ -2,7 +2,8 @@
 
 You do not need Rattle or an x86-64 Linux machine to prove laws about a Bend program.
 `b2r prove` checks `specs/Lib.antt` and proves every law with AnTT alone, on
-macOS and Linux, ARM and x86-64.
+macOS and Linux, ARM and x86-64. AnTT's authors vouch for its answers only on
+x86-64 Linux, and say that it is untested on macOS.
 
 With `--read-back`, Bend proves that `specs/Lib.antt` says the same as your Bend
 program, and AnTT (a separate Rust program that shares no code with Bend or

@@ -301,7 +301,8 @@ or prove the IEEE operation table. As with other laws, checking the
 translation of an unproved header does not prove the law itself.
 
 When the output reports `reader`, you also trust the fallback TypeScript reader.
-The 28 non-test files in `checker/*.ts` have 11,989 lines in all. That count
+Apart from the Lean audit and the Windows path helper, the 26 non-test files
+in `checker/*.ts` have 8,090 lines in all. That count
 includes shared checks and certificate replay, not just the fallback reader.
 For a guard on an unused `let`, the reader asks Bend to prove each operand and
 each enclosing branch condition against the original program. A proof of the
