@@ -38,9 +38,11 @@ test.if(hasAnTT)("only an explicit non-release run can return old evidence; a ch
   writeFileSync(join(cwd, "kernel.bend"), "import Base\n\ndef keep(n: Nat) -> Nat:\n  n\n");
   const laws = "import Base\nimport ./kernel.bend as K\n\nlaw keep_one:\n  {K.keep(1n) == 1n : Nat}\n";
   writeFileSync(join(cwd, "LAWS.bend"), laws);
+  // The release workflow runs this test too, and there reuse is refused.
+  const env = { ...process.env, B2R_RELEASE: "", GITHUB_REF: "", GITHUB_EVENT_NAME: "", GITHUB_WORKFLOW: "" };
   function run(...flags: string[]) {
     const child = Bun.spawnSync([process.execPath, cli, "verify", "kernel.bend", "--proof", "antt", ...flags], {
-      env: process.env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000,
+      env, cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000,
     });
     if (!child.success) throw new TypeError(child.stderr.toString());
     const report: AssuranceV1 = JSON.parse(child.stdout.toString());
@@ -53,6 +55,9 @@ test.if(hasAnTT)("only an explicit non-release run can return old evidence; a ch
   expect(reuse?.verifiedAt).toMatch(/Z$/);
   expect(hit).toEqual(first);
   expect(run("--release", "--reuse", cache)).toEqual(first);
+  env.GITHUB_WORKFLOW = "Release";
+  expect(run("--reuse", cache)).toEqual(first);
+  env.GITHUB_WORKFLOW = "";
   writeFileSync(join(cwd, "LAWS.bend"), laws.replace("== 1n", "== 2n"));
   expect(() => run("--reuse", cache)).toThrow(/antt-declaration-failed/);
 }, 180_000);
