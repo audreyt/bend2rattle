@@ -63,9 +63,13 @@ The Rattle target still uses owned boxes. These optimizations, the ABI and
 `rustc` are not verified by a proof of that target. Differential agreement
 is a test, not a proof of binary equivalence.
 
-For a phone, prefer a retained state for many incremental updates before one
-readout. A one-off traversal that exchanges a whole object graph can still
-be faster in Bend's JavaScript, especially without a JIT. Measure on the device.
+On a Linux desktop (Core Ultra 9 285K, Bun 1.4.4 with JIT), replaying 6,000
+synthetic events in 30 chunks and reading the complete board JSON took
+11.19 s with ordinary 0.5.0 calls, 0.482 s with ordinary 0.6.0 calls and
+0.154 s with retained 0.6.0 state. This is one observation per interface,
+not a prediction for a phone. With Bun's JIT disabled the retained version
+took 5.07 s and Bend's JavaScript took 4.52 s on the same input. A single
+traversal that exchanges a whole object graph can also favor JavaScript.
 
 ## Independent work
 

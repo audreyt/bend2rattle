@@ -220,6 +220,11 @@ compilers that target Rattle.
   that it can't show to end.
 * **Input and output.** A program in `IO` becomes a list of requests for a
   host to carry out. No proof covers the host.
+* **Runtime and speed.** The Wasm and GPU executables are tested, not
+  proved. We did not test 0.6.0 on phones or run Rattle. Repeated state updates
+  can avoid conversions with `retain`; a single traversal can still be
+  faster in Bend's JavaScript. Desktop results do not establish phone speed.
+  One-worker read-back was slightly slower in the paired desktop test.
 * **Trusted source only.** `verify` runs the Bend compiler on your files, and
   with `--compare` it runs your program too. Don't point it at code you don't
   trust.
@@ -234,7 +239,10 @@ Each number is from the version that last measured it. The
 | [629 forms and library definitions](docs/coverage.md) of Bend | None refused. 618 gave Bend's answers, 10 hold only proofs and 1 is an unfinished program | 0.3.0 |
 | [1,388 runnable programs](docs/official.md) in Bend's own repository | 1,372 translated | 0.2.0 |
 | [385 packages](docs/bendhub.md) from BendHub | 270 could be tried. 166 became running code, and 103 of those read back in full | 0.4.0 |
-| 787 generated libraries, on x86-64 Linux | Rattle proved the contracts of all 787. Version 0.5.0 generates the same code | 0.4.0 |
+| 787 generated libraries, on x86-64 Linux | Rattle proved the contracts of all 787 in that run. Not repeated for 0.6.0 | 0.4.0 |
+| 785 generated programs, read back on x86-64 Linux | All 785 reports matched 0.5.0, including 45 with outside or unread items. 740 confirmed every equation without either | 0.6.0 |
+| WebAssembly compared with Bend on x86-64 Linux | 24,747 answers from 785 probes; no differences or stopped calls | 0.6.0 |
+| Nine board rules, x86-64 Linux | 18 reports agreed on evidence apart from producer version and Wasm artifact hashes | 0.6.0 |
 
 ## What you still trust
 

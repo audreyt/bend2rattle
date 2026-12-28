@@ -325,6 +325,55 @@ no WebGPU adapter pass `--disable-gpu`, which disables WebGPU on both macOS and 
 Each result names the version that measured it. Later versions did not
 repeat every run.
 
+**0.6.0 (2026-12-28).** The desktop measurements below used a shared
+x86-64 Linux machine, Core Ultra 9 285K and Bun 1.4.4. We did not test
+phones or run Rattle for this release. A test of the Rust projection, WebAssembly or
+GPU output is not a proof of the executable.
+
+* For 785 generated programs, every complete read-back report agreed with
+  0.5.0. 740 confirmed all equations with no outside or unread items.
+  31 reported outside items and 14 unread items. The deliberate hole was
+  refused before generation and is not one of those 785. The Wasm suite
+  compared 24,747 answers across 785 probes, with zero differences.
+* On nine board rules the fresh integrated check took 2,045.535 s in
+  0.5.0 and 777.976 s in 0.6.0 using three lanes, one run each. All 18
+  receipts agreed after accounting for the version and Wasm artifact
+  hashes, including dependent file inventories. This is not byte identity.
+* Individual translation-with-read-back times (seconds, medians of three
+  per setting) follow. The old CLI ignores the worker setting, so all
+  three old measurements matter. `all` is the automatic limit within the
+  CPU mask. The series overlapped different workloads on this shared host.
+
+| Input | 0.5 / 1 | 0.5 / 4 | 0.5 / all | 0.6 / 1 | 0.6 / 4 | 0.6 / all |
+|---|---:|---:|---:|---:|---:|---:|
+| `quiet_history` | 6.313 | 6.132 | 6.777 | 9.373 | 11.331 | 6.203 |
+| `place_links` | 23.377 | 23.345 | 24.164 | 32.907 | 20.487 | 13.660 |
+| Nine rules, summed per round | 80.128 | 79.356 | 82.716 | 111.605 | 85.189 | 63.076 |
+
+`quiet_history` did not show a clear gain: 6.203 s is within the old
+range. `place_links` fell from a range of 23.345–24.164 s to 13.660 s
+at the automatic limit. The initial single-worker series was 39% slower.
+To compare under the same CPU allocation, we then alternated the two
+versions for each rule on CPUs 0–7, nice 10, one at a time. Four complete
+rounds gave medians of 75.281 s (0.5.0) and 76.061 s (0.6.0). The new
+version was slower in all four rounds, but by about 1% overall. These
+are measurements, not a guarantee of equal background load.
+
+For the [two Wasm interfaces](wasm.md#avoid-moving-the-state-on-every-call),
+replaying a 6,000-event synthetic ledger in 30 chunks and returning the full
+JSON took 11.19 s with ordinary 0.5.0 calls, 0.482 s with ordinary 0.6.0
+calls, and 0.154 s with the new retained state (one run each, JIT on).
+These desktop results cannot establish phone performance.
+
+The trusted Bend count stayed at 3,105 lines. The TypeScript dependency
+closure counted by `scripts/trusted-lines.ts` grew from 872 to 1,005 lines:
+130 in `checker/segments.ts` and three net new lines in `checker/book.ts`.
+The host runs separate processes and reconstructs a mutable compiler book.
+Which prior bodies are visible and how results are joined affect correctness;
+these decisions are trusted in this version. A proof about ticket indices is
+not a proof that the implementation preserves Bend's declaration semantics.
+Use `--checker legacy` to avoid partitioning.
+
 **0.5.0.** On 2026-12-27 we generated the 785 test libraries and the transfer
 and permissions examples again. All 4,460 files that Rattle reads matched
 those of 0.4.0 byte for byte, so its proofs still apply. On x86-64 Linux,

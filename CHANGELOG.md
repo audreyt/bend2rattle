@@ -2,22 +2,50 @@
 
 ## 0.6.0 (2026-12-28)
 
-The executable Wasm projection shares immutable recursive children instead
-of cloning entire subtrees. Eligible kernels expose `retain` to keep state
-inside one private instance between calls. Ordinary calls still work without
-threads, shared memory or special response headers. An optional `pool.js`
-splits independent scalar batches. Rattle still sees its owned representation;
-no proof of a Wasm binary is claimed.
+The WebAssembly version now shares immutable parts of recursive values
+instead of copying whole trees. Existing calls still work. If you make
+many updates before reading the answer, `retain` can keep the state inside
+one module instance. Neither interface needs threads or special headers.
+An optional `pool.js` splits independent scalar batches.
+
+On a shared Linux desktop (Core Ultra 9 285K, Bun 1.4.4, JIT on), a board
+replayed 6,000 synthetic events in 30 chunks and returned the same JSON.
+Ordinary calls took **11.19 s in 0.5.0 and 0.482 s in 0.6.0** (about 23×).
+The new retained-state interface took **0.154 s** (about 73× compared
+with the old ordinary calls). Each was one timed run, not a phone result.
 
 `--workers` and `B2R_WORKERS` bound concurrent verification. `b2r batch`
 emits and compiles independent modules from a JSON translation plan.
 `--checker legacy` keeps the original unsplit Bend route. The checker
-continues to verify the same compiler pins.
+continues to verify the same compiler pins. On the same Linux host, a
+fresh check of nine board rules took 34 min 6 s in 0.5.0 and 12 min 58 s
+with three independent lanes in 0.6.0. Across 18 reports the verdicts and
+answers matched; the producer version and WebAssembly artifact hashes
+differed. The receipts are not byte-identical across releases.
+
+One worker was slower. For translation with read-back of those nine rules,
+the first series measured 80.128 s versus 111.605 s under different loads.
+Four alternating rounds with matching CPU settings gave medians of 75.281 s
+and 76.061 s, about 1% slower rather than 39%. With the automatic worker
+limit, `place_links` took 13.660 s, down from 23.345–24.164 s in 0.5.0.
+`quiet_history` showed no clear gain: 6.203 s was within the old range
+of 6.132–6.777 s. These are medians of three runs per setting on the same
+desktop. See `docs/verification.md` for the comparisons.
+
+The trusted TypeScript count rises **from 872 to 1,005 lines (+133)**.
+The process adapter must preserve which definitions Bend can see at each
+step, run the pinned checker on every range and join only matching results.
+This version does that in the host, not in a proved Bend partitioner.
+The 3,105-line trusted Bend core is unchanged.
 
 `b2r verify --reuse DIR` can reuse successful evidence in a private local
 cache and identifies the original verification time. Reuse is off by default.
 `--release` always verifies afresh. See `docs/verify.md` for the trust
 assumptions and `docs/wasm.md` for the optional runtime interfaces.
+
+**Limits:** We did not test 0.6.0 on a phone or run Rattle for this
+release. Earlier Rattle results apply to the versions that were tested.
+These checks do not prove a WebAssembly binary or GPU code correct.
 
 ## 0.5.0 (2026-12-27)
 
