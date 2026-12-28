@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0 (2026-12-28)
+
+The executable Wasm projection shares immutable recursive children instead
+of cloning entire subtrees. Eligible kernels expose `retain` to keep state
+inside one private instance between calls. Ordinary calls still work without
+threads, shared memory or special response headers. An optional `pool.js`
+splits independent scalar batches. Rattle still sees its owned representation;
+no proof of a Wasm binary is claimed.
+
+`--workers` and `B2R_WORKERS` bound concurrent verification. `b2r batch`
+emits and compiles independent modules from a JSON translation plan.
+`--checker legacy` keeps the original unsplit Bend route. The checker
+continues to verify the same compiler pins.
+
+`b2r verify --reuse DIR` can reuse successful evidence in a private local
+cache and identifies the original verification time. Reuse is off by default.
+`--release` always verifies afresh. See `docs/verify.md` for the trust
+assumptions and `docs/wasm.md` for the optional runtime interfaces.
+
 ## 0.5.0 (2026-12-27)
 
 The new `b2r verify` takes a rule from source to receipt in one command. Bend

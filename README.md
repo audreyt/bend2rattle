@@ -33,7 +33,7 @@ that in one command and writes a receipt.
 You need [Bun](https://bun.sh) 1.4.4 or later.
 
 ```sh
-bun install -g bend2rattle@0.5.0
+bun install -g bend2rattle@0.6.0
 b2r setup
 b2r demo
 ```
@@ -49,7 +49,7 @@ AnTT, the separate program that proves laws. That takes about eight minutes
 the first time.
 
 ```sh
-git clone --branch v0.5.0 https://github.com/audreyt/bend2rattle
+git clone --branch v0.6.0 https://github.com/audreyt/bend2rattle
 cd bend2rattle/examples/reserve
 b2r setup --antt
 rustup target add wasm32-unknown-unknown
