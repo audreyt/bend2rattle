@@ -13,6 +13,7 @@ import {
   type ResolvedAnTT,
 } from "./antt_lock.ts";
 import { toSnakeIdent } from "./ir.ts";
+import { ordered, slot } from "./parallel.ts";
 import { resolveBindings, stageTheorems, verifiedTheorem } from "./prove_bindings.ts";
 import { isAnTTReport, isManifest } from "./prove_input.ts";
 import {
@@ -139,12 +140,14 @@ async function runAnTTReport(
   const env = opts.noCache
     ? { ...process.env, TERM: "dumb" }
     : { ...process.env, TERM: "dumb", ANTT_CACHE_DIR: cacheDir };
-  const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  const [stdout, stderr, exitCode] = await slot(async signal => {
+    await using proc = Bun.spawn(cmd, { env, signal, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    return await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+  });
   const trimmed = stdout.trim();
   if (!trimmed) return { exitCode, stderr: stderr.trim() };
   try {
@@ -440,7 +443,7 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
 
     const thDir = join(work, "theorems_pkg");
     const stageClients = () => stageTheorems(thDir, { name: theoremLibrary, mounts: clientMounts, ...nativeField(exts) }, theoremFiles);
-    if (bindings && !specLimited) stageClients();
+    if (!specLimited && theoremFiles.length) stageClients();
     const specMounts = bindings ? { ...clientMounts, [theoremLibrary]: thDir } : clientMounts;
 
     // 2. Check laws in proofs/Lib.antt (if any).
@@ -461,6 +464,23 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
           ? stripped.lawDeclNames.map((dn) => ({ displayName: dn.replace(/^law-/, ""), declName: dn }))
           : [];
 
+    const lawsDir = join(work, "laws_pkg");
+    const hasLaws = stripped && (stripped.lawDeclNames.length > 0 || expectedLawList.length > 0);
+    if (!specLimited && stripped && hasLaws) {
+      mkdirSync(join(lawsDir, "src"), { recursive: true });
+      writeFileSync(join(lawsDir, "antt-project.json"), JSON.stringify({
+        name: `${runTag}_laws`, mounts: specMounts, ...nativeField(exts),
+      }, null, 2));
+      writeFileSync(join(lawsDir, "src/Lib.antt"), stripped.text);
+    }
+    // Each report checks its own complete import graph. Never let separate
+    // writers race in a shared AnTT cache; verify always uses --no-cache.
+    const files = specLimited ? [] : [
+      ...(hasLaws ? [join(lawsDir, "src/Lib.antt")] : []),
+      ...theoremFiles.map(f => join(thDir, `src/${f.moduleName}.antt`)),
+    ];
+    const runs = await ordered(files, path => runAnTTReport(resolved, path, cacheDir, reportOpts),
+      options.noCache ? undefined : 1);
     if (specLimited) {
       for (const law of expectedLawList) {
         outcomes.push({ name: law.displayName, declName: law.declName, status: "limit", detail: specErr });
@@ -469,19 +489,8 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
         theorems.push({ file: file.label, name: "(file)", declName: "", status: "limit", detail: specErr });
       }
     } else if (stripped && (stripped.lawDeclNames.length > 0 || expectedLawList.length > 0)) {
-      const lawsDir = join(work, "laws_pkg");
-      mkdirSync(join(lawsDir, "src"), { recursive: true });
-      writeFileSync(
-        join(lawsDir, "antt-project.json"),
-        JSON.stringify({
-          name: `${runTag}_laws`,
-          mounts: specMounts,
-          ...nativeField(exts),
-        }, null, 2),
-      );
-      writeFileSync(join(lawsDir, "src/Lib.antt"), stripped.text);
-
-      const lawsRun = await runAnTTReport(resolved, join(lawsDir, "src/Lib.antt"), cacheDir, reportOpts);
+      const lawsRun = runs[0];
+      if (!lawsRun) throw new TypeError("Missing AnTT laws report.");
       if (!lawsRun.report) {
         return {
           exitCode: lawsRun.exitCode === 3 ? 3 : 1,
@@ -728,9 +737,9 @@ export async function proveCrate(options: ProveOptions): Promise<ProveResult> {
     // 3. Check user AnTT theorem files against the live spec.
     const theoremReports: { readonly file: UserTheoremFile; readonly report?: AnTTReport; readonly err?: string }[] = [];
     if (!specLimited && theoremFiles.length > 0) {
-      if (!bindings) stageClients();
-      for (const f of theoremFiles) {
-        const run = await runAnTTReport(resolved, join(thDir, `src/${f.moduleName}.antt`), cacheDir, reportOpts);
+      for (const [index, f] of theoremFiles.entries()) {
+        const run = runs[index + (hasLaws ? 1 : 0)];
+        if (!run) throw new TypeError(`Missing AnTT report for ${f.label}.`);
         if (run.report) {
           allReports.push(run.report);
           if (isIndeterminateVerdict(run.report.verdict)) indeterminate = true;

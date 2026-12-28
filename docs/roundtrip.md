@@ -180,13 +180,26 @@ reader, nor the proofs that the generators write. You trust:
 | **Total trusted Bend core** | **3,105** | **All eight trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/crate.ts` | 295 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
-| `checker/book.ts` | 416 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
+| `checker/book.ts` | 419 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
+| `checker/segments.ts` | 130 | Partitions large books and joins the results of the pinned checker |
 
 On Windows, `checker/bend-paths.ts` checks the pinned `bend.ts` digest and adapts
 the compiler's path handling in memory. The installed compiler stays unchanged.
 
-These two TypeScript files import others. Together that is 5 files with 872 lines, for both
+These TypeScript files import others. Together that is 6 files with 1,005 lines, for both
 functions and laws. This count excludes the generated table in each proof file.
+
+`--checker legacy` keeps a single `book_valid` pass. With more than one
+worker the default can split large proof books at complete declaration
+boundaries. Later bodies remain hidden until their event. Each lane checks
+the common prefix and likely template users. A skipped range is discharged
+by its owner, not assumed true: the parent requires every lane to finish on
+the same ordered modules and ranges with the same template table. A new
+template inside an exclusive range or a failed join sends the book back to
+the ordinary checker. This adds the partition, process transport and join
+to the implementation one trusts. It does not replace Bend with a Boolean
+test of the generated program.
+
 Bend itself reads `src/kernel.rt`, `src/laws.rt`, and the imports and `pub data` blocks of
 `specs/Lib.antt`: `contracts.bend` and `laws_core.bend` print each file in full from its items,
 and nothing in an item can open another one. For ordinary data types in laws, `laws_core.bend`
@@ -729,7 +742,7 @@ The comparison applies where the target preconditions hold.
 For crates checked by the Bend core (`core`), trust the 3,105-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin_spec.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `contracts.bend`, `laws_core.bend`), the per-crate table of names, `checker/crate.ts`,
-and `checker/book.ts` (872 lines with their imports). For crates that fall
+and `checker/book.ts` (1,005 lines with their imports). For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text

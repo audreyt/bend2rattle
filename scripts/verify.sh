@@ -19,6 +19,7 @@ echo "Artifacts: $work"
 # Bend take longer. A limit in the test itself still counts.
 bun run test --timeout 30000
 bun run prove:example
+bash examples/schedule/check.sh
 emit() {
   local name=$1
   shift

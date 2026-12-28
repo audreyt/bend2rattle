@@ -14,6 +14,10 @@ export const verifyUsage = `usage: b2r verify FILE.bend --proof antt [options]
   --compare-harness FILE.bend run scalar probes importing the verified kernel
   --cases FILE.json          default with --compare: cases.json alongside FILE.bend
   --receipt NEW.json         save the successful report in a new file (default: stdout)
+  --workers N|all            maximum concurrent jobs (B2R_WORKERS)
+  --checker legacy           retain the original unsplit Bend checking path
+  --reuse DIR                reuse successful evidence in a trusted private directory
+  --release                  always check afresh without reading or writing that cache
 
 Run b2r setup --antt first. Provide at least one law or client declaration.
 The proof concerns generated definitions. Testing cases does not prove binary equivalence.`;
@@ -28,12 +32,13 @@ export function parseVerify(argv: readonly string[]) {
     usageFailure("invalid-kernel", "Expected a Bend kernel. Run b2r verify --help.");
   }
   const options = new Map<string, string>();
-  const valued = ["--proof", "--laws", "--clients", "--mutations", "--compare", "--compare-harness", "--cases", "--receipt", "--crate-name"];
+  const valued = ["--proof", "--laws", "--clients", "--mutations", "--compare", "--compare-harness", "--cases", "--receipt", "--crate-name", "--reuse"];
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i];
-    if (!flag || (flag !== "--require-core" && !valued.includes(flag))) usageFailure("unknown-option", `Unknown verify option: ${flag}`);
+    const toggle = flag === "--require-core" || flag === "--release";
+    if (!flag || (!toggle && !valued.includes(flag))) usageFailure("unknown-option", `Unknown verify option: ${flag}`);
     if (options.has(flag)) usageFailure("repeated-option", `Repeated verify option: ${flag}`);
-    const value = flag === "--require-core" ? "yes" : rest[++i];
+    const value = toggle ? "yes" : rest[++i];
     if (!value?.trim() || value.startsWith("--")) usageFailure("missing-value", `${flag} requires a value.`);
     options.set(flag, value);
   }
@@ -59,6 +64,7 @@ export function parseVerify(argv: readonly string[]) {
   }
   return {
     kernel, laws, receipt, clients, harness, requireCore: options.has("--require-core"),
+    reuse: options.get("--reuse"), release: options.has("--release"),
     crateName,
     mutations: options.get("--mutations"),
     casesFile: compare ? options.get("--cases") ?? join(dirname(kernel), "cases.json") : undefined,

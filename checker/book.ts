@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { bendURL } from "./bend-paths.ts";
 import { cacheKey, file, pins, sha256 } from "./pins.ts";
 import { reject } from "./source.ts";
+import { checkSegments } from "./segments.ts";
 
 // The pinned checker's public book, not the translator's lowered terms.
 export type Term =
@@ -53,7 +54,7 @@ function fork(book: Book): Book {
     tmps: Object.fromEntries(Object.entries(book.tmps).map(([k, v]) => [k, new Map(v)])) };
 }
 
-export async function compiler() {
+export async function compiler(signal?: AbortSignal) {
   const home = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
   const dir = realpathSync(join(home, "bend2rattle", cacheKey, "bend2"));
   for (const [key, digest] of Object.entries(pins)) {
@@ -64,7 +65,7 @@ export async function compiler() {
   const seen = new Map<string, string | null>();
   await bend.book_load(base, join(dir, "base.bend"), "", seen);
   bend.book_valid(base);
-  return { bend, base, seen };
+  return { bend, base, seen, signal };
 }
 export type Engine = Awaited<ReturnType<typeof compiler>>;
 
@@ -389,7 +390,9 @@ export class Source {
     const loaded = new Map(seen);
     try {
       await this.bend.book_load(b, path, "", loaded);
-      this.bend.book_valid(b, base.order.length);
+      if (base !== this.engine.base || !await checkSegments(this.engine, b, path, loaded)) {
+        this.bend.book_valid(b, base.order.length);
+      }
     } catch (e) { reject(this.explain(e)); }
     if (b.hols) reject("unfinished proof file");
     const allowedNs = new Set<string>();

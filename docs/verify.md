@@ -1,11 +1,42 @@
 # Verify one rule
 
-`b2r verify` is new in 0.5.0. It builds a fresh private
+By default `b2r verify` builds a fresh private
 crate, runs independent checks and removes the crate. To inspect a crate
 that already exists, use [`b2r receipt`](receipt.md) instead.
 
 The commands on this page run from a checkout. With the installed package,
 write `b2r` in place of `bun src/cli.ts` or `bun ../../src/cli.ts`.
+
+## Work and evidence in 0.6
+
+`--workers N` takes precedence over `B2R_WORKERS`. One is serial. `all`
+and the default leave four logical CPUs and 12 GiB free where possible,
+budgeting 2.5 GiB per checker and never returning less than one slot.
+An explicit number overrides the memory estimate, up to available CPUs.
+Do not give every nested process a full machine budget. A mutant can run
+at the same time as another; results and the first diagnostic stay in input
+order. All three comparison targets still have to answer. `--checker legacy`
+disables book partitioning; combine it with `--workers 1` for the serial route.
+
+`--reuse DIR` is opt-in. Use a **trusted, private, owner-only directory**
+outside the source tree and the client directory. On a miss this writes a
+successful result and its original verification time. A hit adds `reuse` with
+`reused: true`, `verifiedAt` and `key`. The original AnTT `cacheUsed` field
+still describes that original proof run, not a new run. `--receipt` is always
+a new file. `--release`, `B2R_RELEASE=1`, release workflows and tag builds
+bypass both cache reads and writes.
+
+The key binds resolved source bytes, law and proof inputs, clients, mutations,
+cases and harness, evidence options, compiler locks, the b2r implementation,
+the verified Bend tree, AnTT executable and libraries, and runtime/tool
+identity. Output paths and scheduling width are not evidence. Invalidated or
+missing inputs cannot authorize a hit. The checksum detects corruption. It is
+not a signature: a person who can rewrite the cache and its checksum is trusted.
+
+The [schedule example](../examples/schedule) proves per-index coverage,
+commutation of distinct result slots, and the fail-closed hash/release
+decisions in Bend. It does not prove the JS adapter, OS, file system or hash
+function. Run `bash examples/schedule/check.sh` for the proofs.
 
 ## Run the example
 

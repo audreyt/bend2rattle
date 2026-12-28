@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
+import { ordered, slot } from "./parallel.ts";
 import { plainRust } from "./plain-rust.ts";
 import { isRecord } from "./prove_input.ts";
 import { telescope } from "./structural.ts";
@@ -114,9 +115,15 @@ class ComparisonMismatch extends Error {
   }
 }
 
-async function run(cwd: string, target: string, cmd: string[]): Promise<string> {
+function run(cwd: string, target: string, cmd: string[]): Promise<string> {
+  return slot(signal => execute({ cwd, target, cmd, signal }));
+}
+
+async function execute({ cwd, target, cmd, signal }: {
+  readonly cwd: string; readonly target: string; readonly cmd: string[]; readonly signal: AbortSignal;
+}): Promise<string> {
   await using child = Bun.spawn(cmd, {
-    cwd, env: { ...process.env, BEND_NO_TELEMETRY: "1", BENDRTS: "", TMPDIR: cwd },
+    cwd, signal, env: { ...process.env, BEND_NO_TELEMETRY: "1", BENDRTS: "", TMPDIR: cwd },
     stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 60_000, killSignal: "SIGKILL",
   });
   const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -265,9 +272,12 @@ export async function compareTargets({ kernel, crate, casesFile, probe }: Compar
   const bound = bind(cases, bundle, crate);
   const calls = bound.map(({ call }) => call);
   const entry = probe ? relative(probe.directory, kernel).split(sep).join("/") : "kernel.bend";
-  const native = answers("Bend native", await runNative(probe?.directory ?? work.path, bundle.compilerDir, calls, entry), cases.length);
-  const rust = answers("Rust projection", await runRust(work.path, crate, calls), cases.length);
-  const wasm = answers("Wasm", await runWasm(work.path, crate, calls), cases.length);
+  const [native, rust, wasm] = await ordered([
+    async () => answers("Bend native", await runNative(probe?.directory ?? work.path, bundle.compilerDir, calls, entry), cases.length),
+    async () => answers("Rust projection", await runRust(work.path, crate, calls), cases.length),
+    async () => answers("Wasm", await runWasm(work.path, crate, calls), cases.length),
+  ], run => run());
+  if (!native || !rust || !wasm) throw new TypeError("Incomplete comparison.");
   return bound.map(({ row, call: { argTypes, resultType }, answer }, i) => {
     const nativeValue = native(i, resultType);
     const rustValue = rust(i, resultType);

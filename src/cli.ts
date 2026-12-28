@@ -6,6 +6,8 @@ import { emitRattleCrate } from "./emit_rattle.ts";
 import { extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
+import { configure, handleInterrupts, interrupted } from "./parallel.ts";
+import { readProcess } from "./read_process.ts";
 import { formatProveResult, parseProveArgs, proveCrate } from "./prove.ts";
 import { compareGeneratedFiles, formatReceipt, makeReceipt, receiptRefusal, translationLines } from "./receipt.ts";
 import { defaultCrateName, parseArgs, type CliArgs } from "./receipt_args.ts";
@@ -18,6 +20,7 @@ import manifest from "../package.json" with { type: "json" };
 
 const usage = `usage: b2r setup [--antt]
        b2r demo
+       b2r batch PLAN.json [--workers N|all]
        b2r verify FILE.bend --proof antt [--require-core] [--clients DIR] [--mutations DIR]
                   [--laws FILE.bend] [--compare native,wasm,rust] [--compare-harness FILE.bend]
                   [--cases FILE.json] [--receipt NEW.json]
@@ -28,6 +31,8 @@ const usage = `usage: b2r setup [--antt]
        b2r --structural --kernel FILE.bend --out DIR [options]
 
 The bend2rattle package installs both b2r and its alias bend2rattle.
+  --workers N|all         bound concurrent checks (B2R_WORKERS; default: CPU and memory budget)
+  --checker legacy        use the original Bend read-back path (B2R_CHECKER)
 
 setup downloads the Bend compiler that this version is made for, and checks it. Do this once.
 Add --antt to also fetch, verify and build the pinned AnTT prover (needs git and Rust ${anttLock.rust_toolchain},
@@ -132,7 +137,9 @@ async function readBack(files: readonly OutputFile[], args: CliArgs, proved: boo
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
   try {
     write(files, dir);
-    const report = await roundtrip(await compiler(), args.kernel, dir, { laws: args.laws, proved });
+    const report = args.isolateReadBack
+      ? await readProcess(dir, args, proved)
+      : await roundtrip(await compiler(interrupted), args.kernel, dir, { laws: args.laws, proved });
     requireReadBack(report, Boolean(args.requireCore));
     const proofFiles = readdirSync(join(dir, "roundtrip")).sort().map((name) => {
       const relPath = `roundtrip/${name}`;
@@ -235,13 +242,19 @@ export async function runBend2Rattle(args: CliArgs) {
 }
 
 if (import.meta.main) {
-  const argv = process.argv.slice(2);
+  let argv = process.argv.slice(2);
   await (async () => {
+    if (argv[0] !== "verify") argv = configure(argv);
+    handleInterrupts();
     if (argv[0] === "lean") {
       process.exitCode = await (await import("./lean_cli.ts")).leanCli(argv.slice(1));
       return;
     }
     const help = argv.includes("-h") || argv.includes("--help");
+    if (argv[0] === "batch" && !help) {
+      if (argv.length !== 2 || !argv[1]) throw new TypeError("usage: b2r batch PLAN.json [--workers N|all]");
+      return (await import("./batch.ts")).batch(argv[1]);
+    }
     if (argv[0] === "verify") {
       if (!help) (await import("../checker/stack.ts")).deepen(import.meta.path);
       process.exitCode = await (await import("./verify.ts")).verifyCli(argv.slice(1), translate);

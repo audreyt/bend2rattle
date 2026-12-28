@@ -5,9 +5,11 @@ import manifest from "../package.json" with { type: "json" };
 import { ANTT_LOCK_PATH } from "./antt_lock.ts";
 import type { Translation } from "./cli.ts";
 import { defaultLock } from "./loader.ts";
+import { capacity, configure } from "./parallel.ts";
 import { proveCrate } from "./prove.ts";
 import { makeReceipt } from "./receipt.ts";
 import type { CliArgs } from "./receipt_args.ts";
+import { withReuse } from "./reuse.ts";
 import { parseVerify, verifyUsage, type VerifyOptions } from "./verify_args.ts";
 import { auditClients } from "./verify_clients.ts";
 import { comparisonHarness } from "./verify_harness.ts";
@@ -94,7 +96,11 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   const harnessPath = options.harness;
   const harness = harnessPath
     ? await verifyStage("comparison", () => comparisonHarness(harnessPath, input,
-        (entry, out) => emit(translate, settings({ kernel: entry, laws: undefined, requireCore, crateName }, out, true))))
+        (entry, out) => emit(translate, {
+          ...settings({ kernel: entry, laws: undefined, requireCore, crateName }, out, true),
+          // The same harness may be replayed by several mutant witnesses.
+          isolateReadBack: Boolean(options.mutations) && capacity() > 1,
+        })))
     : undefined;
   const comparison = casesFile
     ? await verifyStage("comparison", async () => {
@@ -117,7 +123,9 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
         const receipt = await runMutations({
           directory: mutationDir, work, proof, clients, comparison: comparison?.receipt.results ?? null,
           input, harness,
-          emit: (copy, out, wasm) => emit(translate, settings({ ...copy, requireCore, crateName }, out, wasm)),
+          emit: (copy, out, wasm) => emit(translate, {
+            ...settings({ ...copy, requireCore, crateName }, out, wasm), isolateReadBack: capacity() > 1,
+          }),
         });
         plan.assertUnchanged();
         if (plan.sha256 !== receipt.planSha256) {
@@ -171,18 +179,19 @@ export async function verifyCli(argv: readonly string[], translate: Translate): 
   }
   let stage: "usage" | "workspace" | "receipt" = "usage";
   try {
-    const options = parseVerify(argv);
+    const options = parseVerify(configure([...argv]));
     stage = "workspace";
     let report: AssuranceV1;
     {
       using work = mkdtempDisposableSync(join(tmpdir(), "b2r-verify-"));
-      report = await verify(options, translate, work.path);
+      report = await withReuse(options, () => verify(options, translate, work.path));
     }
     stage = "receipt";
     const text = JSON.stringify(report, null, 2);
     if (options.receipt) {
       writeFileSync(options.receipt, `${text}\n`, { flag: "wx", mode: 0o600 });
-      console.log(`Verified: laws=${report.antt.laws.length} client-declarations=${report.antt.theorems.length} ` +
+      const label = report.reuse ? `Reused verification from ${report.reuse.verifiedAt}` : "Verified";
+      console.log(`${label}: laws=${report.antt.laws.length} client-declarations=${report.antt.theorems.length} ` +
         `mutations=${report.mutations?.results.length ?? 0} cases=${report.comparison?.results.length ?? 0}. Receipt: ${options.receipt}`);
     } else console.log(text);
     return 0;

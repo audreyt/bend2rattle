@@ -20,6 +20,7 @@ export interface CliArgs {
   readonly lawsModule?: boolean;
   readonly structural?: boolean;
   readonly readBack?: boolean;
+  readonly isolateReadBack?: boolean;
   readonly requireCore?: boolean;
   readonly wasm?: boolean;
 }

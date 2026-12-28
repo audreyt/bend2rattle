@@ -1,6 +1,7 @@
 /** Wire contract for `b2r verify`, independent of the checkers' internal result types. */
 export interface AssuranceV1 {
   readonly format: "b2r-assurance-v1";
+  readonly reuse?: { readonly reused: true; readonly verifiedAt: string; readonly key: string };
   readonly status: "passed";
   readonly version: string;
   readonly locks: { readonly bend: string; readonly antt: string };

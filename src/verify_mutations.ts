@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { checkGraph, snapshot } from "./verify_graph.ts";
 import { sha256Hex } from "./loader.ts";
+import { ordered } from "./parallel.ts";
 import { proveCrate, type ProveResult } from "./prove.ts";
 import { isRecord } from "./prove_input.ts";
 import type { Receipt } from "./receipt.ts";
@@ -147,8 +148,7 @@ export async function runMutations(trial: Trial) {
   const edits = mutationPlan(text);
   const { input: baseline, work, proof } = trial;
   const source = snapshot(baseline);
-  const results = [];
-  for (const [index, edit] of edits.entries()) {
+  const results = await ordered(edits, async (edit, index) => {
     const before = outcome(proof, edit);
     if (before.status !== "proved") throw new TypeError(`Mutation ${edit.name}: baseline did not prove ${before.name}.`);
     const start = source.kernel.indexOf(edit.find);
@@ -168,9 +168,9 @@ export async function runMutations(trial: Trial) {
     const observed = evidence(proof, result, edit);
     const witness = await replay(edit, trial, { kernel, crate: dir, text: changed });
     await fresh.check();
-    results.push({ name: edit.name, target: edit.target, kernelSha256: sha256Hex(changed),
-      specSha256: sha256Hex(readFileSync(join(dir, "specs/Lib.antt"))), ...observed, witness });
-  }
+    return { name: edit.name, target: edit.target, kernelSha256: sha256Hex(changed),
+      specSha256: sha256Hex(readFileSync(join(dir, "specs/Lib.antt"))), ...observed, witness };
+  });
   source.assertUnchanged();
   if (text !== readFileSync(planPath, "utf8")) throw new TypeError("Mutation plan changed during verification.");
   return { planSha256: sha256Hex(text), results };

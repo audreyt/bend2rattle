@@ -13,6 +13,9 @@ export function checkerCommand(script: string): string[] {
 export function deepen(script: string): void {
   const cmd = checkerCommand(script);
   if (cmd[0] === process.execPath) return;
-  const { exitCode } = Bun.spawnSync(cmd, { stdio: ["inherit", "inherit", "inherit"] });
-  process.exit(exitCode ?? 1);
+  // Replace the launcher. A signal to the CLI PID must reach the owner of
+  // the job pool, rather than leave an orphan blocked on a deep check.
+  const shell = Bun.which("bash");
+  if (!shell || !process.execve) throw new TypeError("Cannot establish the Bend checker's deep stack.");
+  process.execve(shell, cmd, process.env);
 }
