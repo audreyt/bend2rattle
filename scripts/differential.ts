@@ -41,7 +41,9 @@ interface Value {
 
 const text = (s: string, adt: IrAdt): Value => {
   const [nil, cons] = adt.ctors.map((c) => `${adt.shortName}::${c.shortName}`);
-  const rust = [...s].reduceRight((t, c) => `${cons}(${c.codePointAt(0)}u32, Box::new(${t}))`, nil!);
+  // The same fixture constructs an owned Box in the Rattle projection
+  // and an immutable Rc when the Wasm kernel shares recursive children.
+  const rust = [...s].reduceRight((t, c) => `${cons}(${c.codePointAt(0)}u32, (${t}).into())`, nil!);
   return { js: JSON.stringify(s), rust };
 };
 
@@ -86,7 +88,7 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
         // The type fixes the length, and the target only answers for that one.
         const patterns = [() => false, () => true, (i: number) => i === 0, (i: number) => i === width - 1, (i: number) => i % 2 === 0, (i: number) => i % 3 === 1];
         return patterns.map((bit) => Array.from({ length: width }, (_, i) => bit(i)).reduceRight<Value>((t, b) => ({
-          js: `{$: "WCon", head: ${b}, tail: ${t.js}}`, rust: `${cons}(${b}, Box::new(${t.rust}))`,
+          js: `{$: "WCon", head: ${b}, tail: ${t.js}}`, rust: `${cons}(${b}, (${t.rust}).into())`,
         }), { js: '{$: "WNil"}', rust: nil! }));
       }
       if (adt.fullName === "Array") {
@@ -110,7 +112,7 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
         return Array.from({ length: count }, (_, i) => {
           const args = fields.map((f, j) => f[(i * (j + 1) + j) % f.length]!);
           const js = `{${[`$: ${JSON.stringify(tag(ctor.fullName))}`, ...args.map((a, j) => `${ctor.fields[j]!.name}: ${a.js}`)].join(", ")}}`;
-          const boxed = args.map((a, j) => (childField(adt, ctor.fields[j]!, ir.trees) ? `Box::new(${a.rust})` : a.rust));
+          const boxed = args.map((a, j) => (childField(adt, ctor.fields[j]!, ir.trees) ? `(${a.rust}).into()` : a.rust));
           const rust = adt.kind === "struct" ? `${adt.shortName} { ${boxed.map((a, j) => `${ctor.fields[j]!.rustName}: ${a}`).join(", ")} }`
             : boxed.length ? `${adt.shortName}::${ctor.shortName}(${boxed.join(", ")})` : `${adt.shortName}::${ctor.shortName}`;
           return { js, rust, term: `${ctor.fullName}{${args.map((a) => a.term).join(", ")}}` };

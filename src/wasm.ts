@@ -7,6 +7,7 @@ import { emitWasmKernel } from "./emit_rattle.ts";
 import { stripPrefix, type IrAdt, type IrDef, type IrModule, type IrType } from "./ir.ts";
 import type { BendDef, LoadedBendBundle } from "./loader.ts";
 import { qualifyPrefix, StructuralNames } from "./names.ts";
+import { slot } from "./parallel.ts";
 import { plainRust } from "./plain-rust.ts";
 import { mentions } from "./preconditions.ts";
 import { gpuKernels, type GpuKernel } from "./gpu.ts";
@@ -16,6 +17,7 @@ import { bangRust, type BangTarget } from "./wasm_bang.ts";
 import { isLink, wireRust } from "./wasm_codec.ts";
 import { scalarRust } from "./wasm_scalar.ts";
 import { batchAbi } from "./wasm_batch.ts";
+import { stateAbi } from "./wasm_state.ts";
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
 export const runtimeTag = (name: string): string => name.slice(name.indexOf(":") + 1);
@@ -188,6 +190,7 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: str
   const targets = marked(ir);
   const bangs = targets.length > 0;
   const batch = batchAbi(found, ir, bangs);
+  const states = stateAbi(bangs ? [] : found, ir);
   // Leave modules with GPU callbacks, and calls with proof fillers, on the word ABI.
   const scalar = found.map(({ def, params }, call) =>
     !bangs && params.every((p) => p !== null) ? scalarRust(def, call) : undefined);
@@ -196,14 +199,18 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: str
     `  [${JSON.stringify(name)}]: ${JSON.stringify({ name, call, arity, params: params.map(ref), answer: ref(def.returnType), scalar: scalar[call] ? true : undefined })},\n`);
   // JavaScript sees the same values either way. Only the Rust differs, where an Array can be one block.
   const flat = flatArrays(bundle, ir);
-  const wire = wireRust(ir, found.map((f) => f.def), adts.filter((adt) => !flat?.has(adt.shortName))) + (flat?.wire(adts) ?? "");
+  const sharedTrees = new Set(bangs ? [] : ir.adts.filter(adt =>
+    ir.trees?.sizes.has(adt.shortName) && !adt.typeParams?.length &&
+    adt.fullName !== "Array" && !flat?.isCells(adt.shortName)).map(adt => adt.shortName));
+  const wire = wireRust(ir, found.map((f) => f.def), adts.filter((adt) => !flat?.has(adt.shortName)), sharedTrees) + (flat?.wire(adts) ?? "");
   const copy = (name: string) => readFileSync(join(import.meta.dir, name), "utf8");
   const js = `// Written by bend2rattle; do not edit.
-import { connect, load } from "./host.js";
+import { connect, connectRetained, load } from "./host.js";
 ${bangs ? 'import { withGpu } from "./gpu.js";\nimport kernels from "./kernels.js";\n' : ""}${batch.enabled ? 'import { connectBatch } from "./batch.js";\n' : ""}
 const b2r_compiled = await load(new URL("./index.wasm", import.meta.url));
-const define = connect(b2r_compiled, [
-${types.map((t) => `  ${JSON.stringify(t)},\n`).join("")}]);
+const types = [
+${types.map((t) => `  ${JSON.stringify(t)},\n`).join("")}];
+const define = connect(b2r_compiled, types);
 
 const functions = {
 ${functions.join("")}};
@@ -211,6 +218,7 @@ const all = (wait, forceWire) => Object.fromEntries(Object.entries(functions).ma
 
 export default all();
 export const stock = all(undefined, true);
+${states.plan.length ? `export const retain = connectRetained(b2r_compiled, types, functions, ${JSON.stringify(states.plan)});` : ""}
 export const batch = ${batch.enabled ? `connectBatch(b2r_compiled, ${batch.metadata})` : "Object.freeze(Object.create(null))"};
 ${bangs ? `
 /** The same functions, each with a promise. What Bend marks with \`!\` runs on the GPU if it can, and here if not. */
@@ -219,12 +227,23 @@ export const gpu = onGpu();
 ` : ""}`;
   return {
     files: [
-      { relPath: "wasm/kernel.rs", content: plainRust(emitWasmKernel(ir, { flat, bangs, loops: true })) },
-      { relPath: "wasm/lib.rs", content: wire + scalar.join("") + bangRust(ir, targets) + batch.rust },
+      { relPath: "wasm/kernel.rs", content: plainRust(emitWasmKernel(ir, { flat, bangs, loops: true, sharedTrees })) },
+      { relPath: "wasm/lib.rs", content: wire + scalar.join("") + bangRust(ir, targets) + batch.rust + states.rust },
       { relPath: "wasm/host.js", content: copy("wasm-host.js") },
-      ...(batch.enabled ? [{ relPath: "wasm/batch.js", content: copy("wasm-batch.js") }] : []),
+      ...(batch.enabled ? [
+        { relPath: "wasm/batch.js", content: copy("wasm-batch.js") },
+        { relPath: "wasm/worker.js", content: copy("wasm-worker.js") },
+        { relPath: "wasm/pool.js", content: `const signatures = ${batch.metadata};\n${copy("wasm-pool.js")}` },
+        { relPath: "wasm/pool.d.ts", content: `import type { batch } from "./index.js";
+type Columns = typeof batch;
+export declare function createPool(size: number): {
+  readonly batch: { readonly [K in keyof Columns]: (...args: Parameters<Columns[K]>) => Promise<ReturnType<Columns[K]>> };
+  close(): void;
+};
+` },
+      ] : []),
       { relPath: "wasm/index.js", content: js },
-      { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir, bangs) + batch.declaration },
+      { relPath: "wasm/index.d.ts", content: declarations(found, adts, ir, bangs) + batch.declaration + states.declaration },
       ...(bangs ? [
         { relPath: "wasm/kernels.js", content: `// Written by bend2rattle; do not edit.\nexport default [\n${targets.map((t) => `  ${JSON.stringify(t.kernel)},\n`).join("")}];\n` },
         { relPath: "wasm/gpu.js", content: copy("wasm-gpu.js") },
@@ -238,13 +257,17 @@ export const gpu = onGpu();
 }
 
 /** Compile a crate root for the browser. It has kernel.rs next to it. */
-export async function buildWasm(dir: string, root = "lib.rs"): Promise<Uint8Array> {
+export function buildWasm(dir: string, root = "lib.rs"): Promise<Uint8Array> {
+  return slot(signal => compileRoot(dir, root, signal));
+}
+
+async function compileRoot(dir: string, root: string, signal: AbortSignal): Promise<Uint8Array> {
   const rustc = process.env.RUSTC ?? "rustc";
   if (!Bun.which(rustc)) throw new Error(`--wasm needs Rust, and there is no ${rustc}. See https://rustup.rs`);
   const child = Bun.spawn([rustc, "--edition=2021", "--crate-type=cdylib", "--crate-name=index", "--target=wasm32-unknown-unknown",
     // Nobody checks `requires` here, so a sum that does not fit has to stop.
     "-Copt-level=2", "-Coverflow-checks=on", "-Cpanic=abort", "-Cstrip=symbols", root, "-o", "index.wasm"],
-  { cwd: dir, env: process.env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  { cwd: dir, signal, env: process.env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
   const [errors, code] = await Promise.all([new Response(child.stderr).text(), child.exited]);
   if (code !== 0) {
     const hint = errors.includes("E0463") ? "\nTry: rustup target add wasm32-unknown-unknown" : "";

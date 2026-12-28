@@ -110,6 +110,34 @@ beforeAll(async () => {
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+test("module workers split uneven columns without transferring caller storage, and recover after a trap", async () => {
+  const { createPool } = await import(new URL("pool.js", entry()).href);
+  const pool = createPool(3);
+  // Await the actual promise first. Bun's rejects matcher cannot drive
+  // another worker message from within a worker continuation.
+  const failure = (promise: Promise<unknown>) => promise.then(() => undefined, (cause: unknown) => cause);
+  try {
+    const x = Uint32Array.from({ length: 17 }, (_, i) => i + 3);
+    const left = x.subarray(0, 13);
+    const right = x.subarray(4);
+    const expected = Batch.add(left, right);
+    const job = pool.batch.add(left, right);
+    x.fill(0);
+    expect(await job).toEqual(expected);
+    expect(x.byteLength).toBe(68);
+    const division = pool.batch.quot(new Float64Array([6, 3]), new Float64Array([2, 0]));
+    const recovery = pool.batch.quot(new Float64Array([6, 3]), new Float64Array([2, 3]));
+    expect(await failure(division)).toMatchObject({ message: expect.stringContaining("quot stopped") });
+    expect(await recovery).toEqual(new Float64Array([3, 1]));
+    expect(await failure(pool.batch.invert(new Uint8Array([0, 1, 2])))).toBeInstanceOf(TypeError);
+    expect(await failure(pool.batch.add(x, left))).toBeInstanceOf(RangeError);
+    expect(await pool.batch.add(new Uint32Array(), new Uint32Array())).toEqual(new Uint32Array());
+  } finally {
+    pool.close();
+  }
+  expect(await failure(pool.batch.square(new Float64Array([3])))).toMatchObject({ message: "Wasm pool closed" });
+}, 30_000);
+
 test("packs mixed columns, preserving wrapping, NaN, signed zero, and stock row results", () => {
   const x = new Uint32Array([0xffffffff, 10, 42]);
   const y = new Uint32Array([3, 4, 20]);

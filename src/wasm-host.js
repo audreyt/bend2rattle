@@ -111,6 +111,14 @@ function put(types, type, value, out) {
     }
   }
   const adt = types[type];
+  if (adt.view === "text" && typeof value === "string") {
+    // The wire stores a chain from its end. Keep the same replacement of
+    // unpaired surrogates as the generic Char encoder.
+    const chars = [...value.replace(/\p{Cs}/gu, "\uFFFD")];
+    out.push(chars.length, 0);
+    for (let i = chars.length - 1; i >= 0; i--) out.push(1, chars[i].codePointAt(0));
+    return;
+  }
   const write = (tag, fields) => {
     if (adt.ctors.length > 1) out.push(tag);
     fields.forEach((field, i) => put(types, adt.ctors[tag].fields[i][1], field, out));
@@ -144,6 +152,11 @@ function get(types, type, words) {
     }
   }
   const adt = types[type];
+  if (adt.view === "text") {
+    const chars = [];
+    while (words.next().value === 1) chars.push(get(types, "Char", words));
+    return chars.join("");
+  }
   const links = [];
   for (;;) {
     const tag = adt.ctors.length > 1 ? words.next().value : 0;
@@ -164,6 +177,57 @@ const curry = (n, f) => n === 0 ? f() : (x) => curry(n - 1, (...ys) => f(x, ...y
 
 /** Who answers the calls that Bend marks with `!`: nobody, so they run in WebAssembly. */
 const nobody = { wants: () => 0, unfit: () => {}, bang: () => -1 };
+
+/** An explicit, instance-local state handle. No shared mutable state between
+ * handles or access to a raw Wasm address from a user-supplied JS value. */
+export function connectRetained(module, types, functions, plan) {
+  const retain = Object.create(null);
+  for (const { index, seeds, methods } of plan) {
+    for (const seed of seeds) retain[seed] = (...args) => {
+      const init = functions[seed];
+      let wasm = new WebAssembly.Instance(module).exports;
+      let busy = false;
+      const close = () => { wasm = undefined; };
+      function invoke(target, params, inputs, answer) {
+        if (!wasm || busy) throw new Error("Wasm state closed or busy");
+        if (inputs.length !== params.length) throw new TypeError(`Expected ${params.length} arguments`);
+        busy = true;
+        try {
+          const data = [];
+          params.forEach((type, i) => put(types, type, inputs[i], data));
+          if (!wasm) throw new Error("Wasm state closed");
+          try {
+            const at = wasm.b2r_room(data.length);
+            new Uint32Array(wasm.memory.buffer, at >>> 0, data.length).set(data);
+            const count = wasm[target]();
+            if (answer !== undefined) {
+              const result = new Uint32Array(wasm.memory.buffer, wasm.b2r_answer() >>> 0, count >>> 0);
+              return get(types, answer, result.values());
+            }
+          } catch (error) {
+            // A trap can leave Rust halfway through a move. Discard this instance.
+            close();
+            throw error;
+          }
+        } finally {
+          busy = false;
+        }
+      }
+      invoke(`b2r_start${init.call}`, init.params, args);
+      const read = Object.create(null);
+      const step = Object.create(null);
+      for (const name of methods) {
+        const f = functions[name];
+        const params = f.params.slice(1);
+        read[name] = (...xs) => invoke(`b2r_read${f.call}`, params, xs, f.answer);
+        if (seeds.includes(name)) step[name] = (...xs) => invoke(`b2r_step${f.call}`, params, xs);
+      }
+      return Object.freeze({ read: Object.freeze(read), step: Object.freeze(step), close,
+        snapshot: () => invoke(`b2r_snapshot${index}`, [], [], init.answer) });
+    };
+  }
+  return Object.freeze(retain);
+}
 
 /**
  * Make JavaScript functions of the module's exports. `wait`, if there is one, gets a function that

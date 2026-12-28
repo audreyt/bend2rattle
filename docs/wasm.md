@@ -21,11 +21,76 @@ lists.sort(list([3, 1, 2])); // {$: "Con", head: 1, tail: {$: "Con", head: 2, ..
 | `index.wasm` | The compiled module. It imports nothing, unless your program has a `!` |
 | `host.js` | Checks JavaScript arguments and calls scalar exports or the word codec |
 | `batch.js` | Packs typed columns for a single dispatch when batch exports are available |
+| `pool.js`, `pool.d.ts`, `worker.js` | Optional module workers for independent slices of a batch |
 | `kernel.rs`, `lib.rs` | The Rust that `index.wasm` is made of |
 | `gpu.js`, `gpu-host.js`, `kernels.js` | Only if your program has a `!`: [what runs on a GPU](#on-a-gpu) |
 
 Serve the `.js` files and `index.wasm` together. `--check` compares all but `index.wasm`, because
 another version of `rustc` gives other bytes. Set `RUSTC` to use a compiler that is not on your path.
+
+## Avoid moving the state on every call
+
+For example, suppose `start()` returns a tree-containing state, `feed(state, text)`
+returns its successor, and `board_json(state)` returns a string. The ordinary
+functions still take and return JavaScript values. The alternative below keeps
+one state inside a private instance of the same compiled module:
+
+```js
+import { retain } from "./out/board/wasm/index.js";
+const current = retain.start();
+try {
+  for (const text of chunks) current.step.feed(text);
+  console.log(current.read.board_json());
+  const copy = current.snapshot(); // only if you need a JS value
+} finally {
+  current.close();
+}
+```
+
+Look in `index.d.ts` for the actual factories. They take the original arguments.
+`read` supplies the first argument from the retained state and leaves that state
+alone. `step` replaces it and returns nothing. A malformed JS argument fails
+before the call. A trap closes the handle: start again from a known state.
+Two handles cannot accidentally address one another's state. No numeric address
+is a handle. Only uncurried calls without proof slots participate; modules with
+GPU callbacks use the existing ABI. Neither a handle nor a plain call needs a
+worker, shared memory or cross-origin isolation.
+
+The Wasm Rust projection shares immutable recursive children using `Rc` for
+eligible concrete trees, moving a unique child or cloning its outer node on
+descent. It also iterates structurally recognized character-chain appends.
+The Rattle target still uses owned boxes. These optimizations, the ABI and
+`rustc` are not verified by a proof of that target. Differential agreement
+is a test, not a proof of binary equivalence.
+
+For a phone, prefer a retained state for many incremental updates before one
+readout. A one-off traversal that exchanges a whole object graph can still
+be faster in Bend's JavaScript, especially without a JIT. Measure on the device.
+
+## Independent work
+
+`b2r batch PLAN.json --workers 4` runs independent translations (including Rust
+compilation with `--wasm`). The plan is a nonempty JSON array of translation
+argument arrays. Paths are relative to the caller. Give every row its own
+output tree; do not feed the output of one row into another. Each row commits
+its own output. A failure stops dispatch and drains rows already running.
+
+For first-order scalar batches, the optional worker entry uses the same column types:
+
+```js
+import { createPool } from "./out/coordinates/wasm/pool.js";
+const pool = createPool(4);
+try {
+  const answers = await pool.batch.coordinate_u32(xColumn, yColumn);
+} finally {
+  pool.close();
+}
+```
+
+Workers are lazy and persistent. Chunks are copied before transfer, so callers
+keep their arrays. Inputs must be independent. Prefer `batch` directly when
+copying and dispatch cost more than computation. The pool does not split a
+single recursive dependency chain.
 
 ## Scalar calls and batches
 

@@ -78,7 +78,7 @@ export function isLink(adt: IrAdt, ctor: IrAdtCtor): boolean {
   return last?.type.kind === "Adt" && last.type.name === adt.shortName;
 }
 
-function wire(adt: IrAdt, ir: IrModule): string {
+function wire(adt: IrAdt, ir: IrModule, shared: boolean): string {
   const tagged = adt.ctors.length > 1;
   const tag = (i: number) => (tagged ? `w.push(${i}); ` : "");
   const pattern = (c: IrAdtCtor) => {
@@ -86,7 +86,8 @@ function wire(adt: IrAdt, ir: IrModule): string {
     return c.fields.length ? `Self::${c.shortName}(${c.fields.map((_, i) => `f${i}`).join(", ")})` : `Self::${c.shortName}`;
   };
   const read = (c: IrAdtCtor, link: boolean) => {
-    const values = c.fields.map((_, i) => (link && i === c.fields.length - 1 ? "Box::new(x)" : "Wire::get(r)"));
+    const edge = shared ? "::std::rc::Rc" : "Box";
+    const values = c.fields.map((_, i) => (link && i === c.fields.length - 1 ? `${edge}::new(x)` : "Wire::get(r)"));
     if (adt.kind === "struct") return `Self { ${c.fields.map((f, i) => `${f.rustName}: ${values[i]}`).join(", ")} }`;
     return values.length ? `Self::${c.shortName}(${values.join(", ")})` : `Self::${c.shortName}`;
   };
@@ -99,7 +100,9 @@ function wire(adt: IrAdt, ir: IrModule): string {
   const writers = adt.ctors.map((c, i) => {
     const link = isLink(adt, c);
     const puts = c.fields.slice(0, link ? -1 : undefined).map((_, n) => `f${n}.put(w); `).join("");
-    return `            ${pattern(c)} => { ${tag(i)}${puts}${link ? `*f${c.fields.length - 1}` : "return;"} }`;
+    const tail = `f${c.fields.length - 1}`;
+    const next = shared ? `::std::rc::Rc::unwrap_or_clone(${tail})` : `*${tail}`;
+    return `            ${pattern(c)} => { ${tag(i)}${puts}${link ? next : "return;"} }`;
   });
   for (const c of adt.ctors) {
     const last = c.fields.at(-1);
@@ -126,12 +129,18 @@ ${writers.join("\n")}
 }
 
 /** The crate root: these functions, and the types that they take and return. */
-export function wireRust(ir: IrModule, defs: readonly IrDef[], adts: readonly IrAdt[]): string {
+export function wireRust(ir: IrModule, defs: readonly IrDef[], adts: readonly IrAdt[], shared: ReadonlySet<string>): string {
   const calls = defs.map((d, i) => `
 #[no_mangle]
 pub extern "C" fn b2r_call${i}() -> usize {
     call(|r| kernel::${d.rustName}(${d.params.map(() => "Wire::get(r)").join(", ")}))
 }
 `);
-  return [HEAD, ...adts.map((adt) => wire(adt, ir)), ...calls].join("");
+  const edge = shared.size ? `
+impl<T: Wire + Clone> Wire for ::std::rc::Rc<T> {
+    fn get(r: &mut Words) -> Self { Self::new(T::get(r)) }
+    fn put(self, w: &mut Vec<u32>) { Self::unwrap_or_clone(self).put(w) }
+}
+` : "";
+  return [HEAD, edge, ...adts.map((adt) => wire(adt, ir, shared.has(adt.shortName))), ...calls].join("");
 }

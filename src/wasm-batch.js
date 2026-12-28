@@ -24,32 +24,36 @@ function swapBytes(bytes, width) {
   }
 }
 
+/** Validate the original views before any chunking or copying. */
+export function views({ name, params, answer }, columns) {
+  if (columns.length !== params.length) throw new TypeError(`batch.${name} expects ${params.length} columns`);
+  let rows = 0;
+  const sources = columns.map((column, i) => {
+    const Type = arrays[params[i]];
+    if (tag.call(column) !== Type.name) throw new TypeError(`batch.${name} column ${i + 1} must be a ${Type.name}`);
+    typed.values.call(column);
+    const count = length.call(column);
+    if (i === 0) rows = count;
+    if (count !== rows) throw new RangeError(`batch.${name} columns must have the same length`);
+    return new Type(buffer.call(column), byteOffset.call(column), count);
+  });
+  const Output = arrays[answer];
+  const bytes = sources.reduce((size, input) => size + input.byteLength, rows * Output.BYTES_PER_ELEMENT);
+  if (bytes > maxBytes) throw new RangeError(`batch.${name} columns do not fit in Wasm memory`);
+  return { rows, sources, Output, bytes };
+}
+
 /** Make the batch API. Its instance and scratch space are independent of scalar calls. */
 export function connectBatch(module, functions) {
   let wasm;
   let capacity = 0;
   let at = 0;
   const batch = Object.create(null);
-  for (const { name, call, params, answer } of functions) {
-    const inputs = params.map((kind) => arrays[kind]);
-    const Output = arrays[answer];
-    const stride = inputs.reduce((size, Type) => size + Type.BYTES_PER_ELEMENT, Output.BYTES_PER_ELEMENT);
+  for (const signature of functions) {
+    const { name, call } = signature;
     batch[name] = (...columns) => {
-      if (columns.length !== inputs.length) throw new TypeError(`batch.${name} expects ${inputs.length} columns`);
-      let rows = 0;
-      const sources = columns.map((column, i) => {
-        const Type = inputs[i];
-        if (tag.call(column) !== Type.name) throw new TypeError(`batch.${name} column ${i + 1} must be a ${Type.name}`);
-        // The intrinsic validates that the view is still in bounds and not detached.
-        typed.values.call(column);
-        const count = length.call(column);
-        if (i === 0) rows = count;
-        if (count !== rows) throw new RangeError(`batch.${name} columns must have the same length`);
-        return new Uint8Array(buffer.call(column), byteOffset.call(column), count * Type.BYTES_PER_ELEMENT);
-      });
+      const { rows, sources, Output, bytes } = views(signature, columns);
       if (rows === 0) return new Output(0);
-      const bytes = rows * stride;
-      if (bytes > maxBytes) throw new RangeError(`batch.${name} columns do not fit in Wasm memory`);
       const outLength = rows * Output.BYTES_PER_ELEMENT;
       const outAt = bytes - outLength;
 
@@ -62,10 +66,10 @@ export function connectBatch(module, functions) {
         }
         const packed = new Uint8Array(wasm.memory.buffer, at, bytes);
         let offset = 0;
-        for (const [i, source] of sources.entries()) {
-          packed.set(source, offset);
-          if (!littleEndian) swapBytes(packed.subarray(offset, offset + source.length), inputs[i].BYTES_PER_ELEMENT);
-          offset += source.length;
+        for (const source of sources) {
+          packed.set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength), offset);
+          if (!littleEndian) swapBytes(packed.subarray(offset, offset + source.byteLength), source.BYTES_PER_ELEMENT);
+          offset += source.byteLength;
         }
         status = wasm.b2r_batch_call(call, rows);
         if (status === 0) {

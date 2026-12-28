@@ -118,6 +118,26 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+test("retained lists advance in isolation and close on a trap, not an invalid JS argument", async () => {
+  const { retain } = await import(join(dir, "built/wasm/index.js"));
+  const left = retain.same(numbers(2));
+  const right = retain.same(numbers(3));
+  const first = left.snapshot();
+  left.step.join(numbers(3));
+  expect(first).toEqual(numbers(2));
+  expect(left.snapshot()).toEqual(K.join(numbers(2), numbers(3)));
+  expect(left.read.same()).toEqual(left.snapshot());
+  expect(() => left.step.join({ $: "Con", head: -1, tail: numbers(2) })).toThrow(/Nat/);
+  expect(left.snapshot()).toEqual(K.join(numbers(2), numbers(3)));
+  left.close();
+  expect(() => left.snapshot()).toThrow(/closed/);
+  const deep = retain.same(numbers(300_000));
+  expect(() => deep.step.join(numbers(1))).toThrow();
+  expect(() => deep.read.same()).toThrow(/closed/);
+  expect(right.snapshot()).toEqual(numbers(3));
+  right.close();
+}, 30_000);
+
 test("stops at a product above 2^64 instead of giving a wrong one, and then goes on", () => {
   expect(() => K.square(2 ** 40)).toThrow("square stopped");
   expect(K.square(12)).toBe(144);

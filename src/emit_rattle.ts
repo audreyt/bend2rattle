@@ -1,5 +1,6 @@
 import { adtsInType, Bend2RattleUnsupportedError, MAX_SAFE_NAT, stripPrefix, toSnakeIdent, typeVarsInType, wideStep } from "./ir.ts";
 import { components } from "./graph.ts";
+import { appendLoop } from "./wasm_append.ts";
 import type {
   IrAdt,
   IrDef,
@@ -1952,6 +1953,8 @@ function emitProofsLibAntt(
 
 interface RustCtx {
   ir: IrModule;
+  /** Immutable recursive edges in the executable Wasm kernel only. */
+  readonly sharedTrees?: ReadonlySet<string>;
   readonly textSlices?: ReadonlySet<string>;
   readonly clones?: ReturnType<typeof treeClones>;
   /** Only in the WebAssembly crate: the Array types that can be one block of memory. */
@@ -2150,7 +2153,9 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
         const args = expr.args.map((a, i) => {
           const value = emitRustExpr(a, ctx, indent);
           const field = ctor?.fields[i];
-          return !flat && field && childField(adt, field, ir.trees) ? `Box::new(${bare(value, ir)})` : bare(value, ir);
+          if (flat || !field || !childField(adt, field, ir.trees)) return bare(value, ir);
+          const edge = ctx.sharedTrees?.has(adt.shortName) ? "::std::rc::Rc" : "Box";
+          return `${edge}::new(${bare(value, ir)})`;
         }).join(", ");
         return `${adt.shortName}${turbo}::${flat ? flat.maker(adt, expr.ctor) : expr.ctor}(${args})`;
       }
@@ -2352,7 +2357,12 @@ function emitRustExpr(expr: IrExpr, ctx: RustCtx, indent: number, ownership: Ret
           if (!adt) throw new Bend2RattleUnsupportedError(arm.pattern.adt, "missing tree type");
           const children = childBindings(adt, arm.pattern, ir.trees);
           if (children.length) {
-            const moves = children.map(name => `${pad}        let ${name} = *${name};`).join("\n");
+            const shared = ctx.sharedTrees?.has(adt.shortName);
+            const moves = children.flatMap(name => {
+              if (shared && !mentionsVar(arm.body, name)) return [];
+              const value = shared ? `::std::rc::Rc::unwrap_or_clone(${name})` : `*${name}`;
+              return [`${pad}        let ${name} = ${value};`];
+            }).join("\n");
             return `${pad}    ${pat} => {\n${moves}\n${pad}        ${body}\n${pad}    },`;
           }
         }
@@ -2771,7 +2781,7 @@ function exactClones(
   return exact;
 }
 
-function emitAdtRust(adt: IrAdt, ir: IrModule, exactClone: boolean, flat?: FlatArrays): string {
+function emitAdtRust(adt: IrAdt, ir: IrModule, exactClone: boolean, { flat, sharedTrees }: WasmKernel): string {
   const lines: string[] = [];
   const tps = adt.typeParams ?? [];
   const tyParams = tps.length ? `<${tps.join(", ")}>` : "";
@@ -2800,8 +2810,9 @@ impl Model for ${adt.shortName} {
       if (c.fields.length === 0) {
         lines.push(`    ${c.shortName},`);
       } else {
+        const edge = sharedTrees?.has(adt.shortName) ? "::std::rc::Rc" : "Box";
         const tys = c.fields.map(f =>
-          childField(adt, f, ir.trees) ? `Box<${rustValueType(f.type, false)}>` : rustValueType(f.type, false),
+          childField(adt, f, ir.trees) ? `${edge}<${rustValueType(f.type, false)}>` : rustValueType(f.type, false),
         ).join(", ");
         lines.push(`    ${c.shortName}(${tys}),`);
       }
@@ -2954,9 +2965,15 @@ function emitListGetHelpers(ir: IrModule): string[] {
 }
 
 /** What the kernel of the WebAssembly crate has and the one for Rattle does not. */
-export interface WasmKernel { readonly flat?: FlatArrays | undefined; readonly bangs?: boolean; readonly loops?: boolean }
+export interface WasmKernel {
+  readonly flat?: FlatArrays;
+  readonly bangs?: boolean;
+  readonly loops?: boolean;
+  readonly sharedTrees?: ReadonlySet<string>;
+}
 
-function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, { flat, bangs, loops }: WasmKernel = {}): string {
+function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pick<SpecPlan, "conditions">, options: WasmKernel = {}): string {
+  const { flat, bangs, loops, sharedTrees } = options;
   const lines: string[] = [];
   if (ir.adts.some((a) => a.empty)) lines.push("use core::convert::Infallible;");
   if (ir.adts.length > 0) lines.push("use core::marker::Model;");
@@ -2973,7 +2990,9 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
   const defClones = new Map(ir.defs.map((d) => [d.shortName, treeClones(ir, d.params, d.body)]));
   const exact = exactClones(ir, defClones);
   for (const adt of ir.adts) {
-    lines.push(emitAdtRust(adt, ir, exact.has(adt.shortName), flat));
+    // Rattle still needs its exact clone proof. Derived Clone for the
+    // executable shares each immutable edge instead of rebuilding the tree.
+    lines.push(emitAdtRust(adt, ir, exact.has(adt.shortName) && !sharedTrees?.has(adt.shortName), options));
     lines.push("");
   }
 
@@ -3106,6 +3125,7 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
       ir,
       clones,
       flat,
+      sharedTrees,
       bangs,
       textSlices: new Set(def.params.filter(p => owned && p.type.kind === "List" && p.type.inner.kind === "String")
         .map(p => p.rustName)),
@@ -3123,7 +3143,10 @@ function emitKernelRt(ir: IrModule, plan: LawPlanningResult, { conditions }: Pic
       def.returnType.kind === "String" ||
       (def.returnType.kind === "Maybe" && def.returnType.inner.kind === "String");
     const ownership = def.returnType.kind === "List" ? "list" : wantOwned ? "string" : "borrow";
-    if (tail) {
+    const append = appendLoop(ir, def, sharedTrees);
+    if (append) {
+      lines.push(append);
+    } else if (tail) {
       const body = bare(emitRustExpr(def.body, ctx, 8, ownership, tail), ir);
       const bind = def.params.map((p, i) => `        let ${p.rustName} = ${tail.params[i]};`);
       lines.push("    loop {", ...bind, `        return ${body};`, "    }");
