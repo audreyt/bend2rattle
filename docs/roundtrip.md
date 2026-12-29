@@ -224,10 +224,20 @@ keeps, because these have no counterpart in the source, and the width of a `Word
 those, trust `tableRanges` in `effects_core.ts` and in `spec.ts`, or read `rg_of` in
 the proof file.
 
-Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
+The count above is not a count of every decision made before Bend checks a
+proof. The TypeScript generators also select the equations and the types in
+each claim. For example, `erased_pair.ts` chooses the two field projections.
+Bend checks their order on independent values, rejects mixed tags and, for
+a call under a guard, checks that the value and guard inspect the actual
+producer's pair. It checks the whole guard against the consumer's bound.
+This does not give the enclosing scalar call core credit. In `total(dup(True{}, n))`,
+`dup` and `total` can report `core` while the caller still reports `reader`.
+`--require-core` rejects that crate.
+
+The following files include proof generators and lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (116 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (6,312 lines), `effects_core.ts` (7,687 lines), `laws.ts` (3,202 lines),
+`spec.ts` (6,337 lines), `effects_core.ts` (7,817 lines), `laws.ts` (3,202 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (191 lines), `f32.ts` (202 lines),
 `kernel_items.ts` (202 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (160 lines).
 

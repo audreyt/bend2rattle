@@ -2,6 +2,7 @@
 import type { Catalog } from "../catalog.ts";
 import type { CrateModel } from "./effects_core.ts";
 import { FallbackReason, quote } from "./spec_common.ts";
+import { storedThreshold, thresholdProofs } from "./stored_threshold.ts";
 
 type Inputs = Pick<CrateModel, "steps" | "frames" | "afters" | "closures" | "fns" | "defsByName" | "typeByAnTT" | "usesBig">;
 
@@ -10,7 +11,7 @@ type Inputs = Pick<CrateModel, "steps" | "frames" | "afters" | "closures" | "fns
 export function storedBind(c: Catalog, m: Inputs) {
   const step = m.steps.get("StepUnit");
   const suspended = step?.actions.find(a => a.kind === "stored");
-  if (!step || !suspended) return;
+  if (!step || !suspended) return storedThreshold(c, m);
   const frame = m.frames.get("FramesUnitInUnit");
   const after = m.afters.get("AfterUnitInUnit");
   const io = m.closures.get("IOUnit");
@@ -41,7 +42,9 @@ export function storedBind(c: Catalog, m: Inputs) {
       m.fns.some(f => f.frame || f.params.length !== 1 || f.liveParamTypes.join() !== "String" || f.argCodes.join() !== "T_Text")) {
     throw new FallbackReason(`unsupported stored IO forwarder ${suspended.ctorAnTT}`);
   }
-  return { bind, start: io.dispatchDefName, pop: frame.resumeDefName, reply: after.resumeDefName,
+  const start = io.dispatchDefName, pop = frame.resumeDefName, reply = after.resumeDefName;
+  return { kind: "print" as const, bind, start, pop, reply,
+    deferred: [bind, start, pop, reply], cases: storedCases, calls: storedCalls(bind, start, pop, reply),
     maker: maker.antt, box: box.antt, hold: hold.antt, entry: entry.antt };
 }
 
@@ -49,18 +52,23 @@ type Plan = NonNullable<ReturnType<typeof storedBind>>;
 
 // A nested call has a TC tag, not T_StepUnit. Preserve the operation,
 // including its actual answer, until the evaluator can run it under bind.
-export const storedCases = `
+const storedCases = `
   BindStart{p: M_IOUnit, k: M_FramesUnitInUnit}
   BindFrame{r: M_FramesUnitInUnit, x: Unit, k: M_FramesUnitInUnit}
   BindAfter{a: M_AfterUnitInUnit, x: Unit, k: M_FramesUnitInUnit}`;
 
-export function storedCalls({ bind, start, pop, reply }: Plan) {
+function storedCalls(bind: string, start: string, pop: string, reply: string) {
   const capture = (name: string, args: string, tag: string) =>
     `case Con{Ok{TC_${name}{}, MkCall_${name}{${args}}}, Con{Ok{T_FramesUnitInUnit{}, k}, Nil{}}}: Ok{TC_${bind}{}, ${tag}{${args}, k}}`;
   return [capture(start, "p", "BindStart"), capture(pop, "r, x", "BindFrame"), capture(reply, "a, x", "BindAfter")];
 }
 
-export function storedProofs(plan: Plan, literal: string, fuel: string) {
+export function storedProofs(plan: Plan, literals: CrateModel["lits"], fuel: string) {
+  if (plan.kind === "threshold") return thresholdProofs(plan, fuel);
+  if (literals.length !== 1 || literals[0]?.resAnTT !== "Text") {
+    throw new FallbackReason("unsupported stored print frame");
+  }
+  const literal = literals[0].valExpr;
   const { bind, start, pop, reply, maker, box, hold, entry } = plan;
   const run = (name: string, ...args: string[]) => `run(d_${name}(), ${quote(name)}, [${args.reverse().join(", ")}])`;
   const frame = (v: string) => `Ok{T_FramesUnitInUnit{}, ${v}}`;
@@ -191,5 +199,6 @@ def stored_nested_print(x, r, k):
   match r k:
     case ${first} ${first}: {==}
 `);
-  return { evaluate, decoder, laws, arms };
+  const bindDecoder = `    case 1n+f Ok{TC_${bind}{}, p}:\n      dec_StepUnit(f, stored_force(${fuel}, Ok{TC_${bind}{}, p}))`;
+  return { evaluate, decoder, bindDecoder, step: "StepUnit", laws, arms };
 }

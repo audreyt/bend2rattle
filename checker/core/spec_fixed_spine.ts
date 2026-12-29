@@ -61,10 +61,10 @@ export function fixedSpine(c: Catalog, types: readonly string[], fields: ReturnT
   return { outer, inner, leaf, step, pair, family, build: b, depth };
 }
 
-export function spineVariants(c: Catalog, name: string) {
+export function spineVariants(c: Catalog, name: string, head: "U32" | "Nat" = "U32") {
   const schema = c.data.get(name) ?? reject(`missing indexed carrier ${name}`);
   return [...schema].map(([antt, fields]) => {
-    const liveFieldBends = fields.map(t => t === "ℕ" ? "U32" : `M_${t}`);
+    const liveFieldBends = fields.map(t => t === "ℕ" ? head : head === "Nat" && t === "Unit" ? t : `M_${t}`);
     return { antt, bend: `M_${antt}`, liveFieldAnTTs: fields, liveFieldBends,
       allFields: liveFieldBends.map((type, i) => ({ name: `f${i}`, type })) };
   });

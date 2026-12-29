@@ -199,3 +199,76 @@ def field_stored(k):
     expect(JSON.stringify(bad.unread)).toMatch(reason);
   }
 }, 30_000);
+
+// Unlike Hold above, these two inputs have the SAME target type. Neither
+// the closed caller nor a source-typed equation can observe a wrong tag.
+const indexed = `import Base
+
+def Pick(b: Bool) -> Type:
+  match b:
+    case False{}: Nat
+    case True{}: Nat -> Nat
+type Box<-b: Bool> is Type:
+  Put{x: Pick(b)}
+def make() -> Box<True{}>:
+  Put{x => 1n+x}
+def call(a: Box<False{}>, b: Box<True{}>) -> Nat:
+  Put{x} = a
+  Put{f} = b
+  f(x)
+def probe(n: Nat) -> Nat:
+  call(Put{n}, make())
+`;
+
+test("indexed cells: apply the second payload to the first and preserve the exact successor bound", async () => {
+  const { kernel, crate, workDir, path } = translate(indexed);
+  const honest = await checkEffectsCore(engine, kernel, crate, { workDir });
+  expect(honest.errors).toEqual([]);
+  expect(honest.fallback).toEqual([]);
+  expect(honest.outside).toEqual([]);
+  expect(honest.wholeFileChecked).toBe(true);
+  expect(honest.checked.toSorted()).toEqual([
+    "apply_FnNatToNat", "apply_FnNatToNat_fits", "call", "call_fits", "make", "probe", "probe_fits",
+  ]);
+  expect(honest.used).toContain("apply_FnNatToNat:FnNatToNat1");
+  if (!honest.proofFile) throw new Error("missing indexed cell proof");
+  const proof = readFileSync(honest.proofFile, "utf8");
+  const replay = join(workDir, "Indexed.bend");
+  writeFileSync(replay, proof + successor + `
+law indexed_argument:
+  for +n: Nat
+  {run(d_call(), "call", [Ok{T_Box2{}, M_Put{M_PickFnNatToNat{M_FnNatToNat1{}}}}, Ok{T_Box2{}, M_Put{M_PickNat{n}}}]) == Ok{Num{}, 1n+n} : Val}
+def indexed_argument(n):
+  mean_call(n, M_FnNatToNat1{})
+law indexed_overflow:
+  for +n: Nat
+  {run(d_probe_fits(), "probe_fits", [Ok{Num{}, n}]) == Ok{Boo{}, B.fits_u64(Nat.add(n, 1n))} : Val}
+def indexed_overflow(n):
+  indexed_entry_bound(n)
+`);
+  await new Source(engine, kernel).checkFile(replay);
+
+  // The reader sees exactly the same source and target. Corrupt only
+  // the evaluator's nested call, not the top-level run of d_call.
+  const forged = proof.replace("K.call(K.Put{n}, K.Put{dec_FnNatToNat(f)})", "K.call(K.Put{0n}, K.Put{dec_FnNatToNat(f)})");
+  expect(forged).not.toBe(proof);
+  writeFileSync(replay, forged);
+  await expect(new Source(engine, kernel).checkFile(replay)).rejects.toThrow(/Location:\s+table_call\b/);
+
+  const spec = readFileSync(path, "utf8");
+  for (const [label, changed, reason] of [
+    ["Nat as function", spec.replace("PickNat b2r_unused ↦ false", "PickNat b2r_unused ↦ true"), /mean_call_fits/],
+    ["function as Nat", spec.replace("PickFnNatToNat b2r_unused ↦ false", "PickFnNatToNat b2r_unused ↦ true"), /mean_call_fits/],
+    ["guard zero", spec.replace(/^(call_fits a b = .*PickNat b2r_value1 ↦ )b2r_value1/m, "$1(0)"), /mean_call_fits/],
+    ["unbounded dispatch", spec.replace(/^(apply_FnNatToNat_fits .* = ).+$/m, "$1true"), /indexed_dispatch_bound/],
+    ["unbounded client", spec.replace(/^(probe_fits n = ).+$/m, "$1true"), /indexed_entry_bound/],
+    ["different closure and bound", spec.replaceAll("+ (1)", "+ (2)"), /back_make/],
+  ] as const) {
+    expect(changed, label).not.toBe(spec);
+    writeFileSync(path, changed);
+    const bad = await checkEffectsCore(engine, kernel, crate);
+    expect(bad.checked, label).toEqual([]);
+    expect(bad.fallback, label).toEqual([]);
+    expect(bad.errors.map(e => e.reason).join("\n"), label).toMatch(reason);
+  }
+}, 30_000);

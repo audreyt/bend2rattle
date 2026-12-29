@@ -1825,7 +1825,7 @@ def probe(s: String) -> IO(Unit):
   }
 }, 30_000);
 
-test("reads a stored IO changing result and refuses a changed frame or forwarded reply", async () => {
+for (const by of ["core", "reader"] as const) test(`${by}: reads a stored IO changing result and refuses a changed frame or forwarded reply`, async () => {
   // For all s,n the caller must print s, then for every clock reply t emit t < n.
   const { kernel, crate, cleanup } = await translateCrate(`import Base
 
@@ -1845,17 +1845,27 @@ def probe(s: String, n: Nat) -> IO(Bool):
   check(make(s), n)
 `);
   try {
+    const path = join(crate, "specs/Lib.antt");
+    const emitted = readFileSync(path, "utf8");
+    // Keep the equation reader's own proof and all three negative cases
+    // reachable after the unmodified crate starts passing the core check.
+    const original = by === "core" ? emitted : emitted.replace(/^from .+\n/gm, "");
+    if (by === "reader") {
+      expect(original).not.toBe(emitted);
+      writeFileSync(path, original);
+    }
     const honest = await roundtrip(engine, kernel, crate);
     expect(honest.unread).toEqual([]);
     expect(honest.outside).toEqual([]);
+    expect(honest.equations).toBe(2);
     expect(honest.confirmed).toBe(honest.equations);
-    expect(honest.checkedBy?.probe).toBe("reader");
+    expect(honest.checkedBy).toEqual({ make: by, probe: by });
     expect(honest.expanded).toContainEqual({ name: "K.check", reason: "uses covered by K.probe" });
-    const back = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8");
-    expect(back).toMatch(/law back_probe_1:[\s\S]*== IO\.print\(s\)[^\n]*IO\.now\(\)[^\n]*Nat\.is_lt\(/);
+    if (by === "reader") {
+      const back = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8");
+      expect(back).toMatch(/law back_probe_1:[\s\S]*== IO\.print\(s\)[^\n]*IO\.now\(\)[^\n]*Nat\.is_lt\(/);
+    }
 
-    const path = join(crate, "specs/Lib.antt");
-    const original = readFileSync(path, "utf8");
     for (const mutated of [
       original.replace(/\bltb \(/, "leb ("), // t = n
       original.replace(/(resume_AfterNatInNat \(\w+\) )\(\w+\)/, "$1(0)"), // t = n = 1
@@ -1864,7 +1874,9 @@ def probe(s: String, n: Nat) -> IO(Bool):
       expect(mutated).not.toBe(original);
       writeFileSync(path, mutated);
       const bad = await roundtrip(engine, kernel, crate);
-      expect(bad.unread.some((p) => p.name === "back_probe_1")).toBe(true);
+      const blame = by === "core" ? "probe" : "back_probe_1";
+      expect(bad.unread.map(p => p.name)).toContain(blame);
+      if (by === "core") expect(bad.confirmed).toBe(0);
       expect(bad.checkedBy?.probe).toBeUndefined();
       expect(bad.expanded ?? []).not.toContainEqual({ name: "K.check", reason: "uses covered by K.probe" });
     }
@@ -2601,6 +2613,22 @@ def probe(n: Nat) -> Nat:
     const excluded = original.replace(/^(probe_fits \w+ = .*PickNat \w+ ↦ )true\b/m, "$1false");
     expect(excluded).not.toBe(original);
     writeFileSync(path, excluded);
+    const failed = await read();
+    expect(failed.confirmed).toBe(0);
+    expect(failed.unread).toEqual([
+      { name: "effects-core", reason: expect.stringMatching(/Location: pair_guard_probe\b/) },
+      { name: "probe_fits", reason: expect.stringContaining("rules out a case that can happen") },
+    ]);
+
+    // Exercise the same exclusion on the equation-reader path too.
+    const plain = original.replace(/^from .+\n/gm, "");
+    expect(plain).not.toBe(original);
+    writeFileSync(path, plain);
+    expect(await read()).toMatchObject({ equations: 3, confirmed: 3, unread: [], outside: [],
+      checkedBy: { dup: "reader", total_2: "reader", probe: "reader" } });
+    const readerExcluded = excluded.replace(/^from .+\n/gm, "");
+    expect(readerExcluded).not.toBe(plain);
+    writeFileSync(path, readerExcluded);
     expect((await read()).unread).toEqual([
       { name: "probe_fits", reason: expect.stringContaining("rules out a case that can happen") },
     ]);

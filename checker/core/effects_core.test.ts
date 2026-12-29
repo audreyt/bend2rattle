@@ -501,7 +501,7 @@ def ask(fetch: String -> IO(Maybe<&2, Nat>), flag: Bool, key: Bool -> String, fa
   }, true);
 }, 30_000);
 
-test("reads the callback with Nat.show and rejects a lost key, wrong printed number or discarded reply", async () => {
+for (const by of ["core", "reader"] as const) test(`${by}: proves the callback with Nat.show and rejects a lost key, wrong printed number or discarded reply`, async () => {
   await withInlineCrate("callback_show", `import Base
 
 def probe(name: Nat -> String, ask: String -> IO(Maybe<&2, Nat>), +n: Nat) -> IO(Nat):
@@ -510,25 +510,76 @@ def probe(name: Nat -> String, ask: String -> IO(Maybe<&2, Nat>), +n: Nat) -> IO
     IO.print(Nat.show(n))
     IO.pure(Nat, Maybe.default(&2, Nat, answer, n))
 `, async (dir, source) => {
+    const path = join(dir, "specs/Lib.antt");
+    const emitted = readFileSync(path, "utf8");
+    const original = by === "core" ? emitted : emitted.replace(/^from .+\n/gm, "");
+    if (by === "reader") {
+      expect(original).not.toBe(emitted);
+      writeFileSync(path, original);
+    }
     const good = await roundtrip(engine, source, dir);
     expect(good).toMatchObject({ unread: [], outside: [], functions: 6, equations: 11, confirmed: 11 });
+    expect(good.fallback ?? []).toEqual([]);
     expect(good.checkedBy).toEqual({
-      probe: "reader", Maybe_default_Nat: "reader", Nat_show_put: "reader",
-      Nat_show_go: "reader", Nat_show_fin: "reader", Nat_show: "reader",
+      probe: by, Maybe_default_Nat: by, Nat_show_put: by,
+      Nat_show_go: by, Nat_show_fin: by, Nat_show: by,
     });
-    const path = join(dir, "specs/Lib.antt");
-    const original = readFileSync(path, "utf8");
     for (const [fault, wrong] of [
       ["drop the key", original.replace(/(CallFnText\w+ \(\w+\) )\(b2r_answer\)/, "$1(SNil)")],
       ["print zero", original.replace("Nat_show (n)", "Nat_show (0)")],
       ["discard the reply", original.replace(/(AfterUnitInNat\d+ \(\w+\) )\(b2r_answer\)/, "$1(NoneNat)")],
+      ["lose the fallback", original.replace(/(Maybe_default_Nat \(\w+\) )\(n\)/, "$1(0)")],
     ] as const) {
       expect(wrong, fault).not.toBe(original);
       writeFileSync(path, wrong);
       const bad = await roundtrip(engine, source, dir);
-      expect(bad.unread.find(p => p.name === "back_probe_1")?.reason, fault).toMatch(/^Bend rejected back_probe_1/);
+      if (by === "core") {
+        expect(bad.confirmed, fault).toBe(0);
+        expect(bad.unread.find(p => p.name === "probe")?.reason, fault).toMatch(/^Bend rejected back_probe_1(?:_\w+)*:/);
+      } else {
+        expect(bad.unread.find(p => p.name === "back_probe_1")?.reason, fault).toMatch(/^Bend rejected back_probe_1/);
+      }
     }
   });
+}, 30_000);
+
+test("the printed fallback is independent of the key index and the inlined decimal step preserves its fuel", async () => {
+  await withInlineCrate("key_decimal", `import Base
+
+def lookup(fetch: String -> IO(Maybe<&2, Nat>), index: Nat, key: Nat -> String, +amount: Nat) -> IO(Nat):
+  do IO<Nat>:
+    answer : Maybe<&2, Nat> <- fetch(key(index))
+    IO.print(Nat.show(amount))
+    IO.pure(Nat, Maybe.default(&2, Nat, answer, amount))
+`, async (dir, source) => {
+    const work = join(dir, "roundtrip");
+    const proof = readFileSync(join(work, "Back.bend"), "utf8");
+    // Keep both the spec and the source intact. The first corruption changes
+    // only the call table. The second changes only the inlining witness.
+    const reset = proof.replace("enc_Text(Nat.show(a0))", "enc_Text(Nat.show(0n))");
+    const wrongFuel = proof.replace(/law inline_Nat_show_go:[\s\S]*?def inline_Nat_show_go/,
+      law => law.replace("Ok{Num{}, g}", "Ok{Num{}, 0n}"));
+    for (const [label, changed, error] of [
+      ["ResetPrint", reset, /mean_lookup/],
+      ["ResetFuel", wrongFuel, /inline_Nat_show_go/],
+    ] as const) {
+      expect(changed, label).not.toBe(proof);
+      const path = join(work, `${label}.bend`);
+      writeFileSync(path, changed);
+      await expect(new Source(engine, source).checkFile(path)).rejects.toThrow(error);
+    }
+    // Neither the program nor its read-back equation changes when the
+    // target stops propagating the print's precondition.
+    const path = join(dir, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const missing = spec.replace(/^(resume_AfterMaybeNatInNat_fits \w+ \w+ = ).+$/m, "$1true");
+    expect(missing).not.toBe(spec);
+    writeFileSync(path, missing);
+    const bad = await checkEffectsCore(engine, source, dir);
+    expect(bad.checked).toEqual([]);
+    expect(bad.fallback).toEqual([]);
+    expect(bad.errors[0]?.reason).toMatch(/Location: show_print_guard/);
+  }, true);
 }, 30_000);
 
 test("App.turn checks both replies and forwards the original Window and the new state", async () => {

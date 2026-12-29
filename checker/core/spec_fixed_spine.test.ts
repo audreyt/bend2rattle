@@ -3,7 +3,7 @@ import { expect, onTestFinished, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compiler } from "../book.ts";
+import { compiler, Source } from "../book.ts";
 import { roundtrip } from "../roundtrip.ts";
 
 const source = `import Base
@@ -71,6 +71,83 @@ for (const [name, changed] of [
     writeFileSync(kernel, source);
     const report = await roundtrip(await compiler(), kernel, crate);
     expect(report.unread).toContainEqual({ name, reason: expect.stringMatching(new RegExp(`Bend rejected back_${name}_`)) });
+    expect(report.confirmed).toBe(0);
+  });
+}
+
+const natRow = `import Base
+
+def Row(n: Nat) -> Type:
+  match n:
+    case 0n:
+      Unit
+    case 1n+p:
+      Nat & Row(p)
+def fill(n: Nat, +x: Nat) -> Row(n):
+  match n:
+    case 0n:
+      Unit{}
+    case 1n+p:
+      (x, fill(p, x))
+def top(n: Nat, r: Row(n)) -> Nat:
+  match n r:
+    case 0n _:
+      0n
+    case 1n+p Tuple{h, t}:
+      Nat.max(h, top(p, t))
+def probe(x: Nat) -> Nat:
+  top(3n, fill(3n, x))
+`;
+
+test("p610 checks the open Row index, not just the maximum at depth three", async () => {
+  const { kernel, crate, stdout } = translate(natRow, true);
+  expect(stdout).toContain("ROUNDTRIP functions=3 equations=5 confirmed=5 core=3 reader=0 outside=0 unread=0");
+  const dir = join(crate, "roundtrip");
+  const proof = readFileSync(join(dir, "Back.bend"), "utf8");
+  for (const law of ["dec_enc_Row", "row_index", "row_fold_enc", "total_top", "row_guard", "never_top_fits",
+    "row_guard_enc", "row_client_index", "row_client_guard", "mean_fill", "mean_top", "mean_probe"]) {
+    expect(proof).toContain(`law ${law}:`);
+  }
+
+  // A decoder which trims or pads still satisfies dec_enc on the source image.
+  // Only replay the changed proof, without the search hints or the reader.
+  const engine = await compiler();
+  for (const [pat, value] of [
+    ["M_RowPairNatRow{_}", "Unit{}"],
+    ["M_RowUnit{_}", "K.fill(1n+p, 0n)"],
+  ] as const) {
+    const wrong = proof.replace(`case ${pat}: None{}`, `case ${pat}: Some{${value}}`);
+    expect(wrong).not.toBe(proof);
+    const file = join(dir, "Wrong.bend");
+    writeFileSync(file, wrong);
+    await expect(new Source(engine, kernel).checkFile(file)).rejects.toThrow(/\brow_index\b/);
+  }
+}, 60_000);
+
+for (const [fault, from, to, name, reason] of [
+  ["early Unit result", "top (suc b2r_local1) (RowUnit b2r_unused) = 0",
+    "top (suc b2r_local1) (RowUnit b2r_unused) = 1", "core", /\btotal_top\b/],
+  ["surplus tuple result", "top zero r = 0",
+    "top zero (RowUnit u) = 0\ntop zero (RowPairNatRow z) = 1", "core", /\btotal_top\b/],
+  ["early Unit permitted", "top_fits (suc b2r_local1) (RowUnit b2r_unused) = false",
+    "top_fits (suc b2r_local1) (RowUnit b2r_unused) = true", "core", /\brow_guard\b/],
+  ["tail guard omitted", "(top_fits (b2r_local1) (b2r_local3))", "true", "core", /\brow_guard\b/],
+  ["wrong guard index despite a sufficient prefix", "probe_fits x = (top_fits (3) ((fill (3) (x))))",
+    "probe_fits x = (top_fits (3) ((fill (4) (x))))", "core", /\brow_client_index\b/],
+  ["wrong client index", "probe x = (top (3) ((fill (3) (x))))",
+    "probe x = (top (3) ((fill (4) (x))))", "probe", /Bend rejected back_probe_1/],
+  ["lost predecessor", "(top (b2r_local1) (b2r_local3))", "(top (0) (b2r_local3))", "top", /Bend rejected back_top_2/],
+  ["lost fill payload", "(fill (b2r_local0) (x))", "(fill (b2r_local0) (0))", "fill", /Bend rejected back_fill_2/],
+] as const) {
+  test(`p610 refuses ${fault}`, async () => {
+    const { kernel, crate } = translate(natRow, false);
+    const path = join(crate, "specs/Lib.antt");
+    const text = readFileSync(path, "utf8");
+    const changed = text.replace(from, to);
+    expect(changed).not.toBe(text);
+    writeFileSync(path, changed);
+    const report = await roundtrip(await compiler(), kernel, crate);
+    expect(report.unread).toContainEqual({ name, reason: expect.stringMatching(reason) });
     expect(report.confirmed).toBe(0);
   });
 }

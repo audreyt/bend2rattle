@@ -12,6 +12,7 @@ import { crateName } from "../crate.ts";
 import { action as resolveEffectAction } from "../effects.ts";
 import { infer } from "../primitives.ts";
 import { Reader, readingMasks } from "../reader.ts";
+import { checkForwarder } from "../stored.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
 import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize, unparen } from "../types.ts";
@@ -32,6 +33,7 @@ import { hiddenLength } from "./hidden_length.ts";
 import { proofProjections } from "./proof_projection.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { effectCalls, effectScope } from "./effects_segments.ts";
+import { showLink } from "./effects_nat_show.ts";
 import { windowStepProofs } from "./window_step.ts";
 import { repeatedTryHints } from "./effects_try.ts";
 import { callbackFrames, callbackProofs } from "./callback_frames.ts";
@@ -48,10 +50,13 @@ import { drawReplies } from "./draw_replies.ts";
 import { foldStep } from "./fold_step.ts";
 import { viewStep } from "./view_step.ts";
 import { linkGuardCases, linkLaws, nextLink, type NextLink } from "./next_link.ts";
+import { indexedFunction } from "./indexed_function.ts";
+import { erasedPair, pairCall, pairLaws, pairScope, type ErasedPair } from "./erased_pair.ts";
 import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { decodedArguments, wholeProjections, type Callee } from "./decoded.ts";
 import { storedMatchLink } from "./stored_match.ts";
-import { storedBind, storedCalls, storedCases, storedProofs } from "./stored_bind.ts";
+import { storedBind, storedProofs } from "./stored_bind.ts";
+import { natBox, natCalls, natCases, natProofs, storedNat } from "./stored_nat.ts";
 import { callbackListProof } from "./callback_list.ts";
 import { applicationProofs } from "./array_application.ts";
 import { arrayClosure, arrayDecoders, arrayMeaning, captureAddition, type ArrayClosure } from "./array_closure.ts";
@@ -861,6 +866,10 @@ function resolveStepConstructor(
       fieldAnTTs.join() === "Unit,AfterUnitInUnit" && typeByAnTT.get("AfterUnitInUnit")?.kind === "after") {
     return { ctorAnTT, kind: "stored", stepAnTT, fieldAnTTs, afterAnTT: "AfterUnitInUnit" };
   }
+  if (!effect && !hint && stepAnTT === "StepNat" && ctorAnTT === "ContinueNatInNat2" &&
+      fieldAnTTs.join() === "ℕ,AfterNatInNat" && typeByAnTT.get("AfterNatInNat")?.kind === "after") {
+    return { ctorAnTT, kind: "stored", stepAnTT, fieldAnTTs, afterAnTT: "AfterNatInNat" };
+  }
   if (!effect && !hint && ctorAnTT === `ContinueBoolIn${resSuffix}` && fieldAnTTs.length === 2 &&
       fieldAnTTs[0] === "Bool" && fieldAnTTs[1] === `AfterBoolIn${resSuffix}`) {
     return { ctorAnTT, kind: "join", stepAnTT, fieldAnTTs, afterAnTT: fieldAnTTs[1] };
@@ -1139,7 +1148,19 @@ function renderGuardExpr(
         return `Nat.is_lt(${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[1]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
       }
       if (h === "cond" && xs.length === 3) {
-        return `Bool.pick(Bool, ${renderGuardExpr(xs[0]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[1]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)}, ${renderGuardExpr(xs[2]!, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)})`;
+        // A guard can pass a conditional divmod pair to a callee. Both
+        // branches must build the pair, not the Bool returned by the guard.
+        const pair = ctorByAnTT.get("TupleNatNat");
+        const buildsPair = (branch: Tree) => {
+          const app = peelPa(branch);
+          const first = (app.k === "Ap" || app.k === "ApNl") && peelPa(app.f);
+          const head = first && (first.k === "Ap" || first.k === "ApNl") && peelPa(first.f);
+          return head && head.k === "Nm" && head.s === pair?.antt;
+        };
+        const [, yes, no] = xs;
+        const ty = pair && yes && no && buildsPair(yes) && buildsPair(no) ? typeByCode.get(pair.result)?.elType : undefined;
+        const args = xs.map(x => renderGuardExpr(x, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet));
+        return `Bool.pick(${ty ?? "Bool"}, ${args.join(", ")})`;
       }
       if (guardSet.has(h)) {
         return `fits_${h}(${xs.map((a) => renderGuardExpr(a, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardSet)).join(", ")})`;
@@ -1198,7 +1219,10 @@ function renderGuardExpr(
         const tag = c.elCtor.split(".").at(-1)!;
         return lamParts.length === 0 ? `${tag}: ${body}` : `${tag}: ${lamParts.join(" => ")} => ${body}`;
       });
-      return `app_el(${domTy}, Bool, ${scrutCode}, \\{${armStrs.join("; ")}})`;
+      const match = domCode === "Num"
+        ? armStrs.reduceRight((rest, arm) => `\\{${arm}; ${rest}}`, "\\{}")
+        : `\\{${armStrs.join("; ")}}`;
+      return `app_el(${domTy}, Bool, ${scrutCode}, ${match})`;
     }
   }
 }
@@ -1210,6 +1234,7 @@ function emitGuardDefAndProof(
   fnCallMap: Map<string, string>,
   guardSet: Set<string>,
   linkCases?: ReturnType<typeof linkGuardCases>,
+  headBound?: number,
 ): { defCode: string; proofCode: string } {
   const params = g.argCodes.map((c, i) => `+a${i}: ${typeByCode.get(c)!.elType}`);
   const pNames = g.argCodes.map((_, i) => `a${i}`);
@@ -1390,6 +1415,12 @@ function emitGuardDefAndProof(
     // The link split exposes both tags, so the actual guard must reduce
     // definitionally even on ill-indexed mirrors. No hint from the reader.
     if (!("body" in br)) return "{==}";
+    // Split the head inside the outer list branch so the original list
+    // binding and both fields are still available to the nested guard.
+    if (headBound !== undefined && hasEl(br.body)) {
+      const [head] = br.varTypes.keys();
+      if (head && br.varTypes.get(head) === "Nat") return walkSplit(head, headBound, "");
+    }
     const scope: ScopeVar[] = [...br.varTypes.entries()].map(([n, ty]) => {
       const code = [...typeByCode.values()].find((ti) => ti.elType === ty)!.code;
       return { bend: n, code, elType: ty };
@@ -1929,7 +1960,7 @@ function parseEmittedLaws(text: string, anttName: string): BackLaw[] {
 }
 
 function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, name: string, used: Set<string>, depth = 0,
-  stored?: () => string | undefined, joinPlan?: CrateModel["spawnJoin"]): string {
+  stored?: () => string | undefined, joinPlan?: CrateModel["spawnJoin"], forwardPair = false): string {
   if (depth > 48) reject("continuation expansion limit");
   if (/\.then(?: |$)/.test(c.generated.get(row.body.head) ?? "")) {
     const def = c.specs.defs.get(row.body.head) ?? reject("missing continuation");
@@ -1977,6 +2008,7 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
   let failure: unknown;
   for (let n = 0; n < masks.length; n++) {
     const reader = new Reader(c, masks[n]!);
+    reader.unfoldForwardedPairs = forwardPair;
     let rhs: string;
     try {
       rhs = reader.read(row.body, goal.type, goal.scope);
@@ -2048,7 +2080,8 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
       if (!goal) continue;
       const lawName = `back_${name}_${++n}`;
       try {
-        blocks.push(discoverDirect(c, goal, row, lawName, used, 0, () => storedMatchLink(c, model, entry, goal, lawName), model.spawnJoin));
+        blocks.push(discoverDirect(c, goal, row, lawName, used, 0, () => storedMatchLink(c, model, entry, goal, lawName),
+          model.spawnJoin, model.erasedPair?.projections.has(name)));
       } catch (err) {
         const tbl = table(c, goal, row.body, lawName);
         if (!tbl) throw err;
@@ -2066,6 +2099,7 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
 
 export interface CrateModel {
   readonly stored?: ReturnType<typeof storedBind>;
+  readonly hook?: ReturnType<typeof storedNat>;
   readonly loopJoin?: ReturnType<typeof recursiveJoin>;
   directJoin?: ReturnType<typeof planNatJoin>;
   spawnJoin?: NonNullable<ReturnType<typeof spawnJoinPlan>> & { linked: boolean };
@@ -2076,8 +2110,11 @@ export interface CrateModel {
   readonly fold?: ReturnType<typeof foldStep>;
   readonly passiveRecord?: string;
   readonly arrayAdder?: ArrayClosure;
+  readonly natShow?: ReturnType<typeof showLink>;
   foreignSum?: ForeignSum;
   link?: NextLink;
+  readonly functionCell?: ReturnType<typeof indexedFunction>;
+  readonly erasedPair?: ErasedPair;
   types: ExtTypeInfo[];
   typeByAnTT: Map<string, ExtTypeInfo>;
   typeByCode: Map<string, ExtTypeInfo>;
@@ -2252,6 +2289,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     }
   }
   let usesBig = false;
+  let natShow: ReturnType<typeof showLink>;
   let arrayAdder: ArrayClosure | undefined;
   let foreignTrace: ForeignTrace | undefined;
   for (const d of allDefs) {
@@ -2260,7 +2298,12 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     for (const eq of d.eqs) {
       const big = findLargeNumeral(eq.r, 9_999n);
       if (big !== null) {
-        if (big === "4294967296" || big === "4294967295") {
+        if (catalog.functions.get(d.name)?.key === "Nat.show.put") {
+          // Only the 2^32 remainder has a UL.u32_from_nat_bin bridge.
+          // Other large values must not select the generic Big path here.
+          natShow = big === "4294967296" ? showLink(catalog, defsByName, d.name) : undefined;
+          if (!natShow) throw new FallbackReason(`U32 wrap arithmetic (${big} in ${d.name})`);
+        } else if (big === "4294967296" || big === "4294967295") {
           const plan = big === "4294967296" && arrayClosure(catalog, d.name);
           if (plan) {
             arrayAdder = plan;
@@ -2307,6 +2350,8 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
 
   // Discover nested datatype targets by walking known ADT variants.
   const link = nextLink(catalog);
+  const functionCell = indexedFunction(catalog);
+  const splitFamily = link ?? functionCell;
   let discovered = true;
   while (discovered) {
     discovered = false;
@@ -2350,7 +2395,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       const adt = key ? catalog.source.book.tlds[key] : undefined;
       if (adt?.$ === "Def" && !["Pair", "Or", "Set"].includes(base)) {
         // If closed application like `K.T(K.Double{K.Double{K.Single{}}})` (p777), normalize it to concrete ADT!
-        if (link?.family !== anttType && !/\([a-z]\w*\)/.test(bend)) {
+        if (splitFamily?.family !== anttType && !/\([a-z]\w*\)/.test(bend)) {
           try {
             const normClosed = normBendType(catalog.normalize(bend, []));
             if (normClosed && normClosed !== bend) {
@@ -2361,7 +2406,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
           } catch {}
         }
         // Dependent family like Pick(b) or T(b): inspect its cases!
-        const fam = link?.family === anttType ? link : analyzeFamilyDef(catalog, anttType, bend);
+        const fam = splitFamily?.family === anttType ? splitFamily : analyzeFamilyDef(catalog, anttType, bend);
         if (fam) {
           for (const fc of fam.cases) {
             if (fc.fieldAnTT !== "ℕ" && fc.fieldAnTT !== "Bool" && !catalog.byTarget.has(fc.fieldAnTT) && catalog.specs.data.has(fc.fieldAnTT)) {
@@ -2716,12 +2761,12 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
 
     // 8. Dependent Type Family (`def Pick(b: Bool) -> Type`, `def T(b: Bool) -> Data`)
     if (adt?.$ === "Def" && !["Pair", "Or", "Set"].includes(base)) {
-      const fam = link?.family === anttType ? { paramType: "Bool", cases: link.cases } : analyzeFamilyDef(catalog, anttType, normTarget);
+      const fam = splitFamily?.family === anttType ? { paramType: "Bool", cases: splitFamily.cases } : analyzeFamilyDef(catalog, anttType, normTarget);
       if (!fam) throw new FallbackReason(`unsupported dependent family ${anttType} (${normTarget})`);
       const info: ExtTypeInfo = {
         code, antt: anttType, bend: normTarget, elType: "M_" + anttType, kind: "family",
         mirrored: true, isData: isBendData(catalog, normTarget), isDataHandle: false, hasHandleCtor: false, handleCtorAnTT: null, localCtors: allCtorTags,
-        encName: link?.family === anttType ? null : "enc_" + anttType, decName: null, decEncName: null, canReify: false, variants: [],
+        encName: splitFamily?.family === anttType ? null : "enc_" + anttType, decName: null, decEncName: null, canReify: false, variants: [],
         indexParams: [], familyParamType: fam.paramType, familyCases: fam.cases,
         depSigmaKind: null, depSigmaExtra: null,
       };
@@ -3034,6 +3079,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
 
   // Collect program functions.
   const prefixProof = typeByAnTT.has("Hidden") ? hiddenPrefix(catalog, typeByAnTT) : undefined;
+  const pairPlan = erasedPair(catalog, typeByAnTT);
   const normAlias = (t: string, bound: string[]) => {
     try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
   };
@@ -3088,7 +3134,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     if (
       fn.params.some((p) => new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resBend)) &&
       resTi.kind !== "family" && resTi.kind !== "indexed" && !resTi.depSigmaKind &&
-      prefixProof?.helper !== anttName
+      prefixProof?.helper !== anttName && pairPlan?.producer !== anttName
     ) {
       const reason = `dependent return type (${resBend}) in ${anttName}`;
       const af = fn.frame || calledNames.has(anttName) ? undefined : familyResume(steps.get(resAnTT), resBend, liveParams, argAnTTs);
@@ -3124,10 +3170,12 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   // supported crates still fail closed on any mutation).
   const callback = callbackFrames(catalog, { steps, frames, afters, closures, fns, defsByName });
   const stored = storedBind(catalog, { steps, frames, afters, closures, fns, defsByName, typeByAnTT, usesBig });
+  const hook = storedNat(catalog, { steps, frames, afters, closures, fns, defsByName, typeByAnTT, usesBig });
   for (const fr of frames.values()) {
     const st = steps.get(fr.stepAnTT);
     if (!st || (!st.isIO && !callback)) throw new FallbackReason(`pure recursive Frames (${fr.framesAnTT})`);
-    if (fr.ansAnTT !== st.resAnTT) {
+    const storedFrame = stored?.kind === "threshold" && stored.frame === fr;
+    if (fr.ansAnTT !== st.resAnTT && !storedFrame) {
       // Only a terminal numeric capture and a recursive substack. The
       // target's ℕ alone cannot distinguish a Nat reply from a U32 or Char.
       const workers = fns.filter(f => f.frame?.target === fr.framesAnTT);
@@ -3226,7 +3274,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     if (fnByAnTT.has(d.name)) continue;
     const genOrigin = catalog.generated.get(d.name);
     if (genOrigin && /^(resume|apply|start)\./.test(genOrigin)) continue;
-    if (stored?.bind === d.name) continue;
+    if (stored?.bind === d.name || hook?.bind === d.name) continue;
     if (catalog.specs.guards.has(d.name)) {
       const m = /^(.+?)_fits(?:_here)*$/.exec(d.name);
       const target = m?.[1];
@@ -3300,13 +3348,16 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     }
   };
   const inputs = { thenHelpers, steps, afters, fns, frames, closures, typeByAnTT, defsByName, usesBig };
-  const headPlan = printedHeadPlan(catalog, inputs);
+  const headPlan = printedHeadPlan(catalog, inputs, natShow?.client.kind === "loop" ? natShow.client : undefined);
+  if (natShow?.client.kind === "loop" && !headPlan) {
+    throw new FallbackReason(`U32 wrap arithmetic (4294967296 in ${natShow.put})`);
+  }
   const loopJoin = recursiveJoin(catalog, { steps, afters, defsByName, fnByAnTT, thenHelpers });
   // Only the validated recursive chain can account for a Bool split.
   // Unrelated branching or String_append still needs the text proof.
   const remaining = loopJoin ? thenHelpers.filter(h => !loopJoin.members.has(h.antt) ||
     h.def.eqs.some(eq => eq.rawR.includes("String_append"))) : thenHelpers;
-  const joins: ReturnType<typeof joinPlan> = headPlan
+  const joins: ReturnType<typeof joinPlan> = headPlan || hook
     ? { kind: "text", roots: new Set<string>(), replyCheck: undefined, audit: thenHelpers }
     : joinPlan(catalog, { ...inputs, thenHelpers: remaining }, calledNames);
   const replyCheck = joins.kind === "text" ? joins.replyCheck : undefined;
@@ -3323,11 +3374,12 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     steps.size > 0;
 
   const full: CrateModel = {
-    draw, view, fold, stored,
+    draw, view, fold, stored, functionCell, hook, natShow,
     ...(windowReply && { windowReply }),
     ...(passiveRecord && { passiveRecord }),
     ...(arrayAdder ? { arrayAdder } : {}),
     ...(link && { link }),
+    ...(pairPlan && { erasedPair: pairPlan }),
     types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers, headPlan, joins, replyCheck,
     steps, afters, frames, closures, defsByName, usesF32Pass, usesU32OrChar, usesBig,
     hasHidden: typeByAnTT.has("Hidden"), callback, prefixProof, loopJoin,
@@ -3340,7 +3392,14 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     // The save equation proves that this field holds the exact binary reply.
     saved.args[0] = "Big";
   }
-  const { model, part } = effectScope(sf, catalog, full);
+  const { model, part } = pairPlan?.composed.size
+    ? pairScope(sf, catalog, full, pairPlan.composed)
+    : effectScope(sf, catalog, full);
+  // The wrap and computed split require all four run laws, emitted only
+  // by emitEffectsAndProofs, with every signature and guard in scope.
+  if (natShow && (part || model.callback || model.arrayAdder?.application)) {
+    throw new FallbackReason("Nat.show needs the full effects proof");
+  }
   if (part && prefixProof) throw new FallbackReason("hidden list prefix needs the full crate");
   const deep = closures.size ? allDefs.filter(d => d.eqs.some(eq => treeMaxDepth(eq.r) > 22)) : [];
   if (deep.length) {
@@ -4139,6 +4198,11 @@ function checkAccountOmitted(catalog: Catalog, checkedKeys: Set<string>): { name
   return errs;
 }
 
+function effectFuel(model: CrateModel): string {
+  const continuations = [...model.afters.values()].reduce((n, af) => n + af.constructors.length, 0);
+  return `${Math.max(4, continuations + model.thenHelpers.length + 3)}n`;
+}
+
 /**
  * Emit `dec_Fn*`, `dec_IO*`, `dec_Frames*`, `dec_After*`, `dec_Step*`, and all
  * meaning proofs AFTER `meaning.bend` (so `run(d_*(), ...)` is in scope!).
@@ -4171,14 +4235,11 @@ function emitEffectsAndProofs(
   const callees = calleesOf(model);
 
   // One step for each continuation of the program: a program that prints five times goes through five of them.
-  const continuations = [...model.afters.values()].reduce((n, af) => n + af.constructors.length, 0);
-  const fuel = `${Math.max(4, continuations + model.thenHelpers.length + 3)}n`;
-  const literal = model.lits[0];
-  if (model.stored && (handleCtx.slots.length || opaqueAnsTypes.size ||
-      model.lits.length !== 1 || literal?.resAnTT !== "Text")) {
-    throw new FallbackReason("unsupported stored print frame");
+  const fuel = effectFuel(model);
+  if (model.stored && (handleCtx.slots.length || opaqueAnsTypes.size)) {
+    throw new FallbackReason(model.stored.kind === "print" ? "unsupported stored print frame" : "unsupported stored threshold frame");
   }
-  const stored = model.stored && literal && storedProofs(model.stored, literal.valExpr, fuel);
+  const stored = model.stored && storedProofs(model.stored, model.lits, fuel);
   if (stored) out.push(stored.evaluate);
   if (model.link && (handleCtx.slots.length !== 1 || handleCtx.slots[0]!.antt !== model.link.callback)) {
     throw new FallbackReason(`multiple handle slots for recursive link ${model.link.chain}`);
@@ -4480,7 +4541,7 @@ function emitEffectsAndProofs(
     useDecAfter.add(draw.shown.afterAnTT);
     useDecAfter.add(draw.next.afterAnTT);
   }
-  if (draw || model.windowReply || model.view || model.fold) {
+  if (draw || model.windowReply || model.view || model.fold || model.natShow?.client.kind === "lookup") {
     // A literal handle with id zero would otherwise decode to the very
     // same slot. Prove opacity for the window and all callbacks.
     out.push(opaqueSlots(model.types.flatMap(t => t.handleCtorAnTT ? [t.handleCtorAnTT] : [])));
@@ -4773,7 +4834,7 @@ function emitEffectsAndProofs(
         const call = hArgs.length ? `dec_${fm.framesAnTT}(fr, ${valDec}, ${hArgs.join(", ")})` : `dec_${fm.framesAnTT}(fr, ${valDec})`;
         casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{val, fr}}:\n      ${call}`);
       } else if (act.kind === "stored") {
-        if (!stored || decAfterInfo.size) throw new FallbackReason(`unsupported stored resume ${act.ctorAnTT}`);
+        if (!stored?.decoder || decAfterInfo.size) throw new FallbackReason(`unsupported stored resume ${act.ctorAnTT}`);
         casesOut.push(stored.decoder);
       } else if (act.kind === "continue" && act.afterAnTT) {
         const entry = localReentry(model, act, fuel);
@@ -4985,7 +5046,7 @@ function emitEffectsAndProofs(
     // Deferred `Call_*` cases for functions returning this `Step*`!
     for (const fnName of deferredCallFns) {
       if (model.stored?.bind === fnName) {
-        casesOut.push(`    case 1n+f Ok{TC_${fnName}{}, p}:\n      dec_${sm.stepAnTT}(f, stored_force(${fuel}, Ok{TC_${fnName}{}, p}))`);
+        if (stored?.step === sm.stepAnTT) casesOut.push(stored.bindDecoder);
         continue;
       }
       // 1. `*.then` generated helper returning this `Step*`
@@ -5812,6 +5873,7 @@ function emitEffectsAndProofs(
   // --- L. Prove every program function `f` in `model.fns`! ---
   out.push(RULE, "# Signature ties and meaning proofs for every program function, read from spec().", RULE);
   if (hidden) out.push(hidden.bridges);
+  if (model.natShow) out.push(model.natShow.laws);
   for (const f of model.fns) {
     const def = model.defsByName.get(f.antt)!;
     const resTi = model.typeByAnTT.get(f.resultAnTT)!;
@@ -5823,6 +5885,11 @@ function emitEffectsAndProofs(
       `law def_eqs_${f.antt}:\n  {def_eqs(spec(), ${quote(f.antt)}) == d_${f.antt}() : List<&2, Eq>}\ndef def_eqs_${f.antt}():\n  {==}\n`,
     );
 
+    if (model.erasedPair?.producer === f.antt) {
+      out.push(...pairLaws(model.erasedPair, model));
+      checked.push(f.antt);
+      continue;
+    }
     if (rows?.handler === f) {
       out.push(rows.handlerLaw);
       checked.push(f.antt);
@@ -5913,10 +5980,15 @@ function emitEffectsAndProofs(
     const substResBend = subst(f.resultBend, paramSubst);
     if (def.sig.includes("ℕ")) typedOut.push(typed(f.antt, "rg_needs", meanParams.filter((p) => !p.isFrame), substResBend, callK));
 
+    if (model.natShow?.members.has(f.antt)) {
+      checked.push(f.antt);
+      continue;
+    }
+
     // Recursive containers need a meaning for the whole mirror, not a fixed slot per handle.
     const containerProof = model.arrayAdder?.walk === f.antt ? arrayMeaning(model.arrayAdder, f.bend)
       : listProof?.fn === f.antt ? listProof.text
-      : hidden?.meanings.get(f.antt) ?? model.prefixProof?.proofs.get(f.antt);
+      : model.functionCell?.meaning(f.antt, guarded) ?? hidden?.meanings.get(f.antt) ?? model.prefixProof?.proofs.get(f.antt);
     if (containerProof) {
       out.push(containerProof);
       checked.push(f.antt);
@@ -6604,6 +6676,7 @@ function tableRanges(model: CrateModel, text: string, sf: SpecFileAst, adtFields
   }
   for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, kind(codeOf(a.ansAnTT), a.ansBend)], ret: FREE });
   if (model.stored) out.push({ name: model.stored.bind, args: [FREE, FREE], ret: FREE });
+  if (model.hook) out.push({ name: model.hook.bind, args: [FREE, FREE], ret: FREE });
   for (const h of model.thenHelpers) {
     out.push({ name: h.antt, args: h.argCodes.map((code, i) => kind(code, code === "Num" && projected(`MkCall_${h.antt}`, i) ? "Nat" : "U32")), ret: FREE });
   }
@@ -6754,15 +6827,27 @@ export async function checkEffectsCore(
     const app = model.view ?? model.fold;
     for (const f of model.fns) {
       try {
-        const laws = app?.entry === f.antt
-          ? parseEmittedLaws(app.link, f.antt)
+        if (model.hook?.entry === f) {
+          // Preserve the stored-application diagnostics. No reader arm is
+          // credited: the unified proof rechecks the order and every edge.
+          checkForwarder(new Reader(catalog, 0), spec.defs.get(model.hook.bind)!, "ℕ");
+          const why = source.tryLaw(model.hook.order);
+          if (why) reject(`Bend rejected hook_order: ${why}`);
+        }
+        const link = app?.entry === f.antt ? app.link : model.hook?.entry === f ? model.hook.link : undefined;
+        const laws = link
+          ? parseEmittedLaws(link, f.antt)
           : discoverFnLaws(catalog, model, f, usedByReader);
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
         }
         const stuck = laws.find((bl) => /^\d+_case\d+$/.test(bl.suffix));
-        if (stuck) return await runWholeFileOnly(`a branch that waits for a computed value in ${f.antt}`);
+        // Only mean_go connects the actual producer to the generalized
+        // let-body proof. The reader's case hints cannot replace either.
+        if (stuck && f.antt !== model.natShow?.go) {
+          return await runWholeFileOnly(`a branch that waits for a computed value in ${f.antt}`);
+        }
         if (model.joins.kind === "choice" && (laws.length !== 2 ** f.params.length || laws.some(bl => !/^\d+$/.test(bl.suffix)))) {
           return await runWholeFileOnly(`a choice that needs more than input splitting in ${f.antt}`);
         }
@@ -6815,7 +6900,7 @@ export async function checkEffectsCore(
         }
         const msg = source.explain(e);
         if (/- expected : %/.test(msg)) return await runWholeFileOnly(`rewrite transport in ${f.antt}`);
-        errors.push({ name: f.antt, reason: msg });
+        errors.push({ name: model.hook?.entry === f ? `back_${f.antt}_1` : f.antt, reason: msg });
         return { wholeFileChecked: false, checked, fallback, outside, errors };
       }
     }
@@ -6837,9 +6922,10 @@ export async function checkEffectsCore(
 
     // 4. Identify deferred calls (`TC_*` tags in `Ty`) and opaque `Ans_*` carriers.
     const deferredCallFns = new Set<string>();
-    if (model.stored) {
-      const { bind, start, pop, reply } = model.stored;
-      for (const name of [bind, start, pop, reply]) deferredCallFns.add(name);
+    for (const name of model.stored?.deferred ?? []) deferredCallFns.add(name);
+    if (model.hook) {
+      const { bind, apply, pop, reply, next, before, call, last } = model.hook;
+      for (const name of [bind, apply, pop, reply, next, before, call, last]) deferredCallFns.add(name);
     }
     if (model.callback) {
       // Keep the expected transitions even if a changed equation drops one.
@@ -6912,7 +6998,8 @@ export async function checkEffectsCore(
       const argCodes = model.fnByAnTT.get(fnName)?.argCodes
         ?? def.sig.slice(0, -1).map((a) => model.typeByAnTT.get(a)!.code);
       const flds = argCodes.map((c, i) => `a${i}: ${model.typeByCode.get(c)!.elType}`).join(", ");
-      const extra = model.stored?.bind === fnName ? storedCases : "";
+      const extra = model.stored?.bind === fnName ? model.stored.cases
+        : model.hook?.bind === fnName ? natCases(model.hook) : "";
       tableLines.push(`type DCall_${fnName} is Data:\n  MkCall_${fnName}{${flds}}${extra}\n`);
       callRecords.push({ fnName, argCodes });
     }
@@ -7069,6 +7156,8 @@ type Val is Data:
 
     // Build call templates for non-deferred program functions + `apply_Fn*` + `hide_*`!
     const fnCallTemplates = new Map<string, string>();
+    const cell = model.functionCell;
+    if (cell && !preEmittedPureClosures.has(cell.callback)) return await runWholeFileOnly(`cannot decode ${cell.callback}`);
     // With `when`, the entry is only for the arguments that the function has a case for.
     const fnEmitInfo: { name: string; argCodes: string[]; resultCode: string; body: string; when?: string }[] = [];
 
@@ -7106,6 +7195,17 @@ type Val is Data:
 
     for (const f of model.fns) {
       if (deferredCallFns.has(f.antt)) continue;
+      if (cell?.consumer === f.antt) continue; // Partial on the erased mirror; see f_<consumer> below.
+      if (cell?.maker === f.antt) {
+        fnCallTemplates.set(f.antt, cell.made);
+        fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: cell.made });
+        continue;
+      }
+      if (model.hook?.make === f) {
+        fnCallTemplates.set(f.antt, natBox(model.hook, "$0", "$1"));
+        fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: natBox(model.hook, "a0", "a1") });
+        continue;
+      }
       const spine = model.prefixProof?.helper === f.antt ? "hv_take" : hidden?.calls.get(f.antt);
       if (spine) {
         const call = (prefix: string) => `${spine}(${f.argCodes.map((_, i) => `${prefix}${i}`).join(", ")})`;
@@ -7115,6 +7215,14 @@ type Val is Data:
       }
       const argAnTTs = f.catFn.def.types.slice(0, -1);
       const resTi = model.typeByAnTT.get(f.resultAnTT)!;
+
+      if (model.erasedPair?.producer === f.antt) {
+        // pair_call proves this entry against run on every target tuple,
+        // including the mixed-tag inputs that have no source index.
+        fnCallTemplates.set(f.antt, pairCall(model.erasedPair, "$"));
+        fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: pairCall(model.erasedPair, "a") });
+        continue;
+      }
 
       // Special case: function with a `{True{} == b : Bool}` proof param (like `p682` `read`)!
       const hasFreeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
@@ -7275,8 +7383,15 @@ type Val is Data:
     }
     try {
       for (const g of model.guards) {
-        const linkCases = model.link?.consumer === g.target ? linkGuardCases(model.link, model) : undefined;
-        const { defCode, proofCode } = emitGuardDefAndProof(g, model.typeByCode, model.ctorByAnTT, fnCallTemplates, guardSet, linkCases);
+        // A direct pair conversion has only the two tag tests. Check this
+        // candidate against the actual guard, not just a reader hint.
+        const linkCases = model.link?.consumer === g.target ? linkGuardCases(model.link, model)
+          : cell?.consumer === g.target ? cell.guardCases
+          : model.erasedPair?.projections.get(g.target)?.guard === g.antt
+            ? [{ pats: g.argCodes.map((_, i) => `+v${i}`), bodyCode: "True{}" }] : undefined;
+        const head = model.headPlan;
+        const bound = head?.decimal && head.loop === g.target ? head.bound : undefined;
+        const { defCode, proofCode } = emitGuardDefAndProof(g, model.typeByCode, model.ctorByAnTT, fnCallTemplates, guardSet, linkCases, bound);
         tableLines.push(defCode);
         guardProofs.push(proofCode);
       }
@@ -7297,6 +7412,10 @@ type Val is Data:
       );
     }
     const names: [string, string][] = [];
+    if (cell) {
+      tableLines.push(cell.table);
+      names.push([cell.consumer, `f_${cell.consumer}`]);
+    }
     const entry = (name: string, prefix: string, argCodes: string[], result: string, body: string, extraCases: string[] = [], when?: string) => {
       const value = `Ok{${result}{}, ${body}}`;
       const finalExpr = when ? `Bool.pick(Val, ${when}, ${value}, Bad{})` : value;
@@ -7337,7 +7456,8 @@ type Val is Data:
     for (const s of model.sizes) entry(s.antt, "s", [s.dataCode], "Num", `size_${s.dataName}(a0)`);
     for (const g of model.guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
     for (const cr of callRecords) {
-      const extra = model.stored?.bind === cr.fnName ? storedCalls(model.stored) : [];
+      const extra = model.stored?.bind === cr.fnName ? model.stored.calls
+        : model.hook?.bind === cr.fnName ? natCalls(model.hook) : [];
       entry(cr.fnName, "k", cr.argCodes, `TC_${cr.fnName}`, `MkCall_${cr.fnName}{${fields(cr.argCodes.length)}}`, extra);
     }
     for (const fe of fnEmitInfo) entry(fe.name, "f", fe.argCodes, fe.resultCode, fe.body, [], fe.when);
@@ -7440,6 +7560,7 @@ type Val is Data:
     // 6. Assemble the unified single-tree proof file EffectsCore.bend!
     const eqRefs = new Set<string>([
       ...(model.stored ? [model.stored.bind] : []),
+      ...(model.hook ? [model.hook.bind] : []),
       ...(model.callback?.kind === "double" ? [model.callback.apply, model.callback.into] : []),
       ...model.fns.map((f) => f.antt),
       ...model.lits.map((l) => l.antt),
@@ -7552,13 +7673,19 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
     // and meaning proofs for every function and dispatch!
     // Callback, closed array and stored bind proofs must cover their own arms without reader hints.
     const application = model.arrayAdder?.application;
-    const coveredArms = model.callback || application || model.stored ? new Set<string>() : new Set<string>(usedByReader);
+    const coveredArms = model.callback || application || model.stored || cell || model.hook
+      ? new Set<string>() : new Set<string>(usedByReader);
     const typedOut = model.types.filter((t) => t.kind === "std").flatMap(typedConstructors);
+    if (cell) typedOut.push(cell.fieldType);
     try {
       out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
       const channelJoin = model.spawnJoin ?? model.directJoin;
       if (channelJoin) out.push(channelJoin.opacity);
-      const proof = model.callback ? callbackProofs(model.callback) : application && applicationProofs(application);
+      if (model.hook && (partition || handleCtx.slots.length || opaqueAnsTypes.size)) {
+        throw new FallbackReason("stored Nat continuation needs a closed table");
+      }
+      const proof = model.hook ? natProofs(model.hook, model, effectFuel(model))
+        : model.callback ? callbackProofs(model.callback) : application && applicationProofs(application);
       if (proof) {
         out.push(...proof.out);
         typedOut.push(...proof.types);
@@ -7622,7 +7749,8 @@ def guard_or_cong(a, b, c, d, pa, pb):
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
     for (const h of model.joins.audit) {
-      if (!usedByReader.has(h.antt)) errors.push({ name: h.antt, reason: "unread auxiliary definition" });
+      const used = model.hook ? checked.includes(h.antt) : usedByReader.has(h.antt);
+      if (!used) errors.push({ name: h.antt, reason: "unread auxiliary definition" });
     }
     for (const [genName, origin] of catalog.generated.entries()) {
       if (!/^(resume|apply|start)\./.test(origin)) continue;
@@ -7640,6 +7768,8 @@ def guard_or_cong(a, b, c, d, pa, pb):
 
     try {
       out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(functions)));
+      if (cell) out.push(cell.bounds);
+      if (model.natShow?.guards) out.push(model.natShow.guards);
       // Diagnose a lost update or capture at its exact guard before the file-wide check.
       for (const af of model.afters.values()) if (af.loopReply) out.push(af.loopReply.guards);
       out.push(...guarded.proofs(partition ? "segment()" : "spec()"));

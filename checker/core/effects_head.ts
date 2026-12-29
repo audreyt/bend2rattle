@@ -4,13 +4,14 @@ import { expr, type Clause, type Expr } from "../antt.ts";
 import type { Catalog } from "../catalog.ts";
 import { arms, cases, reduce, replace, select } from "../clauses.ts";
 import type { CrateModel } from "./effects_core.ts";
+import type { decimalLoop } from "./effects_decimal.ts";
 import { hasEl } from "./spec_common.ts";
 
 type Inputs = Pick<CrateModel, "thenHelpers" | "steps" | "afters" | "fns" | "frames" | "closures">;
 
-/** A print suspends the loop before its tests. Split only when both paths
- * of every test can be exposed from the input, without knowing a reply. */
-export function printedHeadPlan(c: Catalog, model: Inputs) {
+/** Split only when both paths of every test can be exposed from the
+ * input, without knowing a reply. A decimal print comes after the tests. */
+export function printedHeadPlan(c: Catalog, model: Inputs, decimal: ReturnType<typeof decimalLoop>) {
   const { thenHelpers, steps, afters, fns } = model;
   if (model.frames.size || model.closures.size || thenHelpers.length > 4 ||
       !thenHelpers.some(h => h.def.eqs.some(eq => hasEl(eq.r)))) return;
@@ -33,7 +34,7 @@ export function printedHeadPlan(c: Catalog, model: Inputs) {
   if (rows.length !== 2 || !rows.every(r => r.patterns.length === 1 && c.byCtor.get(r.patterns[0]!.head) === def.types[0])) return;
   const cons = rows.find(r => r.patterns[0]!.args.length === 2);
   const nil = rows.find(r => !r.patterns[0]!.args.length);
-  if (!cons || !nil || cons.body.head !== print.ctorAnTT) return;
+  if (!cons || !nil || cons.body.head !== (decimal ? "elim" : print.ctorAnTT)) return;
   const [head, tail] = cons.patterns[0]!.args;
   if (!head || !tail || head.head === tail.head ||
       [head, tail].some(x => x.args.length || x.head === "_" || c.byCtor.has(x.head))) return;
@@ -44,7 +45,7 @@ export function printedHeadPlan(c: Catalog, model: Inputs) {
   // same join. The shared slot must accommodate both, not just the latter.
   const headSlots = new Map<string, Set<number>>();
   let visits = 0, bound = -1;
-  const walk = (term: Expr): boolean => {
+  const walk = (term: Expr, joined = false): boolean => {
     if (++visits > 128) return false;
     const node = reduce(c, term);
     const { head: tag, args } = node;
@@ -52,7 +53,7 @@ export function printedHeadPlan(c: Catalog, model: Inputs) {
     if (joins.has(tag)) {
       const join = c.specs.defs.get(tag);
       seen.add(tag);
-      return !!join && walk(select(c, join, args));
+      return !!join && walk(select(c, join, args), true);
     }
     if (tag === print.ctorAnTT && args.length === 2) {
       const next = reduce(c, args[1]!);
@@ -62,7 +63,11 @@ export function printedHeadPlan(c: Catalog, model: Inputs) {
         if (arg.head === "#head" && !arg.args.length) slots.add(i);
       });
       headSlots.set(next.head, slots);
-      return walk(select(c, resume, [next, expr(`#unit${visits}`)]));
+      const reply = select(c, resume, [next, expr(`#unit${visits}`)]);
+      if (decimal && (reply.head === loop.antt || args[0]?.head === decimal.show)) {
+        if (!joined || args[0]?.head !== decimal.show || reply.head !== loop.antt) return false;
+      }
+      return walk(reply, joined);
     }
     if (tag !== "elim") return false;
     const test = reduce(c, args[0]!);
@@ -71,7 +76,7 @@ export function printedHeadPlan(c: Catalog, model: Inputs) {
         !/^[0-8]$/.test(y.head) || (x.head !== "#head" && !/^\d+$/.test(x.head))) return false;
     if (x.head === "#head") bound = Math.max(bound, Number(y.head));
     const branch = arms(c.specs, node);
-    return branch.type === "Bool" && branch.rows.every(row => walk(row.body));
+    return branch.type === "Bool" && branch.rows.every(row => walk(row.body, joined));
   };
   // '#' cannot occur in AnTT names. Neither a shadowing binder nor a
   // suspended Unit reply can stand for the head or the recursive tail.
@@ -90,5 +95,5 @@ export function printedHeadPlan(c: Catalog, model: Inputs) {
       body: replace(cons.body, env, c.byCtor),
     });
   }
-  return { loop: loop.antt, after, headSlots, rows: split };
+  return { loop: loop.antt, after, headSlots, rows: split, decimal, bound };
 }
