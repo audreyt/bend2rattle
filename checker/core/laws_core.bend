@@ -57,32 +57,65 @@ def is_scon(f: T) -> Bool:
     case Pa{u}: is_scon(u)
     case Nm{s}: str_in(s, ["SCon", "specs.SCon"])
     case _: False{}
-def chars_fit(t: T) -> Bool:
+def law_unwrap(t: T) -> T:
   match t:
-    case Ap{+f, +x}: Bool.and(Bool.or(Bool.not(is_scon(f)), is_char_code(x)), Bool.and(chars_fit(f), chars_fit(x)))
-    case Pa{u}: chars_fit(u)
-    case Op{_, x, y}: Bool.and(chars_fit(x), chars_fit(y))
+    case Pa{u}: law_unwrap(u)
+    case other: other
+def bound_var(t: T) -> String:
+  match t:
+    case Nm{s}: s
+    case _: ""
+def bound_args(f: T, n: T) -> String:
+  match f n:
+    case Ap{Nm{"leb"}, x} Nu{"4294967295"}: bound_var(law_unwrap(x))
+    case _ _: ""
+def bound_lhs(t: T, r: T) -> String:
+  match t r:
+    case Ap{f, n} Nm{"true"}: bound_args(law_unwrap(f), law_unwrap(n))
+    case _ _: ""
+def bound_name(c: Cl) -> String:
+  match c:
+    case CPa{p}: bound_name(p)
+    case CEq{l, r}: bound_lhs(law_unwrap(l), law_unwrap(r))
+    case _: ""
+def char_head(t: T, key: String) -> Bool:
+  match t:
+    case Nm{s}: String.eq(s, key)
+    case u: is_char_code(u)
+def chars_in(t: T, +key: String) -> Bool:
+  match t:
+    case Ap{+f, +x}: Bool.and(Bool.or(Bool.not(is_scon(f)), char_head(law_unwrap(x), key)), Bool.and(chars_in(f, key), chars_in(x, key)))
+    case Pa{u}: chars_in(u, key)
+    case Op{_, x, y}: Bool.and(chars_in(x, key), chars_in(y, key))
+    case Le{name, Some{"ℕ"}, x, u}:
+      Bool.and(chars_in(x, key), chars_in(u, Bool.pick(String, String.eq(name, key), "", key)))
     case Nm{_}: True{}
     case Nu{_}: True{}
     case _: False{}
-def side_reads(+t: T) -> Bool:
-  Bool.and(chars_fit(t), reads(t, Level{1n}, False{}, False{}))
-def claim_reads(c: Cl, +alone: Bool) -> Bool:
+def chars_fit(t: T) -> Bool:
+  chars_in(t, "")
+def side_in(+t: T, key: String) -> Bool:
+  Bool.and(chars_in(t, key), reads(t, Level{1n}, False{}, False{}))
+def side_reads(t: T) -> Bool:
+  side_in(t, "")
+def claim_reads(c: Cl, +alone: Bool, +key: String) -> Bool:
   match c:
-    case CEq{l, r}: Bool.and(side_reads(l), side_reads(r))
-    case CNe{l, r}: Bool.and(side_reads(l), side_reads(r))
-    case COr{a, b}: Bool.and(alone, Bool.and(claim_reads(a, False{}), claim_reads(b, False{})))
-    case CPa{u}: claim_reads(u, True{})
+    case CEq{l, r}: Bool.and(side_in(l, key), side_in(r, key))
+    case CNe{l, r}: Bool.and(side_in(l, key), side_in(r, key))
+    case COr{a, b}: Bool.and(alone, Bool.and(claim_reads(a, False{}, key), claim_reads(b, False{}, key)))
+    case CPa{u}: claim_reads(u, True{}, key)
 def are_names(+xs: List<&2, String>) -> Bool:
   Bool.and(Bool.not(List.is_empty(&2, String, xs)), List.all(&2, String, x => is_name(x), xs))
-def law_reads(l: Law) -> Bool:
+def law_reads(l: Law, +key: String) -> Bool:
   match l:
-    case LClaim{c}: claim_reads(c, True{})
-    case LFor{+vs, ty, rest}: Bool.and(are_names(vs), Bool.and(is_type(ty), law_reads(rest)))
-    case LCond{c, rest}: Bool.and(claim_reads(c, True{}), law_reads(rest))
+    case LClaim{c}: claim_reads(c, True{}, key)
+    case LFor{+vs, ty, rest}: Bool.and(are_names(vs), Bool.and(is_type(ty), law_reads(rest, "")))
+    case LCond{+c, rest}:
+      +v = bound_name(c)
+      Bool.and(claim_reads(c, True{}, key), law_reads(rest, Bool.pick(String, is_name(v), v, key)))
 def is_rt_law(r: RtLaw) -> Bool:
   RtLaw{name, label, body} = r
-  Bool.and(Bool.and(is_name(name), Maybe.default(&2, Bool, Maybe.map(&2, String, Bool, s => is_name(s), label), True{})), law_reads(body))
+  Bool.and(Bool.and(is_name(name), Maybe.default(&2, Bool, Maybe.map(&2, String, Bool, s => is_name(s), label), True{})), law_reads(body, ""))
 
 # --- All of src/laws.rt: notes, imports and laws (after the items of contracts.bend) ---
 # A name that a law uses has to mean what it means in the specification of this crate. So
@@ -265,6 +298,8 @@ def show_tpls(ts: List<&2, String>) -> String:
 type Instance is Data:
   Templates{ts: List<&2, String>}
   StaticArgs{values: List<&2, String>}
+  ErasedNames{index: String, gap: Sep, witness: String}
+  ErasedRefl{digits: String, gap: Sep}
   PickOf{pre: Sep, ty: String}
   ListOf{pre: Sep, shared: Bool, gap: Sep, ty: String}
 def list_quant(shared: Bool) -> String:
@@ -273,6 +308,8 @@ def show_instance(i: Instance) -> String:
   match i:
     case Templates{ts}: show_tpls(ts)
     case StaticArgs{values}: String.append(String.join(values, ", "), ",")
+    case ErasedNames{i, gap, h}: cat([i, ",", show_sep(gap), h, ","])
+    case ErasedRefl{n, gap}: cat([n, "n,", show_sep(gap), "{==},"])
     case PickOf{pre, ty}: cat([show_sep(pre), ty, ","])
     case ListOf{pre, shared, gap, ty}: cat([show_sep(pre), list_quant(shared), ",", show_sep(gap), ty, ","])
 
@@ -280,12 +317,15 @@ def show_instance(i: Instance) -> String:
 type BT is Data:
   BVar{s: String}
   BNat{s: String}
+  BWord{s: String}
   BStr{s: String}
+  BQuoted{spelling: String, value: String}
   BChar{spelling: String, value: Char}
   BSucc{x: BT}
   BCons{h: BT, s1: Sep, s2: Sep, t: BT}
   BAppend{l: BT, s1: Sep, s2: Sep, r: BT}
   BParen{pre: Sep, x: BT, post: Sep}
+  BLet{name: String, value: BT, gap: Sep, body: BT}
   BCon{name: String, args: BT}
   BCall{name: String, inst: Instance, args: BT}
   BList{items: BT}
@@ -297,12 +337,15 @@ def show_bt(t: BT) -> String:
   match t:
     case BVar{s}: s
     case BNat{s}: cat([s, "n"])
+    case BWord{s}: s
     case BStr{s}: cat(["\"", s, "\""])
+    case BQuoted{s, _}: s
     case BChar{s, _}: cat(["'", s, "'"])
     case BSucc{x}: cat(["1n+", show_bt(x)])
     case BCons{h, s1, s2, tl}: cat([show_bt(h), show_sep(s1), "<>", show_sep(s2), show_bt(tl)])
     case BAppend{l, s1, s2, r}: cat([show_bt(l), show_sep(s1), "++", show_sep(s2), show_bt(r)])
     case BParen{pre, x, post}: cat(["(", show_sep(pre), show_bt(x), show_sep(post), ")"])
+    case BLet{name, value, gap, body}: cat(["+", name, " = ", show_bt(value), ";", show_sep(gap), show_bt(body)])
     case BCon{name, args}: cat([name, "{", show_bt(args), "}"])
     case BCall{name, inst, args}: cat([name, "(", show_instance(inst), show_bt(args), ")"])
     case BList{items}: cat(["[", show_bt(items), "]"])
@@ -311,6 +354,7 @@ def show_bt(t: BT) -> String:
     case BTMore{pre, x, rest}: cat([show_sep(pre), show_bt(x), ",", show_bt(rest)])
 
 type BProp is Data:
+  BPLet{name: String, value: BT, body: BProp}
   BPEq{s0: Sep, l: BT, s1: Sep, s2: Sep, r: BT, s3: Sep, s4: Sep, ty: String, s5: Sep}
   BPNe{s0: Sep, l: BT, s1: Sep, s2: Sep, r: BT, s3: Sep, s4: Sep, ty: String, s5: Sep}
   BPAnd{a: BProp, s1: Sep, s2: Sep, b: BProp}
@@ -320,6 +364,7 @@ type BProp is Data:
 
 def show_bprop(p: BProp) -> String:
   match p:
+    case BPLet{name, value, body}: cat(["+", name, " = ", show_bt(value), "\n  ", show_bprop(body)])
     case BPEq{s0, l, s1, s2, r, s3, s4, ty, s5}:
       cat(["{", show_sep(s0), show_bt(l), show_sep(s1), "==", show_sep(s2), show_bt(r), show_sep(s3), ":", show_sep(s4), ty, show_sep(s5), "}"])
     case BPNe{s0, l, s1, s2, r, s3, s4, ty, s5}:
@@ -385,11 +430,6 @@ def spec_line(lines: List<&2, String>, n: Nat) -> String:
     case s <> _ 0n: s
     case _ <> rest 1n+p: spec_line(rest, p)
 
-def are_bend_names(xs: List<&2, String>) -> Bool:
-  match xs:
-    case Nil{}: True{}
-    case x <> r: Bool.and(is_bend_name(x), are_bend_names(r))
-
 # Type text without (), {}, `:`, `->`, `|` or line breaks cannot hide a condition.
 def is_type_rest(s: String) -> Bool:
   match s:
@@ -416,16 +456,12 @@ def static_arg(s: String) -> Bool:
     case SCon{c, r}: static_value(SCon{c, r})
 def instance_reads(name: String, i: Instance) -> Bool:
   match i:
-    case Templates{ts}: Bool.and(Bool.not(String.eq(name, "Bool.pick")), are_bend_names(ts))
+    case Templates{ts}: Bool.and(Bool.not(String.eq(name, "Bool.pick")), List.all(&2, String, x => is_bend_name(x), ts))
     case StaticArgs{+values}: Bool.and(Bool.not(List.is_empty(&2, String, values)), List.all(&2, String, x => static_arg(x), values))
+    case ErasedNames{i, _, h}: Bool.and(is_bend_name(i), is_bend_name(h))
+    case ErasedRefl{n, _}: is_number(n)
     case PickOf{_, ty}: Bool.and(String.eq(name, "Bool.pick"), is_bend_type(ty))
     case ListOf{_, _, _, ty}: Bool.and(String.starts_with(name, "List."), is_bend_type(ty))
-
-def is_plain(s: String) -> Bool:
-  match s:
-    case SNil{}: True{}
-    case SCon{+c, r}:
-      Bool.and(Bool.not(Bool.or(Char.is_eq(c, Chr{34}), Bool.or(Char.is_eq(c, Chr{92}), Char.is_eq(c, Chr{10})))), is_plain(r))
 
 # The spelling includes the escape, not the surrounding single quotes.
 # Recompute it from the value, including optional zero padding in hex.
@@ -462,40 +498,58 @@ def is_infix(t: BT) -> Bool:
     case BAppend{_, _, _, _}: True{}
     case _: False{}
 
+# A bare statement can start a parenthesized body or follow another
+# statement, but cannot be an operand, argument, or initializer.
+def is_term(t: BT) -> Bool:
+  match t:
+    case BLet{_, _, _, _}: False{}
+    case x: Bool.not(are_items(x))
 def is_atom(+t: BT) -> Bool:
-  Bool.not(Bool.or(are_items(t), is_infix(t)))
+  Bool.and(is_term(t), Bool.not(is_infix(t)))
 
+def local_name(+s: String) -> Bool:
+  Bool.and(is_bend_name(s), Bool.not(String.contains(s, ".")))
+
+def plain_char(+c: Char) -> Bool:
+  Bool.not(Bool.or(Char.is_eq(c, '"'), Bool.or(Char.is_eq(c, '\\'), Char.is_eq(c, '\n'))))
 def bt_reads(t: BT) -> Bool:
   match t:
     case BVar{s}: is_bend_name(s)
     case BNat{s}: is_number(s)
-    case BStr{s}: is_plain(s)
+    case BWord{+s}: Bool.and(is_number(s), Nat.is_le(String.length(s), 10n))
+    case BStr{s}: List.all(&2, Char, c => plain_char(c), String.to_list(s))
+    case BQuoted{s, v}: String.eq(s, String.quote(v))
     case BChar{s, c}: char_spelling(s, c)
     case BSucc{+x}: Bool.and(is_atom(x), bt_reads(x))
-    case BCons{+h, _, _, +tl}: Bool.and(Bool.and(is_atom(h), bt_reads(h)), Bool.and(Bool.not(are_items(tl)), bt_reads(tl)))
-    case BAppend{+l, _, _, +r}: Bool.and(Bool.and(is_atom(l), bt_reads(l)), Bool.and(Bool.not(are_items(r)), bt_reads(r)))
+    case BCons{+h, _, _, +tl}: Bool.and(Bool.and(is_atom(h), bt_reads(h)), Bool.and(is_term(tl), bt_reads(tl)))
+    case BAppend{+l, _, _, +r}: Bool.and(Bool.and(is_atom(l), bt_reads(l)), Bool.and(is_term(r), bt_reads(r)))
     case BParen{_, +x, _}: Bool.and(Bool.not(are_items(x)), bt_reads(x))
+    case BLet{name, +value, _, +body}:
+      Bool.and(local_name(name), Bool.and(Bool.and(is_term(value), bt_reads(value)), Bool.and(Bool.not(are_items(body)), bt_reads(body))))
     case BCon{name, +args}: Bool.and(is_bend_name(name), Bool.and(are_items(args), bt_reads(args)))
     case BCall{+name, inst, +args}: Bool.and(Bool.and(is_bend_name(name), instance_reads(name, inst)), Bool.and(are_items(args), bt_reads(args)))
     case BList{+items}: Bool.and(are_items(items), bt_reads(items))
     case BTNil{}: True{}
-    case BTOne{_, +x}: Bool.and(Bool.not(are_items(x)), bt_reads(x))
+    case BTOne{_, +x}: Bool.and(is_term(x), bt_reads(x))
     case BTMore{_, +x, +rest}:
-      Bool.and(Bool.and(Bool.not(are_items(x)), bt_reads(x)),
+      Bool.and(Bool.and(is_term(x), bt_reads(x)),
       Bool.and(Bool.and(are_items(rest), Bool.not(is_empty(rest))), bt_reads(rest)))
 
 def is_operand(p: BProp) -> Bool:
   match p:
+    case BPLet{_, _, _}: False{}
     case BPAnd{_, _, _, _}: False{}
     case BPOrBar{_, _, _, _}: False{}
     case _: True{}
 
 def bprop_reads(p: BProp) -> Bool:
   match p:
+    case BPLet{name, +value, body}:
+      Bool.and(local_name(name), Bool.and(Bool.and(is_term(value), bt_reads(value)), bprop_reads(body)))
     case BPEq{_, +l, _, _, +r, _, _, ty, _}:
-      Bool.and(is_bend_type(ty), Bool.and(Bool.and(Bool.not(are_items(l)), bt_reads(l)), Bool.and(Bool.not(are_items(r)), bt_reads(r))))
+      Bool.and(is_bend_type(ty), Bool.and(Bool.and(is_term(l), bt_reads(l)), Bool.and(is_term(r), bt_reads(r))))
     case BPNe{_, +l, _, _, +r, _, _, ty, _}:
-      Bool.and(is_bend_type(ty), Bool.and(Bool.and(Bool.not(are_items(l)), bt_reads(l)), Bool.and(Bool.not(are_items(r)), bt_reads(r))))
+      Bool.and(is_bend_type(ty), Bool.and(Bool.and(is_term(l), bt_reads(l)), Bool.and(is_term(r), bt_reads(r))))
     case BPAnd{+a, _, _, b}: Bool.and(is_operand(a), Bool.and(bprop_reads(a), bprop_reads(b)))
     case BPOrBar{+a, _, _, b}: Bool.and(is_operand(a), Bool.and(bprop_reads(a), bprop_reads(b)))
     case BPOrCall{a, _, b}: Bool.and(bprop_reads(a), bprop_reads(b))
@@ -558,13 +612,24 @@ def digits(s: String, acc: Nat) -> Nat:
 # Without an entry, the ordinary decimal interpreter still applies.
 type LawNat is Data:
   LawNat{text: String, value: Nat, -meaning: {digits(text, 0n) == value : Nat}}
+type LawWord is Data:
+  LawWord{text: String, value: U32, -meaning: {digits(text, 0n) == U32.to_nat(value) : Nat}}
 
 # --- What src/laws.rt says ---
 
-# Ch represents literal values, never the domain of a target binder.
+# Neither Ch nor W32 is the domain of a target binder.
 def char_type() -> {El(real_ops(), Ch{}) == Char : Type}: {==}
 def char_source() -> {bend_type_of("Char") == Ch{} : Ty}: {==}
 def char_binder() -> {rt_type_of("ℕ") == Num{} : Ty}: {==}
+def word_type() -> {El(real_ops(), W32{}) == U32 : Type}: {==}
+def word_source() -> {bend_type_of("U32") == W32{} : Ty}: {==}
+def word_target() -> {ty_name(W32{}) == "ℕ" : String}: {==}
+
+def law_word(-ops: Ops, +s: String, ws: List<&2, LawWord>) -> Val<Ty, El(ops)>:
+  match ws:
+    case Nil{}: bad(ops)
+    case LawWord{text, x, _} <> rest:
+      Bool.pick(Val<Ty, El(ops)>, String.eq(s, text), Val{W32{}, x}, law_word(ops, s, rest))
 
 def law_digits(+s: String, ns: List<&2, LawNat>) -> Nat:
   match ns:
@@ -585,15 +650,37 @@ def rt_char(-ops: Ops, t: T) -> Val<Ty, El(ops)>:
     case Nu{+s}: Bool.pick(Val<Ty, El(ops)>, is_char_code(Nu{s}), Val{Ch{}, B.char_from_bin(B.dec_to_bin(s))}, bad(ops))
     case _: bad(ops)
 
+def rt_arg(-ops: Ops, head: Bool, t: T, v: Val<Ty, El(ops)>) -> Val<Ty, El(ops)>:
+  match head t:
+    case False{} _: v
+    case True{} Nm{_}: v
+    case True{} u: rt_char(ops, u)
+def rt_digits(-ops: Ops, +s: String) -> Val<Ty, El(ops)>:
+  Bool.pick(Val<Ty, El(ops)>, direct_word(), law_word(ops, s, law_words()),
+    Bool.pick(Val<Ty, El(ops)>, direct_char(), rt_char(ops, Nu{s}), mk_num(ops, law_digits(s, law_nats()))))
+
+# Inspect the initializer even if the body ignores the local. Pass the
+# affine continuation to just one branch; a type error is not a binding.
+def rt_local(-ops: Ops, v: Val<Ty, El(ops)>,
+  body: Val<Ty, El(ops)> -> (Val<Ty, El(ops)> -> Type) -> Type,
+  k: Val<Ty, El(ops)> -> Type) -> Type:
+  match v:
+    case Val{Num{}, n}: body(Val{Num{}, n}, k)
+    case _: k(bad(ops))
+
 def eval_rt(+ops: Ops, t: T, +env: List<&2, Bind<Ty, El(ops)>>, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type) -> Type:
   match t xs:
     case Nm{+s} +xs: eval_name(ops, look_env(Ty, El(ops), env, s), s, xs, k)
-    case Nu{+s} Nil{}: k(Bool.pick(Val<Ty, El(ops)>, direct_char(), rt_char(ops, Nu{s}), mk_num(ops, law_digits(s, law_nats()))))
+    case Nu{s} Nil{}: k(rt_digits(ops, s))
     case Ap{+f, +x} +xs: eval_rt(ops, x, env, Nil{}, vx =>
-      eval_rt(ops, f, env, Bool.pick(Val<Ty, El(ops)>, is_scon(f), rt_char(ops, x), vx) <> xs, k))
+      eval_rt(ops, f, env, rt_arg(ops, is_scon(f), law_unwrap(x), vx) <> xs, k))
     case Pa{u} +xs: eval_rt(ops, u, env, xs, k)
     case Op{o, x, y} Nil{}: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, y, env, Nil{}, vy => k(op_val(ops, o, vx, vy))))
+    case Le{name, Some{"ℕ"}, x, u} Nil{}:
+      eval_rt(ops, x, env, Nil{}, vx =>
+        rt_local(ops, vx, v => next => eval_rt(ops, u, Bind{name, v} <> env, Nil{}, next), k))
     case _ _: k(bad(ops))
+
 def eval_lit(+ops: Ops, t: T, +xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:
   match t xs:
     case Nm{s} xs: name_val(ops, s, xs)
@@ -617,6 +704,7 @@ type CQ is Data:
   CUser{}
   CErased{}
   CLimit{}
+  CScalar{key: String, char: Bool}
 
 type LBind<-Ty: Data, -El: Ty -> Type> is Data:
   LBind{k: String, v: LV<Val<Ty, El>, B.Bin>}
@@ -723,12 +811,24 @@ def says_lim_cl(
           eval_lim(ops, r, lenv, Nil{})))
     case _: bad_prop(loose)
 
-def cond_arrow(qs: List<&2, CQ>, -U: Type, -L: Type, k: List<&2, CQ> -> Type) -> Type:
+# Decode only the named Nat, only inside its own exact range implication.
+# The guard itself still runs over the original Nat through eval_lim.
+def scalar_body(+ops: Ops, loose: Bool, +key: String, char: Bool, m: Maybe<&2, Val<Ty, El(ops)>>,
+  env: List<&2, Bind<Ty, El(ops)>>, k: List<&2, Bind<Ty, El(ops)>> -> Type) -> Type:
+  match m:
+    case Some{Val{Num{}, n}}:
+      k(Bind{key, Bool.pick(Val<Ty, El(ops)>, char, Val{Ch{}, B.char_from_bin(B.nat_to_bin(n))}, Val{W32{}, B.u32_from_bin(B.nat_to_bin(n))})} <> env)
+    case _: bad_prop(loose)
+def cond_arrow(+ops: Ops, +loose: Bool, c: Cl, +env: List<&2, Bind<Ty, El(ops)>>, qs: List<&2, CQ>, -U: Type, -L: Type,
+  k: List<&2, Bind<Ty, El(ops)>> -> List<&2, CQ> -> Type) -> Type:
   match qs:
-    case Nil{}: @h: U -> k(Nil{})
-    case CUser{} <> more: @h: U -> k(more)
-    case CErased{} <> more: @-h: U -> k(more)
-    case CLimit{} <> more: @-h: L -> k(more)
+    case Nil{}: @h: U -> k(env, Nil{})
+    case CUser{} <> more: @h: U -> k(env, more)
+    case CErased{} <> more: @-h: U -> k(env, more)
+    case CLimit{} <> more: @-h: L -> k(env, more)
+    case CScalar{+key, char} <> more:
+      guard_prop(Bool.and(is_name(key), String.eq(key, bound_name(c))), loose,
+        @-h: L -> scalar_body(ops, loose, key, char, look_env(Ty, El(ops), env, key), env, e => k(e, more)))
 
 def rt_ty_ok(+ty: String) -> Bool:
   +t = rt_type_of(ty)
@@ -739,8 +839,8 @@ def says_law(+ops: Ops, +loose: Bool, l: Law, +env: List<&2, Bind<Ty, El(ops)>>,
     case LClaim{c}: says_cl(ops, loose, c, env)
     case LFor{vs, +ty, rest}: guard_prop(rt_ty_ok(ty), loose, bind_vars(ops, vs, rt_type_of(ty), env, e => says_law(ops, loose, rest, e, qs)))
     case LCond{+c, rest}:
-      cond_arrow(qs, says_cl(ops, Bool.not(loose), c, env), says_lim_cl(ops, Bool.not(loose), c, env),
-        q => says_law(ops, loose, rest, env, q))
+      cond_arrow(ops, loose, c, env, qs, says_cl(ops, Bool.not(loose), c, env), says_lim_cl(ops, Bool.not(loose), c, env),
+        e => q => says_law(ops, loose, rest, e, q))
 def says_rt(+ops: Ops, r: RtLaw, qs: List<&2, CQ>, loose: Bool) -> Type:
   RtLaw{_, _, body} = r
   says_law(ops, loose, body, Nil{}, qs)
@@ -751,14 +851,16 @@ def one_val(-ops: Ops, vs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:
   match vs:
     case Con{v, Nil{}}: v
     case _: bad(ops)
-def tpl_key(ts: List<&2, String>) -> String:
-  match ts:
-    case Nil{}: ""
-    case t <> r: cat(["~", t, tpl_key(r)])
+def local_ok(-ops: Ops, v: Val<Ty, El(ops)>) -> Bool:
+  match v:
+    case Val{t, _}: Bool.not(is_bad(t))
 def instance_key(i: Instance) -> String:
   match i:
-    case Templates{ts}: tpl_key(ts)
+    case Templates{ts}: List.foldr(&2, String, String, t => r => cat(["~", t, r]), ts, "")
     case StaticArgs{values}: String.append("#", String.join(values, "#"))
+    # Only a proved index-independent operation gets this key. Keep the law's guard.
+    case ErasedNames{_, _, _}: "#-"
+    case ErasedRefl{_, _}: "#-"
     case PickOf{_, ty}: cat(["#", ty_name(bend_type_of(ty))])
     case ListOf{_, shared, _, ty}: cat(["#", list_quant(shared), "#", ty_name(bend_type_of(ty))])
 # Closed numerals are literals. Otherwise use the abstract addition at
@@ -792,30 +894,39 @@ def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>, +ts: List<&2, T
   match t:
     case BVar{+s}: [Maybe.default(&2, Val<Ty, El(ops)>, look_env(Ty, El(ops), env, s), bad(ops))]
     case BNat{s}: [mk_num(ops, law_digits(s, law_nats()))]
+    case BWord{s}: [law_word(ops, s, law_words())]
     case BStr{s}: [bend_str(ops, s)]
+    case BQuoted{_, v}: [bend_str(ops, v)]
     case BChar{_, c}: [Val{Ch{}, c}]
     case BSucc{+x}: [bend_succ(ops, numeral(x), one_val(ops, eval_bt(ops, x, env, [Num{}])))]
     case BCons{h, _, _, tl}:
       +ty = expected(ts)
-      [bend_ctr(ops, ty, "Con", [one_val(ops, eval_bt(ops, h, env, bend_fields(ty, "Con"))), one_val(ops, eval_bt(ops, tl, env, [ty]))])]
+      [bend_ctr(ops, ty, "Con", [one_val(ops, eval_bt(ops, h, env, ctor_field_types(ty, "Con"))), one_val(ops, eval_bt(ops, tl, env, [ty]))])]
     case BAppend{l, _, _, r}:
       +params = bend_params("String.append")
       [bend_call(ops, "String.append", [one_val(ops, eval_bt(ops, l, env, params)), one_val(ops, eval_bt(ops, r, env, List.tail(&2, Ty, params)))])]
     case BParen{_, x, _}: eval_bt(ops, x, env, ts)
+    case BLet{name, value, _, body}:
+      +v = one_val(ops, eval_bt(ops, value, env, Nil{}))
+      Bool.pick(List<&2, Val<Ty, El(ops)>>, local_ok(ops, v),
+        eval_bt(ops, body, Bind{name, v} <> env, ts), [bad(ops)])
     case BCon{+name, args}:
       +ty = expected(ts)
-      [bend_ctr(ops, ty, name, eval_bt(ops, args, env, bend_fields(ty, name)))]
+      [bend_ctr(ops, ty, name, eval_bt(ops, args, env, ctor_field_types(ty, name)))]
     case BCall{name, inst, args}:
       +key = String.append(name, instance_key(inst))
       [bend_call(ops, key, eval_bt(ops, args, env, bend_params(key)))]
     case BList{+items}:
       +ty = expected(ts)
-      [bend_list(ops, ty, eval_bt(ops, items, env, item_types(items, expected(bend_fields(ty, "Con")))))]
+      [bend_list(ops, ty, eval_bt(ops, items, env, item_types(items, expected(ctor_field_types(ty, "Con")))))]
     case BTNil{}: Nil{}
     case BTOne{_, x}: [one_val(ops, eval_bt(ops, x, env, ts))]
     case BTMore{_, x, rest}: one_val(ops, eval_bt(ops, x, env, ts)) <> eval_bt(ops, rest, env, List.tail(&2, Ty, ts))
 def says_bprop(+ops: Ops, +loose: Bool, p: BProp, +env: List<&2, Bind<Ty, El(ops)>>) -> Type:
   match p:
+    case BPLet{name, value, body}:
+      +v = one_val(ops, eval_bt(ops, value, env, Nil{}))
+      guard_prop(local_ok(ops, v), loose, says_bprop(ops, loose, body, Bind{name, v} <> env))
     case BPEq{_, l, _, _, r, _, _, ty, _}:
       +t = bend_type_of(ty)
       same_val_at(ops, loose, t, one_val(ops, eval_bt(ops, l, env, [t])), one_val(ops, eval_bt(ops, r, env, [t])))
@@ -861,11 +972,15 @@ def field_ty_go(+ops: Ops, is_rec: Bool, R: Type, +ty: Ty) -> Type:
   match is_rec:
     case True{}: R
     case False{}: El(ops, ty)
+# Word-only products store decoded fields. This never changes rt_type_of
+# for a quantifier; the source and target constructor tables check the tags.
+def field_code(+f: String) -> Ty:
+  Bool.pick(Ty, Bool.and(direct_word(), String.eq(f, "ℕ")), W32{}, rt_type_of(f))
 def ctor_alg(+ops: Ops, +dname: String, R: Type, fs: List<&2, String>) -> Type:
   match fs:
     case Nil{}: R
     case +f <> rest:
-      @-x: field_ty_go(ops, String.eq(f, dname), R, rt_type_of(f)) -> ctor_alg(ops, dname, R, rest)
+      @-x: field_ty_go(ops, String.eq(f, dname), R, field_code(f)) -> ctor_alg(ops, dname, R, rest)
 def data_algs(+ops: Ops, +dname: String, R: Type, cs: List<&2, CtorDecl>) -> Data:
   match cs:
     case Nil{}: AlgNil
@@ -875,13 +990,13 @@ def ctor_step_go(+ops: Ops, +dname: String, +ty: Ty, R: Type,
   -f: @x: El(ops, ty) -> Boxed<R>,
   +fn: String, rest: List<&2, String>,
   is_rec: Bool,
-  -a: @-x: field_ty_go(ops, is_rec, R, rt_type_of(fn)) -> ctor_alg(ops, dname, R, rest),
-  -c: @-x: field_ty_go(ops, is_rec, El(ops, ty), rt_type_of(fn)) -> ctor_alg(ops, dname, El(ops, ty), rest)) -> Type:
+  -a: @-x: field_ty_go(ops, is_rec, R, field_code(fn)) -> ctor_alg(ops, dname, R, rest),
+  -c: @-x: field_ty_go(ops, is_rec, El(ops, ty), field_code(fn)) -> ctor_alg(ops, dname, El(ops, ty), rest)) -> Type:
   match is_rec a c:
     case True{} a c:
       @x: El(ops, ty) -> bind_box(R, f(x), r => ctor_step(ops, dname, ty, R, f, rest, a(r), c(x)))
     case False{} a c:
-      @x: El(ops, rt_type_of(fn)) -> ctor_step(ops, dname, ty, R, f, rest, a(x), c(x))
+      @x: El(ops, field_code(fn)) -> ctor_step(ops, dname, ty, R, f, rest, a(x), c(x))
 def ctor_step(+ops: Ops, +dname: String, +ty: Ty, R: Type,
   -f: @x: El(ops, ty) -> Boxed<R>,
   fs: List<&2, String>,
@@ -905,7 +1020,7 @@ def data_ctors_of(m: Maybe<&2, DataDecl>) -> List<&2, CtorDecl>:
     case None{}: Nil{}
     case Some{DataDecl{_, cs}}: cs
 def field_name_ok(+dname: String, +f: String) -> Bool:
-  +t = rt_type_of(f)
+  +t = field_code(f)
   Bool.or(String.eq(f, dname), Bool.and(Bool.not(is_bad(t)), Bool.and(Bool.not(is_pr(t)), String.eq(f, ty_name(t)))))
 def ctor_fields_ok(+dname: String, fs: List<&2, String>) -> Bool:
   match fs:

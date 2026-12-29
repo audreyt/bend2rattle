@@ -1040,6 +1040,10 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
           report.unread.push({ name: `law ${fb.name}`, reason: "Rattle does not state this law" });
           continue;
         }
+        if (statement.hasLet) {
+          report.unread.push({ name: `law ${fb.name}`, reason: `target let requires the law core: ${fb.reason}` });
+          continue;
+        }
         progress?.(`law ${fb.name} (reader)`);
         (report.fallback ??= []).push({ name: `law ${fb.name}`, reason: fb.reason });
         try {

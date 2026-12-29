@@ -1,3 +1,4 @@
+// not Bend: b2r schedules bounded proof tables; Bend checks the proposed bits.
 import { FallbackReason } from "./spec_common.ts";
 
 // A scheduling pass, not an interpretation. Both syntax trees retain the
@@ -5,6 +6,20 @@ import { FallbackReason } from "./spec_common.ts";
 const STEP = 2048;
 const MAX = 1_048_576; // At most 512 full pages, as in the spec bridge.
 const MAX_ENTRIES = 32; // Bound both generated evidence and lookup depth.
+
+// Only for a word-only table. Guards have their own binary interpreter.
+// Never splice an out-of-range token as a native literal. Even for those
+// inputs propose the low word, so the *full* bit equality has to fail.
+export function lawWordProofs(tokens: Iterable<string>) {
+  const words = new Set<string>();
+  for (const s of tokens) {
+    if (!/^\d{1,10}$/.test(s)) throw new FallbackReason("word exceeds decimal proof width");
+    words.add(s);
+    if (words.size > MAX_ENTRIES) throw new FallbackReason("too many word literals in law table");
+  }
+  const entries = [...words].map(s => `law_word_entry("${s}", B.u32_from_bin(B.dec_to_bin("${s}")), {==})`);
+  return `def law_words() -> List<&2, LawWord>:\n  [${entries.join(", ")}]\n`;
+}
 
 export function lawNumerals(bend: string, target: string): readonly number[] {
   const values = new Set<number>();

@@ -1,3 +1,4 @@
+// not Bend: this test driver mutates generated files and replays them with Bend.
 import { afterAll, describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -624,6 +625,7 @@ law kept:
         rejected = true;
       }
       expect(rejected, `expected Bend to reject forged LawsCore.bend (${label})`).toBe(true);
+      return forgedPath;
     };
 
     // 1. Forge lim_b2r_in_Text to ignore spec bound (returns True{} while spec checks 4294967295): mean_lim fails!
@@ -632,12 +634,17 @@ law kept:
       'Bool.and(B.bin_is_le(B.u32_to_bin(v0), B.dec_to_bin("4294967295")), lim_b2r_in_Text(v1))',
       "True{}",
     );
-    // 2. Forge spec equation AST to 4294967294: text_lim and mean_lim fail!
-    await checkTampered(
+    // 2. Mutate the actual SCon limit, not the earlier Nu pattern that
+    // recognizes a character bound in the generic law interpreter.
+    const cap = 'Ap{Ap{Nm{"leb"}, Pa{Nm{"v0"}}}, Pa{Nu{"4294967295"}}}';
+    expect(honest.split(cap)).toHaveLength(2);
+    const forgedLimit = await checkTampered(
       "forged_spec_const",
-      'Nu{"4294967295"}',
-      'Nu{"4294967294"}',
+      cap,
+      cap.replace("4294967295", "4294967294"),
     );
+    await expect(new Source(engine, coreStringCrate.kernel, coreStringCrate.laws).checkFile(forgedLimit))
+      .rejects.toThrow(/Location: text_lim_b2r_in_Text_1\b/);
     // 3. Forge CLimit on a constant-true `leb 0 7 ≡ true` in rt_str_keep: has_bound_var rejects!
     await checkTampered(
       "const_limit",

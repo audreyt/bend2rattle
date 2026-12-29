@@ -1,3 +1,4 @@
+// not Bend: resolve crate imports and lexical names; only the Bend core checks annotated law lets.
 import { expr, isImport, MODEL_IMPORTS, parseLaw, typeArguments, typeHead, type Claim, type Data, type Definition, type Expr, type Specs, type Statement } from "./antt.ts";
 import { crateName } from "./crate.ts";
 import { reject } from "./source.ts";
@@ -355,18 +356,22 @@ export function links(text: string, kernel: string) {
   return { rows, effects, guarded, signatures, models, adtFields, adts, check };
 }
 
+// The legacy Expr omits let annotations. Never send such a statement to
+// the legacy reader: the core re-parses the complete contract as a T.
+type ResolvedLaw = Statement & { readonly hasLet: boolean };
+
 /**
  * The laws as Rattle proves them, by their names in LAWS.bend. Each is a function without a
  * body, and its contract is the law. A name of the specs is imported, or written with `specs.`.
  */
-export function lawStatements(manifest: string, specs: Specs, read: (path: string) => string): Map<string, Statement> {
+export function lawStatements(manifest: string, specs: Specs, read: (path: string) => string): Map<string, ResolvedLaw> {
   const { laws = [] }: { laws?: { name: string; placement: string; rattle_fn: string }[] } = JSON.parse(manifest);
   const crate = crateName(manifest, read);
   const known = new Set([...specs.defs.keys(), ...(specs.predicates?.keys() ?? []), ...[...specs.data].flatMap(([type, tags]) => ["Bool", "ℕ"].includes(type) ? [] : [type, ...tags.keys()])]);
-  const files = new Map<string, Map<string, Statement>>();
+  const files = new Map<string, Map<string, ResolvedLaw>>();
   const load = (path: string) => {
     const imported = new Set<string>();
-    const found = new Map<string, Statement>();
+    const found = new Map<string, ResolvedLaw>();
     for (const item of items(read(path))) {
       const [, name, body] = LAW.exec(item) ?? [];
       const [, line] = /^ghost \{ (.+) \};$/.exec(item) ?? [];
@@ -384,7 +389,7 @@ export function lawStatements(manifest: string, specs: Specs, read: (path: strin
   // unlisted laws cannot sit outside manifest.laws unchecked.
   files.set("src/kernel.rt", load("src/kernel.rt"));
   if (/\bpub mod laws;/.test(items(read("src/lib.rt")).join(" "))) files.set("src/laws.rt", load("src/laws.rt"));
-  const result = new Map<string, Statement>();
+  const result = new Map<string, ResolvedLaw>();
   for (const { name, placement, rattle_fn } of laws) {
     if (result.has(name)) reject(`duplicate law ${name}`);
     const module = placement === "laws_module";
@@ -401,9 +406,10 @@ export function lawStatements(manifest: string, specs: Specs, read: (path: strin
 }
 
 // Keep a variable of the law apart from a function with the same name.
-function resolve({ given, says }: Statement, known: ReadonlySet<string>, imported: ReadonlySet<string>): Statement {
+function resolve({ given, says }: Statement, known: ReadonlySet<string>, imported: ReadonlySet<string>): ResolvedLaw {
   const variables = new Set<string>();
   const typeVars = new Set<string>();
+  let hasLet = false;
   const name = (text: string) => {
     if (text.startsWith("specs.")) return text.slice(6);
     if (known.has(text) && !imported.has(text)) reject(`${text} is not imported`);
@@ -415,7 +421,20 @@ function resolve({ given, says }: Statement, known: ReadonlySet<string>, importe
       typeVars.has(tok) ? tok : name(tok));
   };
   const term = (e: Expr): Expr => {
-    if (e.head === "let" || e.head === "elim") reject("a law with a let or a case split");
+    if (e.head === "elim") reject("a law with a case split");
+    if (e.head === "let") {
+      hasLet = true;
+      const [binder, value, body] = e.args;
+      const key = binder!.head;
+      if (!/^[A-Za-z]\w*$/.test(key) || variables.has(key) || typeVars.has(key) || known.has(key) || imported.has(key)) {
+        reject(`ambiguous law local ${key}`);
+      }
+      const init = term(value!);
+      variables.add(key);
+      const rest = term(body!);
+      variables.delete(key);
+      return expr("let", expr(`law.${key}`), init, rest);
+    }
     return expr(variables.has(e.head) ? `law.${e.head}` : typeVars.has(e.head) ? e.head : name(e.head), ...e.args.map(term));
   };
   const claim = (c: Claim): Claim => {
@@ -441,5 +460,6 @@ function resolve({ given, says }: Statement, known: ReadonlySet<string>, importe
     variables.add(g.name);
     return { name: g.name, type: typeExpr(g.type) };
   });
-  return { given: read, says: claim(says) };
+  const conclusion = claim(says);
+  return { given: read, says: conclusion, hasLet };
 }

@@ -29,7 +29,8 @@ export function bendConstructors(constructors: Iterable<Constructor>, kernelPref
     if (c.args.length) fields.push(`    case ${pat}: ${typeList(c.args)}`);
     values.push(`    case ${pat} ${listPat(c.args)}: Val{${c.ret}{}, ${c.bname}{${fieldsS(c.args.length)}}}`);
   }
-  return `def bend_fields(ty: Ty, s: String) -> List<&2, Ty>:
+  // Keep the lookup outside the bend_<law> namespace (e.g. law fields).
+  return `def ctor_field_types(ty: Ty, s: String) -> List<&2, Ty>:
   match ty s:
 ${fields.join("\n")}
     case _ _: Nil{}

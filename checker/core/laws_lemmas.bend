@@ -1,5 +1,23 @@
 # Lemmas for the laws. Bend checks them, so nobody has to trust them.
 
+law lawlocal_scope:
+  for +ops: Ops
+  for a: Nat
+  for b: Nat
+  for k: Val<Ty, El(ops)> -> Type
+  {eval_rt(ops, Pa{Le{"x", Some{"ℕ"}, Nm{"a"}, Le{"y", Some{"ℕ"}, Nm{"b"}, Nm{"x"}}}},
+    [Bind{"a", mk_num(ops, a)}, Bind{"b", mk_num(ops, b)}], Nil{}, k) == k(mk_num(ops, a)) : Type}
+def lawlocal_scope(ops, a, b, k):
+  {==}
+
+law lawlocal_dead_type:
+  for +ops: Ops
+  for k: Val<Ty, El(ops)> -> Type
+  {eval_rt(ops, Pa{Le{"x", Some{"ℕ"}, Nm{"b"}, Nm{"a"}}},
+    [Bind{"b", Val{Boo{}, True{}}}, Bind{"a", mk_num(ops, 0n)}], Nil{}, k) == k(bad(ops)) : Type}
+def lawlocal_dead_type(ops, k):
+  {==}
+
 law succ:
   for n: Nat
   {Nat.add(n, 1n) == 1n+n : Nat}

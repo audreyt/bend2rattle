@@ -239,6 +239,13 @@ export function checkLawsProof(
   if (tyDecl?.$ !== "ADT") reject("missing Ty");
   for (const c of tyDecl.c) {
     if (["Bad", "Num", "Boo"].includes(c.k)) continue;
+    if (c.k === "W32") {
+      if (showType("word_type") !== "{El(real_ops, W32{}) == U32 : Type}" ||
+          showType("word_source") !== '{bend_type_of("U32") == W32{} : Ty}' ||
+          showType("word_target") !== '{ty_name(W32{}) == "ℕ" : String}' ||
+          showType("char_binder") !== '{rt_type_of("ℕ") == Num{} : Ty}') reject("bad U32 correspondence");
+      continue;
+    }
     if (c.k === "Ch") {
       if (showType("char_type") !== "{El(real_ops, Ch{}) == Char : Type}" ||
           showType("char_source") !== '{bend_type_of("Char") == Ch{} : Ty}' ||

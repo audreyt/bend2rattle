@@ -1,3 +1,4 @@
+// not Bend: drive the real b2r translator and mutate emitted contracts or proof copies for Bend to reject.
 import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,6 +67,79 @@ function example(name: string, input: Example) {
     }
   }, 60_000);
 }
+
+example("lawlocal: sequential shared terms under an addition", {
+  kernel: `def framed(+n: Nat) -> Nat:
+  Nat.add(1n, Nat.mul(2n, Nat.add(1n+n, 1n+n)))`,
+  laws: `  for +n: Nat
+  {R.framed(n) == Nat.add(1n,
+    (+piece = Nat.add(1n, n);
+     +pair = Nat.add(piece, piece);
+     Nat.add(pair, pair))) : Nat}`,
+  mutations: [
+    // At n = 0 the honest value is 5, not 9 or 3.
+    ["wrong initializer", "1 + n", "2 + n"],
+    ["outer input instead of second local", "b2r_local5 + b2r_local5", "b2r_local5 + n"],
+    ["ill-typed unused initializer", "let b2r_local4 : ℕ", "let unused : ℕ = false in let b2r_local4 : ℕ"],
+  ],
+});
+
+example("lawlocal: a closed shared string proposition", {
+  kernel: `def echo(s: String) -> String:
+  s`,
+  laws: `  +tag = R.echo("ab")
+  {R.echo(tag) == tag : String}`,
+  mutations: [
+    ["false conclusion", "≡ echo lit_ab", "≢ echo lit_ab"],
+    ["drop an identity call", "echo (echo lit_ab)", "echo lit_ab"],
+  ],
+});
+
+example("lawlocal: a shared string proposition under binders", {
+  kernel: `def choose(s: String, other: String) -> String:
+  match s:
+    case SNil{}: other
+    case SCon{c, rest}: SCon{c, rest}`,
+  laws: `  for s: String
+  for other: String
+  +tag = R.choose(s, "a")
+  {R.choose(tag, other) == tag : String}`,
+  mutations: [
+    ["use the fallback instead of the local", "≡ choose s (SCon 97 SNil)", "≡ other"],
+  ],
+});
+
+const guarded = `def gate(-slot: Nat, -ok: {Nat.is_lt(slot, 3n) == True{} : Bool}, flag: Bool, bit: Bool) -> Bool:
+  match flag:
+    case False{}: False{}
+    case True{}: bit`;
+
+example("an erased index and its witness leave the premise and live order intact", {
+  kernel: guarded,
+  laws: `  for n: Nat
+  for x: Bool
+  for y: Bool
+  for valid: {Nat.is_lt(n, 3n) == True{} : Bool}
+  {R.gate(n, valid, x, y) == Bool.and(x, y) : Bool}`,
+  mutations: [
+    ["change the domain", "ltb n 3", "ltb n 2"],
+    ["false at n=0, x=true, y=false", "gate x y", "gate x true"],
+    ["different call even though and commutes", "gate x y", "gate y x"],
+  ],
+  forgeries: [{
+    edits: [["K.gate(0n, index_witness_gate(), v0, v1)", "K.gate(0n, index_witness_gate(), v1, v0)"]],
+    rejectedAt: /Location:\s+real_index_gate\b/,
+  }],
+});
+
+example("an erased literal with reflexivity still checks the live signal", {
+  kernel: guarded,
+  laws: `  for x: Bool
+  {R.gate(1n, {==}, True{}, x) == x : Bool}`,
+  mutations: [
+    ["false at x=true", "gate true x", "gate false x"],
+  ],
+});
 
 example("different lists and options in the fields of one argument", {
   kernel: `type Inputs is Data:

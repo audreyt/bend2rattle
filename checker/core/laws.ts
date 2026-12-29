@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { parseSpecs, type Claim, type Specs } from "../antt.ts";
 import { Source, type Engine } from "../book.ts";
 import { Catalog, message } from "../catalog.ts";
+import { displayLiteral } from "../literals.ts";
 import { file } from "../pins.ts";
 import { lawItemBodies, lawStatements, links, stripRustCode } from "../contracts.ts";
 import { checkLawHeader, checkLawsProof, crateName, lawOutside, otherLaws, usesFloatBits } from "../crate.ts";
@@ -16,8 +17,8 @@ import { LawImports, staticPrefix } from "./law_imports.ts";
 import { floatInput, floatInputProofs } from "./law_float.ts";
 import { kernelLawsProofs, lawsProofs, specPartsProofs } from "./kernel_items.ts";
 import { bendConstructors, fieldsS, listPat, typeList } from "./law_constructors.ts";
-import { emitInstance, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
-import { lawNumeralProofs, lawNumerals } from "./law_numerals.ts";
+import { emitInstance, indexedOperation, indexedPrefix, listInstance, showInstance, type Instance, type Sep } from "./law_instances.ts";
+import { lawNumeralProofs, lawNumerals, lawWordProofs } from "./law_numerals.ts";
 import { groundLaw, proposition, unchanged, type BProp, type BT } from "./law_transport.ts";
 import { isBendData } from "./spec.ts";
 import {
@@ -247,12 +248,20 @@ function splitTop(text: string, sign: string): string[] {
   return parts.map((p) => p.trim());
 }
 
-function parseRtTerm(text: string): Tree {
-  const known = (t: Tree): boolean => t.k === "Nm" || t.k === "Nu" || (t.k === "Pa" ? known(t.t)
-    : t.k === "Ap" ? known(t.f) && known(t.x) : t.k === "Op" && known(t.x) && known(t.y));
+function parseRtTerm(text: string, lawSide = false): Tree {
+  const known = (t: Tree): boolean => {
+    switch (t.k) {
+      case "Nm": case "Nu": return true;
+      case "Pa": return known(t.t);
+      case "Ap": return known(t.f) && known(t.x);
+      case "Op": return known(t.x) && known(t.y);
+      case "Le": return lawSide && t.ty === "ℕ" && known(t.x) && known(t.t);
+      default: return false;
+    }
+  };
   let tree: Tree;
   try { tree = parseExprTree(text); } catch (e) { return fallback(message(e)); }
-  return known(tree) ? tree : fallback("a let or an elim in a law");
+  return known(tree) ? tree : fallback("unsupported let or elim in a law");
 }
 
 function parseRtClaim(text: string): RtClaim {
@@ -264,7 +273,7 @@ function parseRtClaim(text: string): RtClaim {
   if (more.length) return { tag: "COr", a: parseRtClaim(first!), b: parseRtClaim(more.join(" ⊎ ")) };
   for (const [sign, tag] of [["≡", "CEq"], ["≢", "CNe"]] as const) {
     const [l, r, ...others] = splitTop(text, sign);
-    if (r !== undefined && !others.length) return { tag, l: parseRtTerm(l!), r: parseRtTerm(r) };
+    if (r !== undefined && !others.length) return { tag, l: parseRtTerm(l!, true), r: parseRtTerm(r, true) };
   }
   return fallback("cannot parse AnTT claim");
 }
@@ -272,7 +281,7 @@ function parseRtClaim(text: string): RtClaim {
 function parseRtLaw(name: string, body: string, label?: string): RtLaw {
   const parts = splitTop(oneBlank(body), "→");
   return { name, label, body: parts.slice(0, -1).reduceRight<RtBody>((rest, part) => {
-    if (!part.includes(":")) return { tag: "LCond", c: parseRtClaim(part), rest };
+    if (!part.includes(":") || part.includes("≡") || part.includes("≢")) return { tag: "LCond", c: parseRtClaim(part), rest };
     const binder = /^\(([^():]+) : ([^():\s]+)\)$/.exec(part) ?? fallback("malformed binder");
     return { tag: "LFor", vs: binder[1]!.split(" "), ty: binder[2]!, rest };
   }, { tag: "LClaim", c: parseRtClaim(parts.at(-1)!) }) };
@@ -284,7 +293,8 @@ function showRtTerm(t: Tree): string {
     case "Ap": return `${showRtTerm(t.f)} ${showRtTerm(t.x)}`;
     case "Pa": return `(${showRtTerm(t.t)})`;
     case "Op": return `${showRtTerm(t.x)} ${t.o} ${showRtTerm(t.y)}`;
-    default: return fallback("a let or an elim in a law");
+    case "Le": return `let ${t.v} : ${t.ty} = ${showRtTerm(t.x)} in ${showRtTerm(t.t)}`;
+    default: return fallback("unsupported term in a law");
   }
 }
 
@@ -382,6 +392,21 @@ class BendParser {
     return this.s.slice(start, this.i);
   }
   parseInstance(name: string): Instance {
+    if (indexedPrefix(this.source, name)) {
+      const literal = /^(\d+)n,/.exec(this.s.slice(this.i));
+      if (literal) {
+        this.i += literal[0].length;
+        const gap = this.takeWs();
+        this.expect("{==},");
+        return { tag: "ErasedRefl", digits: literal[1]!, gap };
+      }
+      const index = this.takeIdent();
+      this.expect(",");
+      const gap = this.takeWs();
+      const witness = this.takeIdent();
+      this.expect(",");
+      return { tag: "ErasedNames", index, gap, witness };
+    }
     const prefix = staticPrefix(this.source, name);
     if (prefix.length) {
       const values: string[] = [];
@@ -454,13 +479,34 @@ class BendParser {
     this.i = save;
     return left;
   }
+  parseLocal() {
+    this.expect("+");
+    const name = this.takeIdent();
+    this.expect(" = ");
+    return { name, value: this.parseBt() };
+  }
+  parseGroupedBody(): BT {
+    if (this.peek() !== "+") return this.parseBt();
+    const init = this.parseLocal();
+    this.expect(";");
+    const gap = this.takeWs();
+    return { tag: "BLet", ...init, gap, body: this.parseGroupedBody() };
+  }
+  parseConclusion(): BProp {
+    if (this.peek() !== "+") return this.parseBProp();
+    const init = this.parseLocal();
+    this.expect("\n  ");
+    return { tag: "BPLet", ...init, body: this.parseConclusion() };
+  }
   parseBtAtom(): BT {
     const ch = this.peek();
     if (ch === "(") {
       this.i++;
       const pre = this.takeWs();
-      const x = this.parseBt();
-      if (x.tag !== "BAppend") fallback("expected a grouped append");
+      const x = this.parseGroupedBody();
+      let atom = x;
+      while (atom.tag === "BParen") atom = atom.x;
+      if (x.tag !== "BAppend" && x.tag !== "BLet" && atom.tag !== "BWord") fallback("expected a grouped append or word");
       const post = this.takeWs();
       this.expect(")");
       return { tag: "BParen", pre, x, post };
@@ -473,13 +519,14 @@ class BendParser {
       return { tag: "BChar", s: literal[0] };
     }
     if (ch === '"') {
-      this.i++;
-      const j = this.s.indexOf('"', this.i);
-      if (j < 0) fallback("unterminated Bend string");
-      const val = this.s.slice(this.i, j);
-      if (val.includes("\\") || val.includes("\n")) fallback("escaped Bend string");
-      this.i = j + 1;
-      return { tag: "BStr", s: val };
+      // Splice only a complete token. Bend reads its value and String.quote
+      // must reproduce the entire token, including both delimiters.
+      const literal = /^"(?:[^"\\\n]|\\["\\nrt0])*"/u.exec(this.s.slice(this.i))?.[0];
+      if (!literal) fallback(`unsupported Bend string at ${this.i}`);
+      this.i += literal.length;
+      if (!literal.includes("\\")) return { tag: "BStr", s: literal.slice(1, -1) };
+      if (/[\x00-\x1f\x7f]/.test(literal)) fallback("noncanonical control in escaped Bend string");
+      return { tag: "BQuoted", s: literal };
     }
     if (ch === "[") {
       this.i++;
@@ -495,6 +542,12 @@ class BendParser {
       }
       this.i += nm[0].length;
       return { tag: "BNat", s: nm[1]! };
+    }
+    const word = /^\d{1,11}/.exec(this.s.slice(this.i));
+    if (word) {
+      if (word[0].length > 10) fallback("word exceeds decimal proof width");
+      this.i += word[0].length;
+      return { tag: "BWord", s: word[0] };
     }
     const name = this.takeIdent();
     if (this.peek() === "{") {
@@ -597,7 +650,7 @@ function parseBendLaw(block: string, predNames: ReadonlySet<string>, source: Sou
   const rest = lines.slice(idx).join("\n");
   const p = new BendParser(rest, source);
   const lead = p.takeWs();
-  const prop = p.parseBProp();
+  const prop = p.parseConclusion();
   if (!p.eof()) fallback(`trailing text in Bend conclusion of ${name}`);
   let node: BLaw = { tag: "BLawEnd", lead, prop };
   for (let k = binders.length - 1; k >= 0; k--) {
@@ -611,13 +664,14 @@ function parseBendLaw(block: string, predNames: ReadonlySet<string>, source: Sou
 
 function showBt(t: BT): string {
   switch (t.tag) {
-    case "BVar": return t.s;
+    case "BVar": case "BWord": return t.s;
     case "BNat": return `${t.s}n`;
     case "BStr": return `"${t.s}"`;
-    case "BChar": return t.s;
+    case "BQuoted": case "BChar": return t.s;
     case "BSucc": return `1n+${showBt(t.x)}`;
     case "BCons": case "BAppend": return showBt(t.h) + showSep(t.s1) + (t.tag === "BCons" ? "<>" : "++") + showSep(t.s2) + showBt(t.t);
     case "BParen": return `(${showSep(t.pre)}${showBt(t.x)}${showSep(t.post)})`;
+    case "BLet": return `+${t.name} = ${showBt(t.value)};${showSep(t.gap)}${showBt(t.body)}`;
     case "BCon": return `${t.name}{${showBt(t.args)}}`;
     case "BCall": return `${t.name}(${showInstance(t.inst, showSep)}${showBt(t.args)})`;
     case "BList": return `[${showBt(t.items)}]`;
@@ -629,6 +683,7 @@ function showBt(t: BT): string {
 
 function showBProp(p: BProp): string {
   switch (p.tag) {
+    case "BPLet": return `+${p.name} = ${showBt(p.value)}\n  ${showBProp(p.body)}`;
     case "BPEq": return `{${showSep(p.s0)}${showBt(p.l)}${showSep(p.s1)}==${showSep(p.s2)}${showBt(p.r)}${showSep(p.s3)}:${showSep(p.s4)}${p.ty}${showSep(p.s5)}}`;
     case "BPNe": return `{${showSep(p.s0)}${showBt(p.l)}${showSep(p.s1)}!=${showSep(p.s2)}${showBt(p.r)}${showSep(p.s3)}:${showSep(p.s4)}${p.ty}${showSep(p.s5)}}`;
     case "BPAnd": return showBProp(p.a) + showSep(p.s1) + "&" + showSep(p.s2) + showBProp(p.b);
@@ -652,11 +707,13 @@ function showBendLaw(b: BendLaw): string {
 
 function emitBt(t: BT): string {
   switch (t.tag) {
-    case "BVar": case "BNat": case "BStr": return `${t.tag}{${quote(t.s)}}`;
+    case "BVar": case "BNat": case "BWord": case "BStr": return `${t.tag}{${quote(t.s)}}`;
+    case "BQuoted": return `BQuoted{${quote(t.s)}, ${t.s}}`;
     case "BChar": return `BChar{${quote(t.s.slice(1, -1))}, ${t.s}}`;
     case "BSucc": return `BSucc{${emitBt(t.x)}}`;
     case "BCons": case "BAppend": return `${t.tag}{${emitBt(t.h)}, ${emitSep(t.s1)}, ${emitSep(t.s2)}, ${emitBt(t.t)}}`;
     case "BParen": return `BParen{${emitSep(t.pre)}, ${emitBt(t.x)}, ${emitSep(t.post)}}`;
+    case "BLet": return `BLet{${quote(t.name)}, ${emitBt(t.value)}, ${emitSep(t.gap)}, ${emitBt(t.body)}}`;
     case "BCon": return `BCon{${quote(t.name)}, ${emitBt(t.args)}}`;
     case "BCall": return `BCall{${quote(t.name)}, ${emitInstance(t.inst, emitSep)}, ${emitBt(t.args)}}`;
     case "BList": return `BList{${emitBt(t.items)}}`;
@@ -668,6 +725,7 @@ function emitBt(t: BT): string {
 
 function emitBProp(p: BProp): string {
   switch (p.tag) {
+    case "BPLet": return `BPLet{${quote(p.name)}, ${emitBt(p.value)}, ${emitBProp(p.body)}}`;
     case "BPEq": case "BPNe":
       return `${p.tag}{${emitSep(p.s0)}, ${emitBt(p.l)}, ${emitSep(p.s1)}, ${emitSep(p.s2)}, ${emitBt(p.r)}, ${emitSep(p.s3)}, ${emitSep(p.s4)}, ${quote(p.ty)}, ${emitSep(p.s5)}}`;
     case "BPAnd": case "BPOrBar":
@@ -808,9 +866,15 @@ function extractLawsHelpers(lawsText: string): {
 
 function collectRtNames(body: RtBody, refs: Set<string>, types: Set<string>): void {
   const visitTerm = (t: Tree, bound: ReadonlySet<string>) => {
-    const names = new Set<string>();
-    collectTreeNames(t, names);
-    for (const s of names) if (!bound.has(s) && s !== "[]") refs.add(s);
+    switch (t.k) {
+      case "Nm": if (!bound.has(t.s) && t.s !== "[]") refs.add(t.s); break;
+      case "Nu": break;
+      case "Pa": visitTerm(t.t, bound); break;
+      case "Ap": visitTerm(t.f, bound); visitTerm(t.x, bound); break;
+      case "Op": visitTerm(t.x, bound); visitTerm(t.y, bound); break;
+      case "Le": visitTerm(t.x, bound); visitTerm(t.t, new Set([...bound, t.v])); break;
+      default: fallback("unsupported term in a law");
+    }
   };
   const visitClaim = (c: RtClaim, bound: ReadonlySet<string>) => {
     if (c.tag === "CPa") visitClaim(c.c, bound);
@@ -847,6 +911,7 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
   let floatBinder = false;
   let charLiteral = false;
   let natLiteral = false;
+  let wordLiteral = false;
   let usesGt = false;
   let usesAppend = false;
   const checkQual = (s: string, data = false) => {
@@ -861,6 +926,8 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
       if (!constant && !imported.resolve(t)) checkQual(t.name);
       if (t.name === "Nat.is_gt") usesGt = true;
       switch (t.inst.tag) {
+        case "ErasedRefl": natLiteral = true; break;
+        case "ErasedNames": break;
         case "StaticArgs": break;
         case "Templates":
           for (const ty of t.inst.ts) checkQual(ty);
@@ -885,6 +952,8 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
       visitBt(t.args);
     } else if (t.tag === "BChar") charLiteral = true;
     else if (t.tag === "BNat") natLiteral = true;
+    else if (t.tag === "BWord") wordLiteral = true;
+    else if (t.tag === "BLet") { visitBt(t.value); visitBt(t.body); }
     else if (t.tag === "BSucc" || t.tag === "BParen") visitBt(t.x);
     else if (t.tag === "BCons" || t.tag === "BAppend") {
       usesAppend ||= t.tag === "BAppend";
@@ -897,6 +966,7 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
   };
   const visitProp = (p: BProp) => {
     switch (p.tag) {
+      case "BPLet": visitBt(p.value); visitProp(p.body); break;
       case "BPPred": checkQual(p.name); visitBt(p.args); break;
       case "BPEq": case "BPNe": checkQual(p.ty, true); annotations.add(p.ty); claims.add(p.ty); visitBt(p.l); visitBt(p.r); break;
       case "BPAnd": case "BPOrBar": case "BPOrCall": visitProp(p.a); visitProp(p.b); break;
@@ -905,7 +975,6 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
   const visitLaw = (b: BLaw) => {
     if (b.tag === "BLawEnd") visitProp(b.prop);
     else if (b.tag === "BLawForVal") {
-      if (b.ty === "Char") fallback("the law core reads ℕ as Nat, not Char");
       checkQual(b.ty, true); annotations.add(b.ty); floatBinder ||= b.ty === "F32"; visitLaw(b.rest);
     }
     else { visitProp(b.prop); visitLaw(b.rest); }
@@ -913,7 +982,7 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
   for (const t of trees) visitLaw(t.body);
   const floatInputOnly = floatBinder && claims.size === 1 && claims.has("Bool") && !pickTypes.has("F32") &&
     [...annotations].every(t => t === "F32" || t === "Bool" || t === "Nat");
-  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, usesAppend, floatInputOnly, constants, imported, charLiteral, natLiteral };
+  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, usesAppend, floatInputOnly, constants, imported, charLiteral, natLiteral, wordLiteral };
 }
 
 // ===========================================================================
@@ -1022,11 +1091,87 @@ interface FuncEntry {
 interface LawPair {
   readonly name: string;
   readonly numerals: readonly number[];
+  readonly mode: "ordinary" | "word" | "head";
+  readonly words: readonly string[];
   readonly rt: RtLaw;
   readonly rtLength: number;
   readonly module: boolean;
   readonly bend: BendLaw;
   readonly bendFull: string;
+}
+
+// Select a homogeneous table from the *source*. The target can propose
+// digits but cannot select the interpretation of a binder or a field.
+function scheduleLaw(bend: BendLaw, text: string, rt: RtLaw, kernel: string): Pick<LawPair, "mode" | "words" | "numerals"> {
+  const values: string[] = [];
+  const premises: BProp[] = [];
+  let b = bend.body;
+  while (b.tag === "BLawForVal") {
+    values.push(b.ty);
+    b = b.rest;
+  }
+  while (b.tag === "BLawForProp") {
+    premises.push(b.prop);
+    b = b.rest;
+  }
+  const goal = b.tag === "BLawEnd" && b.prop.tag === "BPEq" ? b.prop : undefined;
+  const head = goal?.ty === "String" && !premises.length && values[0] === "Char" &&
+    values.slice(1).every(t => t === "String");
+  const word = (goal?.ty === "U32" || goal?.ty === "U32 & U32") &&
+    values.every(t => t === "Bool" || t === "U32") && premises.every(p => p.tag === "BPEq" && p.ty === "Bool");
+  const words: string[] = [];
+  let comparison = false;
+  let cons = false;
+  const term = (t: BT): boolean => {
+    switch (t.tag) {
+      case "BWord": words.push(t.s); return word;
+      case "BStr": case "BQuoted": return head;
+      case "BVar": case "BTNil": return true;
+      case "BParen": case "BTOne": return term(t.x);
+      case "BTMore": return term(t.x) && term(t.rest);
+      case "BCon":
+        if (head && t.name === "SCon") cons = true;
+        else if (head ? t.name !== "SNil" : !["Tuple", "True", "False"].includes(t.name)) return false;
+        return term(t.args);
+      case "BCall":
+        if (word && t.name === "U32.is_lt") comparison = true;
+        else if (!(word && t.name === "Bool.pick") && !t.name.startsWith(`${kernel}.`)) return false;
+        return term(t.args);
+      default: return false;
+    }
+  };
+  if ((word || head) && goal && [...premises, goal].every(p => p.tag === "BPEq" && term(p.l) && term(p.r)) &&
+      (words.length || comparison || cons)) {
+    // The first range premises are interpreted by eval_lim. Only schedule
+    // ordinary claim tokens here, including words found solely in a mutant.
+    const visit = (t: Tree, guard: boolean): void => {
+      if (t.k === "Nu") {
+        if (t.s.length > 10) fallback("word exceeds decimal proof width");
+        if (!guard) words.push(t.s);
+      } else if (t.k === "Pa") visit(t.t, guard);
+      else if (t.k === "Ap") { visit(t.f, guard); visit(t.x, guard); }
+      else if (t.k === "Op") { visit(t.x, guard); visit(t.y, guard); }
+      else if (t.k === "Le") { visit(t.x, guard); visit(t.t, guard); }
+    };
+    const claim = (c: RtClaim, guard: boolean): void => {
+      if (c.tag === "CPa") claim(c.c, guard);
+      else if (c.tag === "COr") { claim(c.a, guard); claim(c.b, guard); }
+      else { visit(c.l, guard); visit(c.r, guard); }
+    };
+    let body = rt.body;
+    while (body.tag === "LFor") body = body.rest;
+    for (const ty of values) if ((ty === "U32" || ty === "Char") && body.tag === "LCond") {
+      claim(body.c, true);
+      body = body.rest;
+    }
+    if (head) return { mode: "head", words: [], numerals: lawNumerals(text, showRtBody(body)) };
+    while (body.tag === "LCond") { claim(body.c, false); body = body.rest; }
+    if (body.tag !== "LClaim") reject("value binder after a word premise");
+    claim(body.c, false);
+    return { mode: "word", words, numerals: [] };
+  }
+  if (values.includes("Char")) fallback("the law core reads ℕ as Nat, not Char");
+  return { mode: "ordinary", words: [], numerals: lawNumerals(text, showRtBody(rt.body)) };
 }
 
 function buildLawsCoreSource(
@@ -1048,6 +1193,14 @@ function buildLawsCoreSource(
   limitHelpers: readonly { readonly name: string; readonly clauses: number }[];
 } {
   const { helperDefs, preds, proofRecords } = extractLawsHelpers(lawsText);
+  const mode = lawPairs[0]!.mode;
+  if (lawPairs.some(p => p.mode !== mode)) fallback("different scalar interpretations");
+  const directWord = mode === "word";
+  const binary = mode !== "ordinary";
+  const words = lawWordProofs(lawPairs.flatMap(p => p.words));
+  const prims: typeof ANTT_PRIMS = directWord
+    ? { ...ANTT_PRIMS, ltb: ["U32.is_lt", ["W32", "W32"], "Boo"] }
+    : ANTT_PRIMS;
   const kernelPrefix = `${kernelAlias}.`;
   const stripKernel = (s: string) => (s.startsWith(kernelPrefix) ? s.slice(kernelPrefix.length) : s);
   const toKernelRe = new RegExp(`(?<![\\w.])${kernelAlias}\\.`, "g");
@@ -1076,8 +1229,9 @@ function buildLawsCoreSource(
       }
     }
   }
-  const { tplCalls, annotations, listCalls, pickTypes, usesGt, usesAppend, floatInputOnly, constants, imported, charLiteral, natLiteral } =
+  const { tplCalls, annotations, listCalls, pickTypes, usesGt, usesAppend, floatInputOnly, constants, imported, charLiteral, natLiteral, wordLiteral } =
     collectBendUses(lawPairs.map(p => p.bend), catalog);
+  if (wordLiteral && !directWord) fallback("word outside a homogeneous word law");
   for (const target of constants.targets.keys()) usedNames.add(target);
   for (const target of imported.targets.keys()) usedNames.add(target);
 
@@ -1129,7 +1283,9 @@ function buildLawsCoreSource(
 
   // AnTT drops container quantities. Take them from what this batch uses in
   // Bend: function signatures, law annotations and record fields.
-  const batchTypes = [...signatureTypes(catalog, usedNames), ...[...annotations].map((t) => spellings.get(t) ?? toK(t))];
+  const signatures = [...signatureTypes(catalog, usedNames)];
+  if (mode === "head" && signatures.some(t => t !== "String")) fallback("mixed text head law");
+  const batchTypes = [...signatures, ...[...annotations].map((t) => spellings.get(t) ?? toK(t))];
   const importedData = new Map<string, NonNullable<ReturnType<LawImports["data"]>>>();
   for (const target of neededTypes) {
     const data = imported.data(target);
@@ -1147,10 +1303,15 @@ function buildLawsCoreSource(
   }
   // Outside SCon, ℕ has just one interpretation per table. Split mixed
   // batches rather than turning a Nat literal, binder or field into a Char.
-  const directChar = charLiteral && batchTypes.includes("Char");
+  const directChar = mode === "ordinary" && charLiteral && batchTypes.includes("Char");
   if (directChar && (natLiteral || batchTypes.some(t => /\bNat\b/.test(t)))) fallback("mixed Char and Nat law");
   for (const ty of batchTypes) {
-    if (directChar && ty === "Char") continue;
+    if ((directChar || mode === "head") && ty === "Char") continue;
+    if (directWord) {
+      if (ty === "Bool" || ty === "U32" || ty === "U32 & U32" ||
+          (/^(Pair\(|Sigma<)/.test(ty) && catalog.typeArgs(ty)?.join(",") === "U32,U32")) continue;
+      fallback(`mixed word law: ${ty}`);
+    }
     if (/\b(Char|U32)\b/.test(ty)) fallback(`the law core reads ℕ as Nat, not ${ty}`);
   }
   const containers = containerTypes(catalog, batchTypes);
@@ -1163,10 +1324,11 @@ function buildLawsCoreSource(
     return cand;
   };
 
-  const tyByAntt = new Map<string, string>([["ℕ", "Num"], ["Bool", "Boo"]]);
+  const tyByAntt = new Map<string, string>([["ℕ", directWord ? "W32" : "Num"], ["Bool", "Boo"]]);
   const types = new Map<string, TypeEntry>([
     ["Num", { code: "Num", antt: "ℕ", bend: "Nat", el: "Nat", realEl: "Nat", kind: "builtin" }],
     ["Ch", { code: "Ch", antt: "ℕ", bend: "Char", el: "Char", realEl: "Char", kind: "builtin" }],
+    ["W32", { code: "W32", antt: "ℕ", bend: "U32", el: "U32", realEl: "U32", kind: "builtin" }],
     ["Boo", { code: "Boo", antt: "Bool", bend: "Bool", el: "Bool", realEl: "Bool", kind: "builtin" }],
   ]);
   let textCode: string | undefined;
@@ -1340,8 +1502,9 @@ function buildLawsCoreSource(
   for (const m of specText.matchAll(/^(lit_\w+) = (.*)$/gm)) litEqs.set(m[1]!, m[2]!.trim());
 
   // Classify used specs.defs into string literals, law limit helpers, and functions.
-  const literals = new Map<string, { valStr: string; rhs: string; tree: Tree }>();
+  const literals = new Map<string, { value: string; rhs: string; tree: Tree }>();
   const funcs = new Map<string, FuncEntry>();
+  const indexed = new Map<string, NonNullable<ReturnType<typeof indexedOperation>>>();
   type CoreLimClause = {
     readonly line: number;
     readonly indent: string;
@@ -1403,13 +1566,14 @@ function buildLawsCoreSource(
     }
     return { name: hName, targetAntt, targetCode, clauses, deps };
   };
-  // A long string continues in another literal, named at its end.
-  const litText = (name: string, seen: readonly string[] = []): string => {
+  // SCon holds a code point, not a UTF-16 unit. Keep the numbers intact
+  // across named tails; mean_lit_* checks the proposed value against the tree.
+  const litCodes = (name: string, seen: readonly string[] = []): number[] => {
     const rhs = litEqs.get(name);
     if (rhs === undefined || seen.includes(name)) fallback(`malformed string literal ${name}`);
     const next = /\blit_\w+\b/.exec(rhs)?.[0];
-    const text = [...rhs.matchAll(/\b(\d+)\b/g)].map((m) => String.fromCharCode(Number(m[1]!))).join("");
-    return next ? text + litText(next, [...seen, name]) : text;
+    const codes = [...rhs.matchAll(/\b(\d+)\b/g)].map((m) => Number(m[1]!));
+    return next ? codes.concat(litCodes(next, [...seen, name])) : codes;
   };
   const names = [...usedNames].sort();
   for (const anttName of names) {
@@ -1429,7 +1593,7 @@ function buildLawsCoreSource(
       const rhs = litEqs.get(anttName)!;
       const next = /\blit_\w+\b/.exec(rhs)?.[0];
       if (next && !names.includes(next)) names.push(next);
-      literals.set(anttName, { valStr: litText(anttName), rhs, tree: parseRtTerm(rhs) });
+      literals.set(anttName, { value: displayLiteral(litCodes(anttName), "String"), rhs, tree: parseRtTerm(rhs) });
       continue;
     }
     const slot = (t: string) => directChar && t === "ℕ" ? "Ch" : tyByAntt.get(t)!;
@@ -1449,8 +1613,12 @@ function buildLawsCoreSource(
     const instance = resolved && listInstance(resolved);
     const constant = constants.targets.get(anttName);
     const operation = imported.targets.get(anttName);
+    const projection = resolved && indexedOperation(catalog, resolved, `${kernelPrefix}${bname}`);
     if (operation) {
       ({ bendKey, realExpr } = operation);
+    } else if (projection) {
+      indexed.set(anttName, projection);
+      ({ bendKey, realExpr } = projection);
     } else if (constant) {
       bendKey = constant.name;
       realExpr = `expanded_${anttName}`;
@@ -1503,19 +1671,23 @@ function buildLawsCoreSource(
   const imports = ["import Base", ...source.imports.filter((imp) => imp !== "import Base")];
   imports.push("import ./bin.bend as B");
   const numerals = lawNumeralProofs(lawPairs.map((p) => p.numerals));
-  if (usesGt || numerals.needsDecimal) imports.push("import ./bin_lemmas.bend as BL");
-  if (numerals.needsDecimal) imports.push("import ./bin_spec.bend as BS");
-  if (limitHelpers.length) imports.push("import ./law_limit_lemmas.bend as LL");
+  const decimal = binary || numerals.needsDecimal;
+  const limits = binary || limitHelpers.length > 0;
+  if (usesGt || decimal) imports.push("import ./bin_lemmas.bend as BL");
+  if (decimal) imports.push("import ./bin_spec.bend as BS");
+  if (binary) imports.push("import ./word_lemmas.bend as WL");
+  if (limits) imports.push("import ./law_limit_lemmas.bend as LL");
   const lemmaFiles: string[] = [];
-  if (usesGt || numerals.needsDecimal || limitHelpers.length) lemmaFiles.push("bin_lemmas.bend");
-  if (numerals.needsDecimal || limitHelpers.length) lemmaFiles.push("word_lemmas.bend");
-  if (numerals.needsDecimal) lemmaFiles.push("u32_lemmas.bend", "bin_spec.bend");
-  if (limitHelpers.length) lemmaFiles.push("law_limit_lemmas.bend");
+  if (usesGt || decimal || limits) lemmaFiles.push("bin_lemmas.bend");
+  if (decimal || limits) lemmaFiles.push("word_lemmas.bend");
+  if (decimal) lemmaFiles.push("u32_lemmas.bend", "bin_spec.bend");
+  if (limits) lemmaFiles.push("law_limit_lemmas.bend");
   const [trees, meaning] = core("laws_core.bend").split("# --- What src/laws.rt says ---");
 
   const out: string[] = [imports.join("\n"), "", core("syntax.bend"), core("contracts.bend").split("# --- An item and the specification ---")[0]!, trees!, ...files, RULE, "# Crate table (abstract Ops, types, and trie-dispatched name lookup).", RULE];
 
   out.push(...constants.proofs());
+  for (const entry of indexed.values()) out.push(entry.witness);
   const etaWrap = (expr: string, n: number) => {
     if (expr.includes("=>")) return expr;
     if (n === 0) return `${expr}()`;
@@ -1525,7 +1697,7 @@ function buildLawsCoreSource(
 
   type OpsField = { name: string; sig: string; real: string };
   const opsFields: OpsField[] = [];
-  for (const [pname, [bname, acodes, rcode]] of Object.entries(ANTT_PRIMS)) {
+  for (const [pname, [bname, acodes, rcode]] of Object.entries(prims)) {
     const sig = [...acodes.map((a) => types.get(a)!.el), types.get(rcode)!.el].join(" -> ");
     opsFields.push({ name: `p_${pname}`, sig, real: etaWrap(bname, acodes.length) });
   }
@@ -1669,11 +1841,12 @@ function buildLawsCoreSource(
   out.push(`def bad(-ops: Ops) -> Val<Ty, El(ops)>:\n  Val{Bad{}, Unit{}}\n`);
   out.push(`def mk_num(-ops: Ops, n: Nat) -> Val<Ty, El(ops)>:\n  Val{Num{}, n}\n`);
   out.push(`def direct_char() -> Bool:\n  ${directChar ? "True" : "False"}{}\n`);
+  out.push(`def direct_word() -> Bool:\n  ${directWord ? "True" : "False"}{}\n`);
 
   // rt_type_of / bend_type_of (via trie)
   const rtTyEntries: [string, string][] = [];
   for (const c of codes) {
-    if (c === "Ch") continue; // Never reinterpret an ℕ binder as a character.
+    if (c === "Ch" || c === "W32") continue; // Quantifiers always bind the original ℕ.
     const antt = types.get(c)!.antt;
     rtTyEntries.push([antt, `${c}{}`]);
     if (qualifiedTypes.has(`specs.${antt}`)) rtTyEntries.push([`specs.${antt}`, `${c}{}`]);
@@ -1727,9 +1900,9 @@ function buildLawsCoreSource(
     addRtEntry(anttC, hname);
   }
 
-  for (const [litName, { valStr }] of literals) {
+  for (const [litName, { value }] of literals) {
     const hname = `l_${litName}`;
-    out.push(`def ${hname}(-ops: Ops, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  match xs:\n    case Nil{}: Val{${textCode!}{}, ${quote(valStr)}}\n    case _: bad(ops)\n`);
+    out.push(`def ${hname}(-ops: Ops, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  match xs:\n    case Nil{}: Val{${textCode!}{}, ${value}}\n    case _: bad(ops)\n`);
     addRtEntry(litName, hname);
   }
 
@@ -1762,7 +1935,7 @@ function buildLawsCoreSource(
     }
   };
 
-  for (const [pname, [bname, acodes, rcode]] of Object.entries(ANTT_PRIMS)) {
+  for (const [pname, [bname, acodes, rcode]] of Object.entries(prims)) {
     const hname = `p_${pname}`;
     emitOpsFn(hname, `p_${pname}`, acodes, rcode);
     addRtEntry(pname, hname);
@@ -1771,9 +1944,12 @@ function buildLawsCoreSource(
   }
   emitOpsFn("p_geb", "p_leb", ["Num", "Num"], "Boo", true);
   bendCallEntries.push(["Nat.is_ge", "p_geb(ops, xs)"]);
-  emitOpsFn("p_gtb", "p_ltb", ["Num", "Num"], "Boo", true);
-  bendCallEntries.push(["Nat.is_gt", "p_gtb(ops, xs)"]);
-  for (const cmp of ["Nat.is_ge", "Nat.is_gt"]) bendParams.push([cmp, typeList(["Num", "Num"])]);
+  bendParams.push(["Nat.is_ge", typeList(["Num", "Num"])]);
+  if (!directWord) {
+    emitOpsFn("p_gtb", "p_ltb", ["Num", "Num"], "Boo", true);
+    bendCallEntries.push(["Nat.is_gt", "p_gtb(ops, xs)"]);
+    bendParams.push(["Nat.is_gt", typeList(["Num", "Num"])]);
+  }
 
   for (const [, [bname, acode, rcode, fld]] of Object.entries(ANTT_OPS)) {
     const hname = `opfn_${fld}`;
@@ -1785,6 +1961,8 @@ function buildLawsCoreSource(
   for (const f of funcs.values()) {
     const hname = `fn_${f.antt}`;
     emitOpsFn(hname, f.field, f.args, f.ret);
+    const projection = indexed.get(f.antt);
+    if (projection) out.push(projection.proof);
     addRtEntry(f.antt, hname);
     bendCallEntries.push([f.bendKey, `${hname}(ops, xs)`]);
     bendParams.push([f.bendKey, typeList(f.args)]);
@@ -1957,7 +2135,7 @@ def real_pick_${t.code}(b, x, y):
   // Limit helpers (verified against specs/Lib.antt and proved true for every value of the Bend type).
   if (!limitHelpers.length) {
     out.push(
-      `def val_lv(-ops: Ops, v: Val<Ty, El(ops)>) -> LV<Val<Ty, El(ops)>, B.Bin>:\n  LBad{}\n`,
+      `def val_lv(-ops: Ops, v: Val<Ty, El(ops)>) -> LV<Val<Ty, El(ops)>, B.Bin>:\n  match v:\n    case Val{Num{}, n}: LNum{B.nat_to_bin(n)}\n    case _: LBad{}\n`,
       `def lim_call(-ops: Ops, +s: String, +xs: List<&2, LV<Val<Ty, El(ops)>, B.Bin>>) -> LV<Val<Ty, El(ops)>, B.Bin>:\n  LBad{}\n`,
     );
   } else {
@@ -2080,8 +2258,23 @@ def real_pick_${t.code}(b, x, y):
     out.push(`def lim_call(-ops: Ops, +s: String, +xs: List<&2, LV<Val<Ty, El(ops)>, B.Bin>>) -> LV<Val<Ty, El(ops)>, B.Bin>:\n  lim_call_t(ops, xs, s)\n`);
   }
 
-  if (numerals.needsDecimal) out.push(core("law_numeral_lemmas.bend"));
-  out.push(numerals.source, `# --- What src/laws.rt says ---${meaning}`, core("laws_lemmas.bend"));
+  if (decimal) out.push(core("law_numeral_lemmas.bend"));
+  if (binary) out.push(core("law_bin_lemmas.bend"));
+  out.push(numerals.source, words, `# --- What src/laws.rt says ---${meaning}`, core("laws_lemmas.bend"));
+  if (directWord) out.push(`law real_word_ltb:
+  for +a: Nat
+  for +b: Nat
+  for ha: law_bound(a)
+  for hb: law_bound(b)
+  {name_val(real_ops(), "ltb", [Val{W32{}, B.u32_from_bin(B.nat_to_bin(a))}, Val{W32{}, B.u32_from_bin(B.nat_to_bin(b))}]) == Val{Boo{}, Nat.is_lt(a, b)} : Val<Ty, El(real_ops())>}
+def real_word_ltb(a, b, ha, hb):
+  +x = B.u32_from_bin(B.nat_to_bin(a))
+  +y = B.u32_from_bin(B.nat_to_bin(b))
+  %word_decode_exact(a, ha) : {Val{Boo{}, U32.is_lt(x, y)} == Val{Boo{}, Nat.is_lt(_, b)} : Val<Ty, El(real_ops())>}
+  %word_decode_exact(b, hb) : {Val{Boo{}, U32.is_lt(x, y)} == Val{Boo{}, Nat.is_lt(U32.to_nat(x), _)} : Val<Ty, El(real_ops())>}
+  %law_word_lt(x, y) : {Val{Boo{}, U32.is_lt(x, y)} == Val{Boo{}, _} : Val<Ty, El(real_ops())>}
+  {==}
+`);
 
   // ---- Emit ADT correspondence proofs (every non-builtin Ty against spec_datas()) ----
   out.push("", RULE, "# ADT correspondence: each non-builtin Ty matches its `pub data` in specs/Lib.antt.", RULE);
@@ -2340,12 +2533,12 @@ def real_pick_${t.code}(b, x, y):
   // ---- Emit string literal proofs ----
   if (literals.size) {
     out.push("", RULE, "# String literal definitions from specs/Lib.antt.", RULE);
-    for (const [litName, { valStr, rhs, tree }] of literals) {
+    for (const [litName, { value, rhs, tree }] of literals) {
       out.push(`def t_${litName}() -> T:\n  ${renderTree(tree)}\n`);
       const text = `${litName} = ${rhs}`;
       emitText(litName, `show_to(Nm{"${litName}"}, String.append(" = ", show_to(t_${litName}(), "")))`, quote(text), text.length);
       out.push(`law reads_${litName}:\n  {Bool.and(chars_fit(t_${litName}()), reads(t_${litName}(), Level{0n}, False{}, False{})) == True{} : Bool}\ndef reads_${litName}():\n  {==}\n`);
-      out.push(`law mean_${litName}:\n  {eval_lit(real_ops(), t_${litName}(), Nil{}) == Val{${textCode!}{}, ${quote(valStr)}} : Val<Ty, El(real_ops())>}\ndef mean_${litName}():\n  {==}\n`);
+      out.push(`law mean_${litName}:\n  {eval_lit(real_ops(), t_${litName}(), Nil{}) == Val{${textCode!}{}, ${value}} : Val<Ty, El(real_ops())>}\ndef mean_${litName}():\n  {==}\n`);
     }
   }
 
@@ -2354,7 +2547,7 @@ def real_pick_${t.code}(b, x, y):
 
   const helperTypes = new Set([...proofRecords.keys(), ...lawsAdts.keys()]);
   const helperCtors = new Set([...lawsAdts.values()].flat());
-  const qualify = {
+  const qualify = { indexed: new Map([...indexed.values()].map(entry => [entry.bendKey, entry])),
     type: (s: string) => helperTypes.has(s) ? `L.${s}` : toK(s),
     ctor: (s: string) => lawsAdts.has(s) || helperCtors.has(s) ? `L.${s}` : toK(s),
     call: (s: string) => constants.calls.get(s) ?? imported.calls.get(s) ?? (helperDefs.has(s) ? `L.${s}` : toK(s)),
@@ -2371,7 +2564,7 @@ def real_pick_${t.code}(b, x, y):
     const visitBt = (t: BT) => {
       if (t.tag === "BCall") {
         const key = t.name + (t.inst.tag === "Templates" ? t.inst.ts.map((x) => `~${x}`).join("") : "");
-        for (const [pn, [bn]] of Object.entries(ANTT_PRIMS)) if (bn === key) addField(`p_${pn}`);
+        for (const [pn, [bn]] of Object.entries(prims)) if (bn === key) addField(`p_${pn}`);
         if (key === "Nat.is_ge") addField("p_leb");
         if (key === "Nat.is_gt") addField("p_ltb");
         if (t.inst.tag === "PickOf") for (const pick of picks) addField(`pick_${pick.code}`);
@@ -2379,6 +2572,7 @@ def real_pick_${t.code}(b, x, y):
         addFunction(key);
         visitBt(t.args);
       } else if (t.tag === "BSucc") { addField("o_add"); visitBt(t.x); }
+      else if (t.tag === "BLet") { visitBt(t.value); visitBt(t.body); }
       else if (t.tag === "BParen") visitBt(t.x);
       else if (t.tag === "BCons" || t.tag === "BAppend") {
         if (t.tag === "BAppend") addFunction("String.append");
@@ -2392,6 +2586,7 @@ def real_pick_${t.code}(b, x, y):
     };
     const visitProp = (p: BProp) => {
       switch (p.tag) {
+        case "BPLet": visitBt(p.value); visitProp(p.body); break;
         case "BPPred": visitBt(p.args); break;
         case "BPEq": case "BPNe": visitBt(p.l); visitBt(p.r); break;
         case "BPAnd": case "BPOrBar": case "BPOrCall": visitProp(p.a); visitProp(p.b); break;
@@ -2481,8 +2676,6 @@ def real_pick_${t.code}(b, x, y):
         qsKinds.push(hasPr ? "CErased" : "CUser");
       }
     }
-    const qsExpr = qsKinds.some((q) => q !== "CUser") ? `[${qsKinds.map((q) => `${q}{}`).join(", ")}]` : "Nil{}";
-
     // Build exact RT parameter/call order (inserting limit proofs in from_rattle and ignored _lim params in to_rattle).
     const bendValIdx = new Map<string, number>();
     bendBinders.forEach((b, i) => { if (b.kind === "val") bendValIdx.set(b.name, i); });
@@ -2514,6 +2707,19 @@ def real_pick_${t.code}(b, x, y):
       }
     }
     const hasLimits = limSeq > 0;
+    const scalar = bendBinders.flatMap((b, i) => binary && (b.ty === "U32" || b.ty === "Char") ? [i] : []);
+    const qs = qsKinds.map(q => `${q}{}`);
+    if (scalar.length) {
+      // Scalar limits precede the remaining domain helpers and every user
+      // hypothesis. Never infer which binder to narrow from the claimed cap.
+      const targets = [...sourceBinder.keys()];
+      if (targets.length !== orderedValues.length || extraCount !== scalar.length + limSeq ||
+          scalar.some((_, i) => limitAtCond.has(i))) reject(`wrong scalar domain telescope in ${name}`);
+      for (const [i, bi] of scalar.entries()) {
+        qs[i] = `CScalar{${quote(targets[bi]!)}, ${bendBinders[bi]!.ty === "Char" ? "True" : "False"}{}}`;
+      }
+    }
+    const qsExpr = qs.some(q => q !== "CUser{}") ? `[${qs.join(", ")}]` : "Nil{}";
 
     const hasAnd = bendBinders.some((b) => b.kind === "and");
     const usedGs = opsGroupsUsed(bend);
@@ -2530,7 +2736,48 @@ def real_pick_${t.code}(b, x, y):
       const vlist = bendBinders.map((_, i) => `v${i}`);
       let bodyP: string;
       let bodyG: string;
-      if (!hasLimits) {
+      if (scalar.length) {
+        const decode = (i: number) => !scalar.includes(i) ? `v${i}` :
+          `B.${bendBinders[i]!.ty === "Char" ? "char" : "u32"}_from_bin(B.nat_to_bin(v${i}))`;
+        const provedArgs: string[] = [];
+        const toParams: string[] = [];
+        let user = orderedValues.length;
+        for (const slot of rtSlots) {
+          if (slot.kind === "val") {
+            const i = bendValIdx.get(slot.name)!;
+            provedArgs.push(`v${i}`);
+            toParams.push(`v${i}`);
+          } else if (slot.kind === "limit") {
+            provedArgs.push(`dom_lim_${slot.helper}(v${bendValIdx.get(slot.varName)!})`);
+            toParams.push(slot.limName);
+          } else {
+            const i = scalar[slot.condIdx];
+            const arg = i === undefined ? `v${user++}` : `h${i}`;
+            provedArgs.push(arg);
+            toParams.push(arg);
+          }
+        }
+        // Use the original source tail as the motive. In particular, a
+        // dependent comparison premise sees the same decoded arguments
+        // as the conclusion, with no extra use of an affine variable.
+        const introductions: string[] = [];
+        const env: string[] = [];
+        let tail = bend.body;
+        for (const [i, b] of bendBinders.entries()) {
+          if (tail.tag === "BLawEnd") reject(`short binder list in ${name}`);
+          tail = tail.rest;
+          if (scalar.includes(i)) {
+            const tag = b.ty === "Char" ? "Ch" : "W32";
+            const on = tag === "Ch" ? "on_char" : "on_word";
+            const bindings = [`Bind{${quote(b.name)}, Val{${tag}{}, z}}`, ...env];
+            const motive = `z => says_blaw(ops, False{}, ${emitBLaw(tail)}, [${bindings.join(", ")}])`;
+            introductions.push(`x${i} => ${on}(x${i}, ${motive}, v${i} => h${i} => `);
+          } else introductions.push(`v${i} => `);
+          if (b.kind === "val") env.unshift(`Bind{${quote(b.name)}, Val{bend_type_of(${quote(b.ty!)}), ${decode(i)}}}`);
+        }
+        bodyP = `${introductions.join("")}proved(${provedArgs.join(", ")})${")".repeat(scalar.length)}`;
+        bodyG = `${toParams.join(" => ")} => given(${vlist.map((_, i) => decode(i)).join(", ")})`;
+      } else if (!hasLimits) {
         bodyP = vlist.length ? `${vlist.join(" => ")} => proved(${vlist.join(", ")})` : "proved";
         bodyG = vlist.length ? `${vlist.join(" => ")} => given(${vlist.join(", ")})` : "given";
       } else {
@@ -2799,6 +3046,10 @@ export async function checkLawsCore(
     // Verify exact law-set parity between LAWS.bend and Rattle crate.
     errors.push(...otherLaws(new Set(statements.keys()), source));
 
+    const unsupported = (name: string, reason: string) => {
+      if (statements.get(name)?.hasLet) errors.push({ name, reason: `target let requires the law core: ${reason}` });
+      else fb.push({ name, reason });
+    };
     const extended = (c: Claim): boolean =>
       c.op !== "≡" && c.op !== "≢" && (c.op !== "⊎" || c.parts.some(extended));
     // Iterate every law in statements (not only regex-matched `order`), so nothing is ever skipped.
@@ -2810,7 +3061,7 @@ export async function checkLawsCore(
       const statement = statements.get(name)!;
       const poly = statement.given.some((g) => !("op" in g) && g.type.includes(" "));
       if (poly || extended(statement.says) || statement.given.some((g) => "op" in g && extended(g))) {
-        fb.push({ name, reason: poly ? "polymorphic law" : "extended proposition" });
+        unsupported(name, poly ? "polymorphic law" : "extended proposition");
         continue;
       }
       try {
@@ -2836,20 +3087,20 @@ export async function checkLawsCore(
       const rtInfo = rtByLaw.get(name);
       const bendFull = bendBlocks.get(name);
       if (!bendFull || !rtInfo) {
-        if (!bendFull) fb.push({ name, reason: `law header not in core syntax: ${name}` });
+        if (!bendFull) unsupported(name, `law header not in core syntax: ${name}`);
         else errors.push({ name, reason: `missing Rattle law block for ${name}` });
         continue;
       }
       try {
-        const numerals = lawNumerals(bendFull, rtInfo.body);
         const rt = parseRtLaw(rtInfo.fn, rtInfo.body, rtInfo.label);
-        if (/\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);
         if (showRtLaw(rt) !== oneBlank(rtInfo.full)) fallback(`rt verbatim mismatch on ${name}`);
         const bend = parseBendLaw(bendFull, new Set(preds.keys()), source);
         if (showBendLaw(bend) !== bendFull) fallback(`bend verbatim mismatch on ${name}`);
-        pairs.push({ name, numerals, rt, rtLength: rtInfo.full.length, module: rtInfo.module, bend, bendFull });
+        const schedule = scheduleLaw(bend, bendFull, rt, source.kernelAlias ?? "K");
+        if (schedule.mode !== "head" && /\bSCon\s+\(*[^\s(\d]/.test(rtInfo.body)) fallback(`a character that is not a literal in ${name}`);
+        pairs.push({ name, ...schedule, rt, rtLength: rtInfo.full.length, module: rtInfo.module, bend, bendFull });
       } catch (e) {
-        if (e instanceof Fallback) fb.push({ name, reason: e.message });
+        if (e instanceof Fallback) unsupported(name, e.message);
         else errors.push({ name, reason: message(e) });
       }
     }
@@ -2881,7 +3132,7 @@ export async function checkLawsCore(
     // Only those go to the reader. What Bend refuses below is an error.
     const able = pairs.filter((p) => {
       const built = build([p]);
-      if (typeof built === "string") fb.push({ name: p.name, reason: built });
+      if (typeof built === "string") unsupported(p.name, built);
       return typeof built !== "string";
     });
 
