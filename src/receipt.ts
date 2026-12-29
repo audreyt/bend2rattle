@@ -19,7 +19,7 @@ export interface Receipt {
     readonly files: readonly string[];
   };
   readonly requireCore: boolean;
-  readonly readBack: Readonly<Required<Report>>;
+  readonly readBack: Readonly<Omit<Required<Report>, "skippedLaws"> & { readonly skippedLaws?: readonly { name: string; reason: string }[] }>;
   readonly omittedGenerics: readonly string[];
   readonly sourceProof: {
     readonly status: "checked-proof-file" | "proved-in-source" | "unproved-allowed" | "no-laws";
@@ -118,6 +118,7 @@ export function formatReceipt(receipt: Receipt, lines: readonly string[]): strin
     ...(receipt.requireCore ? ["Read-back policy: core required for every function and law."] : []),
     ...Object.entries(readBack.lawsCheckedBy).filter(([, by]) => by === "core").map(([name]) => `CHECKED law ${name}: core`),
     ...readBack.expanded.map(p => `EXPANDED ${p.name}: ${p.reason}`),
+    ...(readBack.skippedLaws ?? []).map(p => `SKIPPED ${p.name}: ${p.reason}`),
     ...readBack.fallback.map(p => `FALLBACK ${p.name}: ${p.reason}`),
     ...lines,
   ].join("\n");

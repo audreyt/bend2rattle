@@ -43,6 +43,20 @@ caches work without re-running `setup`.
   tables now stop at the first bit that differs. Bend proves that the answers
   are those of `String.eq`. On the same machine, the read-back of a stored
   `Nat` continuation went from **19.7 s to 10.2 s** (one run each).
+* **Compositional opaque read-back for closed laws.** `checker/segments.ts`,
+  `checker/book.ts` and `checker/core/spec.ts` validate closed laws with
+  opaque summaries (`validateBookOpaque`), so whole-program closed selection
+  laws confirm in the Bend core instead of exhausting memory or timing out.
+* **List-head literal patterns in the core.** Core read-back and lowering now
+  accept `Nat`, `U32` and `String` literals inside list head patterns.
+* **Per-law skipping for unsupported custom-proposition laws.** `src/ir.ts`
+  skips custom-proposition laws it cannot translate instead of rejecting the
+  entire `LAWS.bend` file, reports `skippedLaws` in receipts and CLI output
+  (`skipped-laws=N`), and still rejects files with no translatable laws or
+  forged `skipped_laws` manifests during read-back.
+* **Reject `@unsafe` definitions and stray `law` declarations.** Loading,
+  translation and read-back now refuse `@unsafe` definitions in any input
+  module and `law` declarations outside `--laws`.
 
 ### Coverage, read-back survey and trusted lines
 
@@ -66,8 +80,8 @@ caches work without re-running `setup`.
   (236/236 equations, vs 15.1 s in 0.6.0).
 * The trusted Bend core counted by `bun scripts/trusted-lines.ts --check`
   grows from **3,105 to 3,331 lines (+226)** across 8 files, and trusted
-  TypeScript grows from **1,005 to 1,019 lines (+14)** across 6 files
-  (4,350 lines total). `docs/roundtrip.md` also clarifies what proof
+  TypeScript grows from **1,005 to 1,317 lines (+312)** across 6 files
+  (4,648 lines total). `docs/roundtrip.md` also clarifies what proof
   generators select before Bend checks a proof.
 
 ### Limits

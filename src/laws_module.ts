@@ -139,7 +139,13 @@ function printLaw(law: LawStatement, short: (text: string) => string): string[] 
   ];
 }
 
-export function printLawsModule(crateName: string, laws: ReadonlyMap<string, LawStatement>, source: string, models: readonly string[]): string {
+export function printLawsModule(
+  crateName: string,
+  laws: ReadonlyMap<string, LawStatement>,
+  source: string,
+  models: readonly string[],
+  skippedLaws?: ReadonlyMap<string, string>,
+): string {
   const reserved = new Set([...PRELUDE, ...[...laws.values()].flatMap((l) => l.binders.map((b) => b.name))]);
   const imported = new Set<string>();
   const short = (text: string) =>
@@ -155,6 +161,7 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
   const endLaw = () => {
     if (body.at(-1) === "{}") body.push("");
   };
+  const skippedHeader: string[] = [];
   const printed = new Set<string>();
   for (const line of source.split("\n")) {
     const [, word, name = ""] = /^(law|def)\s+([^\s:(]+)/.exec(line) ?? [];
@@ -164,7 +171,12 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
       endLaw();
       body.push(...printLaw(law, short));
     } else if (word === "law") {
-      throw new Error(`law ${name} is not in the translated module`);
+      if (skippedLaws?.has(name)) {
+        skippedHeader.push(`// Skipped Bend-only law ${name}: ${skippedLaws.get(name)!.replace(/\s+/g, " ")}`);
+        while (body.at(-1)?.startsWith("//")) body.pop();
+      } else {
+        throw new Error(`law ${name} is not in the translated module`);
+      }
     } else if (line.startsWith("#")) {
       endLaw();
       body.push(`//${line.slice(1)}`);
@@ -197,6 +209,7 @@ export function printLawsModule(crateName: string, laws: ReadonlyMap<string, Law
   const use = imported.size === 0 ? [] : ["ghost {", `    from Rattle.${crateName}.specs use`, ...names, "};", ""];
   return [
     "// Generated from LAWS.bend by bend2rattle. Edit that file, not this one.",
+    ...(skippedHeader.length ? ["//", ...skippedHeader] : []),
     ...(first > 0 ? ["//", ...body.slice(0, first)] : []),
     "//", ...legend.map(([, meaning]) => `// ${meaning}`), "",
     ...models.map((line) => `ghost { ${line} };`), ...(models.length ? [""] : []), ...use,

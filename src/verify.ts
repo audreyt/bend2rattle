@@ -26,7 +26,7 @@ function settings(inputs: Inputs, out: string, wasm: boolean): CliArgs {
   return {
     ...inputs, out, wasm, compilerLock: defaultLock,
     structural: true, readBack: true, check: false, lawsModule: Boolean(inputs.laws),
-    allowUnprovedLaws: Boolean(inputs.laws),
+    allowUnprovedLaws: Boolean(inputs.laws), verifySource: true,
   };
 }
 
@@ -191,7 +191,8 @@ export async function verifyCli(argv: readonly string[], translate: Translate): 
     if (options.receipt) {
       writeFileSync(options.receipt, `${text}\n`, { flag: "wx", mode: 0o600 });
       const label = report.reuse ? `Reused verification from ${report.reuse.verifiedAt}` : "Verified";
-      console.log(`${label}: laws=${report.antt.laws.length} client-declarations=${report.antt.theorems.length} ` +
+      const skippedPart = report.readBack.skippedLaws?.length ? ` skipped-laws=${report.readBack.skippedLaws.length}` : "";
+      console.log(`${label}: laws=${report.antt.laws.length}${skippedPart} client-declarations=${report.antt.theorems.length} ` +
         `mutations=${report.mutations?.results.length ?? 0} cases=${report.comparison?.results.length ?? 0}. Receipt: ${options.receipt}`);
     } else console.log(text);
     return 0;

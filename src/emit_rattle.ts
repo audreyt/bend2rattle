@@ -89,6 +89,7 @@ export interface Bend2RattleManifest {
     rattle_fn: string;
     clause_name?: string;
   }[];
+  skipped_laws?: { name: string; reason: string }[];
 }
 
 export interface EmitOutput {
@@ -398,6 +399,15 @@ function emitAnttExpr(
       if (expr.literal) {
         const print = (x: IrExpr) => emitAnttExpr(x, ir, env, inClause, replaceTarget);
         const { rows, fallback } = literalChain(expr);
+        // `cond` is strict in Rattle's core evaluator; when any branch contains a `match`,
+        // emit a lazy Bool `elim` so an untaken branch does not force an unsplit scrutinee.
+        if (ir.structural && (containsMatch(fallback) || rows.some((r) => containsMatch(r.thenBranch)))) {
+          return rows.reduceRight((rest, { cond, thenBranch }) => {
+            const args = equalityArgs(cond);
+            const test = args ? `(eqb ${args.map(print).join(" ")})` : print(cond);
+            return `(elim ${test} [ true \u21a6 (${print(thenBranch)}) | false \u21a6 (${rest}) ])`;
+          }, print(fallback));
+        }
         return rows.map(({ cond, thenBranch }) => {
           const args = equalityArgs(cond);
           const test = args ? `(eqb ${args.map(print).join(" ")})` : print(cond);
@@ -449,6 +459,21 @@ function envFreeIdents(env: ReadonlyMap<string, string>, exclude: ReadonlySet<st
     for (const id of v.match(/[A-Za-z_]\w*/g) ?? []) out.add(id);
   }
   return out;
+}
+
+function containsMatch(e: IrExpr): boolean {
+  switch (e.kind) {
+    case "Match": return true;
+    case "If": return containsMatch(e.cond) || containsMatch(e.thenBranch) || containsMatch(e.elseBranch);
+    case "Let": return e.bindings.some((b) => containsMatch(b.value)) || containsMatch(e.body);
+    case "SomeLit": return containsMatch(e.value);
+    case "ListCons": return containsMatch(e.head) || containsMatch(e.tail);
+    case "ListLit": return e.items.some(containsMatch);
+    case "Ctor":
+    case "Prim":
+    case "Call": return e.args.some(containsMatch);
+    default: return false;
+  }
 }
 
 function callMentionsVar(e: IrExpr, name: string): boolean {
@@ -3261,9 +3286,12 @@ export function emitRattleCrate(
   }
   files.push({ relPath: "src/kernel.rt", content: emitKernelRt(ir, plan, specs) });
   if (opts.lawsSource !== undefined) {
+    const skippedMap = ir.skippedLaws?.length
+      ? new Map(ir.skippedLaws.map((s) => [s.name, s.reason]))
+      : undefined;
     files.push({
       relPath: "src/laws.rt",
-      content: printLawsModule(opts.crateName, lawStatements(ir), opts.lawsSource, lawModels(ir)),
+      content: printLawsModule(opts.crateName, lawStatements(ir), opts.lawsSource, lawModels(ir), skippedMap),
     });
   }
   const lawsMod = opts.lawsSource === undefined ? "" : "mod laws;\n";
@@ -3350,6 +3378,7 @@ export function emitRattleCrate(
             clause_name: clauseName(p.law),
           },
     ),
+    ...(ir.skippedLaws?.length && { skipped_laws: ir.skippedLaws.map(({ name, reason }) => ({ name, reason })) }),
   };
 
   files.push({

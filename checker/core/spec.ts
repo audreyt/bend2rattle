@@ -221,7 +221,7 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
       for (const context of c.source.stuck(goal.law(name, "0n"))) {
         const reader = new Reader(c, 0);
         const link = goal.law(name, context(reader.read(x, domain, goal.scope)));
-        if (!c.source.tryLaw(link)) {
+        if (!c.source.tryLaw(link, undefined, true)) {
           const v = expr("back_case");
           const parts = cases(c, { patterns: [v], body: expr("elim", v, ...row.body.args.slice(1)) });
           const proofs = [link];
@@ -262,7 +262,7 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
       }
     }
     const text = goal.law(name, rhs);
-    const err = c.source.tryLaw(text);
+    const err = c.source.tryLaw(text, undefined, true);
     if (!err) {
       // Keep the source case split in a checked lemma, not in a target
       // equation. Payload-bearing equations still fail the F32 gate below.
@@ -4744,50 +4744,69 @@ function buildBitSplitProof(
 
   function walk(t: Tree, env: string[]): boolean {
     const node = peelPa(t);
+    let testTree: Tree | undefined;
+    let thenTree: Tree | undefined;
+    let elseTree: Tree | undefined;
+    let makeMotive: ((envStr: string) => string) | undefined;
     if (node.k === "El") {
       const sx = peelPa(node.x);
-      if (sx.k !== "Nm") return false;
-      const vp = varPats.get(sx.s);
-      if (!vp) return false;
-      const ti = typeByCode.get(vp.code)!;
-      const trimmed = vp.bendPat.trim();
-      for (const arm of node.arms) {
-        const v = ti.variants.find((x) => x.antt === arm.c);
-        if (!v) continue;
-        if (!trimmed.startsWith(v.bend + "{") || !trimmed.endsWith("}")) continue;
-        const rawFields = trimmed.slice(v.bend.length + 1, -1).trim();
-        const fields = rawFields ? splitCommas(rawFields) : [];
-        if (fields.length !== v.allFields.length) continue;
-        let liveIdx = 0;
-        const nextEnv = [...env];
-        for (let i = 0; i < v.allFields.length; i++) {
-          if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
-          const ft = v.liveFieldAnTTs[liveIdx]!;
-          const fb = v.liveFieldBends[liveIdx]!;
-          const fc = fb === "U32" || fb === "Char" ? "Big" : typeByAnTT.get(ft)!.code;
-          const anttVar = arm.vs[liveIdx]!;
-          liveIdx++;
-          if (anttVar !== "_") {
-            const fp = fields[i]!.trim();
-            varPats.set(anttVar, { bendPat: fp, code: fc, bendType: fb });
-            let ve = `Ok{${fc}{}, ${expandEncPattern(fb, fc, fp, typeByCode, typeByAnTT)}}`;
-            for (const r of toReify) ve = ve.replaceAll(`${r.ti.encName}(${r.ti.decName}(${r.mVar}))`, r.mVar);
-            nextEnv.unshift(`Bind{${quote(anttVar)}, ${ve}}`);
+      if (sx.k === "Nm") {
+        const vp = varPats.get(sx.s);
+        if (!vp) return false;
+        const ti = typeByCode.get(vp.code)!;
+        const trimmed = vp.bendPat.trim();
+        for (const arm of node.arms) {
+          const v = ti.variants.find((x) => x.antt === arm.c);
+          if (!v) continue;
+          if (!trimmed.startsWith(v.bend + "{") || !trimmed.endsWith("}")) continue;
+          const rawFields = trimmed.slice(v.bend.length + 1, -1).trim();
+          const fields = rawFields ? splitCommas(rawFields) : [];
+          if (fields.length !== v.allFields.length) continue;
+          let liveIdx = 0;
+          const added: string[] = [];
+          for (let i = 0; i < v.allFields.length; i++) {
+            if (v.allFields[i]!.erased || v.allFields[i]!.proof) continue;
+            const ft = v.liveFieldAnTTs[liveIdx]!;
+            const fb = v.liveFieldBends[liveIdx]!;
+            const fc = fb === "U32" || fb === "Char" ? "Big" : typeByAnTT.get(ft)!.code;
+            const anttVar = arm.vs[liveIdx]!;
+            liveIdx++;
+            if (anttVar !== "_") {
+              const fp = fields[i]!.trim();
+              varPats.set(anttVar, { bendPat: fp, code: fc, bendType: fb });
+              let ve = `Ok{${fc}{}, ${expandEncPattern(fb, fc, fp, typeByCode, typeByAnTT)}}`;
+              for (const r of toReify) ve = ve.replaceAll(`${r.ti.encName}(${r.ti.decName}(${r.mVar}))`, r.mVar);
+              added.push(`Bind{${quote(anttVar)}, ${ve}}`);
+            }
           }
+          return walk(arm.body, [...added, ...env]);
         }
-        return walk(arm.body, nextEnv);
+        return false;
       }
-      return false;
+      const trueArm = node.arms.find((a) => a.c === "true" && a.vs.length === 0);
+      const falseArm = node.arms.find((a) => a.c === "false" && a.vs.length === 0);
+      if (!trueArm || !falseArm || node.arms.length !== 2) return false;
+      testTree = node.x;
+      thenTree = trueArm.body;
+      elseTree = falseArm.body;
+      let armsStr = "No{}";
+      for (let i = node.arms.length - 1; i >= 0; i--) {
+        const a = node.arms[i]!;
+        armsStr = `Ar{${quote(a.c)}, ${bendList(a.vs.map(quote))}, ${renderTree(a.body)}, ${armsStr}}`;
+      }
+      makeMotive = (envStr) => `{${wrapVal(`eval_m(${armsStr}, ${envStr}, EvArms{open(Ok{Boo{}, _})})`)} == ${rhsVal} : Val}`;
+    } else {
+      const app = unwindApp(node);
+      if (!app || app.head !== "cond" || app.args.length !== 3) return true;
+      [testTree, thenTree, elseTree] = app.args as [Tree, Tree, Tree];
+      makeMotive = (envStr) => `{${wrapVal(`p_cond([Ok{Boo{}, _}, eval(${renderTree(thenTree!)}, ${envStr}, Nil{}), eval(${renderTree(elseTree!)}, ${envStr}, Nil{})])`)} == ${rhsVal} : Val}`;
     }
 
-    const app = unwindApp(node);
-    if (!app || app.head !== "cond" || app.args.length !== 3) return true;
-    const [testTree, thenTree, elseTree] = app.args as [Tree, Tree, Tree];
     const testApp = unwindApp(testTree);
     if (!testApp || testApp.args.length !== 2) return true;
 
     const envStr = `[${env.join(", ")}]`;
-    const condMotive = `{${wrapVal(`p_cond([Ok{Boo{}, _}, eval(${renderTree(thenTree)}, ${envStr}, Nil{}), eval(${renderTree(elseTree)}, ${envStr}, Nil{})])`)} == ${rhsVal} : Val}`;
+    const condMotive = makeMotive(envStr);
 
     if (testApp.head === "eqb") {
       const subj = peelPa(testApp.args[0]!);

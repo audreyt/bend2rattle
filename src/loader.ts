@@ -299,6 +299,8 @@ export interface LoadOptions {
    * what a program imports: accept `@unsafe`, other files and foreign effects.
    */
   structural?: boolean;
+  /** Refuse `@unsafe` definitions and `law` declarations outside `--laws`. */
+  rejectUnsafe?: boolean;
   /** A private, prevalidated graph for the restricted comparison driver. */
   localInputs?: ReadonlySet<string>;
 }
@@ -316,6 +318,10 @@ export interface LoadedBendBundle {
   implemented: ReadonlyMap<string, BendDef>;
   kernelNamespace: string;
   lawsNamespace: string | null;
+  /** Non-Base `@unsafe` definitions outside `--proof`. */
+  unsafeDefs: readonly string[];
+  /** Non-Base `law` declarations outside `--laws` and `--proof`. */
+  outsideLaws: readonly string[];
   inputHashes: Record<string, string>;
   proofVerified: boolean;
   /** Whether Bend has a proof of every law, in PROOF.bend or in LAWS.bend itself. */
@@ -639,10 +645,41 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       return stripBendExt(relFromEntry);
     };
     const lawsNamespace = absLaws ? computeNs(absLaws) : null;
+    const proofNamespace = absProof ? computeNs(absProof) : null;
     const states = (type: LTerm): boolean => (type.$ === "All" ? states(type.B) : type.$ === "Eql");
     const isLaw = (tld: BendTLD) => tld.$ === "Def" && (tld.l === true || states(bend.term_lower(tld.T)));
     // As in Bend's own verdict, a proof that relies on @unsafe does not count, because it may never end.
     const moduleOf = (name: string) => name.slice(0, Math.max(0, name.lastIndexOf(":")));
+    const outsideOpenDefs: string[] = [];
+    const unsafeDefs: string[] = [];
+    const outsideLaws: string[] = [];
+    for (const [name, tld] of Object.entries(book.tlds)) {
+      if (tld.$ !== "Def" || baseNames.has(name)) continue;
+      const mod = moduleOf(name);
+      if (!tld.b && tld.v === null && tld.i === undefined) {
+        const allowedOpen = lawsNamespace !== null && mod === lawsNamespace && tld.l === true;
+        if (!allowedOpen) outsideOpenDefs.push(name);
+      }
+      if (tld.u && mod !== proofNamespace) unsafeDefs.push(name);
+      if (tld.l === true && mod !== lawsNamespace && mod !== proofNamespace) outsideLaws.push(name);
+    }
+    if (outsideOpenDefs.length > 0) {
+      throw new Error(
+        `Unexpected open Bend definition(s) outside --laws: ${outsideOpenDefs.join(", ")}. Complete definitions in --kernel and imported modules, or place open laws in --laws FILE.bend.`,
+      );
+    }
+    if (opts.rejectUnsafe) {
+      if (unsafeDefs.length > 0) {
+        throw new Error(
+          `Disallowed @unsafe Bend definition(s): ${unsafeDefs.join(", ")}. Remove @unsafe definitions from verified Bend inputs.`,
+        );
+      }
+      if (outsideLaws.length > 0) {
+        throw new Error(
+          `Disallowed law declaration(s) outside --laws: ${outsideLaws.join(", ")}. Move law declarations into --laws FILE.bend so they are verified.`,
+        );
+      }
+    }
     const relied = new Set(Object.keys(book.tlds).filter((name) => !baseNames.has(name) && moduleOf(name) === lawsNamespace && isLaw(book.tlds[name]!)));
     for (const name of relied) {
       const tld = book.tlds[name];
@@ -669,6 +706,8 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
       implemented,
       kernelNamespace: computeNs(absKernel),
       lawsNamespace,
+      unsafeDefs,
+      outsideLaws,
       inputHashes,
       proofVerified: proofVerified && unsafe.length === 0,
       lawsProved: open === 0 && unsafe.length === 0,

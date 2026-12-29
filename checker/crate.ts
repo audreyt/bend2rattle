@@ -16,12 +16,98 @@ export function crateName(manifest: string, read: (path: string) => string): str
 }
 
 /** Where the laws that Rattle proves and those of LAWS.bend are not the same ones. */
-export function otherLaws(names: ReadonlySet<string>, source: Source): { name: string; reason: string }[] {
+export function otherLaws(
+  names: ReadonlySet<string>,
+  source: Source,
+  skipped?: ReadonlySet<string>,
+): { name: string; reason: string }[] {
   const isLaw = (key: string) => { const d = source.book.tlds[key]; return d?.$ === "Def" && d.l; };
   return [
-    ...Object.keys(source.book.tlds).filter((key) => key.startsWith("L:") && isLaw(key) && !names.has(key.slice(2))).map((key) => ({ name: key.slice(2), reason: "Rattle does not prove it" })),
+    ...Object.keys(source.book.tlds)
+      .filter((key) => key.startsWith("L:") && isLaw(key) && !names.has(key.slice(2)) && !skipped?.has(key.slice(2)))
+      .map((key) => ({ name: key.slice(2), reason: "Rattle does not prove it" })),
     ...[...names].filter((name) => !isLaw(`L:${name}`)).map((name) => ({ name, reason: "LAWS.bend does not have it" })),
   ];
+}
+
+const STANDARD_DATA_ADTS = new Set([
+  "Nat", "U32", "F32", "Char", "Bool", "String", "Empty", "Unit", "Cmp",
+  "List", "Maybe", "Array", "Word", "Word.Nil", "Word.Con", "Sigma", "Either",
+]);
+
+/**
+ * Independently verify from Bend's own book that a law in LAWS.bend actually uses
+ * a custom proposition (recursive/inductive Type-valued family or raw custom ADT
+ * proposition) rather than a standard Rattle proposition that must not be skipped.
+ */
+export function isCustomPropLaw(source: Source, name: string, translatedAdtKeys?: ReadonlySet<string>): boolean {
+  const decl = source.book.tlds[`L:${name}`];
+  if (decl?.$ !== "Def" || !decl.l) return false;
+
+  const isCustomBinder = (raw: unknown, depth: number): boolean => {
+    const t = source.bend.term_wnf(source.book, raw);
+    if (!t || typeof t !== "object" || !("$" in t)) return false;
+    if (t.$ === "Eql") return false;
+    if (t.$ === "App" || t.$ === "Mat") return true;
+    if (t.$ === "All" && "A" in t && "B" in t && typeof t.B === "function") {
+      const b = source.bend.term_wnf(source.book, t.B({ $: "Var", k: "k" in t ? t.k : "_", i: depth }));
+      if (b && typeof b === "object" && "$" in b && b.$ === "ADT" && "k" in b && b.k === "Empty") {
+        return isCustomProp(t.A, depth);
+      }
+      return false;
+    }
+    if (t.$ === "ADT" && "k" in t && typeof t.k === "string") {
+      if (t.k === "Either" && "x" in t && Array.isArray(t.x)) {
+        return t.x.slice(-2).some((arm) => isCustomProp(arm, depth));
+      }
+      if (t.k === "Sigma" && "x" in t && Array.isArray(t.x)) {
+        const [left, right] = t.x.slice(-2);
+        if (left && isCustomBinder(left, depth)) return true;
+        if (right) {
+          const rw = source.bend.term_wnf(source.book, right);
+          if (rw && typeof rw === "object" && "$" in rw && rw.$ === "Lam" && "f" in rw && typeof rw.f === "function") {
+            return isCustomBinder(rw.f({ $: "Var", k: "k" in rw ? rw.k : "_", i: depth }), depth + 1);
+          }
+        }
+        return false;
+      }
+      if (STANDARD_DATA_ADTS.has(t.k) || translatedAdtKeys?.has(t.k)) return false;
+      const adt = source.book.tlds[t.k];
+      if (adt?.$ === "ADT") return true;
+    }
+    return false;
+  };
+
+  const isCustomProp = (raw: unknown, depth: number): boolean => {
+    const t = source.bend.term_wnf(source.book, raw);
+    if (!t || typeof t !== "object" || !("$" in t)) return false;
+    if (t.$ === "Eql") return false;
+    if (t.$ === "All" && "A" in t && "B" in t && typeof t.B === "function") {
+      if (isCustomBinder(t.A, depth)) return true;
+      return isCustomProp(t.B({ $: "Var", k: "k" in t ? t.k : "_", i: depth }), depth + 1);
+    }
+    if (t.$ === "ADT" && "k" in t && typeof t.k === "string") {
+      if (t.k === "Unit" || t.k === "Empty") return false;
+      if (t.k === "Either" && "x" in t && Array.isArray(t.x)) {
+        return t.x.slice(-2).some((arm) => isCustomProp(arm, depth));
+      }
+      if (t.k === "Sigma" && "x" in t && Array.isArray(t.x)) {
+        const [left, right] = t.x.slice(-2);
+        if (left && isCustomBinder(left, depth)) return true;
+        if (right) {
+          const rw = source.bend.term_wnf(source.book, right);
+          if (rw && typeof rw === "object" && "$" in rw && rw.$ === "Lam" && "f" in rw && typeof rw.f === "function") {
+            return isCustomProp(rw.f({ $: "Var", k: "k" in rw ? rw.k : "_", i: depth }), depth + 1);
+          }
+        }
+        return false;
+      }
+      return true;
+    }
+    return true;
+  };
+
+  return isCustomProp(decl.T, 0);
 }
 
 /** Inspect both statements, even when the caller has a proof for the law. */

@@ -1,8 +1,201 @@
 // Bend's order is a sequence of events, not a set. In particular the
 // declaration of a law and its proof are separate events with the same key.
 import { join, resolve } from "node:path";
-import { compiler, type Book, type Engine } from "./book.ts";
+import { compiler, type Book, type Compiler, type Decl, type Engine } from "./book.ts";
 import { file, sha256 } from "./pins.ts";
+
+function givesType(bend: Compiler, d: Extract<Decl, { $: "Def" }>): boolean {
+  let t = bend.term_lower(d.T);
+  while (t.$ === "All") t = t.B;
+  return t.$ === "Typ";
+}
+
+function collectRefs(root: unknown, out: Set<string>): void {
+  const seen = new Set<object>();
+  const stack: unknown[] = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) continue;
+    seen.add(node);
+    if ("$" in node && node.$ === "Ref" && "k" in node && typeof node.k === "string") {
+      out.add(node.k);
+      continue;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+    } else {
+      for (const [key, value] of Object.entries(node)) {
+        if (key !== "s") stack.push(value);
+      }
+    }
+  }
+}
+
+/**
+ * Validate `book.order[done..]` while keeping already-validated callee bodies opaque
+ * (`v: null`) for compositional spec/law theorems. Any proof accepted with `v: null`
+ * is strictly valid in the full book (conversion is monotone); on any error, retry
+ * that range with full bodies so valid unfolding proofs pass and forged proofs fail.
+ */
+export function validateBookOpaque(
+  bend: Compiler,
+  book: Book,
+  done: number,
+  baseTlds: Readonly<Record<string, Decl>>,
+): void {
+  const origOrder = [...book.order];
+  const origTlds: Record<string, Decl> = { ...book.tlds };
+  const lastIdx = new Map<string, number>();
+  for (let i = 0; i < origOrder.length; i++) lastIdx.set(origOrder[i]!, i);
+
+  const specFns = new Set<string>();
+  const fitsFns = new Set<string>();
+  for (const [k, d] of Object.entries(origTlds)) {
+    if (d.$ !== "Def") continue;
+    if (k.startsWith("mean_") && !k.endsWith("_fits") && !k.startsWith("mean_fast_")) {
+      const fn = k.slice(5);
+      const orig = origTlds[`Original:${fn}`];
+      if (orig?.$ === "Def" && orig.v !== null && !givesType(bend, orig)) specFns.add(fn);
+    } else if (k.startsWith("fits_") && k.endsWith("_fits") && d.v !== null) {
+      fitsFns.add(k);
+    }
+  }
+  const opsFns = new Set<string>();
+  const realOps = origTlds["real_ops"];
+  if (realOps?.$ === "Def" && realOps.v !== null) {
+    const refs = new Set<string>();
+    collectRefs(bend.term_lower(realOps.v), refs);
+    for (const ref of refs) {
+      if (!ref.includes(":") || ref in baseTlds) continue;
+      const d = origTlds[ref];
+      if (d?.$ === "Def" && d.v !== null && !givesType(bend, d)) opsFns.add(ref);
+    }
+  }
+
+  const hideListFor = (k: string): string[] => {
+    if (opsFns.size && /^(?:real_from_rattle_|real_to_rattle_)/.test(k)) {
+      return [...opsFns];
+    }
+    if (!specFns.size && !fitsFns.size) return [];
+    let m = /^back_(.+?)_\d+(?:_(?:row|case)\d+)*$/.exec(k);
+    if (m && specFns.has(m[1]!)) {
+      const self = m[1]!;
+      return [...specFns].filter((fn) => fn !== self).map((fn) => `Original:${fn}`);
+    }
+    m = /^mean_(.+_fits)$/.exec(k);
+    if (m) {
+      const selfFits = `fits_${m[1]!}`;
+      return [
+        ...[...fitsFns].filter((f) => f !== selfFits),
+        ...[...specFns].map((fn) => `Original:${fn}`),
+      ];
+    }
+    m = /^mean_(?:fast_)?(.+)$/.exec(k);
+    if (m && specFns.has(m[1]!)) {
+      const self = m[1]!;
+      return [...specFns].filter((fn) => fn !== self).map((fn) => `Original:${fn}`);
+    }
+    m = /^split_(.+?)_\d+/.exec(k);
+    if (m && specFns.has(m[1]!)) {
+      const self = m[1]!;
+      return [...specFns].filter((fn) => fn !== self).map((fn) => `Original:${fn}`);
+    }
+    return [];
+  };
+
+  let anyHidden = false;
+  const hideByIdx: string[][] = [];
+  for (let i = done; i < origOrder.length; i++) {
+    const h = hideListFor(origOrder[i]!);
+    hideByIdx.push(h);
+    if (h.length) anyHidden = true;
+  }
+  if (!anyHidden) {
+    bend.book_valid(book, done);
+    return;
+  }
+
+  const ranges: { start: number; end: number; hide: string[] }[] = [];
+  for (let i = done; i < origOrder.length; ) {
+    let end = i + 1;
+    const sig = hideByIdx[i - done]!.join("\0");
+    const hideSet = new Set(hideByIdx[i - done]!);
+    while (end < origOrder.length && hideByIdx[end - done]!.join("\0") === sig) end++;
+    // Close over every key's last occurrence so no law/def pair is split across ranges
+    // (splitting a key before its body would make book_valid count a phantom hole).
+    for (let k = i; k < end; k++) {
+      const last = lastIdx.get(origOrder[k]!) ?? k;
+      if (last >= end) {
+        for (let m = end; m <= last; m++) {
+          const mh = new Set(hideByIdx[m - done]!);
+          for (const h of hideSet) if (!mh.has(h)) hideSet.delete(h);
+        }
+        end = last + 1;
+      }
+    }
+    ranges.push({ start: i, end, hide: [...hideSet] });
+    i = end;
+  }
+
+  const cloneTmps = (tmps: Book["tmps"]) =>
+    Object.fromEntries(Object.entries(tmps).map(([k, v]) => [k, new Map(v)]));
+  const work: Book = {
+    hols: book.hols,
+    order: origOrder.slice(0, done),
+    ctrs: { ...book.ctrs },
+    tlds: { ...origTlds },
+    tmps: cloneTmps(book.tmps),
+  };
+  for (let i = done; i < origOrder.length; i++) {
+    const k = origOrder[i]!;
+    const d = work.tlds[k];
+    if (d?.$ === "Def" && (lastIdx.get(k) ?? -1) >= done) work.tlds[k] = { ...d, v: null };
+  }
+
+  for (const r of ranges) {
+    const checkFrom = work.order.length;
+    for (let i = r.start; i < r.end; i++) {
+      const k = origOrder[i]!;
+      work.order.push(k);
+      const orig = origTlds[k]!;
+      work.tlds[k] = lastIdx.get(k) === i ? orig : orig.$ === "Def" ? { ...orig, v: null } : orig;
+    }
+    const saved: [string, Decl][] = [];
+    for (const h of r.hide) {
+      if ((lastIdx.get(h) ?? Infinity) >= r.start) continue;
+      const d = work.tlds[h];
+      if (d?.$ === "Def" && d.v !== null) {
+        saved.push([h, d]);
+        work.tlds[h] = { ...d, v: null };
+      }
+    }
+    if (!saved.length) {
+      bend.book_valid(work, checkFrom);
+      continue;
+    }
+    const snapTlds: Record<string, Decl> = { ...work.tlds };
+    for (const [h, d] of saved) snapTlds[h] = d;
+    const snapTmps = cloneTmps(work.tmps);
+    const snapHols = work.hols;
+    const snapOrder = [...work.order];
+    try {
+      bend.book_valid(work, checkFrom);
+    } catch {
+      saved.length = 0;
+      work.tlds = snapTlds;
+      work.tmps = snapTmps;
+      work.hols = snapHols;
+      work.order = snapOrder;
+      bend.book_valid(work, checkFrom);
+    }
+    for (const [h, d] of saved) work.tlds[h] = d;
+  }
+
+  book.hols = work.hols;
+  book.order = work.order;
+  book.tlds = work.tlds;
+  book.tmps = work.tmps;
+}
 
 interface Range { readonly start: number; readonly end: number; readonly owner: number | "all" }
 
@@ -71,7 +264,7 @@ function check(engine: Engine, input: Book, ranges: Range[], lane: number): Book
     }
     if (owner !== "all" && owner !== lane) continue;
     const before = owner === "all" ? undefined : templates(book);
-    engine.bend.book_valid(book, Math.max(start, engine.base.order.length));
+    validateBookOpaque(engine.bend, book, Math.max(start, engine.base.order.length), engine.base.tlds);
     if (book.hols || (before !== undefined && before !== templates(book))) return;
   }
   return book;

@@ -15,27 +15,40 @@ function wordBits(n: number): string {
   return word;
 }
 
+function branchOf(e: Expr): readonly [Expr, Expr, Expr] | undefined {
+  if (e.head === "cond" && e.args.length === 3) return [e.args[0]!, e.args[1]!, e.args[2]!];
+  if (e.head === "elim" && e.args.length === 3) {
+    const a1 = e.args[1]!, a2 = e.args[2]!;
+    if (a1.head === "arm" && a1.args.length === 2 && a2.head === "arm" && a2.args.length === 2 &&
+        !a1.args[0]!.args.length && !a2.args[0]!.args.length) {
+      if (a1.args[0]!.head === "true" && a2.args[0]!.head === "false") return [e.args[0]!, a1.args[1]!, a2.args[1]!];
+      if (a1.args[0]!.head === "false" && a2.args[0]!.head === "true") return [e.args[0]!, a2.args[1]!, a1.args[1]!];
+    }
+  }
+}
+
 function row(c: Catalog, e: Expr, used: Set<string>) {
-  if (e.head !== "cond" || e.args.length !== 3) return;
-  const [test, body, fallback] = e.args;
-  if (test!.args.length !== 2) return;
-  const [subject, key] = test!.args;
-  if (test!.head === "eqb" && !key!.args.length && /^\d+$/.test(key!.head)) {
+  const br = branchOf(e);
+  if (!br) return;
+  const [test, body, fallback] = br;
+  if (test.args.length !== 2) return;
+  const [subject, key] = test.args;
+  if (test.head === "eqb" && !key!.args.length && /^\d+$/.test(key!.head)) {
     const n = Number(key!.head);
     if (n > 0xffffffff) reject("literal key out of range");
     if (c.models.get(subject!.head) === "bits") {
       if ((n & 0x7fffffff) > 0x7f800000) throw new NaNPayload(NAN_PAYLOAD_REASON);
       if (subject!.args.length !== 1 || subject!.args[0]!.args.length) return;
       used.add(subject!.head);
-      return { x: subject!.args[0]!.head, key: [n], body: body!, fallback: fallback!, successor: false, floatBits: true };
+      return { x: subject!.args[0]!.head, key: [n], body, fallback, successor: false, floatBits: true };
     }
     const successor = subject!.head === "suc" && subject!.args.length === 1;
     const x = successor ? subject!.args[0]! : subject!;
-    if (!x.args.length && (!successor || n)) return { x: x.head, key: [n - Number(successor)], body: body!, fallback: fallback!, successor, floatBits: false };
+    if (!x.args.length && (!successor || n)) return { x: x.head, key: [n - Number(successor)], body, fallback, successor, floatBits: false };
   }
-  if (c.functions.get(test!.head)?.key === "String.eq" && !subject!.args.length) {
+  if (c.functions.get(test.head)?.key === "String.eq" && !subject!.args.length) {
     const chars = sequence(c, key!, "String", used);
-    if (chars) return { x: subject!.head, key: chars, body: body!, fallback: fallback!, successor: false, floatBits: false };
+    if (chars) return { x: subject!.head, key: chars, body, fallback, successor: false, floatBits: false };
   }
 }
 
@@ -68,9 +81,9 @@ ${proof.slice(1).replace(/^  /gm, "      ")}` : proof;
 // the first argument stays fixed. A failed default invalidates the whole row.
 export function table(c: Catalog, goal: ReturnType<typeof obligation>, body: Expr, name: string,
   solve?: (g: ReturnType<typeof obligation>, b: Expr, n: string) => { text: string; used: Set<string>; count: number }) {
-  for (let e: Expr | undefined = body; e?.head === "cond"; e = e.args[2]) {
-    const test: Expr | undefined = e.args[0];
-    if (test?.head !== "eqb" || test.args.length !== 2) continue;
+  for (let e: Expr | undefined = body, br = e ? branchOf(e) : undefined; br; e = br[2], br = branchOf(e)) {
+    const test = br[0];
+    if (test.head !== "eqb" || test.args.length !== 2) continue;
     const [subject, key] = test.args;
     if (!subject || c.models.get(subject.head) !== "bits" || subject.args.length !== 1 ||
         !key || key.args.length || !/^\d+$/.test(key.head)) continue;
@@ -84,10 +97,10 @@ export function table(c: Catalog, goal: ReturnType<typeof obligation>, body: Exp
   let count = 0;
   function skipDead(term: Expr) {
     let e = literal(c, reduce(c, term), used);
-    while (e.head === "cond" && e.args.length === 3 && e.args[0]?.head === "eqb" && e.args[0].args.length === 2 &&
-        e.args[0].args[0]?.head === "suc" && e.args[0].args[0].args.length === 1 &&
-        e.args[0].args[1]?.head === "0" && !e.args[0].args[1].args.length) {
-      e = literal(c, reduce(c, e.args[2]!), used);
+    for (let br = branchOf(e); br && br[0].head === "eqb" && br[0].args.length === 2 &&
+        br[0].args[0]?.head === "suc" && br[0].args[0].args.length === 1 &&
+        br[0].args[1]?.head === "0" && !br[0].args[1].args.length; br = branchOf(e)) {
+      e = literal(c, reduce(c, br[2]), used);
     }
     return e;
   }

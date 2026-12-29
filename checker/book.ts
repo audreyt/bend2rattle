@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { bendURL } from "./bend-paths.ts";
 import { cacheKey, file, pins, sha256 } from "./pins.ts";
 import { reject } from "./source.ts";
-import { checkSegments } from "./segments.ts";
+import { checkSegments, validateBookOpaque } from "./segments.ts";
 
 // The pinned checker's public book, not the translator's lowered terms.
 export type Term =
@@ -358,14 +358,33 @@ export class Source {
 
   // Isolate failed readings. An unsuccessful check can leave a half-filled
   // declaration (or a new template instance) in the book it was given.
-  tryLaw(text: string, check?: (T: unknown) => string | undefined): string | undefined {
-    const b = fork(this.book);
-    const done = b.order.length;
-    try {
+  tryLaw(text: string, check?: (T: unknown) => string | undefined, opaque = false): string | undefined {
+    const selfFn = opaque ? /^law\s+back_(.+?)_\d+/m.exec(text)?.[1] : undefined;
+    const run = (hideOthers: boolean) => {
+      const b = fork(this.book);
+      if (hideOthers && selfFn) {
+        for (const [k, d] of Object.entries(b.tlds)) {
+          if (k.startsWith("K:") && k !== `K:${selfFn}` && d.$ === "Def" && d.v !== null && !this.givesType(d)) {
+            b.tlds[k] = { ...d, v: null };
+          }
+        }
+      }
+      const done = b.order.length;
       this.bend.parse_book(b, "", text, "", this.aliases);
       this.bend.book_valid(b, done);
       if (b.hols !== this.book.hols || b.order.length !== done + 2) return "incomplete law";
       return check?.(b.tlds[b.order.at(-1)!]!.T);
+    };
+    if (selfFn) {
+      try {
+        const res = run(true);
+        if (res === undefined) return undefined;
+      } catch (e) {
+        if (e instanceof RangeError) reject(this.explain(e));
+      }
+    }
+    try {
+      return run(false);
     } catch (e) {
       // Bend stopped in the middle of something. Do not try another reading after that.
       if (e instanceof RangeError) reject(this.explain(e));
@@ -391,7 +410,7 @@ export class Source {
     try {
       await this.bend.book_load(b, path, "", loaded);
       if (base !== this.engine.base || !await checkSegments(this.engine, b, path, loaded)) {
-        this.bend.book_valid(b, base.order.length);
+        validateBookOpaque(this.bend, b, base.order.length, base.tlds);
       }
     } catch (e) { reject(this.explain(e)); }
     if (b.hols) reject("unfinished proof file");

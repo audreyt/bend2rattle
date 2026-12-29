@@ -3081,3 +3081,51 @@ impl<A: Model, B: Model> Model for Pair<A, B> { ghost Value = { specs.Pair A::Va
   // Forged constant in partially specialized generic call (`0` instead of `1`):
   expect((await check(twoTpSpec.replace("mk_Nat A a 1", "mk_Nat A a 0"), twoTpKernel, twoTpRt, twoTpLinks)).report.unread[0]?.reason).toContain("Bend rejected back_tag_right_1");
 });
+
+test("roundtrip with laws refuses @unsafe sources, outside laws, and forged skipped_laws manifests", async () => {
+  const kernelSrc = `import Base
+
+def pick_first(xs: List<Nat>) -> Nat:
+  match xs:
+    case []: 0n
+    case h <> _: h
+`;
+  const lawsSrc = `import Base
+import ./input.bend as K
+
+law pick_nil:
+  {K.pick_first([]) == 0n : Nat}
+`;
+  const { dir, kernel, crate, laws: lawsPath, cleanup } = await translateCrate(kernelSrc, undefined, lawsSrc);
+  try {
+    // Positive control: unmodified crate passes roundtrip with core attribution.
+    const honest = await roundtrip(engine, kernel, crate, { laws: lawsPath });
+    expect(honest.unread).toEqual([]);
+    expect(honest.lawsCheckedBy).toEqual({ pick_nil: "core" });
+
+    // 1. Forged skipped_laws entry hiding a normal equational law must be refused.
+    writeFileSync(lawsPath, `${lawsSrc}\nlaw hidden_eq:\n  {K.pick_first([1n]) == 2n : Nat}\n`);
+    const manifestPath = join(crate, "bend2rattle.manifest.json");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.skipped_laws = [{ name: "hidden_eq", reason: "forged skip" }];
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    const forged = await roundtrip(engine, kernel, crate, { laws: lawsPath });
+    expect(forged.unread.some((p) => p.name === "law hidden_eq")).toBe(true);
+
+    // 2. @unsafe in kernel must be refused directly by roundtrip when laws are checked.
+    const unsafeKernel = join(dir, "unsafe_input.bend");
+    writeFileSync(unsafeKernel, `${kernelSrc}\n@unsafe def lie() -> {0n == 1n : Nat}:\n  lie()\n`);
+    writeFileSync(lawsPath, "import Base\nimport ./unsafe_input.bend as K\n\nlaw pick_nil:\n  {K.pick_first([]) == 0n : Nat}\n");
+    const unsafeReport = await roundtrip(engine, unsafeKernel, crate, { laws: lawsPath });
+    expect(unsafeReport.unread.some((p) => p.reason.includes("@unsafe"))).toBe(true);
+
+    // 3. Law declared outside LAWS.bend must be refused directly by roundtrip.
+    const outsideKernel = join(dir, "outside_input.bend");
+    writeFileSync(outsideKernel, `${kernelSrc}\nlaw sneak:\n  {0n == 0n : Nat}\ndef sneak():\n  {==}\n`);
+    writeFileSync(lawsPath, "import Base\nimport ./outside_input.bend as K\n\nlaw pick_nil:\n  {K.pick_first([]) == 0n : Nat}\n");
+    const outsideReport = await roundtrip(engine, outsideKernel, crate, { laws: lawsPath });
+    expect(outsideReport.unread.some((p) => p.reason.includes("outside LAWS.bend"))).toBe(true);
+  } finally {
+    cleanup();
+  }
+}, 30_000);

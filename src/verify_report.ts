@@ -83,6 +83,7 @@ export interface AssuranceReadBack {
   readonly laws: number;
   readonly unread: readonly AssuranceProblem[];
   readonly outside: readonly AssuranceProblem[];
+  readonly skippedLaws?: readonly AssuranceProblem[];
   readonly fallback: readonly AssuranceProblem[];
   readonly expanded: readonly AssuranceProblem[];
   readonly checkedBy: Readonly<Record<string, AssuranceAttribution>>;

@@ -55,6 +55,7 @@ export async function reemitExpectedFromBend(opts: {
     lawsPath: lawsAbs,
     allowUnprovedLaws: true,
     structural: true,
+    rejectUnsafe: true,
   });
   const ir = extractIrModule(bundle, { recursive: false, structural: true });
   const emitted = emitRattleCrate(bundle, ir, {

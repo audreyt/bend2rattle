@@ -61,7 +61,7 @@ function generate(mode: "plain" | "bang" | "inlined") {
     },
     book: { tlds, order: Object.keys(tlds), ctrs: {}, tmps: {}, hols: 0 },
     baseNames: new Set(), libraryNames: new Set(), implemented: new Map(), kernelNamespace: "", lawsNamespace: null,
-    inputHashes: {}, proofVerified: false, lawsProved: false,
+    unsafeDefs: [], outsideLaws: [], inputHashes: {}, proofVerified: false, lawsProved: false,
   };
   const ir: IrModule = {
     structural: true, ownedMode: true, defs: functions, defByName: new Map(functions.map((f) => [f.shortName, f])),

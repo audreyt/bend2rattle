@@ -2982,7 +2982,7 @@ export async function checkLawsCore(
   kernelPath: string,
   lawsPath: string,
   crateDir: string,
-  opts?: { proved?: boolean; workDir?: string; preloaded?: CoreLawsPreloaded },
+  opts?: { proved?: boolean; workDir?: string; preloaded?: CoreLawsPreloaded; skipped?: ReadonlySet<string> },
 ): Promise<CoreLawsResult> {
   const checked: string[] = [];
   const fb: { name: string; reason: string }[] = [];
@@ -3044,7 +3044,7 @@ export async function checkLawsCore(
     }
 
     // Verify exact law-set parity between LAWS.bend and Rattle crate.
-    errors.push(...otherLaws(new Set(statements.keys()), source));
+    errors.push(...otherLaws(new Set(statements.keys()), source, opts?.skipped));
 
     const unsupported = (name: string, reason: string) => {
       if (statements.get(name)?.hasLet) errors.push({ name, reason: `target let requires the law core: ${reason}` });

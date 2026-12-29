@@ -421,6 +421,8 @@ export interface IrModule {
   /** Spec-only Type 0 predicates referenced by laws. */
   predicates?: IrPredicate[];
   laws: IrLaw[];
+  /** Laws using custom propositions that Rattle cannot state; left in Bend only. */
+  skippedLaws?: readonly { readonly name: string; readonly reason: string }[];
   /** Domain-limit helpers emitted in specs/Lib.antt for structural laws. */
   limitDefs?: readonly IrDef[];
   limitDefByName?: ReadonlyMap<string, IrDef>;
@@ -946,6 +948,15 @@ function lowerModule(
     })
     : [];
   const selectedLaws = lawsNamespace === null ? inlineLawNames : orderedNames.filter(isLawSymbol);
+  const skippedLaws: { name: string; reason: string }[] = [];
+  let firstSkippedLawError: unknown;
+  const isSkippableCustomPropError = (err: unknown): err is Bend2RattleUnsupportedError =>
+    err instanceof Bend2RattleUnsupportedError && (
+      err.message.includes("unsupported law proposition shape") ||
+      err.message.includes("cannot state condition") ||
+      err.message.includes("unsupported predicate match") ||
+      err.message.includes("cannot lower predicate")
+    );
   const lawTypes = selectedLaws.flatMap((name) => {
     const tld = book.tlds[name];
     if (tld?.$ !== "Def") return [];
@@ -956,6 +967,11 @@ function lowerModule(
       return [{ name, type: spellOut(type, `law ${stripPrefix(name, lawsNamespace ?? kernelNamespace)}`), typeParams }];
     } catch (err) {
       if (lawsNamespace === null && err instanceof Bend2RattleUnsupportedError) return [];
+      if (lawsNamespace !== null && isSkippableCustomPropError(err)) {
+        firstSkippedLawError ??= err;
+        skippedLaws.push({ name: stripPrefix(name, lawsNamespace), reason: err.message });
+        return [];
+      }
       throw err;
     }
   });
@@ -2927,9 +2943,15 @@ function lowerModule(
     prepared.scope({ name: fullName, type: predType, body: predType });
     const rawBody = prepared.normalize(paramVars.reduce<LTerm>((f, x) => ({ $: "App", f, x }), bend.term_lower(tld.v, 0)));
     const runtimeCalls = new Set<string>();
-    pred.body = lowerPredBody(rawBody, env, shortName, runtimeCalls, predCalls);
-    variableTypes.clear();
-    for (const [k, v] of savedVarTypes) variableTypes.set(k, v);
+    try {
+      pred.body = lowerPredBody(rawBody, env, shortName, runtimeCalls, predCalls);
+    } catch (err) {
+      predByFullName.delete(fullName);
+      throw err;
+    } finally {
+      variableTypes.clear();
+      for (const [k, v] of savedVarTypes) variableTypes.set(k, v);
+    }
     pred.recursive = predCalls.has(shortName);
     predicates.push(pred);
     return pred;
@@ -3149,9 +3171,35 @@ function lowerModule(
           if (!(err instanceof Bend2RattleUnsupportedError)) throw err;
           nestedDomains.length = before;
         }
+      } else if (structural) {
+        const before = nestedDomains.length;
+        const predCount = predicates.length;
+        const savedPredKeys = new Set(predByFullName.keys());
+        const savedAdtKeys = new Set(structural.adtByName.keys());
+        try {
+          laws.push(lowerOne());
+        } catch (err) {
+          if (isSkippableCustomPropError(err)) {
+            nestedDomains.length = before;
+            predicates.length = predCount;
+            for (const key of [...predByFullName.keys()]) {
+              if (!savedPredKeys.has(key)) predByFullName.delete(key);
+            }
+            for (const key of [...structural.adtByName.keys()]) {
+              if (!savedAdtKeys.has(key)) structural.adtByName.delete(key);
+            }
+            firstSkippedLawError ??= err;
+            skippedLaws.push({ name: shortName, reason: err.message });
+          } else {
+            throw err;
+          }
+        }
       } else {
         laws.push(lowerOne());
       }
+    }
+    if (lawsNamespace !== null && laws.length === 0 && firstSkippedLawError !== undefined) {
+      throw firstSkippedLawError;
     }
   }
 
@@ -3285,6 +3333,7 @@ function lowerModule(
     specialized: prepared.finish(),
     ...(predicates.length > 0 && { predicates: dependencyOrder(predicates) }),
     laws,
+    ...(skippedLaws.length > 0 && { skippedLaws }),
     stringLiterals,
     usesListLastStr,
     usesListContainsStr,

@@ -9,7 +9,7 @@ import { Catalog, message, type Function, type Problem } from "./catalog.ts";
 import { file } from "./pins.ts";
 import { app, arms, bind, cases, floatWord, obligation, possible, reduce, replace, select, type Scope } from "./clauses.ts";
 import { lawStatements, links } from "./contracts.ts";
-import { crateName } from "./crate.ts";
+import { crateName, isCustomPropLaw } from "./crate.ts";
 import { checkEffectsCore, type EffectsCoreResult } from "./core/effects_core.ts";
 import { checkLawsCore, type CoreLawsResult } from "./core/laws.ts";
 import { checkSpecCore } from "./core/spec.ts";
@@ -34,6 +34,7 @@ export type Report = {
   laws?: number;
   unread: Problem[];
   outside: Problem[];
+  skippedLaws?: Problem[];
   expanded?: Problem[];
   checkedBy?: Record<string, CheckedBy>;
   lawsCheckedBy?: Record<string, CheckedBy>;
@@ -48,7 +49,8 @@ export function summary(r: Report) {
   const readerLaws = lws.filter((k) => k === "reader").length;
   const fnPart = fns.length ? ` core=${core} reader=${reader}` : "";
   const lawPart = r.laws === undefined ? "" : ` laws=${r.laws}${lws.length ? ` core_laws=${coreLaws} reader_laws=${readerLaws}` : ""}`;
-  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed}${fnPart}${lawPart} outside=${r.outside.length} unread=${r.unread.length}`;
+  const skippedPart = r.skippedLaws?.length ? ` skipped_laws=${r.skippedLaws.length}` : "";
+  return `ROUNDTRIP functions=${r.functions} equations=${r.equations} confirmed=${r.confirmed}${fnPart}${lawPart}${skippedPart} outside=${r.outside.length} unread=${r.unread.length}`;
 }
 export function formatAttribution(r: Report): string[] {
   const out: string[] = [];
@@ -69,6 +71,9 @@ export function formatAttribution(r: Report): string[] {
         out.push(`CHECKED law ${name}: reader${why ? ` (${why})` : ""}`);
       }
     }
+  }
+  for (const skipped of r.skippedLaws ?? []) {
+    out.push(`SKIPPED ${skipped.name}: ${skipped.reason}`);
   }
   return out;
 }
@@ -274,13 +279,24 @@ function numeral(e: Expr, locals?: ReadonlyMap<string, string>) {
 }
 
 function constantArm(e: Expr, locals?: ReadonlyMap<string, string>) {
-  const [test, , other] = e.args;
-  if (e.head !== "cond" || e.args.length !== 3 || test?.head !== "eqb" || test.args.length !== 2) return;
+  let test: Expr | undefined, other: Expr | undefined, trueIdx = 1, falseIdx = 2;
+  if (e.head === "cond" && e.args.length === 3) {
+    [test, , other] = e.args;
+  } else if (e.head === "elim" && e.args.length === 3) {
+    const a1 = e.args[1]!, a2 = e.args[2]!;
+    if (a1.head !== "arm" || a1.args.length !== 2 || a2.head !== "arm" || a2.args.length !== 2 ||
+        a1.args[0]!.args.length || a2.args[0]!.args.length) return;
+    test = e.args[0];
+    if (a1.args[0]!.head === "true" && a2.args[0]!.head === "false") { other = a2.args[1]; trueIdx = 1; falseIdx = 2; }
+    else if (a1.args[0]!.head === "false" && a2.args[0]!.head === "true") { other = a1.args[1]; trueIdx = 2; falseIdx = 1; }
+    else return;
+  } else return;
+  if (test?.head !== "eqb" || test.args.length !== 2) return;
   // Keep division models intact, including the test and both occurrences
   // of the divisor. Only primitive() can recognize the complete model.
   if (["/", "%", "TupleNatNat"].includes(other!.head)) return;
   const a = numeral(test.args[0]!, locals), b = numeral(test.args[1]!, locals);
-  if (a !== undefined && b !== undefined) return BigInt(a) === BigInt(b) ? 1 : 2;
+  if (a !== undefined && b !== undefined) return BigInt(a) === BigInt(b) ? trueIdx : falseIdx;
 }
 
 // Count constructor uses in the original expressions, never a substituted
@@ -345,7 +361,8 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
   while (depth > 0) {
     const chosen = constantArm(row.body);
     if (chosen === undefined) break;
-    row = { ...row, body: reduce(c, row.body.args[chosen]!) };
+    const picked = row.body.args[chosen]!;
+    row = { ...row, body: reduce(c, row.body.head === "elim" ? picked.args[1]! : picked) };
   }
   if (/\.then(?: |$)/.test(c.generated.get(row.body.head) ?? "")) {
     const def = c.specs.defs.get(row.body.head) ?? reject("missing continuation");
@@ -779,7 +796,12 @@ function verifyApplyCases(c: Catalog, used: Set<string>, lines: string[], report
   }
 }
 
-export async function roundtrip(engine: Engine, kernel: string, out: string, { laws, proved, progress }: { laws?: string; proved?: boolean; progress?: (phase: string) => void } = {}): Promise<Report> {
+export async function roundtrip(
+  engine: Engine,
+  kernel: string,
+  out: string,
+  { laws, proved, rejectUnsafe, progress }: { laws?: string; proved?: boolean; rejectUnsafe?: boolean; progress?: (phase: string) => void } = {},
+): Promise<Report> {
   const report: Report = { functions: 0, equations: 0, confirmed: 0, unread: [], outside: [] };
   const back = join(out, "roundtrip/Back.bend");
   const read = (path: string) => file(join(out, path)).toString("utf8");
@@ -795,6 +817,20 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     rows.check(spec.data);
     const source = new Source(engine, kernel, laws);
     await source.load(back);
+    if (laws || rejectUnsafe) {
+      for (const [key, d] of Object.entries(source.book.tlds)) {
+        if (d.$ !== "Def" || key in engine.base.tlds) continue;
+        if (d.u) {
+          report.unread.push({ name: source.name(key), reason: "@unsafe definition is not allowed in verified Bend source" });
+        } else if (d.l && !key.startsWith("L:")) {
+          report.unread.push({ name: `law ${source.name(key)}`, reason: "law declared outside LAWS.bend is not verified" });
+        }
+      }
+      if (report.unread.length) {
+        writeFileSync(back, [...source.imports, "", ...report.unread.map((p) => `# Unread: ${p.name}: ${p.reason}`)].join("\n") + "\n");
+        return report;
+      }
+    }
     const c = new Catalog(source, spec, rows);
     const used = new Set<string>();
     const checked = new Set<string>();
@@ -1004,6 +1040,26 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       .filter(([key, d]) => key.startsWith("L:") && d.$ === "Def" && d.l)
       .map(([key]) => key.slice(2));
     const bendLawSet = new Set(bendLaws);
+    // Independently verify any manifest-claimed skipped laws against Bend's book:
+    // only laws using custom propositions that Rattle cannot state may be skipped.
+    const manifestObj = JSON.parse(manifest) as { skipped_laws?: { name?: unknown; reason?: unknown }[] };
+    const translatedAdtKeys = new Set(
+      [...c.adtBend.values()].flatMap((b) =>
+        [c.byName.get(`K.${b}`), c.byName.get(`L.${b}`), c.byName.get(b)].filter((k): k is string => Boolean(k))),
+    );
+    const skippedLawSet = new Set<string>();
+    const skippedList: Problem[] = [];
+    if (Array.isArray(manifestObj.skipped_laws)) {
+      for (const entry of manifestObj.skipped_laws) {
+        if (!entry || typeof entry.name !== "string" || typeof entry.reason !== "string") continue;
+        if (statements.has(entry.name) || !bendLawSet.has(entry.name)) continue;
+        if (isCustomPropLaw(source, entry.name, translatedAdtKeys)) {
+          skippedLawSet.add(entry.name);
+          skippedList.push({ name: `law ${entry.name}`, reason: entry.reason });
+        }
+      }
+    }
+    if (skippedList.length) report.skippedLaws = skippedList;
     if (statements.size || bendLaws.length) report.laws = 0;
     if (statements.size && !laws) report.unread.push({ name: "laws", reason: "needs --laws LAWS.bend" });
     else if (statements.size && laws) {
@@ -1014,6 +1070,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
         : await checkLawsCore(engine, kernel, laws, out, {
             proved,
             workDir: dirname(back),
+            skipped: skippedLawSet,
             preloaded: { read, manifestText: manifest, rows, specText: text, spec, statements, source, catalog: c },
           });
       for (const helper of coreLaws.used ?? []) used.add(helper);
@@ -1081,6 +1138,7 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
     const outsideLaws = new Set(report.outside.filter((p) => p.name.startsWith("law ")).map((p) => p.name.slice(4)));
     const unreadLaws = new Set(report.unread.filter((p) => p.name.startsWith("law ")).map((p) => p.name.slice(4)));
     for (const name of bendLaws) {
+      if (skippedLawSet.has(name)) continue;
       if (!statements.has(name)) {
         if (!unreadLaws.has(name)) {
           report.unread.push({ name: `law ${name}`, reason: "Rattle does not prove it" });
@@ -1103,10 +1161,11 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
       }
     }
     if ((bendLaws.length || statements.size) && !report.unread.length &&
-        ((report.laws ?? 0) + outsideLaws.size !== bendLaws.length || bendLaws.length !== statements.size)) {
+        ((report.laws ?? 0) + outsideLaws.size + skippedLawSet.size !== bendLaws.length ||
+          bendLaws.length !== statements.size + skippedLawSet.size)) {
       report.unread.push({
         name: "laws",
-        reason: `law count mismatch: Bend saw ${bendLaws.length}, Rattle stated ${statements.size}, read-back accounted for ${(report.laws ?? 0) + outsideLaws.size}`,
+        reason: `law count mismatch: Bend saw ${bendLaws.length}, Rattle stated ${statements.size}, skipped ${skippedLawSet.size}, read-back accounted for ${(report.laws ?? 0) + outsideLaws.size + skippedLawSet.size}`,
       });
     }
     for (const key of incomplete) checked.delete(key);
