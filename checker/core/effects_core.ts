@@ -41,9 +41,11 @@ import type { ReplyCheck } from "./reply_check.ts";
 import { recursiveJoin } from "./effects_join.ts";
 import { captureProof, joinCases, joinPlan } from "./effects_branches.ts";
 import { walkSplit } from "./effects_walk.ts";
-import { fileReplies } from "./file_replies.ts";
+import { fileReplies, opaqueSlots } from "./file_replies.ts";
 import { fileRows } from "./effects_file_rows.ts";
 import { planNatJoin } from "./io_join.ts";
+import { drawReplies } from "./draw_replies.ts";
+import { viewStep } from "./view_step.ts";
 import { linkGuardCases, linkLaws, nextLink, type NextLink } from "./next_link.ts";
 import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { decodedArguments, wholeProjections, type Callee } from "./decoded.ts";
@@ -1978,7 +1980,15 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
       if (masks.length === 1 && reader.choices) masks.push(...readingMasks(reader.choices, reader.directOrder));
     }
     const folded = reader.request?.text === rhs ? joinPlan?.fold(row.body, reader.request, goal.scope) : undefined;
-    const text = goal.law(name, folded ?? rhs);
+    // A suspended call on a Maybe and a match returning IO.OP need not
+    // reduce to the same term until the reply is known. Keep the neutral
+    // equation for the decoder, but prove it for both constructors.
+    const splitReply = name.endsWith("_reply") && row.body.head === "elim" && row.body.args[0];
+    const reply = splitReply && !splitReply.args.length && goal.scope.get(splitReply.head);
+    const claim = goal.law(name, folded ?? rhs);
+    const text = reply && !reply.inline && reply.type.startsWith("Maybe<")
+      ? claim.replace(/\n  \{==\}\n$/, `\n  match ${reply.text}:\n    case None{}: {==}\n    case Some{_}: {==}\n`)
+      : claim;
     const err = c.source.tryLaw(text);
     if (!err) {
       if (folded && joinPlan) joinPlan.linked = true;
@@ -2052,6 +2062,10 @@ export interface CrateModel {
   directJoin?: ReturnType<typeof planNatJoin>;
   spawnJoin?: NonNullable<ReturnType<typeof spawnJoinPlan>> & { linked: boolean };
   readonly callback: ReturnType<typeof callbackFrames>;
+  readonly windowReply?: AfterMeta;
+  readonly draw?: ReturnType<typeof drawReplies>;
+  readonly view?: ReturnType<typeof viewStep>;
+  readonly passiveRecord?: string;
   readonly arrayAdder?: ArrayClosure;
   foreignSum?: ForeignSum;
   link?: NextLink;
@@ -2080,6 +2094,30 @@ export interface CrateModel {
   usesBig: boolean;
   hasHidden: boolean;
   readonly prefixProof: ReturnType<typeof hiddenPrefix>;
+}
+
+// A single window is already in scope. A callback supplies an optional
+// state; both possible next operations finish through the same Unit reply.
+// This selects a proof strategy only. The actual arguments, branches and
+// order are checked by mean_<caller> and the two resume proofs.
+function windowStateReply(steps: Map<string, StepMeta>, afters: Map<string, AfterMeta>, closures: Map<string, ClosureMeta>) {
+  if (steps.size !== 1 || afters.size !== 2 || closures.size !== 2 ||
+      [...closures.values()].some(cl => !cl.hasHandle || cl.localCtors.length || cl.dispatchDefName)) return;
+  const [step] = steps.values();
+  if (!step?.isIO || step.resBend !== "Unit") return;
+  const close = step.actions.find(a => a.bendCallee === "Window.close");
+  const done = close?.afterAnTT && afters.get(close.afterAnTT);
+  const tick = step.actions.find(a => a.kind === "call_handle" && !a.callIsPure && a.callResultBend?.startsWith("Maybe<&1,"));
+  const reply = tick?.afterAnTT && afters.get(tick.afterAnTT);
+  if (!done || done.ansBend !== "Unit" || done.constructors.some(c => c.fieldAnTTs.length) ||
+      !reply || reply.constructors.length !== 1 ||
+      step.actions.some(a => a.kind === "io_effect" && a !== close)) return;
+  const state = typeArgs(reply.ansBend)[1];
+  const rest = step.actions.find(a => a.kind === "call_handle" && a.afterAnTT === done.afterAnTT &&
+    !a.callIsPure && a.callArgBends?.length === 2 && a.callArgBends[0] === "Window" && a.callArgBends[1] === state);
+  const captures = reply.constructors[0]!.fieldAnTTs;
+  if (!rest?.handleAnTT || captures.length !== 2 || !captures.includes("Window") || !captures.includes(rest.handleAnTT)) return;
+  return reply;
 }
 
 function inferArrowOrIOBendType(
@@ -2154,7 +2192,39 @@ function inferArrowOrIOBendType(
   return null;
 }
 
+// AnTT drops quantities even when the only occurrence of a container
+// is inside an opaque channel or a reply. Compare these uses by label,
+// just as for ordinary List/Maybe parameters.
+function* effectPayloads(types: Iterable<string>): Generator<string> {
+  for (const t of types) {
+    yield t;
+    if (/^(?:IO\(|Chan\(|Poll<|Result<|List<|Maybe<)/.test(t)) {
+      yield* effectPayloads(typeArgs(t));
+    }
+  }
+}
+
+function effectContainers(catalog: Catalog, types: Iterable<string>) {
+  const payloads = [...effectPayloads(types)];
+  try {
+    return containerTypes(catalog, payloads);
+  } catch (e) {
+    // Keep the Poll/Chan diagnostic as context, never as a reason to
+    // reject unrelated labels. Bend decides whether the types agree.
+    if (e instanceof FallbackReason && payloads.some(t => t.startsWith("Poll<")) &&
+        payloads.some(t => t.startsWith("Chan(Maybe<&1,") &&
+          e.message.startsWith(`different Bend types for ${catalog.label(typeArgs(t)[0]!)}:`))) {
+      throw new FallbackReason(`${e.message} (mixed-linearity Maybe in Poll/Chan)`);
+    }
+    throw e;
+  }
+}
+
 function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
+  const channels = [...catalog.data].some(([name, schema]) =>
+    isDataResourceHandle(name) && isResourceHandleName(name, schema));
+  const signatures = signatureTypes(catalog);
+  const containers = channels ? effectContainers(catalog, signatures) : containerTypes(catalog, signatures);
   const allDefs = collectDefs(sf);
   const calledNames = effectCalls(sf);
   const defsByName = new Map(allDefs.map((d) => [d.name, d]));
@@ -2367,7 +2437,10 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
           }
           const ch = choices.sort((a, b) => catalog.label(b).length - catalog.label(a).length)[0];
           if (!ch) { ok = false; break; }
-          fixed.set(p.name, normBendType(ch));
+          // The synthesized &1 and &2 candidates tie on label length. Do
+          // not let their insertion order override the source signature.
+          const payload = channels ? containers.get(catalog.label(ch)) : undefined;
+          fixed.set(p.name, normBendType(payload ?? ch));
           suffix = suffix.slice(catalog.label(ch).length);
         }
         if (!ok || !new RegExp(`^${resSuffix}\\d*$`).test(suffix)) continue;
@@ -3067,17 +3140,63 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       }
     }
   }
-  if (
-    types.some((t) => t.kind === "handle" && t.bend.startsWith("Chan(Maybe<&1,")) &&
-    types.some((t) => t.bend.startsWith("Poll<"))
-  ) {
-    throw new FallbackReason("mixed-linearity Maybe in Poll/Chan");
+  // Include inferred channels and replies, not just the public signatures.
+  // Different labels (e.g. MaybeNat and MaybeUnit) need not agree.
+  if (channels) {
+    const inferred = types.map(t => t.bend);
+    for (const step of steps.values()) {
+      for (const a of step.actions) {
+        if (a.kind === "io_effect") inferred.push(...a.liveArgBends!, a.answerBend!);
+      }
+    }
+    effectContainers(catalog, [...containers.values(), ...inferred]);
   }
-  const windowProofs = closures.size > 0 &&
-    types.some((t) => (t.kind === "handle" && t.bend === "Window") || t.bend.startsWith("App<")) &&
-    [...closures.values()].some((cl) => io(cl.retBend) !== undefined)
-    ? windowStepProofs(catalog.source, { fns, typeByAnTT, closures, steps, afters, frames })
-    : [];
+  const hasApp = types.some(t => t.bend.startsWith("App<"));
+  const ui = closures.size > 0 &&
+    (hasApp || types.some(t => t.kind === "handle" && t.bend === "Window")) &&
+    [...closures.values()].some((cl) => io(cl.retBend) !== undefined);
+  let passiveRecord: string | undefined;
+  let view: ReturnType<typeof viewStep>;
+  let draw: ReturnType<typeof drawReplies>;
+  let windowReply: AfterMeta | undefined;
+  let windowProofs: string[] = [];
+  if (ui && steps.size === 0) {
+    // Only distinct, opaque callback slots. Even a data-valued channel
+    // is a resource, not a passive callback.
+    const [f] = fns;
+    const t = f && typeByAnTT.get(f.resultAnTT);
+    const v = t?.variants[0];
+    if (!f || fns.length !== 1 || f.params.length !== 1 || f.fixed.size || f.prefix.length ||
+        f.frame || f.argCodes.length !== 1 || f.argCodes[0] !== f.resultCode ||
+        f.liveParamTypes[0] !== f.resultBend || !t || t.bend !== f.resultBend ||
+        t.kind !== "std" || t.variants.length !== 1 || !v || !v.liveFieldAnTTs.length ||
+        v.liveFieldAnTTs.length !== v.allFields.length || new Set(v.liveFieldAnTTs).size !== v.allFields.length ||
+        channels || afters.size || frames.size || types.some(t => t.kind === "handle") ||
+        [...closures.values()].some(cl => cl.dispatchDefName) ||
+        !v.liveFieldAnTTs.every((ft, i) => {
+          const cl = closures.get(ft);
+          if (!cl?.handleCtor || cl.isIO || cl.localCtors.length || cl.bend !== v.liveFieldBends[i]) return false;
+          const fields = catalog.data.get(ft)?.get(cl.handleCtor);
+          return fields?.length === 1 && fields[0] === "ℕ";
+        })) {
+      throw new FallbackReason("App/Window multi-step UI continuation");
+    }
+    passiveRecord = t.antt;
+  } else if (ui && hasApp) {
+    // App.step needs both the source link and the four-role reply plan.
+    // A partial match must not fall through to a standalone Window proof.
+    if (!frames.size) view = viewStep({ fns, steps, afters, typeByCode, typeByAnTT }, catalog.source);
+    if (view) draw = drawReplies({ steps, afters, closures, typeByAnTT }, view);
+    if (!draw) throw new FallbackReason("App/Window multi-step UI continuation");
+  } else if (ui) {
+    // Standalone draw, turn and direct App.next have three, two and one
+    // After types respectively. Only the last uses windowStepProofs.
+    draw = drawReplies({ steps, afters, closures, typeByAnTT });
+    if (!draw && !frames.size) windowReply = windowStateReply(steps, afters, closures);
+    if (!draw && !windowReply) {
+      windowProofs = windowStepProofs(catalog.source, { fns, typeByAnTT, closures, steps, afters, frames });
+    }
+  }
 
   // Collect auxiliary defs: lit_*, b2r_size_*, *_fits, hide_*, *.then.
   const litVals = new Map<string, string>();
@@ -3188,6 +3307,9 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     steps.size > 0;
 
   const full: CrateModel = {
+    draw, view,
+    ...(windowReply && { windowReply }),
+    ...(passiveRecord && { passiveRecord }),
     ...(arrayAdder ? { arrayAdder } : {}),
     ...(link && { link }),
     types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers, headPlan, joins, replyCheck,
@@ -3627,6 +3749,9 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
           for (const v of info.variants) {
             const patVars = v.liveFieldBends.map((fb, i) => {
               const fInfo = model.typeByAnTT.get(v.liveFieldAnTTs[i]!)!;
+              // Pair's dependent second field is affine even when the
+              // instantiated payload is Data. Each rewrite uses it once.
+              if (v.bend === "Tuple" && i === 1) return `a${i}`;
               return fb === "U32" || fb === "Char" || fInfo.isData ? `+a${i}` : `a${i}`;
             }).join(", ");
             lem.push(`    case ${v.bend}{${patVars}}:`);
@@ -4322,6 +4447,21 @@ function emitEffectsAndProofs(
   const useDecAfter = new Set<string>();
   const frameAfters = new Set<string>();
   const joinReceive = model.directJoin?.receive ?? model.spawnJoin?.receive;
+  const draw = model.draw;
+  if (draw) {
+    if (handleCtx.slots.length !== draw.slots.length || new Set(draw.slots).size !== draw.slots.length ||
+        draw.slots.some(t => handleCtx.byAnTT.get(t)?.length !== 1)) {
+      throw new FallbackReason("ambiguous frame or callback slot");
+    }
+    useDecAfter.add(draw.shown.afterAnTT);
+    useDecAfter.add(draw.next.afterAnTT);
+  }
+  if (draw || model.windowReply || model.view) {
+    // A literal handle with id zero would otherwise decode to the very
+    // same slot. Prove opacity for the window and all callbacks.
+    out.push(opaqueSlots(model.types.flatMap(t => t.handleCtorAnTT ? [t.handleCtorAnTT] : [])));
+  }
+  if (draw?.requests) out.push(draw.requests);
   const files = handleCtx.slots.length === 1 && handleCtx.slots[0]?.bend === "File"
     ? fileReplies(model, deferredCallFns) : undefined;
   const rows = !files && handleCtx.slots.length === 1 && handleCtx.slots[0]?.bend === "File"
@@ -4339,8 +4479,11 @@ function emitEffectsAndProofs(
         [...model.frames.values()].some(fr => fr.stepAnTT === af.stepAnTT && fr.ansAnTT !== step.resAnTT)) {
       frameAfters.add(af.afterAnTT);
     }
-    if (af.loopReply || af.destructuresAns || frameAfters.has(af.afterAnTT) || af === joinReceive ||
-        af === model.directJoin?.close || af.constructors.some(c => successorArms.has(c.tag))) {
+    // The folded view link supplies no reader coverage for downstream arms.
+    // Each must have its own decoder and a proof against run.
+    if (model.windowReply || model.view || af.loopReply || af.destructuresAns ||
+        frameAfters.has(af.afterAnTT) || af === joinReceive || af === model.directJoin?.close ||
+        af.constructors.some(c => successorArms.has(c.tag))) {
       useDecAfter.add(af.afterAnTT);
       continue;
     }
@@ -4430,7 +4573,8 @@ function emitEffectsAndProofs(
       // and check the close continuation against its captured value for every Unit reply.
       let bodyExpr = af === joinReceive ? "IO.join.go(Nat, hv_0, b2r_ans)(Maybe<&1, Nat>, v => Emit{Some{v}})"
         : af === model.directJoin?.close ? "IO.pure(Nat, fv0)(Maybe<&1, Nat>, v => Emit{Some{v}})"
-        : model.replyCheck?.bodies.get(c.tag) ?? null;
+        : model.view?.after === af ? model.view.body
+        : model.replyCheck?.bodies.get(c.tag) ?? draw?.body(af) ?? null;
       const wantResTy = stepMeta.isIO ? `IO.OP<${stepMeta.resBend}>` : stepMeta.resBend;
       const pass = files?.pass(af);
       if (pass) {
@@ -4745,9 +4889,9 @@ function emitEffectsAndProofs(
           for (const ahu of argHandleUnpacks) if (ahu.consumed) remMap.set(ahu.sp.paramName, "None{}");
           const callStr = argExprs.length ? `cb(${argExprs.join(", ")})` : "cb";
           let innerBody: string;
-          if (act.callIsPure && af.afterAnTT === model.replyCheck?.after) {
-            // The second resume law checks the decoder for every pure reply.
-            // Pass the remaining slots only: cb has been consumed.
+          if (act.callIsPure && (af.afterAnTT === model.replyCheck?.after || act === model.view?.call)) {
+            // The resume law checks the original pure reply (including the
+            // view pair). Pass only the remaining slots: cb has been consumed.
             innerBody = `dec_${af.afterAnTT}(next, ${callStr}, ${hParamNames(remMap).join(", ")})`;
           } else if (act.callIsPure) {
             const ansTi = model.typeByAnTT.get(af.ansAnTT)!;
@@ -4973,6 +5117,7 @@ function emitEffectsAndProofs(
           } else if (fTi.hasHandleCtor) {
             const sp = handleCtx.byAnTT.get(ft)?.[0];
             if (!sp) throw new FallbackReason(`missing handle slot for ${ft} inside ${antt}`);
+            if (model.passiveRecord === antt) fVars[i] = `M_${fTi.handleCtorAnTT}{${sp.id}n}`;
             unpacks.push({ varName: `u${i}`, call: sp.paramName, valType: sp.bend, isSlot: true });
             fieldExprs.push(`u${i}`);
           } else {
@@ -5436,7 +5581,20 @@ function emitEffectsAndProofs(
         const fileEval = files?.evaluator(af, fuel);
         let ansValExpr: string;
         let stepAnsSlotArg = "None{}";
-        if (fileEval) {
+        if (draw && af === draw.shown) {
+          // Window.frame consumed its argument slot. Only the returned
+          // handle can refill it; the continuation keeps both callbacks.
+          const slot = handleCtx.byAnTT.get(draw.handle)![0]!;
+          const rest = hParamDecl(draw.handle);
+          const args = hParamNames(new Map([[slot.paramName, "Some{reply_handle}"]]));
+          const inputs = hPassArgs.filter((_, i) => handleCtx.slots[i] !== slot);
+          out.push(`def run_${af.resumeDefName}(next: M_${af.afterAnTT}, ans: ${af.ansBend}, ${rest.join(", ")}) -> ${retTy}:
+  match ans:
+    case Tuple{reply_handle, reply_payload}:
+      dec_${sm.stepAnTT}(${fuel}, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{${ansTi.code}{}, ${draw.mirror}}, Ok{T_${af.afterAnTT}{}, next}]), ${args.join(", ")})
+`);
+          ansValExpr = `b2r_ans, ${inputs.join(", ")}`;
+        } else if (fileEval) {
           out.push(fileEval);
           ansValExpr = "b2r_ans";
         } else if (!af.destructuresAns && ansSlot && ansSlot.antt === af.ansAnTT && ansSlot.bend === af.ansBend) {
@@ -5450,7 +5608,7 @@ function emitEffectsAndProofs(
           ansValExpr = `Ok{${codeFor(af.ansBend, af.ansAnTT, model)}{}, ${enc ? `${enc}(b2r_ans)` : "b2r_ans"}}`;
         }
         const stepArgs = [...hPassArgs, ...(ansSlot ? [stepAnsSlotArg] : [])];
-        const lhs = fileEval ? `run_${af.resumeDefName}(${nextVal}, ${ansValExpr})`
+        const lhs = fileEval || af === draw?.shown ? `run_${af.resumeDefName}(${nextVal}, ${ansValExpr})`
           : `dec_${sm.stepAnTT}(${fuel}, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [${ansValExpr}, Ok{T_${af.afterAnTT}{}, ${nextVal}}])` +
             (stepArgs.length ? `, ${stepArgs.join(", ")}` : "") + `)`;
         const rhs = hPassArgs.length ? `dec_${af.afterAnTT}(${nextVal}, b2r_ans, ${hPassArgs.join(", ")})` : `dec_${af.afterAnTT}(${nextVal}, b2r_ans)`;
@@ -5463,12 +5621,26 @@ function emitEffectsAndProofs(
           proof = model.replyCheck.splitProof;
         } else if (saved) {
           proof = `  ${walkSplit(`fv_${saved.field}`, saved.limit, "  ")}`;
+        } else if (draw && af === draw.shown) {
+          const payload = "Tuple{image, events}";
+          proof = `  match b2r_ans:
+    case Tuple{w, ${payload}}:
+      %${draw.payloadLaw}(${payload}) : {${substVar(lhs, "b2r_ans", `Tuple{w, ${payload}}`)} == ${substVar(rhs, "b2r_ans", "Tuple{w, _}")} : ${retTy}}
+      {==}`;
         } else if (files && (af === files.write || af === files.close)) {
           proof = af === files.close ? files.closeProof : `  match b2r_ans:
     case Tuple{f, r}:
       %${files.statusLaw}(r) : {${substVar(lhs, "b2r_ans", "Tuple{f, r}")} == ${substVar(rhs, "b2r_ans", "Tuple{f, _}")} : ${retTy}}
       {==}`;
-        } else if ((af.destructuresAns || af === joinReceive || af === files?.open) && ansTi.kind === "std" && ansTi.variants.length > 0) {
+        } else if (af === model.view?.after) {
+          const image = ansTi.variants[0]!.liveFieldAnTTs[1]!;
+          const roundTrip = decEncFor("Image", image, model.typeByAnTT, model.usesBig);
+          const rewrite = roundTrip
+            ? `      %${roundTrip}(img) : {${substVar(lhs, "b2r_ans", "Tuple{s, img}")} == ${substVar(rhs, "b2r_ans", "Tuple{s, _}")} : ${retTy}}\n`
+            : "";
+          proof = `  match b2r_ans:\n    case Tuple{s, img}:\n${rewrite}      {==}`;
+        } else if ((af.destructuresAns || af === joinReceive || af === files?.open || af === model.windowReply || af === draw?.next) &&
+                   ansTi.kind === "std" && ansTi.variants.length > 0) {
           const ansCases: string[] = [];
           for (const av of ansTi.variants) {
             const avVars: string[] = [];
@@ -6031,7 +6203,11 @@ function emitEffectsAndProofs(
       }
 
       // Case split on live non-frame scrutinees!
-      const scrutParams = thmBinders.filter((b) => !b.erased && !b.proof && !b.type.startsWith("M_Frames") && !b.type.startsWith("M_Fn") && !b.type.startsWith("@") && !b.type.startsWith("IO("));
+      // A first-class handle is already encoded as a slot. Matching it
+      // alongside a payload would replace that mirror with the raw handle
+      // in caseRevArgs, even though handles have no Bend constructors.
+      const opaque = new Set(liveMeanParams.filter(p => p.antt && model.typeByAnTT.get(p.antt)?.hasHandleCtor).map(p => p.name));
+      const scrutParams = thmBinders.filter((b) => !b.erased && !b.proof && !opaque.has(b.name) && !b.type.startsWith("M_Frames") && !b.type.startsWith("M_Fn") && !b.type.startsWith("@") && !b.type.startsWith("IO("));
       if (!scrutParams.length || !topLaws.length) {
         return emitMean(buildSimpleProof(lhsExpr, rhsExpr, thmBinders));
       }
@@ -6275,12 +6451,25 @@ function emitEffectsAndProofs(
       for (const mp of meanParams) {
         const unp = handleRecordUnpacks.find((u) => u.paramIdx === mp.liveIdx);
         if (unp) {
+          const pairs = new Map<string, string>();
           for (const fld of unp.fields) {
+            // Expose a nested plain pair on both sides. Matching the outer
+            // handle record alone leaves run stuck on its encoded tail and
+            // prevents rewriting the individual callback arguments.
+            const ti = model.typeByAnTT.get(fld.antt);
+            const pair = ti?.variants[0];
+            if (topLaws.length === 1 && ti?.kind === "std" && ti.decEncName && ti.bend.startsWith("Pair(") &&
+                pair?.bend === "Tuple" && pair.liveFieldBends.length === 2) {
+              const fields = pair.liveFieldBends.map((type, i) => ({ name: `${fld.name}_${i}`, type, erased: false, proof: false }));
+              flatBinders.push(...fields);
+              pairs.set(fld.name, `Tuple{${fields.map(b => b.name).join(", ")}}`);
+              continue;
+            }
             flatBinders.push({ name: fld.name, type: fld.bend, erased: Boolean(fld.isErased), proof: false });
           }
           const ctorApp = `${unp.bendCtor}{${unp.fields.map((fld) => fld.name).join(", ")}}`;
-          adjCallK = substVar(adjCallK, mp.name, ctorApp);
-          liveExprs.push(encodeArgExpr(mp, mp.name, slotMap, hiddenTyRef));
+          adjCallK = substVar(adjCallK, mp.name, subst(ctorApp, pairs));
+          liveExprs.push(subst(encodeArgExpr(mp, mp.name, slotMap, hiddenTyRef), pairs));
         } else {
           flatBinders.push({ name: mp.name, type: mp.type, erased: mp.erased, proof: mp.proof });
           if (mp.liveIdx >= 0) {
@@ -6289,6 +6478,33 @@ function emitEffectsAndProofs(
         }
       }
       emitTheoremForParams(`mean_${f.antt}`, flatBinders, liveExprs, adjCallK, slotMap, hiddenTyRef.ty, topLaws.length > 1);
+      if (model.passiveRecord === f.resultAnTT) {
+        // Use the very same encoder, slot environment and decoder as mean_*.
+        // Quantify over the whole affine input, then separately check run
+        // on every mirror (not just the canonical slot-zero witnesses).
+        const record = handleRecordUnpacks[0]!;
+        const fields = record.fields.map(field => field.name).join(", ");
+        const pat = `${record.bendCtor}{${fields}}`;
+        const value = `Ok{${resTi.code}{}, m}`;
+        out.push(`def restore_${f.antt}(x: ${resTi.bend}, v: Val) -> Maybe<&1, ${resTi.bend}>:
+  match x:
+    case ${pat}: ${ensureDecVal(f.resultAnTT)}(v, ${hNoneArgs(slotMap).join(", ")})
+
+law represent_${f.antt}:
+  for x: ${resTi.bend}
+  {restore_${f.antt}(x, ${liveExprs[0]}) == Some{x} : Maybe<&1, ${resTi.bend}>}
+def represent_${f.antt}(x):
+  match x:
+    case ${pat}: {==}
+
+law preserve_${f.antt}:
+  for +m: ${resTi.elType}
+  {run(d_${f.antt}(), ${quote(f.antt)}, [${value}]) == ${value} : Val}
+def preserve_${f.antt}(m):
+  match m:
+    case M_${record.anttCtor}{${fields}}: {==}
+`);
+      }
     } else {
       const liveExprs = liveMeanParams.map((mp) => encodeArgExpr(mp, mp.name, slotMap, hiddenTyRef));
       const thmBinders = meanParams.map((mp) => ({ name: mp.name, type: mp.type, erased: mp.erased, proof: mp.proof }));
@@ -6434,7 +6650,7 @@ export async function checkEffectsCore(
     const syntaxSrc = readFileSync(join(CORE_DIR, "syntax.bend"), "utf8");
     const meaningSrc = readFileSync(join(CORE_DIR, "meaning.bend"), "utf8");
 
-    const runWholeFileOnly = async (reason?: string): Promise<CoreSpecResult> => {
+    const runWholeFileOnly = async (reason?: string, prefix?: string[]): Promise<CoreSpecResult> => {
       // Some emitters can decline after staging names, before Bend checks them.
       checked.length = 0;
       if (reason && opts?.deferWholeFile) {
@@ -6447,11 +6663,11 @@ export async function checkEffectsCore(
         }
         return { wholeFileChecked: true, checked, fallback, outside, errors };
       }
-      const textOnly = [
+      const textOnly = (prefix ?? [
         "import Base\n",
         stripLeadingImportBase(syntaxSrc),
         ...emitWholeFileProofs(sf, specText),
-      ].join("\n");
+      ]).join("\n");
       writeFileSync(proofFile, textOnly, "utf8");
       try {
         await source.checkFile(proofFile);
@@ -6480,7 +6696,6 @@ export async function checkEffectsCore(
     const allGuards = new Guards(sf, functions);
     let plan: ReturnType<typeof buildExtendedModel>;
     try {
-      containerTypes(catalog, signatureTypes(catalog));
       plan = buildExtendedModel(catalog, sf);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -6500,7 +6715,9 @@ export async function checkEffectsCore(
     const callees = calleesOf(model);
     for (const f of model.fns) {
       try {
-        const laws = discoverFnLaws(catalog, model, f, usedByReader);
+        const laws = model.view?.entry === f.antt
+          ? parseEmittedLaws(model.view.link, f.antt)
+          : discoverFnLaws(catalog, model, f, usedByReader);
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
@@ -6643,7 +6860,10 @@ export async function checkEffectsCore(
     for (const fnName of deferredCallFns) {
       const def = model.defsByName.get(fnName);
       if (!def) continue;
-      const argCodes = def.sig.slice(0, -1).map((a) => model.typeByAnTT.get(a)!.code);
+      // A deferred program call has the same carriers as its meaning law.
+      // AnTT ℕ alone loses the distinction between a Nat and a binary U32/Char.
+      const argCodes = model.fnByAnTT.get(fnName)?.argCodes
+        ?? def.sig.slice(0, -1).map((a) => model.typeByAnTT.get(a)!.code);
       const flds = argCodes.map((c, i) => `a${i}: ${model.typeByCode.get(c)!.elType}`).join(", ");
       tableLines.push(`type DCall_${fnName} is Data:\n  MkCall_${fnName}{${flds}}\n`);
       callRecords.push({ fnName, argCodes });
@@ -7219,6 +7439,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
       maybeIOHelpers,
       mirrorLemmas.join("\n"),
       ...emitWholeFileProofs(sf, specText, eqRefs),
+      ...(model.view ? [model.view.link, model.view.request] : []),
       ...projections.closedLinks,
       ...(partition ? segmentProofs(partition) : []),
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
@@ -7292,7 +7513,9 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
         out.push(...effectsOut, ...projections.links.values(), ...plan.windowProofs);
       }
     } catch (e) {
-      if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
+      // On a standalone replay keep the checked dispatch even if a later
+      // reply is unsupported. No function receives credit for a prefix.
+      if (e instanceof FallbackReason) return await runWholeFileOnly(e.message, model.view ? out : undefined);
       throw e;
     }
 

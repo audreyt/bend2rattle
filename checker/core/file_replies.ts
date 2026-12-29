@@ -4,13 +4,21 @@
 import type { AfterMeta, CrateModel } from "./effects_core.ts";
 import { quote } from "./spec_common.ts";
 
-// Slot zero represents an arbitrary opaque file only if no target equation
-// can construct a file or inspect its index. Check both patterns and bodies,
+// Fixed protocols always have at least one tag. Share the same Bend law
+// with callers that collect a variable number of tags from the crate.
+export function opaqueSlot(tag: string, ...more: string[]): string {
+  return opaqueSlots([tag, ...more]);
+}
+
+// Slot zero represents an arbitrary opaque handle only if no target equation
+// can construct a handle or inspect its index. Check both patterns and bodies,
 // including the tags of eliminator arms, against the exact parsed file.
-export function opaqueSlot(tag: string): string {
+export function opaqueSlots(tags: readonly string[]): string {
+  const hidden = (s: string) => tags.length === 1 ? `Bool.not(String.eq(${s}, ${quote(tags[0]!)}))`
+    : `Bool.not(str_in(${s}, [${tags.map(t => quote(t)).join(", ")}]))`;
   return `def file_slot_hidden(t: T) -> Bool:
   match t:
-    case Nm{s}: Bool.not(String.eq(s, ${quote(tag)}))
+    case Nm{s}: ${hidden("s")}
     case Nu{_}: True{}
     case Ap{f, x}: Bool.and(file_slot_hidden(f), file_slot_hidden(x))
     case ApNl{f, x}: Bool.and(file_slot_hidden(f), file_slot_hidden(x))
@@ -18,7 +26,7 @@ export function opaqueSlot(tag: string): string {
     case Op{_, x, y}: Bool.and(file_slot_hidden(x), file_slot_hidden(y))
     case Le{_, _, x, y}: Bool.and(file_slot_hidden(x), file_slot_hidden(y))
     case El{x, arms}: Bool.and(file_slot_hidden(x), file_slot_hidden(arms))
-    case Ar{c, _, x, r}: Bool.and(Bool.not(String.eq(c, ${quote(tag)})), Bool.and(file_slot_hidden(x), file_slot_hidden(r)))
+    case Ar{c, _, x, r}: Bool.and(${hidden("c")}, Bool.and(file_slot_hidden(x), file_slot_hidden(r)))
     case No{}: True{}
 
 def file_eq_opaque(e: Eq) -> Bool:

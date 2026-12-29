@@ -162,6 +162,33 @@ def probe(+a: Bool, b: Bool) -> IO(Nat):
 // 2. Recursive IO + Frames*: honest passes; mutated resume_Frames* refused.
 // ---------------------------------------------------------------------------
 
+test("a deferred IO call keeps Nat fuel and a binary U32 index distinct", async () => {
+  // Both parameters print as ℕ. A five-digit literal selects the binary
+  // table without needing a wrap operation or running an effect.
+  await withInlineCrate("io_deferred_index", `import Base
+
+def probe(n: Nat, i: U32) -> IO(U32):
+  match n:
+    case 0n: IO.pure(U32, i)
+    case 1n+p: probe(p, 10000)
+`, async (crate, kernel, workDir) => {
+    const good = await checkEffectsCore(engine, kernel, crate, { workDir });
+    expect(good.errors).toEqual([]);
+    expect(good.fallback).toEqual([]);
+    expect(good.outside).toEqual([]);
+    expect(good.wholeFileChecked).toBe(true);
+    expect(good.checked).toContain("probe");
+
+    const proof = readFileSync(join(workDir, "EffectsCore.bend"), "utf8");
+    expect(proof).toContain("MkCall_probe{a0: Nat, a1: B.Bin}");
+    const lost = proof.replace("MkCall_probe{a0, a1}", "MkCall_probe{a0, B.bin_zero()}");
+    expect(lost).not.toBe(proof);
+    const copy = join(workDir, "LostIndex.bend");
+    writeFileSync(copy, lost);
+    await expect(new Source(engine, kernel).checkFile(copy)).rejects.toThrow(/mean_probe/);
+  });
+}, 30_000);
+
 test("verifies recursive IO with Frames* and refuses mutated resume_Frames*", async () => {
   const kernel = `import Base
 
@@ -219,6 +246,37 @@ def probe(xs: List<String>) -> IO(Nat):
 // 3. Host callback handles (Call*), IO resource handles, and Hidden across IO.
 // ---------------------------------------------------------------------------
 
+test("an App passed as data preserves both opaque callbacks without running either", async () => {
+  const kernel = `import Base
+
+def probe(x: App<Nat>) -> App<Nat>:
+  x
+`;
+  await withInlineCrate("oneapp", kernel, async (crate, path, workDir) => {
+    const core = await checkEffectsCore(engine, path, crate, { workDir });
+    expect(core.errors).toEqual([]);
+    expect(core.outside).toEqual([]);
+    expect(core.fallback).toEqual([]);
+    expect(core.wholeFileChecked).toBe(true);
+    expect(core.checked).toContain("probe");
+
+    // Each wrong slot must fail even with the original equations and the
+    // original mean_probe. Replay separate claims, leaving the proof intact.
+    const proof = readFileSync(join(workDir, "EffectsCore.bend"), "utf8");
+    expect(proof).toContain("law preserve_probe:");
+    const claim = proof.split("\n").find(line => line.startsWith("  {restore_probe(x, "))!;
+    const slots = [...claim.matchAll(/Handle\{0n\}/g)];
+    expect(slots).toHaveLength(2);
+    for (const [i, slot] of slots.entries()) {
+      const at = slot.index!;
+      const wrong = claim.slice(0, at) + "Handle{1n}" + claim.slice(at + slot[0].length);
+      const mutant = join(workDir, `WrongSlot${i}.bend`);
+      writeFileSync(mutant, proof.replace(claim, wrong));
+      await expect(new Source(engine, path).checkFile(mutant)).rejects.toThrow(/represent_probe/);
+    }
+  }, true);
+});
+
 test("verifies host callback handle and refuses mutated resume_After", async () => {
   const kernel = `import Base
 
@@ -249,6 +307,76 @@ def probe(f: F, x: Nat) -> Nat:
     expect(r.errors.length).toBeGreaterThan(0);
   });
 });
+
+test("App.step dispatch proves the view input and the three frame captures before drawing", async () => {
+  const kernel = `import Base
+
+def probe(x0: App<Nat>, x1: Window, x2: Nat, x3: @_:Window -> @_:Nat -> IO(Unit)) -> IO(Unit):
+  App.step(Nat, x0, x1, x2, x3)
+`;
+  await withInlineCrate("view_step", kernel, async (crate, source, work) => {
+    const result = await checkEffectsCore(engine, source, crate, { workDir: work });
+    expect(result.errors).toEqual([]);
+    expect(result.outside).toEqual([]);
+    expect(result.wholeFileChecked).toBe(true);
+    // A checked request alone cannot earn the entry or a resume attribution.
+    if (result.fallback.length) expect(result.checked).toEqual([]);
+    else expect(result.checked).toEqual(expect.arrayContaining(["probe", "resume_AfterPairNatImageInUnit"]));
+    const proof = readFileSync(join(work, "EffectsCore.bend"), "utf8");
+    expect(proof).toContain("law view_dispatch:");
+    expect(proof).toContain("law view_request:");
+    // All four handle ids have type Nat. A check with only id zero would
+    // miss a substituted id. Keep the specification and reader unchanged.
+    for (const [from, to] of [["{ri}", "{ti}"], [", state, M_", ", 0n, M_"]] as const) {
+      const changed = proof.replace(/law view_request:[\s\S]*?def view_request/, law => {
+        const rhs = law.indexOf(" == ");
+        return law.slice(0, rhs) + law.slice(rhs).replace(from, to);
+      });
+      expect(changed).not.toBe(proof);
+      const path = join(work, "WrongDispatch.bend");
+      writeFileSync(path, changed);
+      await expect(new Source(engine, source).checkFile(path)).rejects.toThrow(/view_request/);
+    }
+  });
+});
+
+test("App.step proves the nested frame reply with independent window and callback IDs", async () => {
+  const kernel = `import Base
+
+def probe(x0: App<Nat>, x1: Window, x2: Nat, x3: @_:Window -> @_:Nat -> IO(Unit)) -> IO(Unit):
+  App.step(Nat, x0, x1, x2, x3)
+`;
+  await withInlineCrate("step_frame", kernel, async (crate, source) => {
+    // Strict read-back must publish the complete core proof, not a checked
+    // view_request prefix or reader equations.
+    const dir = join(crate, "roundtrip");
+    const proof = readFileSync(join(dir, "Back.bend"), "utf8");
+    for (const law of [
+      "view_dispatch", "view_request", "file_handle_opaque", "mean_probe",
+      "step_frame_request", "step_tick_request", "step_close_request", "step_rest_request", "step_unit_reply",
+      ...["PairNatImage", "PairWindowPairImageListEvent", "MaybeNat", "Unit"].flatMap(answer => {
+        const after = `After${answer}InUnit`;
+        return (answer === "Unit" ? [0, 1] : [0]).map(i => `mean_resume_${after}_${after}${i}`);
+      }),
+    ]) expect(proof).toContain(`law ${law}:`);
+
+    // Both IDs are Nat. Reusing the rest ID for the returned window
+    // would pass a test confined to the decoder's canonical zeros.
+    const aliased = proof.replace(/law step_tick_request:[\s\S]*?def step_tick_request/, law => {
+      const rhs = law.indexOf(" == ");
+      return law.slice(0, rhs) + law.slice(rhs).replace("{returned}", "{ri}");
+    });
+    for (const [label, changed, failure] of [
+      ["AliasedWindow", aliased, /step_tick_request/],
+      ["LostWindow", proof.replace("Some{reply_handle}", "None{}"), /mean_resume_AfterPairWindow/],
+    ] as const) {
+      expect(changed, label).not.toBe(proof);
+      const bad = join(dir, `${label}.bend`);
+      writeFileSync(bad, changed);
+      await expect(new Source(engine, source).checkFile(bad)).rejects.toThrow(failure);
+    }
+  }, true);
+}, 30_000);
 
 test("the core follows a list of callbacks in order and resumes on the entire tail with the reply", async () => {
   const kernel = `import Base
@@ -403,6 +531,50 @@ def probe(name: Nat -> String, ask: String -> IO(Maybe<&2, Nat>), +n: Nat) -> IO
   });
 }, 30_000);
 
+test("App.turn checks both replies and forwards the original Window and the new state", async () => {
+  const kernel = `import Base
+
+def probe(x0: Pair(Window, Pair(Image, List<&1, Event>)), x1: @_:List<&1, Event> -> @_:Nat -> IO(Maybe<&1, Nat>), x2: Nat, x3: @_:Window -> @_:Nat -> IO(Unit)) -> IO(Unit):
+  App.turn(Nat, x0, x1, x2, x3)
+`;
+  // Only emit and check equations. No main, host, or window is run.
+  await withInlineCrate("app_turn", kernel, async (crate, path, workDir) => {
+    const honest = await checkEffectsCore(engine, path, crate, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toEqual(expect.arrayContaining([
+      "Image_sink", "Image_drop_join", "Image_free", "Image_drop", "probe",
+      "resume_AfterMaybeNatInUnit", "resume_AfterUnitInUnit",
+    ]));
+
+    // Keep the input and reader hints intact. The caller must pass the
+    // original events, and each final action must match its own branch.
+    const proof = readFileSync(join(workDir, "EffectsCore.bend"), "utf8");
+    for (const [label, from, to, reason] of [
+      ["Events", "cb(dec_ListEvent(a0), a1)", "cb(Nil{}, a1)", /mean_probe/],
+      ["Close", "Window.close(hv_0)", "IO.pure(Unit, Unit{})", /mean_resume_AfterMaybeNatInUnit/],
+      ["State", "cb(ah_0, a1)", "cb(ah_0, 0n)", /mean_resume_AfterMaybeNatInUnit/],
+    ] as const) {
+      const changed = proof.replace(from, to);
+      expect(changed, label).not.toBe(proof);
+      const forged = join(workDir, `${label}.bend`);
+      writeFileSync(forged, changed);
+      await expect(new Source(engine, path).checkFile(forged)).rejects.toThrow(reason);
+    }
+
+    const file = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(file, "utf8");
+    const invented = spec.replace(/\bWindowCloseUnit \(\w+\)/, "WindowCloseUnit ((WindowHandle (0)))");
+    expect(invented).not.toBe(spec);
+    writeFileSync(file, invented);
+    const bad = await checkEffectsCore(engine, path, crate);
+    expect(bad.errors.length).toBeGreaterThan(0);
+    expect(bad.checked).toEqual([]);
+  }, true);
+}, 30_000);
+
 test("verifies IO.try and refuses mutated IO.try halt", async () => {
   const tryKernel = `import Base
 
@@ -475,6 +647,52 @@ def probe(first: String, second: String) -> IO(String & String):
     }
   });
 }, 30_000);
+
+test("channel payloads keep their quantity across a poll on a different channel", async () => {
+  const kernel = `import Base
+
+def probe(cancel: Chan(Unit), value: Maybe<&1, Nat>) -> IO(Unit):
+  do IO<Unit>:
+    result : Chan(Maybe<&1, Nat>) <- Chan.new(Maybe<&1, Nat>, 1)
+    Poll<&1, &1, Maybe<&1, Unit>, Unit> <- Chan.try_recv(Unit, cancel, 7)
+    Result<&1, &1, Maybe<&1, Nat>, Unit> <- Chan.send(Maybe<&1, Nat>, result, value)
+    return Unit{}
+`;
+  await withInlineCrate("channel_payload", kernel, async (crate, path, workDir) => {
+    const honest = await checkEffectsCore(engine, path, crate, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toContain("probe");
+
+    // Keep the source, spec and reader hints intact. Losing the actual value
+    // in the Step decoder must invalidate the meaning proof.
+    const proof = readFileSync(join(workDir, "EffectsCore.bend"), "utf8");
+    const lost = proof.replace(/(Chan\.send\(Maybe<&1,\s*Nat>, \w+, )dec_MaybeNat\(\w+\)/, "$1None{}");
+    expect(lost).not.toBe(proof);
+    const forged = join(workDir, "LostPayload.bend");
+    writeFileSync(forged, lost);
+    await expect(new Source(engine, path).checkFile(forged)).rejects.toThrow(/mean_probe/);
+  }, true);
+}, 30_000);
+
+test("channel and poll cannot assign incompatible quantities to the same Maybe label", async () => {
+  const kernel = `import Base
+
+def probe(result: Chan(Maybe<&1, Nat>), got: Poll<&1, &1, Maybe<&2, Nat>, Unit>) -> IO(Poll<&1, &1, Maybe<&2, Nat>, Unit>):
+  do IO<Poll<&1, &1, Maybe<&2, Nat>, Unit>>:
+    Chan.close(Maybe<&1, Nat>, result)
+    return got
+`;
+  await withInlineCrate("channel_collision", kernel, async (crate, path) => {
+    const conflict = await checkEffectsCore(engine, path, crate);
+    expect(conflict.errors).toEqual([]);
+    expect(conflict.checked).toEqual([]);
+    expect(conflict.fallback.find(f => f.name === "probe")?.reason).toContain("different Bend types for MaybeNat");
+    expect(conflict.fallback.find(f => f.name === "probe")?.reason).toContain("mixed-linearity Maybe in Poll/Chan");
+  });
+});
 
 test("verifies File.open across IO", async () => {
   const fileKernel = `import Base
@@ -653,6 +871,49 @@ def save(path: String, data: String) -> IO(Unit):
       expect(bad.unread.length).toBeGreaterThan(0);
     }
   });
+}, 30_000);
+
+test("draw keeps the input image and the returned window separate across frame and tick", async () => {
+  const kernel = `import Base
+
+def probe(x0: Window, x1: Pair(Nat, Image), x2: @_:List<&1, Event> -> @_:Nat -> IO(Maybe<&1, Nat>), x3: @_:Window -> @_:Nat -> IO(Unit)) -> IO(Unit):
+  App.draw(Nat, x0, x1, x2, x3)
+`;
+  await withInlineCrate("draw_frame", kernel, async (crate, path, workDir) => {
+    const honest = await checkEffectsCore(engine, path, crate, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toEqual(expect.arrayContaining([
+      "probe", "Image_sink", "Image_drop_join", "Image_free", "Image_drop",
+      "resume_AfterPairWindowPairImageListEventInUnit", "resume_AfterMaybeNatInUnit", "resume_AfterUnitInUnit",
+    ]));
+
+    // The reader and the actual equations stay honest. Corrupt one side
+    // of each interface in the proof generator's output, without running IO.
+    const proof = readFileSync(join(workDir, "EffectsCore.bend"), "utf8");
+    for (const [label, from, to, law] of [
+      ["LostImage", "Window.frame(hv_0, dec_Image(a1))", "Window.frame(hv_0, Pix{0})", /mean_probe/],
+      ["LostWindow", "Some{reply_handle}", "None{}", /mean_resume_AfterPairWindow/],
+      ["LostState", "cb(ah_0, a1)", "cb(ah_0, 0n)", /mean_resume_AfterMaybeNat/],
+    ] as const) {
+      const changed = proof.replace(from, to);
+      expect(changed, label).not.toBe(proof);
+      const bad = join(workDir, `${label}.bend`);
+      writeFileSync(bad, changed);
+      await expect(new Source(engine, path).checkFile(bad)).rejects.toThrow(law);
+    }
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    const forged = spec.replace(/\bWindowCloseUnit \(\w+\)/, "WindowCloseUnit ((WindowHandle (0)))");
+    expect(forged).not.toBe(spec);
+    writeFileSync(specPath, forged);
+    const bad = await checkEffectsCore(engine, path, crate);
+    expect(bad.errors.length).toBeGreaterThan(0);
+    expect(bad.checked).toEqual([]);
+  }, true);
 }, 30_000);
 
 test("verifies Hidden across IO", async () => {
