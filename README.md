@@ -33,7 +33,7 @@ that in one command and writes a receipt.
 You need [Bun](https://bun.sh) 1.4.4 or later.
 
 ```sh
-bun install -g bend2rattle@0.6.0
+bun install -g bend2rattle@0.7.0
 b2r setup
 b2r demo
 ```
@@ -49,7 +49,7 @@ AnTT, the separate program that proves laws. That takes about eight minutes
 the first time.
 
 ```sh
-git clone --branch v0.6.0 https://github.com/audreyt/bend2rattle
+git clone --branch v0.7.0 https://github.com/audreyt/bend2rattle
 cd bend2rattle/examples/reserve
 b2r setup --antt
 rustup target add wasm32-unknown-unknown
@@ -221,7 +221,7 @@ compilers that target Rattle.
 * **Input and output.** A program in `IO` becomes a list of requests for a
   host to carry out. No proof covers the host.
 * **Runtime and speed.** The Wasm and GPU executables are tested, not
-  proved. We did not test 0.6.0 on phones or run Rattle. Repeated state updates
+  proved. We did not test 0.7.0 on phones or run Rattle. Repeated state updates
   can avoid conversions with `retain`; a single traversal can still be
   faster in Bend's JavaScript. Desktop results do not establish phone speed.
   One-worker read-back was slightly slower in the paired desktop test.
@@ -236,12 +236,12 @@ Each number is from the version that last measured it. The
 
 | What we tried | Result | Measured in |
 | --- | --- | --- |
-| [629 forms and library definitions](docs/coverage.md) of Bend | None refused. 618 gave Bend's answers, 10 hold only proofs and 1 is an unfinished program | 0.3.0 |
+| [639 forms and library definitions](docs/coverage.md) of Bend | None refused. 628 gave Bend's answers, 10 hold only proofs and 1 is an unfinished program | 0.7.0 |
 | [1,388 runnable programs](docs/official.md) in Bend's own repository | 1,372 translated | 0.2.0 |
 | [385 packages](docs/bendhub.md) from BendHub | 270 could be tried. 166 became running code, and 103 of those read back in full | 0.4.0 |
-| 787 generated libraries, on x86-64 Linux | Rattle proved the contracts of all 787 in that run. Not repeated for 0.6.0 | 0.4.0 |
-| 785 generated programs, read back on x86-64 Linux | All 785 reports matched 0.5.0, including 45 with outside or unread items. 740 confirmed every equation without either | 0.6.0 |
-| WebAssembly compared with Bend on x86-64 Linux | 24,747 answers from 785 probes; no differences or stopped calls | 0.6.0 |
+| 787 generated libraries, on x86-64 Linux | Rattle proved the contracts of all 787 in that run. Not repeated for 0.7.0 | 0.4.0 |
+| 796 generated programs, read back on x86-64 Linux (90 s cap, two cores) | 751 confirmed (732 core, 19 reader; 656 -> 722 core on original 786). 31 outside, 3 unread, 10 timeouts (incl. `text with a common prefix` at 90 s; 15.7 s on arm64), 1 hole | 0.7.0 |
+| WebAssembly compared with Bend on arm64 Linux | 24,942 answers from 795 probes; no differences or stopped calls | 0.7.0 |
 | Nine board rules, x86-64 Linux | 18 reports agreed on evidence apart from producer version and Wasm artifact hashes | 0.6.0 |
 
 ## What you still trust

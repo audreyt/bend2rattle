@@ -325,6 +325,41 @@ no WebGPU adapter pass `--disable-gpu`, which disables WebGPU on both macOS and 
 Each result names the version that measured it. Later versions did not
 repeat every run.
 
+**0.7.0 (2026-12-29).** Release verification ran on Linux arm64 (Bun 1.4.4,
+Rust 1.93.1 with `wasm32-unknown-unknown`, Lean 4.37.1, Clang 23.1.5,
+sandboxed Chromium on SwiftShader) alongside the paired x86-64 Linux full
+read-back survey. We did not run Rattle or test phones, macOS, Windows 11
+or discrete GPUs for this release.
+
+* `verify:local` passed with 567 source/example tests and 610 checker tests,
+  31 check-in laws with 8 mutant rejections, 639 coverage entries (628
+  tested, 10 proof-only, 1 incomplete `hole`, 0 refused), sampled read-back
+  mutation checks (18 programs, 18 rejected mutants), bootstrap fixed point,
+  and AnTT differential evaluation.
+* `verify:wasm` passed 83 tests and compared 24,942 answers across 795
+  probes (zero differences, zero stopped calls). `verify:gpu` passed 67
+  tests and 210 answers across 6 probes in sandboxed Chromium on
+  SwiftShader. `verify:lean` passed all required Lean 4.37.1 acceptance and
+  lifetime checks, and the downstream `examples/lean-mathlib` build
+  completed cleanly.
+* In the paired x86-64 Linux full read-back survey (two cores, 90 s per
+  case, `verdict=off`), core confirmations on the 786 original entries rose
+  from 656 to 722 (+66), and total confirmations from 731 to 741 (+10).
+  Including 10 new probes (all core), 751 of 796 confirmed (732 core, 19
+  reader), 31 remained outside scope, 3 unread, 10 timed out and 1 (`hole`)
+  was incomplete; the full survey still exits 1. `text with a common prefix`
+  moved from 82.168 s in 0.6.0 to timing out at 90.008 s starting in batch 4
+  (byte-identical `Back.bend` across batches 4, 10 and 11; confirms by core
+  in 15.7 s on arm64 vs 15.1 s in 0.6.0).
+* In a separate standalone `bend --verdict` audit of 16 actual generated
+  files from batch 11 under default BendTT fuel and stack limits, 9 passed
+  in full, 5 hit fuel limits (4 passed after manual proof decomposition not
+  merged into the generator) and 2 hit stack limits while passing
+  `--check-only`.
+* Trusted lines counted by `scripts/trusted-lines.ts --check` rose from
+  3,105 to 3,303 lines of Bend (+198, 8 files) and from 1,005 to 1,019
+  lines of TypeScript (+14, 6 files), 4,322 lines total.
+
 **0.6.0 (2026-12-28).** The desktop measurements below used a shared
 x86-64 Linux machine, Core Ultra 9 285K and Bun 1.4.4. We did not test
 phones or run Rattle for this release. A test of the Rust projection, WebAssembly or

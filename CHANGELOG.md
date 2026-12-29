@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.7.0 (2026-12-29)
+
+Eleven batches extend the Bend core read-back checker (`--read-back`,
+`b2r verify --require-core`, `b2r receipt --require-core`) so many more
+programs and laws are verified inside Bend rather than falling back to the
+TypeScript reader or failing strict checks. All CLI commands, flags, the
+`b2r-assurance-v1` receipt format, Wasm/JS interfaces and compiler pins
+(Bend 2.0.41, AnTT `3237c1496bb7`, Lean 4.37.1) are unchanged; existing
+caches work without re-running `setup`.
+
+### Bend core read-back and lowering
+
+* **Laws in the core.** The Bend core now reads back string laws, character
+  patterns, split literal proofs, local `let` bindings, erased arguments,
+  binary law lemmas and bounded or indexed law statements.
+* **Programs in the core.** The core now proves indexed calls, literal
+  constructor fields, callback lists and captured frames, shared word
+  tables, view updates and reply continuations, indexed carriers, bounded
+  dependent calls, two-index transitions, open `Nat` spines, `Nat.show`
+  decimal replies, stored continuations and guarded dependent-pair
+  projections.
+* **Dependent-pair guard soundness.** Projected dependent pairs and their
+  guards are checked against the actual scrutinee and the consumer's
+  overflow bound. Enclosing scalar calls that still rely on the fallback
+  reader keep `reader` attribution, so `--require-core` refuses them.
+* **Lowering fixes in `src/`.** `src/ir.ts` shares closed `Window.close`
+  (`x => Emit{x}`) continuations in `App.loop` so an unvisited branch does
+  not block read-back. `src/specialize.ts` keeps `F32.square` as
+  `F32.mul(x, x)` without introducing a round trip through float bits.
+
+### Coverage, read-back survey and trusted lines
+
+* `docs/coverage.md` adds 10 probes (629 to **639** entries): **628**
+  translate and match Bend's answers on every generated input, **10** are
+  proof only, **1** (`hole`) is intentionally incomplete and **0** are
+  refused.
+* In a paired x86-64 Linux full read-back survey (two cores, 90 s per case,
+  `verdict=off`), on the 786 original entries core-confirmed programs rose
+  from **656 to 722 (+66)** and total confirmed rose from **731 to 741
+  (+10)**. Including the 10 new probes (all core-confirmed), **751 of 796**
+  confirm (**732 core**, **19 reader**), with **31** outside scope, **3**
+  unread (`F32.to_nat.wide`, `F32.to_nat`, `App.run`), **10** timeouts and
+  **1** incomplete `hole`. The full survey still exits 1.
+* **Timing regression on 90 s two-core x86-64:** In that paired survey,
+  `text with a common prefix` moved from core-confirmed at **82.168 s** in
+  0.6.0 to timing out at **90.008 s** from batch 4 onward. Batch 11 did not
+  cause it: the emitted `Back.bend` grew by 11.7 KB (+0.72%, 37 lines)
+  between 0.6.0 and batch 4 and is byte-for-byte identical across batches
+  4, 10 and 11. On Linux arm64, the same case confirms by core in **15.7 s**
+  (236/236 equations, vs 15.1 s in 0.6.0).
+* The trusted Bend core counted by `bun scripts/trusted-lines.ts --check`
+  grows from **3,105 to 3,303 lines (+198)** across 8 files, and trusted
+  TypeScript grows from **1,005 to 1,019 lines (+14)** across 6 files
+  (4,322 lines total). `docs/roundtrip.md` also clarifies what proof
+  generators select before Bend checks a proof.
+
+### Limits
+
+* We did not run Rattle for 0.7.0, so no new machine-code proof covers this
+  release. Earlier Rattle proofs belong to 0.4.0 and 0.5.0; `src/ir.ts` and
+  `src/specialize.ts` changed for `App.loop` `Window.close` and
+  `F32.square`.
+* We did not test 0.7.0 on phones, macOS, Windows 11 or discrete GPUs.
+  WebGPU tests ran in sandboxed headless Chromium on SwiftShader.
+* In a separate standalone `bend --verdict` audit of 16 actual generated
+  files from batch 11 under default BendTT fuel and stack limits, 9 passed
+  in full, 5 hit fuel limits (4 passed `--verdict` after manual proof
+  decomposition not yet merged into the generator) and 2 hit stack limits
+  while passing `--check-only`.
+* `b2r verify`, Rust projection, WebAssembly and WebGPU checks do not prove
+  compiled binaries equivalent to Bend.
+
 ## 0.6.0 (2026-12-28)
 
 The WebAssembly version now shares immutable parts of recursive values
