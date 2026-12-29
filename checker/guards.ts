@@ -1,3 +1,4 @@
+// not Bend: b2r's fallback guard checker reads marked branches of AnTT.
 import { cover, expr, type Definition, type Expr } from "./antt.ts";
 import { message, type Catalog, type Problem } from "./catalog.ts";
 import { arms, floatWord, instance, obligation, possible, reduce, replace } from "./clauses.ts";
@@ -161,7 +162,9 @@ function checkFalse(c: Catalog, def: Definition, { patterns, guard, body }: Guar
           cons.pattern.args.length === 2 && cons.pattern.args.every((p) => !p.args.length && !c.byCtor.has(p.head))) return;
     }
   }
-  try { new Reader(c, 0).read(term, "Bool", goal.scope); }
+  const reader = new Reader(c, 0);
+  reader.unfoldForwardedPairs = true;
+  try { reader.read(term, "Bool", goal.scope); }
   catch (e) {
     if (e instanceof NaNPayload) throw e;
     reject(`it rules out a case that can happen (${message(e)})`);

@@ -1,4 +1,6 @@
+// not Bend: b2r's AnTT reader constructs the right side of Bend-checked laws.
 import { expr, type Expr } from "./antt.ts";
+import { readerInstance } from "./indexed_instance.ts";
 import { type Catalog, type Function } from "./catalog.ts";
 import { app, boundNames, ctor, reduce, select, type Scope } from "./clauses.ts";
 import { construct, elim } from "./constructors.ts";
@@ -6,6 +8,8 @@ import { subst } from "./book.ts";
 import { infer, primitive } from "./primitives.ts";
 import { displayLiteral, literal, sequence } from "./literals.ts";
 import { action, applyHandle } from "./effects.ts";
+import { storedApplication } from "./stored.ts";
+import { readStoredBind } from "./stored_io.ts";
 import { args, arrow, io, live, root, split, unparen } from "./types.ts";
 import { reject } from "./source.ts";
 import { NAN_PAYLOAD_REASON, NaNPayload } from "./tables.ts";
@@ -53,9 +57,13 @@ export function readingMasks(choices: number, directOrder = 0): number[] {
 }
 
 export class Reader {
+  // Equation and reachability checks can compute a call. A law statement
+  // must keep it opaque for Source.agree, even if its value is known.
+  unfoldForwardedPairs = false;
   choices = 0;
   directOrder = 0;
   private fuel = 5000;
+  private readonly storedSteps = new Map<string, Set<string>>();
   private depth = 0;
   private serial = 0;
   readonly used = new Set<string>();
@@ -144,7 +152,8 @@ export class Reader {
     return `${name}<${rendered.join(", ")}>`;
   }
 
-  call(fn: Function, xs: Expr[], scope: Scope): string {
+  call(target: Function, xs: Expr[], scope: Scope): string {
+    const fn = readerInstance(this.c, target, scope);
     const nTypes = fn.def.typeParams?.length ?? 0;
     const typeXs = xs.slice(0, nTypes);
     const valXs = xs.slice(nTypes);
@@ -215,6 +224,10 @@ export class Reader {
       if (type === "Nat" && known.type === "U32") return app("U32.to_nat", [known.text]);
       if (type === "Char" && known.type === "U32") return ctor("Chr", [known.text]);
       return known.text;
+    }
+    if (type.startsWith("IO.OP<") && (h === "elim" || c.generated.get(h)?.startsWith("bind."))) {
+      const result = readStoredBind(this, e, type, scope, this.storedSteps);
+      if (result !== undefined) return result;
     }
     if (h === "elim") return elim(this, e, type, scope);
     if (h === "b2r_float.canonicalize" && xs.length === 1 && xs[0]?.head === "b2r_bits.of_bits" && xs[0].args.length === 2) {
@@ -353,6 +366,13 @@ export class Reader {
     if (helper && c.generated.get(h)?.startsWith("resume.Frames") && xs.length === 2) {
       this.used.add(h);
       return this.pop(xs[0]!, xs[1]!, type, scope, helper.types[0]!);
+    }
+    if (helper && c.generated.get(h)?.startsWith("bind.")) {
+      const stored = storedApplication(this, e, type, scope);
+      if (stored) {
+        const call = this.read(stored.call, stored.program, scope);
+        return this.follow(stored.state, type, scope, { call, target: stored.frame, answer: stored.answer, result: stored.answer });
+      }
     }
     if (helper && c.generated.has(h) && !/^(?:apply|start|resume)\./.test(c.generated.get(h)!) && xs.length === helper.types.length - 1) {
       const args = xs.map((x, i) => {

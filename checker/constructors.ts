@@ -1,10 +1,11 @@
+// not Bend: b2r's fallback reader reconstructs Bend terms from the parsed AnTT clauses.
 import { expr, type Expr } from "./antt.ts";
-import { app, boundNames, arms, bind, ctor, replace, type Scope } from "./clauses.ts";
+import { app, boundNames, arms, bind, ctor, instance, replace, type Scope } from "./clauses.ts";
 import { subst, type Source, type Term } from "./book.ts";
 import { infer } from "./primitives.ts";
 import { basicWitness, isClosed, type Reader } from "./reader.ts";
 import { reject } from "./source.ts";
-import { args } from "./types.ts";
+import { args, root } from "./types.ts";
 
 const ctorCache = new WeakMap<Source, Map<string, string[][]>>();
 function closedCtorArgs(source: Source, key: string, pos: number): string[] {
@@ -91,6 +92,36 @@ export function construct(reader: Reader, e: Expr, type: string, scope: Scope) {
   }));
 }
 
+// A pair can still mention the producer's erased index. Expose the actual
+// tags only for a single AnTT equation that forwards its arguments directly.
+// In particular, guard reachability must not guess an index from source calls.
+function forwardedPair(c: Reader["c"], call: Expr, tag: string): Expr | undefined {
+  const fn = c.functions.get(call.head);
+  if (!fn || fn.frame || fn.caseWrap || fn.def.typeParams?.length || fn.def.clauses.length !== 1) return;
+  const row = fn.def.clauses[0];
+  if (!row || row.body.head !== tag || row.body.args.length !== 2 || row.patterns.length !== call.args.length) return;
+  if (!["Pair", "Sigma"].includes(root(fn.result)) && !fn.result.startsWith("&")) return;
+  const indices = new Set(fn.params.filter((p) => p.erased).map((p) => p.name));
+  if (!indices.size) return;
+  const type = c.byCtor.get(tag);
+  if (!type || type !== fn.def.types.at(-1)) return;
+  const fields = c.data.get(type)?.get(tag);
+  if (fields?.length !== 2) return;
+  for (const [i, p] of row.patterns.entries()) {
+    const a = call.args[i], input = fn.def.types[i];
+    if (p.args.length || p.head === "_" || c.byCtor.has(p.head) || !a || !input ||
+        a.args.length !== 1 || c.byCtor.get(a.head) !== input || c.data.get(input)?.get(a.head)?.length !== 1) return;
+    if (!row.body.args.some((field) => field.head === p.head)) return;
+  }
+  for (const [i, a] of row.body.args.entries()) {
+    const pos = row.patterns.findIndex((p) => p.head === a.head);
+    if (a.args.length || pos < 0 || fn.def.types[pos] !== fields[i]) return;
+  }
+  const pair = c.variant(fn.result, tag);
+  if (pair.key !== "Tuple" || !pair.fields.every((f) => args(f.type).some((arg) => indices.has(arg)))) return;
+  return instance(c, fn.def, call.args);
+}
+
 export function elim(reader: Reader, e: Expr, t: string, scope: Scope): string {
   const x = e.args[0]!;
   const { rows, type } = arms(reader.c.specs, e);
@@ -98,6 +129,8 @@ export function elim(reader: Reader, e: Expr, t: string, scope: Scope): string {
   if (domain === "Empty" && type === "Empty" && rows.length === 1 && rows[0]?.pattern.head === "EmptyNever") {
     return app("Empty.absurd", [t, reader.read(x, domain, scope)]);
   }
+  const pair = reader.unfoldForwardedPairs && rows.length === 1 && rows[0] && forwardedPair(reader.c, x, rows[0].pattern.head);
+  if (pair) return reader.read(expr("elim", pair, ...e.args.slice(1)), t, scope);
   const choice = reader.c.choice(domain, rows[0]!.pattern.head, boundNames(scope));
   if (choice && !choice.direct) {
     const row = rows.find((r) => r.pattern.head === choice.choice);

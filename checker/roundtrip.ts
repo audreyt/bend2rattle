@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+// not Bend: b2r's own reader proposes equations from AnTT; pinned Bend checks each proposal.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -14,9 +15,11 @@ import { checkLawsCore, type CoreLawsResult } from "./core/laws.ts";
 import { checkSpecCore } from "./core/spec.ts";
 import { MAX_CORE_SPEC_BYTES, readerStringHelpersOk } from "./core/spec_common.ts";
 import { checkGuards } from "./guards.ts";
+import { readerInstance } from "./indexed_instance.ts";
 import { LawLimitVerifier, LIMIT_IMPORTS } from "./law_limits.ts";
 import { checkPredicate, readLaw } from "./laws.ts";
 import { Reader, readingMasks } from "./reader.ts";
+import { productProof } from "./product.ts";
 import { NAN_PAYLOAD_REASON, NaNPayload, table } from "./tables.ts";
 import { infer } from "./primitives.ts";
 import { reject } from "./source.ts";
@@ -378,10 +381,19 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
     }
     const { type } = arms(c.specs, row.body);
     const domain = infer(c, x, goal.scope) ?? c.byTarget.get(type);
-    if (domain) for (const context of cleanStuck(c.source, goal.law(name, "0n"))) {
-      const reader = new Reader(c, 0, suspended);
-      const link = goal.law(name, context(reader.read(x, domain, goal.scope)));
-      if (!c.source.tryLaw(link)) {
+    const contexts = domain ? cleanStuck(c.source, goal.law(name, "0n")) : [];
+    const attempts = [0];
+    if (domain && contexts.length) for (const attempt of attempts) {
+      const reader = new Reader(c, attempt, suspended);
+      const test = reader.read(x, domain, goal.scope);
+      // A later predicate can capture n + 1 as Succ(n), not Nat.add(n, 1).
+      // Try the ordinary bounded readings of just the test, in this scope.
+      if (attempt === 0 && depth > 0 && domain === "Bool" && type === "Bool" && goal.type.startsWith("IO.OP<")) {
+        attempts.push(...readingMasks(reader.choices, reader.directOrder));
+      }
+      for (const context of contexts) {
+        const link = goal.law(name, context(test));
+        if (c.source.tryLaw(link)) continue;
         const v = expr("back_case");
         const parts = cases(c, { patterns: [v], body: expr("elim", v, ...row.body.args.slice(1)) });
         const proofs = [link];
@@ -409,6 +421,7 @@ function direct(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, na
   let failure: unknown;
   for (let idx = 0; idx < masks.length; idx++) {
     const reader = new Reader(c, masks[idx]!, suspended);
+    reader.unfoldForwardedPairs = true;
     let rhs: string;
     try {
       rhs = reader.read(row.body, goal.type, goal.scope);
@@ -894,9 +907,16 @@ export async function roundtrip(engine: Engine, kernel: string, out: string, { l
             const law = `back_${name}_${++n}`;
             report.equations++;
             try {
-              const goal = possible(() => obligation(c, fn, row));
+              const goal = possible(() => obligation(c, readerInstance(c, fn), row));
               if (!goal) { report.equations--; continue; }
-              const proof = prove(c, goal, row, law);
+              const product = component?.has(name) ? undefined : productProof(c, rows, fn);
+              // This induction needs several declarations, not a single tryLaw.
+              // Check them together before crediting either caller or auxiliary.
+              if (product) {
+                writeFileSync(back, [...source.imports, "", product.text].join("\n"));
+                await source.checkFile(back);
+              }
+              const proof = product ?? prove(c, goal, row, law);
               for (const helper of proof.used) used.add(helper);
               for (const pattern of row.patterns) if (pattern.head === "$word" && pattern.args[1]) used.add(pattern.args[1].head);
               lines.push(proof.text);

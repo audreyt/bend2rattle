@@ -3,8 +3,12 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expr, parseExpr } from "./antt.ts";
+import { expr, parseExpr, parseSpecs } from "./antt.ts";
 import { compiler, Source } from "./book.ts";
+import { Catalog } from "./catalog.ts";
+import { reduce, select } from "./clauses.ts";
+import { links } from "./contracts.ts";
+import { Reader } from "./reader.ts";
 import { roundtrip } from "./roundtrip.ts";
 
 // Handwritten inputs keep the oracle independent of the forward translator.
@@ -983,6 +987,97 @@ async function translateCrate(kernelSrc: string, extra?: Record<string, string>,
   return { dir, kernel, crate, laws, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+test("a dependent union inside a container keeps the recursive payload across specialization", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type S is Data:
+  SNat{}
+  SOpt{s: S}
+def M(s: S) -> Data:
+  match s:
+    case SNat{}: Nat
+    case SOpt{i}: Maybe<&2, M(i)>
+def id_m(-A: Data, x: A) -> A:
+  x
+def probe(s: S) -> Maybe<&2, M(s)>:
+  match s:
+    case SNat{}: Some{1n}
+    case SOpt{i}: id_m(Maybe<&2, Maybe<&2, M(i)>>, Some{probe(i)})
+`);
+  try {
+    const run = () => roundtrip(engine, kernel, crate);
+    const honest = await run();
+    expect(honest).toMatchObject({ functions: 2, equations: 3, confirmed: 3, unread: [], outside: [] });
+    // The helper must return its input for every A. The caller must preserve
+    // Some{probe(i)} for every i, not just return an inhabitant of Maybe.
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    const lost = original.replace(/\(probe \(\w+\)\)/, "NoneM");
+    expect(lost).not.toBe(original);
+    writeFileSync(path, lost);
+    const badCall = await run();
+    expect(badCall.unread.find((p) => p.name === "back_probe_2")?.reason).toMatch(/Bend rejected.*observed\s*:\s*Some\{None\{\}\}/s);
+
+    const constant = original.replace(/^(id_m_MaybeMaybeM\s+\w+\s*=\s*)\w+$/m, "$1NoneMaybeM");
+    expect(constant).not.toBe(original);
+    writeFileSync(path, constant);
+    expect((await run()).unread.map((p) => p.name)).toContain("back_id_m_MaybeMaybeM_1");
+  } finally {
+    cleanup();
+  }
+});
+
+test("reads the ordered recursive product, not just its final sum", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def Packed() -> Type:
+  @-R: Type -> (Nat -> Nat -> R) -> R
+def build(n: Nat) -> Packed():
+  match n:
+    case 0n: R => use => use(1n, 2n)
+    case 1n+p:
+      build(p)(Packed(), x => y => R => use => use(y, 1n+x))
+def probe(n: Nat) -> Nat:
+  build(n)(Nat, Nat.add)
+`);
+  try {
+    const run = () => roundtrip(engine, kernel, crate);
+    const honest = await run();
+    expect(honest.unread).toEqual([]);
+    expect(honest).toMatchObject({ outside: [], checkedBy: { probe: "reader" }, equations: 3, confirmed: 3 });
+    expect(honest.expanded).toContainEqual({ name: "K.build", reason: "uses covered by K.probe" });
+
+    // pack(product(n)) == build(n) for all n. Swapping the seed preserves
+    // the sum at *every* n, but breaks this law already at zero.
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    for (const [changed, law] of [
+      [original.replace("TupleNatNat (1) (2)", "TupleNatNat (2) (1)"), "back_probe_1_product"],
+      // Rebind the ordered fields: (x, y) -> (x, 1+y) also preserves the sum.
+      [original.replace(/^(build_product \(suc .+? \[ TupleNatNat )(\w+) (\w+) ↦/m, "$1$3 $2 ↦"), "back_probe_1_product"],
+      [original.replace(/^(build_product \(suc .+? \+ )\(1\)/m, "$1(2)"), "back_probe_1_product"],
+      [original.replace(/^(probe .+?↦ .+? \+ )\(\w+\)/m, "$1(0)"), "back_probe_1"],
+    ] as const) {
+      expect(changed).not.toBe(original);
+      writeFileSync(path, changed);
+      const bad = await run();
+      expect(bad.confirmed).toBe(0);
+      expect(bad.unread.map((p) => p.name)).toEqual(expect.arrayContaining(["back_probe_1", "K.build", "build_product"]));
+      expect(bad.unread.find((p) => p.name === "back_probe_1")?.reason).toMatch(new RegExp(`Location: ${law}\\b`));
+    }
+
+    // A product-shaped result alone cannot justify an induction on p.
+    const restart = original.replace(/^(build_product \(suc \w+\) = .*?build_product )\(\w+\)/m, "$1(0)");
+    expect(restart).not.toBe(original);
+    writeFileSync(path, restart);
+    const wrongEdge = await run();
+    expect(wrongEdge.confirmed).toBe(0);
+    expect(wrongEdge.unread).toContainEqual({ name: "build_product", reason: "unread auxiliary definition" });
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
 test("reads escaped constructors in laws and rejects a different constructor with the same payload", async () => {
   const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
 type Packet is Data:
@@ -1424,6 +1519,137 @@ def main() -> IO(U32):
   }
 }, 30_000);
 
+const storedChecks = `import Base
+
+type Rule is Type:
+  Rule{f: Nat -> Bool}
+def note(b: Bool, n: Nat) -> IO(Nat):
+  match b:
+    case True{}:
+      do IO<Nat>:
+        IO.print("yes")
+        IO.pure(Nat, 1n+n)
+    case False{}:
+      IO.pure(Nat, n)
+def pick(b: Bool, +k: Nat) -> Rule:
+  match b:
+    case True{}:
+      Rule{x => Nat.is_lt(x, k)}
+    case False{}:
+      Rule{x => Nat.is_eq(x, k)}
+def use(r: Rule, n: Nat) -> Bool:
+  match r:
+    case Rule{f}:
+      f(n)
+def probe(+b: Bool, +n: Nat, +k: Nat) -> IO(Nat):
+  do IO<Nat>:
+    +a : Nat <- note(use(pick(b, k), n), n)
+    +c : Nat <- note(use(pick(b, a), k), a)
+    d : Nat <- note(use(pick(Bool.not(b), c), a), c)
+    IO.pure(Nat, d)
+`;
+
+test("a stored function between checks uses the updated capture and the last selector", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(storedChecks);
+  try {
+    // Law: for every reply to the first print the next predicate captures
+    // Succ(n), not n. Its two outcomes must both continue with pick(!b, c).
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest).toMatchObject({ unread: [], outside: [], checkedBy: { probe: "reader" } });
+    expect(honest.confirmed).toBe(honest.equations);
+    const back = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8");
+    expect(back).toMatch(/law back_probe_1_case0_reply:\n(?:  for .+\n)*  for \w+: Unit\n  \{.* == K\.note\(K\.use\(K\.pick\(b, \(1n\+n\)\), k\)/);
+
+    // Reuse b in the last pick. At (True, 0, 1) this loses the second
+    // print and returns 1 instead of 2. Leave the first two checks intact.
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    const stale = original.replace(/\(not \((\w+)\)\)/g, "$1");
+    // Only change the print-free arm of the second check in these two
+    // mutants. Both terminate instead of consulting the final predicate.
+    const noPrint = /(\| false ↦ )\(note \(\(k_use [^\n]*?\)(?= \]\))/;
+    for (const [changed, reason] of [
+      [stale, /Bend rejected back_probe_1/],
+      [original.replace(noPrint, "$1(HaltNat (1) (lit_yes))"), /Bend rejected back_probe_1_case0_reply_case1:.*observed : Halt/s],
+      [original.replace(noPrint, "$1(ExitNat (1))"), /Bend rejected back_probe_1_case0_reply_case1:.*observed : Exit/s],
+      // At (False, 0, 0), comparing k with itself instead of a changes
+      // the second guard from false to true and the result from 1 to 3.
+      [original.replace(/pick \(b\) \(b2r_local\d+\)/, "pick (b) (k)"), /Bend rejected back_probe_1_case0_reply:.*expected : K\.note.*observed :/s],
+    ] as const) {
+      expect(changed).not.toBe(original);
+      writeFileSync(path, changed);
+      const bad = await roundtrip(engine, kernel, crate);
+      expect(bad.unread).toContainEqual({ name: "back_probe_1", reason: expect.stringMatching(reason) });
+      expect(bad.outside).toEqual([]);
+      expect(bad.checkedBy?.probe).toBeUndefined();
+    }
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("stored checks reach every resume guard and reject exclusion of a live reply", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(storedChecks);
+  try {
+    const book = new Source(engine, kernel);
+    await book.load(join(crate, "Witness.bend"));
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    const rows = links(readFileSync(join(crate, "bend2rattle.manifest.json"), "utf8"), readFileSync(join(crate, "src/kernel.rt"), "utf8"));
+    const specs = parseSpecs(original, new Set(rows.rows.map((r) => r.antt_name)));
+    const catalog = new Catalog(book, specs, rows);
+    const guard = specs.guards.get("resume_AfterUnitInNat_fits");
+    const resume = specs.defs.get("resume_AfterUnitInNat");
+    if (!guard || !resume) throw new TypeError("missing resume or guard");
+    const prove = (claim: string) => expect(book.tryLaw(`law reach:\n  {${claim}}\ndef reach():\n  {==}\n`)).toBeUndefined();
+    // A split proof checks even the impossible true/true prefix. Instead,
+    // start at probe, prove each selected test and follow only that arm.
+    for (const [b, n, k, checks, trace] of [
+      ["True", 0, 1, ["True", "False", "True"], 'IO.print("yes")(Nat, u => IO.print("yes")(Nat, v => Emit{2n}))'],
+      ["True", 2, 1, ["False", "True", "False"], 'IO.print("yes")(Nat, u => Emit{3n})'],
+      ["True", 0, 0, ["False", "False", "True"], 'IO.print("yes")(Nat, u => Emit{1n})'],
+      ["False", 0, 0, ["True", "False", "False"], 'IO.print("yes")(Nat, u => Emit{1n})'],
+      ["False", 0, 1, ["False", "False", "False"], "Emit{0n}"],
+    ] as const) {
+      prove(`K.probe(${b}{}, ${n}n, ${k}n)(Nat, v => Emit{v}) == ${trace} : IO.OP<Nat>`);
+      let call = parseExpr(`probe ${b.toLowerCase()} ${n} ${k}`);
+      for (const [i, want] of checks.entries()) {
+        const def = specs.defs.get(call.head);
+        if (!def) throw new TypeError(`missing ${call.head}`);
+        const match = select(catalog, def, call.args);
+        const [test, ...arms] = match.args;
+        if (match.head !== "elim" || !test) throw new TypeError(`expected test in ${def.name}`);
+        const reader = new Reader(catalog, 0);
+        prove(`${reader.read(test, "Bool", new Map())} == ${want}{} : Bool`);
+        call = reduce(catalog, expr("elim", expr(want.toLowerCase()), ...arms));
+        if (want === "False") continue;
+        const state = call.args[1];
+        if (call.head !== "IOPrintNat" || !state) throw new TypeError(`expected print in ${def.name}`);
+        expect(state.head).toBe(`AfterUnitInNat${2 - i}`);
+        const args = [state, expr("MkUnit")];
+        const bound = select(catalog, guard, args);
+        const [sum, limit] = bound.args;
+        if (bound.head !== "ltb" || !sum || !limit) throw new TypeError(`missing bound for ${state.head}`);
+        expect(limit).toEqual(expr("18446744073709551616"));
+        // The selected guard's left operand is small enough for Bend's
+        // unary Nat. Do not turn the 2^64 literal into a unary numeral.
+        prove(`Nat.is_lt(${reader.read(sum, "Nat", new Map())}, 4n) == True{} : Bool`);
+        expect(BigInt(limit.head)).toBeGreaterThan(4n);
+        call = select(catalog, resume, args);
+      }
+      expect(call.head).toBe("EmitNat");
+    }
+    const excluded = original.replace(/(AfterUnitInNat2 b n k ↦ )\(ltb [^|\]]+\)/, "$1false");
+    expect(excluded).not.toBe(original);
+    writeFileSync(path, excluded);
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread).toEqual([{ name: guard.name, reason: "it rules out a case that can happen" }]);
+    expect(bad.outside).toEqual([]);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
 test("reduces a closed-scrutinee elim before splitting an IO continuation", async () => {
   const { kernel, crate, cleanup } = await translateCrate(`import Base
 
@@ -1456,6 +1682,98 @@ def main() -> IO(Unit):
     writeFileSync(specPath, orig.replace("ConU32 (3)", "ConU32 (4)"));
     const bad = await roundtrip(engine, kernel, crate);
     expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("stored IO forwards the original request and runs the caller's frame after its reply", async () => {
+  // For every s, probe(s)(Unit, Emit) = print(s, _ => print("done", Emit)).
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type Wrap is Type:
+  Hold{x: IO(Unit)}
+def make(s: String) -> Wrap:
+  Hold{IO.print(s)}
+def run(w: Wrap) -> IO(Unit):
+  match w:
+    case Hold{x}:
+      do IO<Unit>:
+        x
+        IO.print("done")
+def probe(s: String) -> IO(Unit):
+  run(make(s))
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBe(honest.equations);
+    expect(honest.checkedBy?.probe).toBe("reader");
+    expect(honest.expanded?.map((p) => p.name)).toContain("K.run");
+
+    const path = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    for (const changed of [
+      spec.replace("SCon (100)", "SCon (101)"), // "done" -> "eone"
+      spec.replace(/IOPrintUnit \(\w+\) \(\(AfterUnitInUnit/, "IOPrintUnit (SNil) ((AfterUnitInUnit"),
+      // Drop the caller stack on a forwarded Continue, even though this print never takes that arm.
+      spec.replace(/bind_UnitInUnit \(\((resume_FramesUnitInUnit \(\w+\) \(\w+\))\)\) \(\w+\)/, "$1"),
+    ]) {
+      expect(changed).not.toBe(spec);
+      writeFileSync(path, changed);
+      const bad = await roundtrip(engine, kernel, crate);
+      expect(bad.unread.map((p) => p.name)).toContain("back_probe_1");
+      expect(bad.unread.map((p) => p.name)).toContain("K.run");
+    }
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("reads a stored IO changing result and refuses a changed frame or forwarded reply", async () => {
+  // For all s,n the caller must print s, then for every clock reply t emit t < n.
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type Job is Type:
+  Run{task: IO(Nat)}
+def make(s: String) -> Job:
+  Run{do IO<Nat>:
+    IO.print(s)
+    IO.now()}
+def check(job: Job, n: Nat) -> IO(Bool):
+  match job:
+    case Run{task}:
+      do IO<Bool>:
+        t : Nat <- task
+        return Nat.is_lt(t, n)
+def probe(s: String, n: Nat) -> IO(Bool):
+  check(make(s), n)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBe(honest.equations);
+    expect(honest.checkedBy?.probe).toBe("reader");
+    expect(honest.expanded).toContainEqual({ name: "K.check", reason: "uses covered by K.probe" });
+    const back = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8");
+    expect(back).toMatch(/law back_probe_1:[\s\S]*== IO\.print\(s\)[^\n]*IO\.now\(\)[^\n]*Nat\.is_lt\(/);
+
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    for (const mutated of [
+      original.replace(/\bltb \(/, "leb ("), // t = n
+      original.replace(/(resume_AfterNatInNat \(\w+\) )\(\w+\)/, "$1(0)"), // t = n = 1
+      original.replace(/\bExitBool \(\w+\)/, "ExitBool (0)"), // even an unexercised exit must keep its code
+    ]) {
+      expect(mutated).not.toBe(original);
+      writeFileSync(path, mutated);
+      const bad = await roundtrip(engine, kernel, crate);
+      expect(bad.unread.some((p) => p.name === "back_probe_1")).toBe(true);
+      expect(bad.checkedBy?.probe).toBeUndefined();
+      expect(bad.expanded ?? []).not.toContainEqual({ name: "K.check", reason: "uses covered by K.probe" });
+    }
   } finally {
     cleanup();
   }
@@ -2151,6 +2469,110 @@ def main() -> IO(Unit):
     expect((await roundtrip(engine, kernel, crate)).unread).toContainEqual({
       name: "resume_AfterUnitInUnit", reason: "unread case AfterUnitInUnit1",
     });
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("projects both tagged fields at an erased index and still checks the reachable guard", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def Pick(b: Bool) -> Data:
+  match b:
+    case False{}: Bool
+    case True{}: Nat
+def dup(-b: Bool, +x: Pick(b)) -> Pick(b) & Pick(b):
+  (x, x)
+def total(p: Nat & Nat) -> Nat:
+  (a, b) = p
+  Nat.add(a, b)
+def probe(n: Nat) -> Nat:
+  total(dup(True{}, n))
+`);
+  try {
+    // back_probe_1: for n: Nat, {K.probe(n) == K.total(Tuple{n, n}) : Nat}.
+    const read = () => roundtrip(engine, kernel, crate);
+    const honest = await read();
+    expect(honest).toMatchObject({ functions: 3, equations: 3, confirmed: 3, unread: [], outside: [] });
+    expect(honest.checkedBy?.probe).toBe("reader");
+
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    // Use the impossible arm's zero instead of the second Nat payload.
+    const lost = original.replace(/^(probe \w+ = .*PickNat (\w+) ↦ )\2\b/m, "$1(0)");
+    expect(lost).not.toBe(original);
+    writeFileSync(path, lost);
+    expect((await read()).unread.find((p) => p.name === "back_probe_1")?.reason).toContain("Bend rejected");
+
+    const excluded = original.replace(/^(probe_fits \w+ = .*PickNat \w+ ↦ )true\b/m, "$1false");
+    expect(excluded).not.toBe(original);
+    writeFileSync(path, excluded);
+    expect((await read()).unread).toEqual([
+      { name: "probe_fits", reason: expect.stringContaining("rules out a case that can happen") },
+    ]);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("checks around a stored program preserve both thresholds and the caller's frame across a print", async () => {
+  // The back_probe law compares the entire IO.OP, not just the final Nat.
+  // The input n and the reply x must still be distinct after the call.
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+type Hook is Type:
+  Hook{f: Nat -> IO(Nat)}
+def note(b: Bool) -> IO(Unit):
+  match b:
+    case True{}:
+      IO.print("yes")
+    case False{}:
+      IO.pure(Unit, Unit{})
+def run(h: Hook, +n: Nat) -> IO(Nat):
+  match h:
+    case Hook{f}:
+      do IO<Nat>:
+        u : Unit <- note(Nat.is_lt(n, 3n))
+        u : Unit <- note(Nat.is_lt(n, 1n))
+        +x : Nat <- f(n)
+        u : Unit <- note(Nat.is_lt(x, 2n))
+        u : Unit <- note(Nat.is_lt(n, 2n))
+        IO.pure(Nat, x)
+def make(b: Bool, +k: Nat) -> Hook:
+  match b:
+    case True{}:
+      Hook{x => IO.pure(Nat, Nat.add(x, k))}
+    case False{}:
+      Hook{x => IO.bind(Unit, Nat, IO.print("hook"), u => IO.pure(Nat, k))}
+def probe(b: Bool, +n: Nat, k: Nat) -> IO(Nat):
+  run(make(b, k), n)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.confirmed).toBe(honest.equations);
+    expect(honest.checkedBy?.probe).toBeDefined();
+    expect(honest.expanded?.find((p) => p.name === "K.run")?.reason).toContain("K.probe");
+
+    const path = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const mutants = [
+      { bad: spec.replace(/(ltb\s+\(\w+\)\s+)\(3\)/, "$1(4)") },
+      { bad: spec.replace(/(ltb\s+\(\w+\)\s+)\(2\)/, "$1(1)") },
+      // Resume the inner print but forget the caller's two remaining checks.
+      {
+        bad: spec.replace(/\(bind_NatInNat\s+\((\(resume_AfterUnitInNat\s+\(\w+\)\s+\(\w+\)\))\)\s+\(\w+\)\)/, "$1"),
+        reason: "changed forwarding in bind_NatInNat",
+      },
+    ];
+    for (const { bad, reason } of mutants) {
+      expect(bad).not.toBe(spec);
+      writeFileSync(path, bad);
+      const failure = (await roundtrip(engine, kernel, crate)).unread.find((p) => p.name.startsWith("back_probe_"));
+      expect(failure).toBeDefined();
+      if (reason) expect(failure?.reason).toContain(reason);
+    }
   } finally {
     cleanup();
   }

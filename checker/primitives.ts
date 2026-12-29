@@ -1,4 +1,6 @@
+// not Bend: b2r's reader infers the Bend domain of an AnTT elimination.
 import { parseExpr, type Expr } from "./antt.ts";
+import { readerInstance } from "./indexed_instance.ts";
 import { subst } from "./book.ts";
 import { app, reduce, type Scope } from "./clauses.ts";
 import type { Catalog } from "./catalog.ts";
@@ -71,7 +73,7 @@ export function infer(c: Catalog, e: Expr, scope: Scope): string | undefined {
       });
       return subst(fn.result, bindings);
     }
-    return fn.result;
+    return readerInstance(c, fn, scope).result;
   }
   if (h === "suc" || h === "zero") return "Nat";
   if (["true", "false", "not", "ltb", "leb", "eqb", "&&", "||"].includes(h) || h.startsWith("b2r_compare.")) return "Bool";
