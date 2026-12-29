@@ -38,6 +38,11 @@ caches work without re-running `setup`.
   machine, `b2r verify` of a two-law rule with one mutation went from
   **23.4 s to 15.2 s** (medians of five alternating runs). The survey below
   ran before this change.
+* **Faster name lookups in the core.** `String.eq` orders two characters
+  through all 32 bits before it says that they differ. The evaluator and its
+  tables now stop at the first bit that differs. Bend proves that the answers
+  are those of `String.eq`. On the same machine, the read-back of a stored
+  `Nat` continuation went from **19.7 s to 10.2 s** (one run each).
 
 ### Coverage, read-back survey and trusted lines
 
@@ -60,9 +65,9 @@ caches work without re-running `setup`.
   4, 10 and 11. On Linux arm64, the same case confirms by core in **15.7 s**
   (236/236 equations, vs 15.1 s in 0.6.0).
 * The trusted Bend core counted by `bun scripts/trusted-lines.ts --check`
-  grows from **3,105 to 3,312 lines (+207)** across 8 files, and trusted
+  grows from **3,105 to 3,331 lines (+226)** across 8 files, and trusted
   TypeScript grows from **1,005 to 1,019 lines (+14)** across 6 files
-  (4,331 lines total). `docs/roundtrip.md` also clarifies what proof
+  (4,350 lines total). `docs/roundtrip.md` also clarifies what proof
   generators select before Bend checks a proof.
 
 ### Limits

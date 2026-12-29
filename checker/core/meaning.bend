@@ -33,9 +33,9 @@ def parse_num(+s: String) -> Val:
 def look(env: List<&2, Bind>, +s: String, +xs: List<&2, Val>) -> Val:
   match env:
     case Nil{}: name(s, xs)
-    case Bind{k, v} <> r: pick_val(String.eq(k, s), _ => only0(xs, v), _ => look(r, s, xs))
+    case Bind{k, v} <> r: pick_val(str_eq(k, s), _ => only0(xs, v), _ => look(r, s, xs))
 def bind_step(+k: String, v: Val, m: Maybe<&2, List<&2, Bind>>) -> Maybe<&2, List<&2, Bind>>:
-  Maybe.map(&2, List<&2, Bind>, List<&2, Bind>, +e => Bool.pick(List<&2, Bind>, String.eq(k, "_"), e, Bind{k, v} <> e), m)
+  Maybe.map(&2, List<&2, Bind>, List<&2, Bind>, +e => Bool.pick(List<&2, Bind>, str_eq(k, "_"), e, Bind{k, v} <> e), m)
 def bind(ks: List<&2, String>, vs: List<&2, Val>, env: List<&2, Bind>) -> Maybe<&2, List<&2, Bind>>:
   match ks vs:
     case Nil{} Nil{}: Some{env}
@@ -61,7 +61,7 @@ def eval_m(t: T, +env: List<&2, Bind>, +mode: EvalMode) -> Val:
     case Le{v, _, x, u} EvExpr{xs}: strict(eval_m(x, env, EvExpr{Nil{}}), vx => eval_m(u, Bind{v, vx} <> env, EvExpr{xs}))
     case El{x, arms} EvExpr{xs}: only0(xs, eval_m(arms, env, EvArms{open(eval_m(x, env, EvExpr{Nil{}}))}))
     case Ar{c, vs, u, next} EvArms{Some{Open{+d, +fs}}}:
-      pick_val(String.eq(c, d),
+      pick_val(str_eq(c, d),
         _ => run_arm_match(bind(vs, fs, env), e => eval_m(u, e, EvExpr{Nil{}})),
         _ => eval_m(next, env, EvArms{Some{Open{d, fs}}}))
     case _ _: Bad{}
@@ -82,11 +82,11 @@ def last(m: Maybe<&2, Mode>, k: String -> Val -> List<&2, Val> -> Maybe<&2, List
     case _: None{}
 def same(s: String, m: Maybe<&2, Mode>, env: Maybe<&2, List<&2, Bind>>) -> Maybe<&2, List<&2, Bind>>:
   match m:
-    case Some{Many{c, Nil{}}}: Bool.pick(Maybe<&2, List<&2, Bind>>, String.eq(s, c), env, None{})
+    case Some{Many{c, Nil{}}}: Bool.pick(Maybe<&2, List<&2, Bind>>, str_eq(s, c), env, None{})
     case _: None{}
 def fit_name(+s: String, m: Mode, +e: List<&2, Bind>) -> Maybe<&2, List<&2, Bind>>:
   match m:
-    case One{+v}: pick_mb(List<&2, Bind>, is_constructor(s), _ => same(s, spine(One{v}), Some{e}), _ => Some{Bool.pick(List<&2, Bind>, String.eq(s, "_"), e, Bind{s, v} <> e)})
+    case One{+v}: pick_mb(List<&2, Bind>, is_constructor(s), _ => same(s, spine(One{v}), Some{e}), _ => Some{Bool.pick(List<&2, Bind>, str_eq(s, "_"), e, Bind{s, v} <> e)})
     case Many{c, fs}: same(s, Some{Many{c, fs}}, Some{e})
 def fit(p: T, m: Mode, env: Maybe<&2, List<&2, Bind>>) -> Maybe<&2, List<&2, Bind>>:
   match p env:

@@ -715,25 +715,19 @@ export function emitTrieHelper(
 ): string {
   let seq = 0;
   const fresh = (tag: string) => `${prefix}_${tag}_${++seq}`;
+  // Different characters differ within a few bits, so a test of each in turn
+  // costs less than the one full comparison that a binary search starts with.
   const charSearch = (
     buckets: readonly [number, readonly [string, string][]][],
     emitBucket: (es: readonly [string, string][]) => string,
-  ): string => {
-    if (!buckets.length) return fallbackExpr;
-    if (buckets.length === 1) {
-      const [code, es] = buckets[0]!;
-      return `${lazyFn}(U32.is_eq(c, ${code}), _ => ${emitBucket(es)}, _ => ${fallbackExpr})`;
-    }
-    const mid = Math.floor(buckets.length / 2);
-    const pivot = buckets[mid]![0];
-    return `${lazyFn}(U32.is_lt(c, ${pivot}), _ => ${charSearch(buckets.slice(0, mid), emitBucket)}, _ => ${charSearch(buckets.slice(mid), emitBucket)})`;
-  };
+  ): string => buckets.reduceRight((rest, [code, es]) =>
+    `${lazyFn}(code_eq(c, ${code}), _ => ${emitBucket(es)}, _ => ${rest})`, fallbackExpr);
   const emitNode = (fnName: string, es: readonly [string, string][]): string => {
     if (es.length <= 3) {
       let chain = fallbackExpr;
       for (let i = es.length - 1; i >= 0; i--) {
         const [k, expr] = es[i]!;
-        chain = `${lazyFn}(String.eq(s, ${quote(k)}), _ => ${expr}, _ => ${chain})`;
+        chain = `${lazyFn}(str_eq(s, ${quote(k)}), _ => ${expr}, _ => ${chain})`;
       }
       out.push(`def ${fnName}(${extraParams ? extraParams + ", " : ""}+s: String) -> ${retTy}:\n  ${chain}\n`);
       return fnName;
@@ -752,7 +746,7 @@ export function emitTrieHelper(
     const body = charSearch(sorted, (bucket) => {
       if (bucket.length === 1) {
         const [rest, expr] = bucket[0]!;
-        return `${lazyFn}(String.eq(r, ${quote(rest)}), _ => ${expr}, _ => ${fallbackExpr})`;
+        return `${lazyFn}(str_eq(r, ${quote(rest)}), _ => ${expr}, _ => ${fallbackExpr})`;
       }
       const child = emitNode(fresh("n"), bucket);
       return `${child}(${extraArgs ? extraArgs + ", " : ""}r)`;

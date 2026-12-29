@@ -146,18 +146,37 @@ def map_unlines(cs: List<&2, List<&2, String>>) -> List<&2, String>:
 
 # --- Queries over SpecFile ---
 
+# String.eq orders two characters through all 32 bits before it says that they
+# differ, and most lookups fail on the first one. This stops at the first bit
+# that differs. str_eq.test.ts proves that the answers are those of String.eq.
+def bits_eq(n: Nat, a: Word(n), b: Word(n)) -> Bool:
+  match n:
+    case 0n: True{}
+    case 1n+p:
+      match a b:
+        case WCon{False{}, r} WCon{False{}, q}: bits_eq(p, r, q)
+        case WCon{True{}, r} WCon{True{}, q}: bits_eq(p, r, q)
+        case WCon{_, _} WCon{_, _}: False{}
+def code_eq(a: U32, b: U32) -> Bool:
+  match a b:
+    case U32{x} U32{y}: bits_eq(32n, x, y)
+def str_eq(a: String, b: String) -> Bool:
+  match a b:
+    case SNil{} SNil{}: True{}
+    case SCon{Chr{x}, r} SCon{Chr{y}, q}: Bool.and(code_eq(x, y), str_eq(r, q))
+    case _ _: False{}
 def str_in(+s: String, xs: List<&2, String>) -> Bool:
-  List.contains(String, String.eq, xs, s)
+  List.contains(String, str_eq, xs, s)
 def str_list_eq(a: List<&2, String>, b: List<&2, String>) -> Bool:
   match a b:
     case Nil{} Nil{}: True{}
-    case x <> r y <> q: Bool.and(String.eq(x, y), str_list_eq(r, q))
+    case x <> r y <> q: Bool.and(str_eq(x, y), str_list_eq(r, q))
     case _ _: False{}
 # Generated names often differ only at the end. Reversing each name once
 # preserves equality and puts the distinguishing suffix first.
 def distinct_sorted(xs: List<&2, String>) -> Bool:
   match xs:
-    case x <> +y <> r: Bool.and(Bool.not(String.eq(x, y)), distinct_sorted(y <> r))
+    case x <> +y <> r: Bool.and(Bool.not(str_eq(x, y)), distinct_sorted(y <> r))
     case _: True{}
 def no_dups(xs: List<&2, String>) -> Bool:
   keys = List.foldr(&2, String, List<&2, String>, x => r => String.reverse(x) <> r, xs, Nil{})
@@ -191,11 +210,11 @@ def file_defs(sf: SpecFile) -> List<&2, DefDecl>:
 def find_data_go(ds: List<&2, DataDecl>, +name: String) -> Maybe<&2, DataDecl>:
   match ds:
     case Nil{}: None{}
-    case DataDecl{+dn, cs} <> r: Bool.pick(Maybe<&2, DataDecl>, String.eq(dn, name), Some{DataDecl{dn, cs}}, find_data_go(r, name))
+    case DataDecl{+dn, cs} <> r: Bool.pick(Maybe<&2, DataDecl>, str_eq(dn, name), Some{DataDecl{dn, cs}}, find_data_go(r, name))
 def find_def_go(ds: List<&2, DefDecl>, +name: String) -> Maybe<&2, DefDecl>:
   match ds:
     case Nil{}: None{}
-    case DefDecl{k, +dn, sig, eqs} <> r: Bool.pick(Maybe<&2, DefDecl>, String.eq(dn, name), Some{DefDecl{k, dn, sig, eqs}}, find_def_go(r, name))
+    case DefDecl{k, +dn, sig, eqs} <> r: Bool.pick(Maybe<&2, DefDecl>, str_eq(dn, name), Some{DefDecl{k, dn, sig, eqs}}, find_def_go(r, name))
 def ctor_names(cs: List<&2, CtorDecl>) -> List<&2, String>:
   match cs:
     case Nil{}: Nil{}
@@ -221,7 +240,7 @@ def ctor_in_data(sf: SpecFile, dname: String, +cname: String) -> Bool:
 def find_ctor_go(cs: List<&2, CtorDecl>, +cname: String) -> Maybe<&2, CtorDecl>:
   match cs:
     case Nil{}: None{}
-    case CtorDecl{+n, fs, res} <> r: Bool.pick(Maybe<&2, CtorDecl>, String.eq(n, cname), Some{CtorDecl{n, fs, res}}, find_ctor_go(r, cname))
+    case CtorDecl{+n, fs, res} <> r: Bool.pick(Maybe<&2, CtorDecl>, str_eq(n, cname), Some{CtorDecl{n, fs, res}}, find_ctor_go(r, cname))
 def find_ctor(sf: SpecFile, dname: String, cname: String) -> Maybe<&2, CtorDecl>:
   Maybe.bind(&2, DataDecl, CtorDecl, find_data_go(file_datas(sf), dname), \{DataDecl: _ => cs => find_ctor_go(cs, cname)})
 def data_ctor_count(sf: SpecFile, dname: String) -> Maybe<&2, Nat>:
@@ -236,24 +255,24 @@ def extra_prelude_items() -> List<&2, String>:
   ["◌*◌", "◌/◌", "◌%◌", "◌^◌", "bit_and", "bit_or", "bit_xor"]
 def imp_is_base_prelude(imp: Imp) -> Bool:
   match imp:
-    case ImpFrom{mod, items}: Bool.and(String.eq(mod, "RattleGenerated.Prelude"), str_list_eq(items, base_prelude_items()))
+    case ImpFrom{mod, items}: Bool.and(str_eq(mod, "RattleGenerated.Prelude"), str_list_eq(items, base_prelude_items()))
     case _: False{}
 def imp_is_pinned(imp: Imp) -> Bool:
   match imp:
     case ImpFrom{+mod, +items}:
-      Bool.or(Bool.and(String.eq(mod, "RattleGenerated.Prelude"), Bool.or(str_list_eq(items, base_prelude_items()), Bool.and(no_dups(items), all_str_in(items, extra_prelude_items())))),
-      Bool.or(Bool.and(String.eq(mod, "Rattle.core.specs.Traits.Cmp"), str_list_eq(items, ["text_eq"])),
-      Bool.or(Bool.and(String.eq(mod, "Prim.Native.Nat"), Bool.or(str_list_eq(items, ["◌-◌"]), str_list_eq(items, ["zero", "suc"]))),
-              Bool.and(String.eq(mod, "std.Path"), str_list_eq(items, ["refl", "◌≡◌"])))))
+      Bool.or(Bool.and(str_eq(mod, "RattleGenerated.Prelude"), Bool.or(str_list_eq(items, base_prelude_items()), Bool.and(no_dups(items), all_str_in(items, extra_prelude_items())))),
+      Bool.or(Bool.and(str_eq(mod, "Rattle.core.specs.Traits.Cmp"), str_list_eq(items, ["text_eq"])),
+      Bool.or(Bool.and(str_eq(mod, "Prim.Native.Nat"), Bool.or(str_list_eq(items, ["◌-◌"]), str_list_eq(items, ["zero", "suc"]))),
+              Bool.and(str_eq(mod, "std.Path"), str_list_eq(items, ["refl", "◌≡◌"])))))
     case ImpUse{+mod, +alias}:
-      Bool.or(Bool.and(String.eq(mod, "RattleIeee.Arithmetic"), String.eq(alias, "b2r_arith")),
-      Bool.or(Bool.and(String.eq(mod, "RattleIeee.Bits"), String.eq(alias, "b2r_bits")),
-      Bool.or(Bool.and(String.eq(mod, "RattleIeee.Compare"), String.eq(alias, "b2r_compare")),
-      Bool.or(Bool.and(String.eq(mod, "RattleIeee.Convert"), String.eq(alias, "b2r_convert")),
-      Bool.or(Bool.and(String.eq(mod, "RattleIeee.Float"), String.eq(alias, "b2r_float")),
-      Bool.or(Bool.and(String.eq(mod, "RattleIntegers.Integer"), String.eq(alias, "b2r_integer")),
-      Bool.or(Bool.and(String.eq(mod, "Rattle.core.specs.Numbers.Int.Conversions"), String.eq(alias, "b2r_numbers")),
-              Bool.and(String.eq(mod, "Rattle.core.specs"), String.eq(alias, "b2r_core")))))))))
+      Bool.or(Bool.and(str_eq(mod, "RattleIeee.Arithmetic"), str_eq(alias, "b2r_arith")),
+      Bool.or(Bool.and(str_eq(mod, "RattleIeee.Bits"), str_eq(alias, "b2r_bits")),
+      Bool.or(Bool.and(str_eq(mod, "RattleIeee.Compare"), str_eq(alias, "b2r_compare")),
+      Bool.or(Bool.and(str_eq(mod, "RattleIeee.Convert"), str_eq(alias, "b2r_convert")),
+      Bool.or(Bool.and(str_eq(mod, "RattleIeee.Float"), str_eq(alias, "b2r_float")),
+      Bool.or(Bool.and(str_eq(mod, "RattleIntegers.Integer"), str_eq(alias, "b2r_integer")),
+      Bool.or(Bool.and(str_eq(mod, "Rattle.core.specs.Numbers.Int.Conversions"), str_eq(alias, "b2r_numbers")),
+              Bool.and(str_eq(mod, "Rattle.core.specs"), str_eq(alias, "b2r_core")))))))))
 def imported_names(imps: List<&2, Imp>) -> List<&2, String>:
   match imps:
     case Nil{}: Nil{}
@@ -266,9 +285,9 @@ def imported_names(imps: List<&2, Imp>) -> List<&2, String>:
 def needs_import(s: String) -> Bool:
   match s:
     case SCon{'b', r}: str_in(r, ["it_and", "it_or", "it_xor"])
-    case SCon{'z', r}: String.eq(r, "ero")
-    case SCon{'s', r}: String.eq(r, "uc")
-    case SCon{'t', r}: String.eq(r, "ext_eq")
+    case SCon{'z', r}: str_eq(r, "ero")
+    case SCon{'s', r}: str_eq(r, "uc")
+    case SCon{'t', r}: str_eq(r, "ext_eq")
     case _: False{}
 def expr_ops_ok(t: T, +imp_names: List<&2, String>) -> Bool:
   match t:
@@ -299,7 +318,7 @@ def imports_ok(+sf: SpecFile) -> Bool:
 def ctors_return_type(cs: List<&2, CtorDecl>, +dname: String) -> Bool:
   match cs:
     case Nil{}: True{}
-    case CtorDecl{_, _, res} <> r: Bool.and(String.eq(res, dname), ctors_return_type(r, dname))
+    case CtorDecl{_, _, res} <> r: Bool.and(str_eq(res, dname), ctors_return_type(r, dname))
 def data_return_ok(d: DataDecl) -> Bool:
   match d:
     case DataDecl{_, Nil{}}: False{}
@@ -311,7 +330,7 @@ def datas_ok(+sf: SpecFile) -> Bool:
 
 def eq_lhs_ok(t: T, +expected: String, need: Nat) -> Bool:
   match t:
-    case Nm{s}: Bool.and(String.eq(s, expected), Nat.is_eq(need, 0n))
+    case Nm{s}: Bool.and(str_eq(s, expected), Nat.is_eq(need, 0n))
     case Ap{f, _}:
       match need:
         case 0n: False{}
@@ -335,12 +354,12 @@ def eq_heads_ok(sf: SpecFile) -> Bool:
 def is_str_eq_def(d: DefDecl) -> Bool:
   match d:
     case DefDecl{KAbbrev{}, +name, sig, Con{e1, Nil{}}}:
-      Bool.and(str_list_eq(sig, ["List ℕ", "List ℕ", "Bool"]), String.eq(show_eq(e1, ""), String.append(name, " a b = text_eq a b")))
+      Bool.and(str_list_eq(sig, ["List ℕ", "List ℕ", "Bool"]), str_eq(show_eq(e1, ""), String.append(name, " a b = text_eq a b")))
     case _: False{}
 def is_str_empty_def(d: DefDecl) -> Bool:
   match d:
     case DefDecl{KAbbrev{}, +name, sig, Con{e1, Con{e2, Nil{}}}}:
-      Bool.and(str_list_eq(sig, ["List ℕ", "Bool"]), Bool.and(String.eq(show_eq(e1, ""), String.append(name, " [] = true")), String.eq(show_eq(e2, ""), String.append(name, " (_ ∷ _) = false"))))
+      Bool.and(str_list_eq(sig, ["List ℕ", "Bool"]), Bool.and(str_eq(show_eq(e1, ""), String.append(name, " [] = true")), str_eq(show_eq(e2, ""), String.append(name, " (_ ∷ _) = false"))))
     case _: False{}
 def str_helpers_ok(+sf: SpecFile) -> Bool:
   Bool.and(List.any(&2, DefDecl, is_str_eq_def, file_defs(sf)), List.any(&2, DefDecl, is_str_empty_def, file_defs(sf)))
@@ -368,7 +387,7 @@ def all_digits(s: String) -> Bool:
 def is_number(s: String) -> Bool:
   match s:
     case SNil{}: False{}
-    case SCon{'0', r}: String.eq(r, "")
+    case SCon{'0', r}: str_eq(r, "")
     case SCon{c, r}: Bool.and(decimal_digit(c), all_digits(r))
 type NameChar is Data:
   Letter{}
@@ -452,21 +471,21 @@ def name_shape(s: String) -> Bool:
     case SCon{c, r}: name_step(alpha_char(c), True{}, j => is_name_rest(r, j))
 def is_keyword(s: String) -> Bool:
   match s:
-    case SCon{'l', r}: String.eq(r, "et")
-    case SCon{'i', r}: String.eq(r, "n")
-    case SCon{'e', r}: String.eq(r, "lim")
+    case SCon{'l', r}: str_eq(r, "et")
+    case SCon{'i', r}: str_eq(r, "n")
+    case SCon{'e', r}: str_eq(r, "lim")
     case _: False{}
 def is_name(+s: String) -> Bool:
   Bool.and(Bool.not(is_keyword(s)), name_shape(s))
 def is_type(+s: String) -> Bool:
   Bool.or(str_in(s, ["ℕ", "List ℕ"]), is_name(s))
 def level(+o: String) -> Nat:
-  Bool.pick(Nat, String.eq(o, "||"), 1n,
-  Bool.pick(Nat, String.eq(o, "&&"), 2n,
+  Bool.pick(Nat, str_eq(o, "||"), 1n,
+  Bool.pick(Nat, str_eq(o, "&&"), 2n,
   Bool.pick(Nat, str_in(o, ["+", "-"]), 3n,
-  Bool.pick(Nat, String.eq(o, "∷"), 4n,
+  Bool.pick(Nat, str_eq(o, "∷"), 4n,
   Bool.pick(Nat, str_in(o, ["*", "/", "%"]), 5n,
-  Bool.pick(Nat, String.eq(o, "^"), 6n, 0n))))))
+  Bool.pick(Nat, str_eq(o, "^"), 6n, 0n))))))
 def left_level(+o: String) -> Nat:
   Bool.pick(Nat, str_in(o, ["∷", "^"]), 1n+level(o), level(o))
 def right_level(+o: String) -> Nat:
@@ -482,10 +501,10 @@ def let_type_reads(ty: Maybe<&2, String>) -> Bool:
 def inputs_read(vs: List<&2, String>) -> Bool:
   match vs:
     case Nil{}: True{}
-    case +v <> +r: Bool.and(Bool.or(String.eq(v, "_"), Bool.and(is_name(v), Bool.not(str_in(v, r)))), inputs_read(r))
+    case +v <> +r: Bool.and(Bool.or(str_eq(v, "_"), Bool.and(is_name(v), Bool.not(str_in(v, r)))), inputs_read(r))
 def reads(t: T, +at: Place, +left: Bool, +broken: Bool) -> Bool:
   match t at:
-    case Nm{+s} Level{_}: Bool.or(is_name(s), Bool.or(String.eq(s, "[]"), Bool.and(left, String.eq(s, "_"))))
+    case Nm{+s} Level{_}: Bool.or(is_name(s), Bool.or(str_eq(s, "[]"), Bool.and(left, str_eq(s, "_"))))
     case Nu{s} Level{_}: is_number(s)
     case Pa{u} Level{_}: reads(u, Level{0n}, left, broken)
     case Ap{f, x} Level{n}: Bool.and(Nat.is_le(n, 7n), Bool.and(reads(f, Level{7n}, left, broken), reads(x, Level{8n}, left, broken)))
