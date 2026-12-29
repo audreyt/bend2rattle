@@ -1,4 +1,6 @@
+// not Bend: b2r turns parsed target clauses into candidate equalities for Bend to check.
 import { cover, expr, type Clause, type Definition, type Expr, type Specs } from "./antt.ts";
+import { squareProof } from "./f32_square.ts";
 import type { Catalog, Function } from "./catalog.ts";
 import { subst } from "./book.ts";
 import { reject } from "./source.ts";
@@ -262,8 +264,8 @@ export function obligation(c: Catalog, fn: Function, row: Clause): { scope: Scop
       return `law ${name}:\n  for x: ${cycle.type}\n  {True{} == False{} : Bool}\ndef ${name}(x):\n  match x:\n    case ${cycle.cycle}{y}:\n      ${name}(y)\n`;
     }
     const voidArg = args.find((v) => v.empty);
-    const proof = voidArg ? `  match ${voidArg.text}:` : "  {==}";
     const value = transport ? `(${transport}${rhs})` : rhs;
+    const proof = voidArg ? `  match ${voidArg.text}:` : squareProof(left, value)?.split ?? "  {==}";
     const empty = type === "Empty" && rhs === "EmptyNever";
     const claim = empty ? "{True{} == False{} : Bool}" : `{${left} == ${value} : ${type}}`;
     return [`law ${name}:`, ...args.map((v) => `  for ${v.erased ? "-" : hidden.get(v.text) ?? ""}${v.text}: ${v.type}`),

@@ -4,19 +4,22 @@ import { expr, type Clause, type Definition, type Expr } from "../antt.ts";
 import type { Catalog } from "../catalog.ts";
 import { arms, replace } from "../clauses.ts";
 import type { CrateModel } from "./effects_core.ts";
+import { replyCheck, type ReplyCheck } from "./reply_check.ts";
 import { collectTreeNames, FallbackReason, hasEl, peelPa, unwindLhs } from "./spec_common.ts";
 
-type JoinInputs = Pick<CrateModel, "thenHelpers" | "steps" | "afters" | "fns" | "frames" | "closures" | "typeByAnTT" | "defsByName">;
+type JoinInputs = Pick<CrateModel, "thenHelpers" | "steps" | "afters" | "fns" | "frames" | "closures" | "typeByAnTT" | "defsByName" | "usesBig">;
 
-/** A print can suspend between two choices, but cannot supply a choice or
- * an operand of append. All flags are known after splitting the caller.
- * Keep the ordinary fallback for other branching joins (including .part).
- */
-export function textJoinPlan(c: Catalog, model: JoinInputs, called: ReadonlySet<string>): ReadonlySet<string> {
+/** Split known text flags at the caller, but an unknown callback reply at
+ * its own resume. Keep the ordinary fallback for other branching joins. */
+export function textJoinPlan(c: Catalog, model: JoinInputs, called: ReadonlySet<string>): { textJoins: ReadonlySet<string>; replyCheck?: ReplyCheck } {
   const { thenHelpers, steps, afters, fns } = model;
   const io = new Set<string>();
-  if (!thenHelpers.some(h => h.def.eqs.some(eq => hasEl(eq.r) || eq.rawR.includes("String_append")))) return io;
+  if (!thenHelpers.some(h => h.def.eqs.some(eq => hasEl(eq.r) || eq.rawR.includes("String_append")))) return { textJoins: io };
+  const reply = replyCheck(c, model);
+  if (reply) return { textJoins: io, replyCheck: reply };
 
+  // A print can suspend between two choices, but cannot supply a choice or
+  // an operand of append. All flags are known after splitting the caller.
   const reason = "branching .then IO continuation";
   const [step] = steps.values();
   if (steps.size !== 1 || !step?.isIO || step.resBend !== "String" || step.resAnTT !== "Text" ||
@@ -58,7 +61,7 @@ export function textJoinPlan(c: Catalog, model: JoinInputs, called: ReadonlySet<
     }
     io.add(f.antt);
   }
-  return io;
+  return { textJoins: io };
 }
 
 /** At most four leaves per clause, each still universally quantified over

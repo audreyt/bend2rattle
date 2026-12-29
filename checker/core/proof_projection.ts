@@ -60,13 +60,19 @@ def projection_call_${fn}(x):
 `;
 }
 
-// Only local records built from a Nat and consumed as a Nat. The mirror
-// can be decoded; there is no encoder for arbitrary affine functions.
+// Decode local function records in one direction only. There is no
+// encoder for arbitrary affine functions.
 export function proofProjections(model: CrateModel, source: Source, called: ReadonlySet<string>) {
   const records = new Map<string, Variant>();
+  const boxes = new Map<string, Variant>();
   const closures = new Set<string>();
   const links = new Map<string, string>();
   const decoders: [string, string][] = [];
+  function addDecoder(ti: Mirror, v: Variant, field: string) {
+    decoders.push([field, `def dec_${ti.antt}(w: ${ti.elType}) -> ${ti.bend}:\n  match w:\n    case M_${v.antt}{f}: ${v.bend}{dec_${field}(f)}\n`]);
+  }
+
+  // Proof-only projections are built from a Nat and consumed as a Nat.
   const num = model.typeByCode.get("Num");
   for (const ti of model.types) {
     if (ti.kind !== "std" || !ti.mirrored || ti.hasHandleCtor || ti.variants.length !== 1) continue;
@@ -88,11 +94,27 @@ export function proofProjections(model: CrateModel, source: Source, called: Read
 
     records.set(ti.antt, v);
     closures.add(cl.antt);
-    decoders.push([field, `def dec_${ti.antt}(w: ${ti.elType}) -> ${ti.bend}:\n  match w:\n    case M_${v.antt}{f}: ${v.bend}{dec_${field}(f)}\n`]);
+    addDecoder(ti, v, field);
     for (const f of makers) links.set(f.antt, link(f.antt, num, "{==}"));
     for (const f of users) links.set(f.antt, link(f.antt, ti, `mean_${f.antt}(x)`));
     const dispatch = cl.dispatchDefName;
     links.set(dispatch, link(dispatch, input, `mean_${dispatch}(x, {==})`));
+  }
+
+  // Unlike a proof projection, a closed box can occupy any live argument.
+  // Wait for the dispatcher decoder; a result alias alone needs no box input.
+  function addFunctionBoxes(pure: ReadonlySet<string>) {
+    const inputs = new Set(model.fns.flatMap(f => f.argCodes));
+    for (const f of model.fns) {
+      if (f.argCodes.length || !called.has(f.antt) || !inputs.has(f.resultCode) || boxes.has(f.resultAnTT)) continue;
+      const ti = model.typeByAnTT.get(f.resultAnTT);
+      if (ti?.kind !== "std" || !ti.mirrored || ti.encName || ti.hasHandleCtor || ti.variants.length !== 1) continue;
+      const [v] = ti.variants;
+      const field = v?.liveFieldAnTTs[0];
+      if (!v || !field || v.allFields.length !== 1 || v.liveFieldAnTTs.length !== 1 || !pure.has(field)) continue;
+      boxes.set(ti.antt, v);
+      addDecoder(ti, v, field);
+    }
   }
 
   const closedLinks: string[] = [];
@@ -103,9 +125,10 @@ export function proofProjections(model: CrateModel, source: Source, called: Read
     const closed = !f.argCodes.length && fields?.length === 1 && fields[0] && pure.has(fields[0]);
     if (closed) {
       const key = quote(f.antt);
-      closedLinks.push(`law mirror_call_${f.antt}:
+      const law = boxes.has(result.antt) ? `table_${f.antt}` : `mirror_call_${f.antt}`;
+      closedLinks.push(`law ${law}:
   {name(${key}, []) == run(d_${f.antt}(), ${key}, []) : Val}
-def mirror_call_${f.antt}():
+def ${law}():
   {==}
 `);
     }
@@ -114,5 +137,5 @@ def mirror_call_${f.antt}():
       : undefined;
     return { body, template };
   }
-  return { records, closures, links, decoders, mirrorCall, closedLinks };
+  return { records, boxes, closures, links, addFunctionBoxes, decoders, mirrorCall, closedLinks };
 }

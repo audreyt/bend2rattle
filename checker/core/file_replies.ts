@@ -7,7 +7,7 @@ import { quote } from "./spec_common.ts";
 // Slot zero represents an arbitrary opaque file only if no target equation
 // can construct a file or inspect its index. Check both patterns and bodies,
 // including the tags of eliminator arms, against the exact parsed file.
-function opaqueSlot(tag: string): string {
+export function opaqueSlot(tag: string): string {
   return `def file_slot_hidden(t: T) -> Bool:
   match t:
     case Nm{s}: Bool.not(String.eq(s, ${quote(tag)}))

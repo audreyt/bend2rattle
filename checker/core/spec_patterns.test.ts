@@ -41,6 +41,35 @@ function emit(source: string, flags: readonly string[]) {
   return { dir, crate, stdout: result.stdout.toString() };
 }
 
+const directOp = `import Base
+
+def probe(x: IO.OP<Nat>) -> IO.OP<Nat>:
+  x
+`;
+const emitZero = directOp.replace("\n  x\n", "\n  Emit{0n}\n");
+
+test("direct IO.OP identity gets a whole-file core proof", () => {
+  const { stdout } = emit(directOp, ["--read-back", "--require-core"]);
+  expect(stdout).toContain("ROUNDTRIP functions=1 equations=1 confirmed=1 core=1 reader=0 outside=0 unread=0");
+});
+
+test("direct IO.OP identity rejects a translation that always emits zero", async () => {
+  const { dir, crate } = emit(emitZero, []);
+  const original = join(dir, "original.bend");
+  writeFileSync(original, directOp);
+  const report = await roundtrip(await compiler(), original, crate);
+  expect(report.unread).toContainEqual({ name: "probe", reason: expect.stringMatching(/Bend rejected back_probe_1:/) });
+  expect(report.confirmed).toBe(0);
+});
+
+test("direct IO.OP nonidentity remains outside the identity proof", async () => {
+  const { dir, crate } = emit(emitZero, []);
+  const report = await roundtrip(await compiler(), join(dir, "kernel.bend"), crate);
+  expect(report.unread).toEqual([]);
+  expect(report.checkedBy).toEqual({ probe: "reader" });
+  expect(report.fallback).toContainEqual({ name: "probe", reason: "direct IO.OP param in probe" });
+});
+
 const longestPath = join(import.meta.dir, "../../examples/proof-names/kernel.bend");
 const longest = readFileSync(longestPath, "utf8");
 // enc_Text already worked before the fix; keep it as a positive control.

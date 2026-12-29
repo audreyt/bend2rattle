@@ -1,3 +1,4 @@
+// not Bend: lower the verified compiler's LTerm graph into b2r's existing TypeScript IR.
 import type { BendADT, BendDef, LTerm, LoadedBendBundle, Quant } from "./loader.ts";
 import { JOIN, NeedsClosures, PROGRAM, prepareDefinitions } from "./specialize.ts";
 import { fieldNames, isReservedType, lawNames, literalName, Names, qualifyPrefix, spelling, stripPrefix, StructuralNames, toAnttIdent, toSnakeIdent } from "./names.ts";
@@ -1330,7 +1331,7 @@ function lowerModule(
   // that holds the variables it needs, and a function that goes on from there.
   const lowerRest = (
     rest: Rest, next: Extract<LTerm, { $: "Lam" }>, env: Map<number, string>, ctx: string, mode: "runtime" | "law",
-  ): IrExpr => {
+  ): Extract<IrExpr, { kind: "Ctor" }> => {
     const inner = new Map(env);
     const bind = localName(next.k, inner);
     inner.set(next.i, bind);
@@ -1373,6 +1374,10 @@ function lowerModule(
     }
     return { kind: "Ctor", adt: step.name, ctor, args: [...values(), state] };
   };
+  // App.loop closes both on exhausted fuel and on None. A known Some can
+  // leave the second site unvisited on read-back. Share only the closed
+  // x => Emit{x} continuation, never the request or its window argument.
+  const closeReturns = new Map<Rest, { readonly owner: string; readonly ctor: string }>();
   const lowerRequest = (
     action: Request<{ name: string; type: IrType; value: LTerm }>, next: LTerm | undefined,
     env: Map<number, string>, ctx: string, mode: "runtime" | "law", callsOut: Set<string>, step: IrType | undefined,
@@ -1380,8 +1385,19 @@ function lowerModule(
     if (next?.$ !== "Lam" || step?.kind !== "Adt") {
       throw new Bend2RattleUnsupportedError(ctx, `${action.action} without a known continuation`);
     }
-    return request(action, step, (rest) => lowerRest(rest, next, env, ctx, mode),
-      () => action.params.map((p) => lowerExpr(p.value, env, ctx, mode, callsOut, p.type)));
+    return request(action, step, (rest) => {
+      const body = next.f;
+      if (mode !== "runtime" || action.action !== "Window.close" ||
+          body.$ !== "Ctr" || body.k !== "Emit" || body.x.length !== 1 ||
+          body.x[0]?.$ !== "Var" || body.x[0].i !== next.i) {
+        return lowerRest(rest, next, env, ctx, mode);
+      }
+      const prior = closeReturns.get(rest);
+      if (prior?.owner === ctx) return { kind: "Ctor", adt: rest.adt.shortName, ctor: prior.ctor, args: [] };
+      const state = lowerRest(rest, next, env, ctx, mode);
+      if (!state.args.length) closeReturns.set(rest, { owner: ctx, ctor: state.ctor });
+      return state;
+    }, () => action.params.map((p) => lowerExpr(p.value, env, ctx, mode, callsOut, p.type)));
   };
 
   // An IO program as a value: the host's own, or one of these, which holds the

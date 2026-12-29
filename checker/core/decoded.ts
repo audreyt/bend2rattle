@@ -119,6 +119,39 @@ function argumentRanges(s: string, open: number): [number, number][] {
   return out;
 }
 
+/** Width evidence from generated decoder cases, including one-line `open`
+ * arms. Only the pattern binds fields; a constructor in the body is not a
+ * witness. A projection does not override a narrowing use in another case. */
+export function wholeProjections(text: string, inline: ReadonlySet<string> = new Set()) {
+  const cases = text.split(/\n(?= {4}case |def |law |type )/).filter(c => c.startsWith("    case "));
+  return (head: string, field: number): boolean => {
+    let projected = false;
+    for (const c of cases) {
+      const colon = c.indexOf(":");
+      const start = c.indexOf(`${head}{`);
+      if (start < 0 || start >= colon) continue;
+      const pattern = c.slice(0, colon);
+      const span = argumentRanges(pattern, start + head.length)[field];
+      if (!span) return false;
+      const name = pattern.slice(...span).trim().replace(/^\+/, "");
+      const capture = inline.has(head) && pattern.startsWith("    case Ok{");
+      if (name === "_" && !capture) continue;
+      if (!/^[a-z]\w*$/.test(name) || c.includes(`from_nat(${name})`) || c.includes(`from_bin(${name})`)) return false;
+      if (capture) {
+        const open = /^: Some\{Open\{"(\w+)", \[(.*)\]\}\}$/.exec(c.slice(colon).split("\n", 1)[0]!);
+        if (!open || `M_${open[1]}` !== head) return false;
+        const payload = `[${open[2]}]`;
+        const slot = argumentRanges(payload, 0)[field];
+        if (!slot || payload.slice(...slot).trim() !== `Ok{Num{}, ${name}}`) return false;
+        projected = true;
+      } else if (!inline.has(head) && c.includes(`Ok{Num{}, ${name}}`, colon)) {
+        projected = true;
+      }
+    }
+    return projected;
+  };
+}
+
 /** Each decoded argument, from left to right, and an outer one before the ones inside it. */
 export function decodedArguments(text: string, callees: Map<string, Callee[]>, start = 0): DecodedArgument[] {
   const out: DecodedArgument[] = [];

@@ -9,6 +9,7 @@ import { file } from "../pins.ts";
 import { arms, bind, cases, ctor, obligation, possible, select } from "../clauses.ts";
 import { links } from "../contracts.ts";
 import { crateName } from "../crate.ts";
+import { SQUARE_LEMMA, squareProof } from "../f32_square.ts";
 import { infer } from "../primitives.ts";
 import { Reader, readingMasks } from "../reader.ts";
 import { reject } from "../source.ts";
@@ -51,7 +52,9 @@ import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range
 import { Guards } from "./guard_proofs.ts";
 import { mixedNat, predecessor } from "./spec_calls.ts";
 import { cycleField, cycleGuard, cycleMeaning, cycleTable, cycleVariants, fieldCycle, type FieldCycle } from "./spec_cycle.ts";
+import { fixedSpine, spineFields, spineMeaning, spineSignature, spineTable, spineVariants, type FixedSpine } from "./spec_fixed_spine.ts";
 import { kernelProofs } from "./kernel_items.ts";
+import { specTypeScope } from "./spec_type_scope.ts";
 import { cycleConstructor, cycleModels } from "./spec_cycles.ts";
 import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { binaryGuard, GUARD_LEMMAS, natArithmetic, type GuardExpr } from "./spec_guards.ts";
@@ -253,7 +256,12 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
     }
     const text = goal.law(name, rhs);
     const err = c.source.tryLaw(text);
-    if (!err) return text;
+    if (!err) {
+      // Keep the source case split in a checked lemma, not in a target
+      // equation. Payload-bearing equations still fail the F32 gate below.
+      const square = squareProof(goal.lhs, rhs);
+      return square ? text.replace(square.split, square.call) : text;
+    }
     if (!idx) why = err;
   }
   if (failure) throw failure;
@@ -427,14 +435,9 @@ export function isBendData(catalog: Catalog, rawType: string): boolean {
   return sig.result.startsWith("Kind(");
 }
 
-function mentionsExcludedType(t: string): string | null {
-  if (t.startsWith("IO(") || t.startsWith("IO.OP<")) return "IO effect";
-  if (t.startsWith("@")) return "closure / higher-order function";
-  return null;
-}
-
 interface TypeInfo {
   readonly cycleCtor?: string;
+  readonly indexedResult?: boolean;
   code: string;
   antt: string;
   bend: string;
@@ -536,6 +539,7 @@ function encExpr(bendType: string, anttType: string, expr: string, typeByAnTT: M
   if (bendType === "Char") return `B.char_to_bin(${expr})`;
   const ti = typeByAnTT.get(anttType);
   if (!ti?.encName) return expr;
+  if (ti.indexedResult) return `${ti.encName}(${typeArgs(bendType)[0]}, ${expr})`;
   if (ti.widthParam) {
     const w = extractWidthArg(bendType);
     if (!w) throw new FallbackReason(`cannot extract Word width from ${bendType}`);
@@ -1893,8 +1897,10 @@ def str_eq_hd_neq(d, u, k, r1, r2, h):
 // Table construction, rendering, and meaning proof synthesis.
 // ---------------------------------------------------------------------------
 
-function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>, products: ReadonlyMap<string, CatalogFn>): {
+function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>, products: ReadonlyMap<string, CatalogFn>,
+  fields: ReturnType<typeof links>["adtFields"] | undefined): {
   cycle: FieldCycle | undefined;
+  spine: FixedSpine | undefined;
   types: TypeInfo[];
   typeByAnTT: Map<string, TypeInfo>;
   typeByCode: Map<string, TypeInfo>;
@@ -1954,6 +1960,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     throw new FallbackReason(`auxiliary spec definition (${d.name})`);
   }
 
+  const { mentionsExcludedType, isEffectStep } = specTypeScope(catalog);
   let discovered = true;
   while (discovered) {
     discovered = false;
@@ -2005,9 +2012,12 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   }
   for (const [name, ty] of lawLists) catalog.register(ty, name);
 
+  const specTypes = [...catalog.specs.data.keys()].filter((t) => t !== "Bool" && t !== "ℕ");
+  const mutualPair = sf.items.some(it => it.k === "IMutData" && it.ds.length === 2);
+  const spine = mutualPair && fields ? fixedSpine(catalog, specTypes, fields) : undefined;
   for (const [anttType] of catalog.specs.data.entries()) {
     if (anttType === "Bool" || anttType === "ℕ") continue;
-    if (catalog.isStep(anttType) || anttType.startsWith("After") || anttType.startsWith("Frames")) {
+    if (isEffectStep(anttType) || anttType.startsWith("After") || anttType.startsWith("Frames")) {
       throw new FallbackReason(`IO datatype (${anttType})`);
     }
     if (/^Fn\w+To/.test(anttType)) throw new FallbackReason(`closure datatype (${anttType})`);
@@ -2016,7 +2026,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
       catalog.byTarget.set("Word", "Word(0n)");
       continue;
     }
-    if (!catalog.byTarget.has(anttType)) {
+    // The pair is internal to the indexed encoding, not a source signature.
+    if (anttType !== spine?.inner && !catalog.byTarget.has(anttType)) {
       const schema = catalog.data.get(anttType);
       if (anttType === "Empty") {
         catalog.byTarget.set("Empty", "Empty");
@@ -2056,9 +2067,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     typeByAnTT.set(F32_TYPE, f32Info);
   }
 
-  const specTypes = [...catalog.specs.data.keys()].filter((t) => t !== "Bool" && t !== "ℕ");
-  const cycle = sf.items.some(it => it.k === "IMutData" && it.ds.length === 2)
-    ? fieldCycle(catalog, specTypes) : undefined;
+  const cycle = mutualPair ? fieldCycle(catalog, specTypes) : undefined;
+  const carriers = cycle ?? spine;
   const rawMeta = new Map<string, {
     readonly cycleCtor?: string;
     bend: string;
@@ -2073,14 +2083,14 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   }>();
 
   for (const anttType of specTypes) {
-    if (cycle) {
-      // The two native carriers are declared together by cycleTable.
+    if (carriers) {
+      // The two native carriers are declared together by cycleTable or spineTable.
       // Neither is a representative *source* index.
       rawMeta.set(anttType, {
         bend: `M_${anttType}`, isData: true, isEmpty: false, hasHiddenOrProof: false,
         hasLossyField: false, widthParam: false, bendTemplate: null,
-        variants: cycleVariants(catalog, anttType),
-        deps: new Set([anttType === cycle.outer ? cycle.inner : cycle.outer]),
+        variants: spine ? spineVariants(catalog, anttType) : cycleVariants(catalog, anttType),
+        deps: new Set([anttType === carriers.outer ? carriers.inner : carriers.outer]),
       });
       continue;
     }
@@ -2270,7 +2280,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
       code, antt: anttType, bend: bendStr, elType, mirrored,
       canReify: canDec && !lossy && !m.widthParam,
       canReifyLossy: canDec && lossy && !m.widthParam,
-      encName: mirrored ? "enc_" + anttType : null,
+      indexedResult: anttType === spine?.outer,
+      encName: mirrored || anttType === spine?.outer ? "enc_" + anttType : null,
       decName: canDec ? "dec_" + anttType : null,
       decEncName: canDec ? "dec_enc_" + anttType : null,
       widthParam: m.widthParam,
@@ -2336,7 +2347,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
       if (ex) throw new FallbackReason(`${ex} parameter in ${anttName}`);
       liveParamTypes.push(pt);
     }
-    const resBend = normAlias(fn.result, bound);
+    // Normalizing the fixed index here would lose the depth in the outer Sigma.
+    const resBend = spine ? fn.result : normAlias(fn.result, bound);
     const rex = mentionsExcludedType(resBend);
     if (rex) throw new FallbackReason(`${rex} result in ${anttName}`);
     const argCodes = fn.def.types.slice(0, -1).map((t, i) => {
@@ -2353,7 +2365,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     if (!resCode) throw new FallbackReason(`unknown result type ${fn.def.types.at(-1)} in ${anttName}`);
     const resNoWordWidth = replaceFirstWordWidth(resBend, "0n") ?? resBend;
     let uniform: ReturnType<typeof uniformBool>;
-    if (fn.params.some((p) => !p.erased && !p.proof && new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resNoWordWidth))) {
+    if (!spine && fn.params.some((p) => !p.erased && !p.proof && new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resNoWordWidth))) {
       uniform = uniformBool(catalog, fn, typeByCode.get(argCodes[0]!));
       if (!uniform) throw new FallbackReason(`dependent result type (${resBend}) in ${anttName}`);
     }
@@ -2441,7 +2453,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { cycle, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
+  return { cycle, spine, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
 }
 
 export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "variants">): string[] {
@@ -2523,7 +2535,7 @@ function tableRanges(
 }
 
 function renderTable(
-  { cycle, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
+  { cycle, spine, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
   calledNames: Set<string>,
   schemaMap: Map<string, Map<string, string[]>>,
   usesCharOrU32: boolean,
@@ -2534,6 +2546,7 @@ function renderTable(
   const out: string[] = ["", RULE, "# Crate table (constructors, signatures, and bijections proved against spec()).", RULE];
   const mirrorLemmas: string[] = [];
   if (cycle) out.push(cycleTable(cycle));
+  if (spine) out.push(spineTable(spine));
 
   for (const info of types) {
     if (!info.mirrored) continue;
@@ -5558,13 +5571,13 @@ export async function checkSpecCore(
     try {
       if (!part?.omitted.size) bindWideAdds(catalog, rows);
       containerTypes(catalog, signatureTypes(catalog));
-      tableData = buildTable(catalog, read, calledNames, products);
+      tableData = buildTable(catalog, read, calledNames, products, part?.omitted.size || f32 ? undefined : rows.adtFields);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
 
-    const { cycle, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const { cycle, spine, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
     const fns = tableData.fns.filter(f => !part?.omitted.has(f.antt));
 
     // 4. Discover Bend equations in-memory for each function.
@@ -5722,6 +5735,7 @@ export async function checkSpecCore(
       needU32Lemmas ? CORE_BIN_LEMMAS : "",
       literalProofs,
       f32 ? F32_LEMMAS : "",
+      ...(fns.some(f => f.bend === "F32.square") ? [SQUARE_LEMMA] : []),
       mirrorLemmasText,
       allBackLawText,
       ...emitWholeFileProofs(sf, specText, eqRefs, read, eqsOf),
@@ -5745,11 +5759,12 @@ export async function checkSpecCore(
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
     const datas = collectDatas(sf);
     if (cycle) out.push(cycleField(cycle));
+    if (spine) out.push(spineFields(spine));
     if (datas.length) out.push(RULE, "# Datatype & constructor bijections against spec().", RULE);
     const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
     for (const d of datas) {
       const ti = typeByAnTT.get(d.name)!;
-      out.push(...typedConstructors(ti));
+      if (!spine) out.push(...typedConstructors(ti));
       out.push(
         `law data_count_${d.name}:\n  {data_ctor_count(spec(), ${quote(d.name)}) == Some{${d.ctors.length}n} : Maybe<&2, Nat>}\ndef data_count_${d.name}():\n  {==}\n`,
       );
@@ -5846,7 +5861,9 @@ export async function checkSpecCore(
       const hasFreeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
       const hasWidthParam =
         f.argCodes.some((ac) => typeByCode.get(ac)!.widthParam) || typeByCode.get(f.resultCode)!.widthParam;
-      if (!hasFreeHidden && !hasWidthParam) {
+      if (spine) {
+        out.push(spineSignature(spine, f.antt, f.bend));
+      } else if (!hasFreeHidden && !hasWidthParam) {
         const pnames = f.argCodes.map((_, i) => `a${i}`);
         const lamHead = pnames.map((p) => `${p} => `).join("");
         const callAll: string[] = [...f.prefix];
@@ -5948,6 +5965,12 @@ export async function checkSpecCore(
       const rhsValExpr = `Ok{${outResCode}{}, ${wrapRes(`${f.bend}(${fullCallArgs.join(", ")})`)}}`;
       const meanHeader = `law mean_${f.antt}:\n${binderLines}  {${runExpr(liveMeanParams.map((p) => p.name))} == ${rhsValExpr} : Val}`;
 
+      if (spine) {
+        if (guarded.of(f.antt)) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
+        out.push(meanHeader, spineMeaning(spine, f.antt, f.bend));
+        checked.push(f.antt);
+        continue;
+      }
       if (columns?.name === f.antt) {
         if (guarded.of(f.antt)) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
         out.push(columns.helpers, meanHeader, `def mean_${f.antt}(a0, a1):\n  ${columns.proof}\n`);

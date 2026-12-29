@@ -95,6 +95,69 @@ def probe() -> IO(Unit):
   });
 });
 
+// For every a,b: print according to b, then emit 4 if a, 6 otherwise.
+// Capturing b instead of a for the last pick agrees on both diagonal inputs.
+test("proves both Bool choices across a request and rejects a different captured flag", async () => {
+  const kernel = `import Base
+
+def probe(+a: Bool, b: Bool) -> IO(Nat):
+  do IO<Nat>:
+    x : Nat <- Bool.pick(IO(Nat), a, IO.pure(Nat, 1n), IO.pure(Nat, 2n))
+    u : Unit <- Bool.pick(IO(Unit), b, IO.print("yes"), IO.print("no"))
+    y : Nat <- Bool.pick(IO(Nat), a, IO.pure(Nat, 3n), IO.pure(Nat, 4n))
+    IO.pure(Nat, Nat.add(x, y))
+`;
+  const other = kernel.replace("+a: Bool, b:", "a: Bool, +b:").replace("a, IO.pure(Nat, 3n)", "b, IO.pure(Nat, 3n)");
+  await withInlineCrate("choices", kernel, async (crate, source) => {
+    const report = await roundtrip(engine, source, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.checkedBy?.probe).toBe("core");
+    expect(report.fallback ?? []).toEqual([]);
+    expect(report.equations).toBe(4);
+    expect(report.confirmed).toBe(report.equations);
+
+    const path = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const wrongText = spec.replace("SCon (121)", "SCon (120)");
+    expect(wrongText).not.toBe(spec);
+    writeFileSync(path, wrongText);
+    const text = await checkEffectsCore(engine, source, crate);
+    expect(text.errors.length).toBeGreaterThan(0);
+    expect(text.fallback).toEqual([]);
+    expect(text.errors.some(e => /Bend rejected back_probe_|mean_probe/.test(e.reason))).toBe(true);
+
+    // Use a coherent second translation, including its guards and runtime.
+    await withInlineCrate("choices", other, async (changed, second, workDir) => {
+      const honest = await checkEffectsCore(engine, second, changed, { workDir });
+      expect(honest.errors).toEqual([]);
+      expect(honest.fallback).toEqual([]);
+      expect(honest.outside).toEqual([]);
+      expect(honest.wholeFileChecked).toBe(true);
+      expect(honest.checked).toEqual(expect.arrayContaining(["probe", "probe_then", "probe_then_2", "resume_AfterUnitInNat"]));
+      const wrong = await checkEffectsCore(engine, source, changed);
+      expect(wrong.errors.length).toBeGreaterThan(0);
+      expect(wrong.fallback).toEqual([]);
+      expect(wrong.errors.some(e => /Bend rejected back_probe_|mean_probe/.test(e.reason))).toBe(true);
+
+      // Independently of hint discovery, Bend must refuse the same proof
+      // against the original program at the universal meaning law.
+      const original = new Source(engine, source);
+      if (!honest.proofFile) throw new Error("missing proof for alternative capture");
+      await original.load(honest.proofFile);
+      await expect(original.checkFile(honest.proofFile)).rejects.toThrow(/mean_probe/);
+    });
+  });
+  const third = kernel.replace("+a: Bool, b: Bool", "a: Bool, b: Bool, c: Bool")
+    .replace("a, IO.pure(Nat, 3n)", "c, IO.pure(Nat, 3n)");
+  await withInlineCrate("choices", third, async (crate, source) => {
+    const result = await checkEffectsCore(engine, source, crate, { deferWholeFile: true });
+    expect(result.errors).toEqual([]);
+    expect(result.checked).toEqual([]);
+    expect(result.fallback).toContainEqual({ name: "probe", reason: "branching .then IO continuation" });
+  });
+}, 30_000);
+
 // ---------------------------------------------------------------------------
 // 2. Recursive IO + Frames*: honest passes; mutated resume_Frames* refused.
 // ---------------------------------------------------------------------------
@@ -234,6 +297,112 @@ def probe(fs: List<&1, Nat -> Nat>, n: Nat) -> Nat:
   });
 }, 30_000);
 
+// For every pair of host functions the second receives the first's exact
+// text. The print must preserve both the reply and the original fallback.
+// A literal isolates this law from Nat.show's separate U32 wrap obligation.
+test("passes a pure callback's text to an IO callback before printing and defaulting", async () => {
+  const kernel = `import Base
+
+def lookup(key: Nat -> String, fetch: String -> IO(Maybe<&2, Nat>), +n: Nat) -> IO(Nat):
+  do IO<Nat>:
+    answer : Maybe<&2, Nat> <- fetch(key(n))
+    IO.print("!")
+    IO.pure(Nat, Maybe.default(&2, Nat, answer, n))
+`;
+  await withInlineCrate("callback_text", kernel, async (dir, source, workDir) => {
+    const path = join(dir, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    const honest = await checkEffectsCore(engine, source, dir, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toEqual(expect.arrayContaining([
+      "lookup", "Maybe_default_Nat", "resume_AfterTextInNat", "resume_AfterMaybeNatInNat", "resume_AfterUnitInNat",
+    ]));
+
+    // Replay the old reflexivity-only proof, with the same target and hints.
+    if (!honest.proofFile) throw new Error("missing checked text handoff proof");
+    const proof = readFileSync(honest.proofFile, "utf8");
+    const old = proof.replace(/(def mean_lookup\([^\n]*\n)[ \t]+%dec_enc_Text[^\n]*\n\s*/, "$1  ");
+    expect(old).not.toBe(proof);
+    const pathWithoutRewrite = join(workDir, "MissingHandoff.bend");
+    writeFileSync(pathWithoutRewrite, old);
+    await expect(new Source(engine, source).checkFile(pathWithoutRewrite)).rejects.toThrow(/mean_lookup/);
+
+    for (const [fault, pattern, replacement] of [
+      ["drop the key", /(CallFnText\w+ \(\w+\) )\(b2r_answer\)/, "$1(SNil)"],
+      ["change the print", /SCon \(33\)/, "SCon (63)"],
+      ["discard the reply", /(AfterUnitInNat\d+ \(\w+\) )\(b2r_answer\)/, "$1(NoneNat)"],
+      ["lose the fallback", /(Maybe_default_Nat \(\w+\) )\(\w+\)/, "$1(0)"],
+    ] as const) {
+      const changed = original.replace(pattern, replacement);
+      expect(changed, fault).not.toBe(original);
+      writeFileSync(path, changed);
+      const bad = await checkEffectsCore(engine, source, dir);
+      expect(bad.errors, fault).toContainEqual(expect.objectContaining({
+        name: "lookup", reason: expect.stringMatching(/^Bend rejected back_lookup_1/),
+      }));
+    }
+  }, true);
+}, 30_000);
+
+test("passes a Bool callback's text to an IO callback with reordered parameters and a separate fallback", async () => {
+  await withInlineCrate("callback_bool", `import Base
+
+def ask(fetch: String -> IO(Maybe<&2, Nat>), flag: Bool, key: Bool -> String, fallback: Nat) -> IO(Nat):
+  do IO<Nat>:
+    answer : Maybe<&2, Nat> <- fetch(key(flag))
+    IO.print("!")
+    IO.pure(Nat, Maybe.default(&2, Nat, answer, fallback))
+`, async (dir, source) => {
+    const good = await checkEffectsCore(engine, source, dir);
+    expect(good).toMatchObject({ errors: [], outside: [], fallback: [], wholeFileChecked: true });
+    expect(good.checked).toEqual(expect.arrayContaining([
+      "ask", "Maybe_default_Nat", "resume_AfterTextInNat", "resume_AfterMaybeNatInNat", "resume_AfterUnitInNat",
+    ]));
+    const path = join(dir, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    const wrong = original.replace(/(CallFnBoolToText\w+ \(\w+\) )\(flag\)/, "$1(false)");
+    expect(wrong).not.toBe(original);
+    writeFileSync(path, wrong);
+    const bad = await checkEffectsCore(engine, source, dir);
+    expect(bad.errors).toContainEqual(expect.objectContaining({
+      name: "ask", reason: expect.stringMatching(/^Bend rejected back_ask_1/),
+    }));
+  }, true);
+}, 30_000);
+
+test("reads the callback with Nat.show and rejects a lost key, wrong printed number or discarded reply", async () => {
+  await withInlineCrate("callback_show", `import Base
+
+def probe(name: Nat -> String, ask: String -> IO(Maybe<&2, Nat>), +n: Nat) -> IO(Nat):
+  do IO<Nat>:
+    answer : Maybe<&2, Nat> <- ask(name(n))
+    IO.print(Nat.show(n))
+    IO.pure(Nat, Maybe.default(&2, Nat, answer, n))
+`, async (dir, source) => {
+    const good = await roundtrip(engine, source, dir);
+    expect(good).toMatchObject({ unread: [], outside: [], functions: 6, equations: 11, confirmed: 11 });
+    expect(good.checkedBy).toEqual({
+      probe: "reader", Maybe_default_Nat: "reader", Nat_show_put: "reader",
+      Nat_show_go: "reader", Nat_show_fin: "reader", Nat_show: "reader",
+    });
+    const path = join(dir, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    for (const [fault, wrong] of [
+      ["drop the key", original.replace(/(CallFnText\w+ \(\w+\) )\(b2r_answer\)/, "$1(SNil)")],
+      ["print zero", original.replace("Nat_show (n)", "Nat_show (0)")],
+      ["discard the reply", original.replace(/(AfterUnitInNat\d+ \(\w+\) )\(b2r_answer\)/, "$1(NoneNat)")],
+    ] as const) {
+      expect(wrong, fault).not.toBe(original);
+      writeFileSync(path, wrong);
+      const bad = await roundtrip(engine, source, dir);
+      expect(bad.unread.find(p => p.name === "back_probe_1")?.reason, fault).toMatch(/^Bend rejected back_probe_1/);
+    }
+  });
+}, 30_000);
+
 test("verifies IO.try and refuses mutated IO.try halt", async () => {
   const tryKernel = `import Base
 
@@ -257,6 +426,55 @@ def probe(x0: IO(Result<&1, &1, Pair(U32, String), Nat>)) -> IO(Nat):
     expect(r.errors.length).toBeGreaterThan(0);
   });
 });
+
+test("two calls through IO.try preserve both replies in order and halt with the supplied error", async () => {
+  const kernel = `import Base
+
+def ask(name: String) -> IO(Result<&1, &1, U32 & String, String>):
+  do IO<Result<&1, &1, U32 & String, String>>:
+    IO.write("> ")
+    IO.get_env(name)
+def probe(first: String, second: String) -> IO(String & String):
+  do IO<String & String>:
+    a : String <- IO.try(String, ask(first))
+    b : String <- IO.try(String, ask(second))
+    IO.pure(String & String, (a, b))
+`;
+  await withInlineCrate("two_replies", kernel, async (crate, path) => {
+    const honest = await roundtrip(engine, path, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.fallback ?? []).toEqual([]);
+    expect(honest.checkedBy).toEqual({ ask: "core", probe: "core" });
+    expect(honest.equations).toBeGreaterThan(0);
+    expect(honest.confirmed).toBe(honest.equations);
+
+    const spec = join(crate, "specs/Lib.antt");
+    const original = readFileSync(spec, "utf8");
+    const swapped = original.replace(/TupleTextText \((\w+)\) \((\w+)\)/, "TupleTextText ($2) ($1)");
+    expect(swapped).not.toBe(original);
+    writeFileSync(spec, swapped);
+    const wrongOrder = await checkEffectsCore(engine, path, crate);
+    expect(wrongOrder.errors.length).toBeGreaterThan(0);
+    expect(wrongOrder.errors[0]?.reason).toMatch(/Bend rejected back_probe_/);
+
+    // Change one field at one site only, always starting from the honest target.
+    const halts = [...original.matchAll(/\bHaltPairTextText \((\w+)\) \((\w+)\)/g)];
+    expect(halts).toHaveLength(2);
+    for (const halt of halts) {
+      for (const [why, replacement] of [
+        ["lost error code", `HaltPairTextText (99) (${halt[2]})`],
+        ["lost error message", `HaltPairTextText (${halt[1]}) (SNil)`],
+      ] as const) {
+        const changed = original.slice(0, halt.index) + replacement + original.slice(halt.index + halt[0].length);
+        expect(changed, why).not.toBe(original);
+        writeFileSync(spec, changed);
+        const bad = await checkEffectsCore(engine, path, crate);
+        expect(bad.errors.length, why).toBeGreaterThan(0);
+      }
+    }
+  });
+}, 30_000);
 
 test("verifies File.open across IO", async () => {
   const fileKernel = `import Base

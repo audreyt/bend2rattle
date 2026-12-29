@@ -14,7 +14,7 @@ import { infer } from "../primitives.ts";
 import { Reader, readingMasks } from "../reader.ts";
 import { reject } from "../source.ts";
 import { NaNPayload, table } from "../tables.ts";
-import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize } from "../types.ts";
+import { args as typeArgs, arrow, io, label, live, root as typeRoot, specialize, unparen } from "../types.ts";
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, type Range } from "./ranges.ts";
 import { lawLimitRange, typedConstructors, type CoreSpecPreloaded, type CoreSpecResult } from "./spec.ts";
 import {
@@ -32,17 +32,27 @@ import { hiddenLength } from "./hidden_length.ts";
 import { proofProjections } from "./proof_projection.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { effectCalls, effectScope } from "./effects_segments.ts";
+import { windowStepProofs } from "./window_step.ts";
+import { repeatedTryHints } from "./effects_try.ts";
 import { callbackFrames, callbackProofs } from "./callback_frames.ts";
 import { hiddenPrefix } from "./hidden_prefix.ts";
-import { splitTextFlags, textJoinPlan } from "./effects_text_joins.ts";
+import { printedHeadPlan } from "./effects_head.ts";
+import type { ReplyCheck } from "./reply_check.ts";
+import { recursiveJoin } from "./effects_join.ts";
+import { captureProof, joinCases, joinPlan } from "./effects_branches.ts";
+import { walkSplit } from "./effects_walk.ts";
 import { fileReplies } from "./file_replies.ts";
+import { fileRows } from "./effects_file_rows.ts";
+import { planNatJoin } from "./io_join.ts";
 import { linkGuardCases, linkLaws, nextLink, type NextLink } from "./next_link.ts";
 import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
-import { decodedArguments, type Callee } from "./decoded.ts";
+import { decodedArguments, wholeProjections, type Callee } from "./decoded.ts";
 import { storedMatchLink } from "./stored_match.ts";
 import { callbackListProof } from "./callback_list.ts";
 import { arrayClosure, arrayDecoders, arrayMeaning, captureAddition, type ArrayClosure } from "./array_closure.ts";
+import { foreignSum, foreignSumSource, sumDecoder, sumProofs, type ForeignSum, type ForeignTrace } from "./foreign_sum.ts";
 import { localReentry, storedSuccessorArm } from "./callback_resumes.ts";
+import { spawnJoinPlan } from "./spawn_join.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
   used?: string[];
@@ -617,7 +627,7 @@ interface CtorEntry {
 
 export interface StepActionMeta {
   ctorAnTT: string;
-  kind: "emit" | "halt" | "exit" | "continue" | "call_handle" | "io_effect";
+  kind: "emit" | "halt" | "exit" | "continue" | "join" | "call_handle" | "io_effect";
   stepAnTT: string;
   fieldAnTTs: string[];
   // For io_effect:
@@ -631,7 +641,7 @@ export interface StepActionMeta {
   callArgBends?: string[];
   callResultBend?: string;
   callIsPure?: boolean;
-  // For io_effect / call_handle / local dispatcher re-entry:
+  // For io_effect / call_handle / local dispatcher re-entry / recursive join:
   afterAnTT?: string;
   // For a return to a recursive frame:
   framesAnTT?: string;
@@ -653,7 +663,9 @@ export interface AfterMeta {
   ansBend: string;
   stepAnTT: string;
   destructuresAns: boolean;
+  inlineOnlyReason?: string;
   constructors: { tag: string; fieldAnTTs: string[] }[];
+  loopReply?: { readonly rewrite: string; readonly guards: string };
 }
 
 interface FramesMeta {
@@ -840,6 +852,10 @@ function resolveStepConstructor(
   }).sort((a, b) => b.prefix.length - a.prefix.length);
 
   const effect = effects[0];
+  if (!effect && !hint && ctorAnTT === `ContinueBoolIn${resSuffix}` && fieldAnTTs.length === 2 &&
+      fieldAnTTs[0] === "Bool" && fieldAnTTs[1] === `AfterBoolIn${resSuffix}`) {
+    return { ctorAnTT, kind: "join", stepAnTT, fieldAnTTs, afterAnTT: fieldAnTTs[1] };
+  }
   // A cycle through a local dispatcher suspends its first argument (the
   // closure), not an IO reply or a Frames stack. Never override a foreign action.
   if (!effect && !hint && ctorAnTT.startsWith("Continue") && fieldAnTTs.length === 2 &&
@@ -1597,6 +1613,114 @@ function calleesOf(model: CrateModel): Map<string, Callee[]> {
   return out;
 }
 
+// A pure handle returns enc_Text(f(x)); the IO handle receives its decoding.
+// Only the outer call needs a rewrite, before entering its reply lambda.
+// Handle names are local to this equation, never entries in the crate table.
+function withTextHandoff(
+  callees: Map<string, Callee[]>,
+  right: string,
+  actions: StepActionMeta[],
+  params: { name: string; antt: string | null }[],
+): Map<string, Callee[]> {
+  function unary(text: string) {
+    const p = params.find(p => text.startsWith(`${p.name}(`));
+    if (!p) return;
+    const action = actions.find(a => a.kind === "call_handle" && a.handleAnTT === p.antt);
+    if (action?.callArgBends?.length !== 1) return;
+    const call = findCall(text, p.name);
+    if (!call || call[1].length !== 1 || !call[1][0]) return;
+    return { name: p.name, action, input: action.callArgBends[0], arg: unparen(call[1][0]), tail: call[2] };
+  }
+  const outer = unary(right);
+  if (!outer || outer.action.callIsPure !== false || outer.input !== "String") return callees;
+  const inner = unary(outer.arg);
+  if (!inner?.action.callIsPure || inner.action.callResultBend !== "String" || inner.tail) return callees;
+  if (inner.input !== "Nat" && inner.input !== "Bool") return callees;
+  if (!params.some(p => p.name === inner.arg)) return callees;
+  return new Map(callees).set(outer.name, [[{ bend: "String", antt: "Text" }]]);
+}
+
+// A reply inside a request lambda is not in scope in the enclosing mean_*.
+// Move its round trip to the pointwise resume law, but only for a tail call
+// that passes captured fields and updates a Nat from the intact reply.
+function planLoopReply(model: CrateModel, catalog: Catalog, loop: FnEntry) {
+  const [af] = model.afters.values();
+  const step = model.steps.get(loop.resultAnTT);
+  if (!af || model.afters.size !== 1 || af.constructors.length !== 1 || af.destructuresAns ||
+      loop.frame || model.frames.size || model.closures.size || !step?.isIO ||
+      af.stepAnTT !== loop.resultAnTT || af.ansAnTT === step.resAnTT ||
+      !step.actions.some(a => a.kind === "io_effect" && a.afterAnTT === af.afterAnTT)) return;
+  const reply = model.typeByAnTT.get(af.ansAnTT);
+  const state = af.constructors[0];
+  const resume = catalog.specs.defs.get(af.resumeDefName);
+  if (!state || !resume || reply?.kind !== "std" || !reply.decEncName || !reply.variants.length) return;
+
+  const fields = state.fieldAnTTs.map((_, i) => expr(`#field${i}`));
+  const answer = expr("#reply");
+  const call = select(catalog, resume, [expr(state.tag, ...fields), answer]);
+  if (call.head !== loop.antt || call.args.length !== loop.liveParamTypes.length) return;
+  const capture = (x: Expr) => fields.findIndex(v => !x.args.length && x.head === v.head);
+  const updates = call.args.filter(x => capture(x) < 0);
+  const update = updates[0];
+  if (!update || updates.length !== 1 || loop.liveParamTypes[call.args.indexOf(update)] !== "Nat") return;
+  const fn = model.fnByAnTT.get(update.head);
+  const [input, previous] = update.args;
+  if (!fn || fn.resultBend !== "Nat" || fn.liveParamTypes.length !== 2 ||
+      fn.liveParamTypes[0] !== af.ansBend || fn.liveParamTypes[1] !== "Nat" ||
+      update.args.length !== 2 || input?.head !== answer.head || input.args.length ||
+      !previous || state.fieldAnTTs[capture(previous)] !== "ℕ") return;
+
+  // guards_ok excludes extra preconditions but permits true. Also prove the
+  // exact bound on each growing branch, then its propagation to the resume.
+  const guard = (owner: string) => model.guards.find(g => g.target === owner)?.antt;
+  const ug = guard(fn.antt), rg = guard(af.resumeDefName);
+  if (!ug || !rg) return;
+  const branches: string[] = [];
+  for (const v of reply.variants) {
+    const vars = v.liveFieldAnTTs.map((_, i) => `x${i}`);
+    const tag = expr(v.antt, ...vars.map(x => expr(`#${x}`)));
+    const result = select(catalog, fn.catFn.def, [tag, previous]);
+    let bound: string;
+    if (result.head === previous.head && !result.args.length) {
+      bound = "True{}";
+    } else if (result.head === "+" || result.head === "*") {
+      const args = `[Ok{Num{}, n}, Ok{${reply.code}{}, M_${v.antt}{${vars.join(", ")}}}]`;
+      bound = `loop_bound(run(d_${fn.antt}(), ${quote(fn.antt)}, ${args}))`;
+    } else return;
+    branches.push(`    case M_${v.antt}{${vars.map(x => `+${x}`).join(", ")}}: ${bound}`);
+  }
+  const names = fields.map((_, i) => `f${i}`);
+  const params = state.fieldAnTTs.map((t, i) => `  for +${names[i]}: ${model.typeByAnTT.get(t)?.elType}`);
+  const guards = `def loop_required() -> {all_str_in([${quote(ug)}, ${quote(rg)}], required(kernel())) == True{} : Bool}:
+  {==}
+
+def loop_bound(v: Val) -> Bool:
+  match v:
+    case Ok{Num{}, n}: B.fits_u64(n)
+    case _: False{}
+
+def loop_update_bound(+r: ${reply.elType}, +n: Nat) -> Bool:
+  match r:
+${branches.join("\n")}
+
+law loop_update_guard:
+  for +r: ${reply.elType}
+  for +n: Nat
+  {fits_${ug}(r, n) == loop_update_bound(r, n) : Bool}
+def loop_update_guard(r, n):
+  match r:
+${reply.variants.map(v => `    case M_${v.antt}{${v.liveFieldAnTTs.map(() => "_").join(", ")}}: {==}`).join("\n")}
+
+law loop_resume_guard:
+${params.join("\n")}
+  for +r: ${reply.elType}
+  {fits_${rg}(M_${state.tag}{${names.join(", ")}}, r) == fits_${ug}(r, ${names[capture(previous)]}) : Bool}
+def loop_resume_guard(${names.join(", ")}, r):
+  {==}
+`;
+  return { after: af, rewrite: reply.decEncName, guards };
+}
+
 /** Rewrites each argument that the table decodes, the outer ones first, and gives the text at the end. */
 function rewriteArguments(
   text: string,
@@ -1796,7 +1920,7 @@ function parseEmittedLaws(text: string, anttName: string): BackLaw[] {
 }
 
 function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, name: string, used: Set<string>, depth = 0,
-  stored?: () => string | undefined): string {
+  stored?: () => string | undefined, joinPlan?: CrateModel["spawnJoin"]): string {
   if (depth > 48) reject("continuation expansion limit");
   if (/\.then(?: |$)/.test(c.generated.get(row.body.head) ?? "")) {
     const def = c.specs.defs.get(row.body.head) ?? reject("missing continuation");
@@ -1853,13 +1977,15 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
     } finally {
       if (masks.length === 1 && reader.choices) masks.push(...readingMasks(reader.choices, reader.directOrder));
     }
-    const text = goal.law(name, rhs);
+    const folded = reader.request?.text === rhs ? joinPlan?.fold(row.body, reader.request, goal.scope) : undefined;
+    const text = goal.law(name, folded ?? rhs);
     const err = c.source.tryLaw(text);
     if (!err) {
+      if (folded && joinPlan) joinPlan.linked = true;
       for (const h of reader.used) used.add(h);
       return text;
     }
-    if (!n && reader.request?.text === rhs) request = reader.request;
+    if (!n && !folded && reader.request?.text === rhs) request = reader.request;
     if (!n) why = err;
   }
   if (failure) throw failure;
@@ -1896,14 +2022,16 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
   const { antt: name, catFn: fn } = entry;
   const blocks: string[] = [];
   let n = 0;
-  for (const clause of model.textJoins.has(name) ? splitTextFlags(c, fn.def) : fn.def.clauses) {
+  const clauses = model.headPlan?.loop === name ? model.headPlan.rows
+    : joinCases(c, fn.def, model.joins);
+  for (const clause of clauses) {
     const parts = cases(c, clause);
     for (const row of parts) {
       const goal = possible(() => obligation(c, fn, row));
       if (!goal) continue;
       const lawName = `back_${name}_${++n}`;
       try {
-        blocks.push(discoverDirect(c, goal, row, lawName, used, 0, () => storedMatchLink(c, model, entry, goal, lawName)));
+        blocks.push(discoverDirect(c, goal, row, lawName, used, 0, () => storedMatchLink(c, model, entry, goal, lawName), model.spawnJoin));
       } catch (err) {
         const tbl = table(c, goal, row.body, lawName);
         if (!tbl) throw err;
@@ -1920,8 +2048,12 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
 // ---------------------------------------------------------------------------
 
 export interface CrateModel {
+  readonly loopJoin?: ReturnType<typeof recursiveJoin>;
+  directJoin?: ReturnType<typeof planNatJoin>;
+  spawnJoin?: NonNullable<ReturnType<typeof spawnJoinPlan>> & { linked: boolean };
   readonly callback: ReturnType<typeof callbackFrames>;
   readonly arrayAdder?: ArrayClosure;
+  foreignSum?: ForeignSum;
   link?: NextLink;
   types: ExtTypeInfo[];
   typeByAnTT: Map<string, ExtTypeInfo>;
@@ -1935,7 +2067,9 @@ export interface CrateModel {
   guards: GuardEntry[];
   hides: HideEntry[];
   thenHelpers: ThenHelperEntry[];
-  readonly textJoins: ReadonlySet<string>;
+  readonly headPlan: ReturnType<typeof printedHeadPlan>;
+  readonly replyCheck: ReplyCheck | undefined;
+  readonly joins: ReturnType<typeof joinPlan>;
   steps: Map<string, StepMeta>;
   afters: Map<string, AfterMeta>;
   frames: Map<string, FramesMeta>;
@@ -2040,6 +2174,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   }
   let usesBig = false;
   let arrayAdder: ArrayClosure | undefined;
+  let foreignTrace: ForeignTrace | undefined;
   for (const d of allDefs) {
     if (isStrHelperDef(d) || (isLawLimitHelper(d.name) && !calledNames.has(d.name))) continue;
     if (catalog.specs.guards.has(d.name)) continue;
@@ -2048,8 +2183,14 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       if (big !== null) {
         if (big === "4294967296" || big === "4294967295") {
           const plan = big === "4294967296" && arrayClosure(catalog, d.name);
-          if (!plan) throw new FallbackReason(`U32 wrap arithmetic (${big} in ${d.name})`);
-          arrayAdder = plan;
+          if (plan) {
+            arrayAdder = plan;
+          } else {
+            if (big === "4294967296") foreignTrace ??= foreignSumSource(catalog, d.name);
+            if (big !== "4294967296" || foreignTrace?.resume !== d.name) {
+              throw new FallbackReason(`U32 wrap arithmetic (${big} in ${d.name})`);
+            }
+          }
         }
         usesBig = true;
       }
@@ -2755,7 +2896,11 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     let exactResBend = resBend;
     for (const fn of catalog.functions.values()) {
       if (fn.def.types.at(-1) === info.antt) {
-        const ans = io(fn.result) ?? (fn.result.startsWith("IO.OP<") ? typeArgs(fn.result)[0]! : fn.result);
+        // A worker still calls the original IO(A), but its stack continues
+        // from A to R. Only R is emitted by the outer Step.
+        const stack = fn.frame && frames.get(fn.frame.target);
+        const ans = fn.frame && stack && stack.ansAnTT !== resAnTT ? fn.frame.result
+          : io(fn.result) ?? (fn.result.startsWith("IO.OP<") ? typeArgs(fn.result)[0]! : fn.result);
         if (ans === "U32" || ans === "Char") exactResBend = ans;
         else if (!useElReturn && ans) exactResBend = normBendType(ans);
       }
@@ -2810,6 +2955,31 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   const normAlias = (t: string, bound: string[]) => {
     try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
   };
+  // dec_Step encodes cb(x) at the actual request's first argument. mean_*
+  // independently encodes the source result at its own live index. Comparing
+  // these mirrors is lossless only with distinct tags and unchanged fields.
+  const familyResume = (step: StepMeta | undefined, result: string, params: CatalogFn["params"], args: string[]) => {
+    if (!step?.useElReturn || step.isIO || step.actions.some((a) => a.kind === "continue")) return;
+    const family = typeByAnTT.get(step.resAnTT);
+    if (family?.kind !== "family" || !family.encName || family.familyParamType !== "Bool" ||
+        family.familyCases.length !== 2 || new Set(family.familyCases.map((c) => c.ctorAnTT)).size !== 2) return;
+    for (const c of family.familyCases) {
+      const field = typeByAnTT.get(c.fieldAnTT);
+      if (!field || field.mirrored || field.elType !== c.fieldBend) return;
+    }
+    const head = typeRoot(family.bend);
+    if (!params.some((p, i) => p.type === "Bool" && args[i] === "Bool" && result === `${head}(${p.name})`)) return;
+
+    const calls = step.actions.filter((a) => a.kind === "call_handle");
+    const call = calls[0];
+    if (calls.length !== 1 || !call?.callIsPure || !call.handleAnTT || !call.handleBend || !call.afterAnTT ||
+        call.callArgBends?.length !== 1 || call.callArgBends[0] !== "Bool" || call.fieldAnTTs[1] !== "Bool") return;
+    const binder = /^@\+?(\w+):/.exec(call.handleBend)?.[1];
+    if (!binder || call.callResultBend !== `${head}(${binder})` || !closures.get(call.handleAnTT)?.hasHandle ||
+        !params.some((p, i) => args[i] === call.handleAnTT && p.type === call.handleBend)) return;
+    const af = afters.get(call.afterAnTT);
+    if (af && !af.destructuresAns && af.ansAnTT === family.antt && af.stepAnTT === step.stepAnTT) return af;
+  };
   const fns: FnEntry[] = [];
   for (const [anttName, fn] of catalog.functions.entries()) {
     const bound = fn.params.map((p) => p.name);
@@ -2838,7 +3008,10 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       resTi.kind !== "family" && resTi.kind !== "indexed" && !resTi.depSigmaKind &&
       prefixProof?.helper !== anttName
     ) {
-      throw new FallbackReason(`dependent return type (${resBend}) in ${anttName}`);
+      const reason = `dependent return type (${resBend}) in ${anttName}`;
+      const af = fn.frame || calledNames.has(anttName) ? undefined : familyResume(steps.get(resAnTT), resBend, liveParams, argAnTTs);
+      if (!af) throw new FallbackReason(reason);
+      af.inlineOnlyReason ??= reason;
     }
     if (
       resBend === "U32" &&
@@ -2871,7 +3044,20 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   for (const fr of frames.values()) {
     const st = steps.get(fr.stepAnTT);
     if (!st || (!st.isIO && !callback)) throw new FallbackReason(`pure recursive Frames (${fr.framesAnTT})`);
-    if (fr.ansAnTT !== st.resAnTT) throw new FallbackReason(`heterogeneous Frames (${fr.framesAnTT})`);
+    if (fr.ansAnTT !== st.resAnTT) {
+      // Only a terminal numeric capture and a recursive substack. The
+      // target's ℕ alone cannot distinguish a Nat reply from a U32 or Char.
+      const workers = fns.filter(f => f.frame?.target === fr.framesAnTT);
+      const unary = (type: string) => fr.constructors.some(c =>
+        c.fieldAnTTs.length === 1 && c.fieldAnTTs[0] === type);
+      if (!st.isIO || fr.ansAnTT !== "ℕ" || fr.ansBend !== "Nat" ||
+          st.resAnTT !== "Bool" || st.resBend !== "Bool" ||
+          fr.constructors.length !== 2 || !unary(fr.ansAnTT) || !unary(fr.framesAnTT) ||
+          !workers.length || !workers.every(f => io(f.catFn.result) === fr.ansBend &&
+            f.frame?.answer === fr.ansBend && f.frame?.result === st.resBend && f.resultAnTT === fr.stepAnTT)) {
+        throw new FallbackReason(`heterogeneous Frames (${fr.framesAnTT})`);
+      }
+    }
   }
   for (const f of fns) {
     for (const ac of f.argCodes) {
@@ -2887,13 +3073,11 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   ) {
     throw new FallbackReason("mixed-linearity Maybe in Poll/Chan");
   }
-  if (
-    closures.size > 0 &&
+  const windowProofs = closures.size > 0 &&
     types.some((t) => (t.kind === "handle" && t.bend === "Window") || t.bend.startsWith("App<")) &&
     [...closures.values()].some((cl) => io(cl.retBend) !== undefined)
-  ) {
-    throw new FallbackReason("App/Window multi-step UI continuation");
-  }
+    ? windowStepProofs(catalog.source, { fns, typeByAnTT, closures, steps, afters, frames })
+    : [];
 
   // Collect auxiliary defs: lit_*, b2r_size_*, *_fits, hide_*, *.then.
   const litVals = new Map<string, string>();
@@ -2980,10 +3164,21 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       default: return false;
     }
   };
-  const textJoins = textJoinPlan(catalog, { thenHelpers, steps, afters, fns, frames, closures, typeByAnTT, defsByName }, calledNames);
+  const inputs = { thenHelpers, steps, afters, fns, frames, closures, typeByAnTT, defsByName, usesBig };
+  const headPlan = printedHeadPlan(catalog, inputs);
+  const loopJoin = recursiveJoin(catalog, { steps, afters, defsByName, fnByAnTT, thenHelpers });
+  // Only the validated recursive chain can account for a Bool split.
+  // Unrelated branching or String_append still needs the text proof.
+  const remaining = loopJoin ? thenHelpers.filter(h => !loopJoin.members.has(h.antt) ||
+    h.def.eqs.some(eq => eq.rawR.includes("String_append"))) : thenHelpers;
+  const joins: ReturnType<typeof joinPlan> = headPlan
+    ? { kind: "text", roots: new Set<string>(), replyCheck: undefined, audit: thenHelpers }
+    : joinPlan(catalog, { ...inputs, thenHelpers: remaining }, calledNames);
+  const replyCheck = joins.kind === "text" ? joins.replyCheck : undefined;
   for (const af of afters.values()) {
+    if (af === headPlan?.after) continue;
     const def = defsByName.get(af.resumeDefName);
-    if (def?.eqs.some((eq) => treeHasBoolEl(eq.r))) {
+    if (joins.kind !== "action" && af.afterAnTT !== replyCheck?.after && def?.eqs.some((eq) => treeHasBoolEl(eq.r))) {
       throw new FallbackReason(`branching Bool elim inside ${af.resumeDefName}`);
     }
   }
@@ -2995,16 +3190,29 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   const full: CrateModel = {
     ...(arrayAdder ? { arrayAdder } : {}),
     ...(link && { link }),
-    types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers, textJoins,
+    types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers, headPlan, joins, replyCheck,
     steps, afters, frames, closures, defsByName, usesF32Pass, usesU32OrChar, usesBig,
-    hasHidden: typeByAnTT.has("Hidden"), callback, prefixProof,
+    hasHidden: typeByAnTT.has("Hidden"), callback, prefixProof, loopJoin,
   };
+  if (foreignTrace) {
+    const sum = foreignSum(full, foreignTrace);
+    const saved = sum && ctorByAnTT.get(sum.saved);
+    if (!sum || !saved) throw new FallbackReason(`U32 wrap arithmetic (4294967296 in ${foreignTrace.resume})`);
+    full.foreignSum = sum;
+    // The save equation proves that this field holds the exact binary reply.
+    saved.args[0] = "Big";
+  }
   const { model, part } = effectScope(sf, catalog, full);
   if (part && prefixProof) throw new FallbackReason("hidden list prefix needs the full crate");
-  if (closures.size > 0 && allDefs.some((d) => d.eqs.some((eq) => treeMaxDepth(eq.r) > 22))) {
-    throw new FallbackReason("deeply nested closure expansion");
+  const deep = closures.size ? allDefs.filter(d => d.eqs.some(eq => treeMaxDepth(eq.r) > 22)) : [];
+  if (deep.length) {
+    const plan = !part && spawnJoinPlan(catalog, model, deep);
+    if (!plan || collectCrateHandleParams(model, catalog).byAnTT.get(plan.channel)?.length !== 1) {
+      throw new FallbackReason("deeply nested closure expansion");
+    }
+    model.spawnJoin = { ...plan, linked: false };
   }
-  return { full, model, part, calledNames: part ? effectCalls(part.file) : calledNames };
+  return { full, model, part, windowProofs, calledNames: part ? effectCalls(part.file) : calledNames };
 }
 
 // ---------------------------------------------------------------------------
@@ -3168,12 +3376,13 @@ function readHintExpr(
   scope: Scope,
   used: Set<string>,
   preferSucc = false,
+  Hint: typeof Reader = Reader,
 ): { text: string; request?: Reader["request"] } {
   let count = 1;
   let lastErr: unknown;
   let firstGood: { text: string; request?: Reader["request"]; used: Set<string> } | null = null;
   for (let n = 0; n < count; n++) {
-    const reader = new Reader(catalog, n === 32 ? -1 : n);
+    const reader = new Hint(catalog, n === 32 ? -1 : n);
     try {
       const text = reader.read(body, targetBendType, scope);
       if (!firstGood) firstGood = { text, request: reader.request, used: new Set(reader.used) };
@@ -3367,9 +3576,8 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
         if (info.canReify) {
           lem.push(`def reify_${info.antt}(x: ${info.bend}) -> Sigma<&2, &1, ${info.elType}, m => {${info.decName}(m) == x : ${info.bend}}>:\n  match x:`);
           for (const v of info.variants) {
-            const patVars = v.liveFieldAnTTs
-              .map((ft, i) => (model.typeByAnTT.get(ft)!.isData && v.bend !== "Tuple" ? `+a${i}` : `a${i}`))
-              .join(", ");
+            // Each field is used once. A Data mirror need not have a Data-kinded source field.
+            const patVars = v.liveFieldAnTTs.map((_, i) => `a${i}`).join(", ");
             lem.push(`    case ${v.bend}{${patVars}}:`);
             const mirroredFields = v.liveFieldAnTTs
               .map((ft, i) => ({ idx: i, fInfo: model.typeByAnTT.get(ft)! }))
@@ -4025,6 +4233,7 @@ function emitEffectsAndProofs(
     out.push(`def dec_${cl.antt}(${params}) -> Maybe<&1, ${cl.bend}>:\n  match x:\n${casesOut.join("\n")}\n`);
   }
 
+  const walk = model.joins.kind === "walk" ? model.joins.walk : undefined;
   // --- C. Synthesize `dec_Frames*` ---
   for (const fm of model.frames.values()) {
     const stepMeta = model.steps.get(fm.stepAnTT)!;
@@ -4070,6 +4279,11 @@ function emitEffectsAndProofs(
       scope.set("b2r_ans", { text: "b2r_ans", type: fm.ansBend });
       const ctorExpr = expr(c.tag, ...c.fieldAnTTs.map((_, i) => expr(`ff_${i}`)));
       const selected = select(catalog, resumeDef, [ctorExpr, expr("b2r_ans")]);
+      const left = walk?.left.get(c.tag);
+      if (left) {
+        casesOut.push(`    case M_${c.tag}{${patParts.join(", ")}}:\n      ${left.body}`);
+        continue;
+      }
       const hint = readHintExpr(catalog, selected, stepMeta.isIO ? `IO.OP<${stepMeta.resBend}>` : stepMeta.resBend, scope, new Set(), preferSucc);
       const alreadyDec = hint.text.trim().startsWith(`(b2r_k => dec_${fm.framesAnTT}(`) || hint.text.trim().startsWith(`dec_${fm.framesAnTT}(`);
       let bodyExpr = stepMeta.isIO
@@ -4104,23 +4318,29 @@ function emitEffectsAndProofs(
   }
 
   // --- D. Synthesize `dec_After*` for every `After*` datatype ---
-  // Note: for `After*` that are simple non-stuck continuations, we can STILL use `dec_After*` + `mean_resume_After*`,
-  // OR inline `run(d_resume_After*(), ...)` directly inside `dec_Step*`!
-  // Let's decide per `After*`:
-  // - If `resume_After*` DOES NOT destructure `ans` AND `ans` is NOT matched inside `K` (e.g. `p46`, `p624`, `p149`, `p162`, `p164`, `p625`, `p4`, `p9`, `p59`, `p676`):
-  //   Inline `run(d_resume_After*(), ...)` directly inside `dec_Step*`! (ZERO `dec_After*` needed; `resume_After*` executes DIRECTLY on `spec()` inside `mean_*`!)
-  // - If `resume_After*` DOES destructure `ans` (like `p143` `IO.try`, `p158` `IO.join`, `p621` `share`, `p658`, `p660`, `p662`, `p663`):
-  //   Use `dec_After*` + `mean_resume_After*`! That handles stuck `IO.pass`, `IO.join.go`, and nested `match ans` cleanly without funext!
+  // Prove matched replies separately; otherwise dec_Step can inline the resume equation.
   const useDecAfter = new Set<string>();
+  const frameAfters = new Set<string>();
+  const joinReceive = model.directJoin?.receive ?? model.spawnJoin?.receive;
   const files = handleCtx.slots.length === 1 && handleCtx.slots[0]?.bend === "File"
     ? fileReplies(model, deferredCallFns) : undefined;
+  const rows = !files && handleCtx.slots.length === 1 && handleCtx.slots[0]?.bend === "File"
+    ? fileRows(model, catalog.source, handleCtx.slots[0].antt, deferredCallFns, fuel) : undefined;
   if (files) {
     out.push(files.opacity);
     for (const af of [files.open, files.write, files.close]) useDecAfter.add(af.afterAnTT);
   }
   // Check if any `resume_After*` has `+ (1)` while `preferSucc` is true (e.g. `p710`: avoids needing funext for `Nat.add(ans, 1n) == 1n+ans` inside lambdas!)
   for (const af of model.afters.values()) {
-    if (af.destructuresAns || af.constructors.some(c => successorArms.has(c.tag))) {
+    // Inlining a Unit resume hides its numeric captures from tableRanges.
+    // Expose the fields in the decoder and prove every arm against run.
+    const step = model.steps.get(af.stepAnTT);
+    if (step && af.ansBend === "Unit" && af.constructors.some(c => c.fieldAnTTs.includes("ℕ")) &&
+        [...model.frames.values()].some(fr => fr.stepAnTT === af.stepAnTT && fr.ansAnTT !== step.resAnTT)) {
+      frameAfters.add(af.afterAnTT);
+    }
+    if (af.loopReply || af.destructuresAns || frameAfters.has(af.afterAnTT) || af === joinReceive ||
+        af === model.directJoin?.close || af.constructors.some(c => successorArms.has(c.tag))) {
       useDecAfter.add(af.afterAnTT);
       continue;
     }
@@ -4132,21 +4352,35 @@ function emitEffectsAndProofs(
     }
   }
   // Check if any `BackLaw` has `_reply` (meaning `K` got stuck on the IO reply `ans`, e.g., `p143`, `p158`, `p621` `share`!):
-  for (const laws of knownLaws.values()) {
-    for (const bl of laws) {
-      if (bl.suffix.includes("_reply")) {
-        // Mark all After* in this crate as `useDecAfter`? Only those whose answer matches or all in crate!
-        for (const af of model.afters.values()) useDecAfter.add(af.afterAnTT);
-      }
-    }
+  if (model.replyCheck) {
+    // Run the Unit joins in place. Only the shared Nat family needs
+    // separate meanings on either side of the pure callback.
+    useDecAfter.add(model.replyCheck.after);
+  } else if ([...knownLaws.values()].some(laws => laws.some(bl => bl.suffix.includes("_reply")))) {
+    for (const af of model.afters.values()) useDecAfter.add(af.afterAnTT);
   }
 
   // Emit `dec_After*` for those in `useDecAfter` (we extract the exact continuation expression from `knownLaws` or `Reader`!).
+  if (rows) {
+    out.push(rows.opacity, rows.decoder);
+    // The open has its own affine proof. Its unbranched Unit continuations
+    // execute the actual resume and any deferred .then directly in dec_Step.
+    useDecAfter.delete(rows.open.afterAnTT);
+    useDecAfter.delete(rows.unit.afterAnTT);
+  }
   const decAfterInfo = new Map<string, { params: string; callPrefix: string; retTy: string; ansIsData: boolean; ctorBodies: Map<string, string> }>();
   let foldedAnswer = false;
   for (const af of model.afters.values()) {
+    if (model.foreignSum?.after === af.afterAnTT) {
+      out.push(sumDecoder(model.foreignSum));
+      continue;
+    }
     if (!useDecAfter.has(af.afterAnTT)) continue;
+    // A reply law elsewhere can force all resumes out of line. The family
+    // index is bound at the request, not in a standalone dec_After signature.
+    if (af.inlineOnlyReason) throw new FallbackReason(af.inlineOnlyReason);
     const stepMeta = model.steps.get(af.stepAnTT)!;
+    const Hint = repeatedTryHints(catalog, model, af.stepAnTT);
     const retTy = stepMeta.isIO ? `IO.OP<Maybe<&1, ${stepMeta.resBend}>>` : `Maybe<&1, ${stepMeta.resBend}>`;
     const ansIsData = isBendData(catalog, af.ansBend);
     const hDecl = hParamDecl();
@@ -4192,8 +4426,11 @@ function emitEffectsAndProofs(
         throw new FallbackReason(`write reply not forwarded intact in ${af.resumeDefName}`);
       }
 
-      // Check if any BackLaw has a `_reply` matching this continuation!
-      let bodyExpr: string | null = null;
+      // Keep the Base call under recv's binder. Prove it by cases outside the binder
+      // and check the close continuation against its captured value for every Unit reply.
+      let bodyExpr = af === joinReceive ? "IO.join.go(Nat, hv_0, b2r_ans)(Maybe<&1, Nat>, v => Emit{Some{v}})"
+        : af === model.directJoin?.close ? "IO.pure(Nat, fv0)(Maybe<&1, Nat>, v => Emit{Some{v}})"
+        : model.replyCheck?.bodies.get(c.tag) ?? null;
       const wantResTy = stepMeta.isIO ? `IO.OP<${stepMeta.resBend}>` : stepMeta.resBend;
       const pass = files?.pass(af);
       if (pass) {
@@ -4241,9 +4478,10 @@ function emitEffectsAndProofs(
         }
       }
       if (!bodyExpr) {
-        // Match dec_IO's successor spelling on this arm only. The run of
-        // the actual AnTT addition is related to it by mean_resume below.
-        const hint = readHintExpr(catalog, selected, wantResTy, scope, new Set(), successorArms.has(c.tag));
+        // Match dec_IO or the frame decoder under the recursive lambda.
+        // The corresponding mean_resume still has to prove the addition.
+        const frameSucc = preferSucc && frameAfters.has(af.afterAnTT);
+        const hint = readHintExpr(catalog, selected, wantResTy, scope, new Set(), successorArms.has(c.tag) || frameSucc, Hint);
         bodyExpr = stepMeta.isIO ? liftIOExprToMaybe(hint.text, stepMeta.resBend) : `Some{${hint.text}}`;
       }
 
@@ -4374,6 +4612,14 @@ function emitEffectsAndProofs(
         }
         reentries.set(entry.antt, entry);
         casesOut.push(entry.decoder);
+      } else if (act.kind === "join") {
+        // Internal step, not a host request. run consumes arguments last first.
+        const af = act.afterAnTT && model.afters.get(act.afterAnTT);
+        if (!af || passH() || !model.loopJoin) throw new FallbackReason(`unsupported IO join ${act.ctorAnTT}`);
+        casesOut.push(
+          `    case 1n+f Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{flag, next}}:\n` +
+          `      dec_${sm.stepAnTT}(f, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [Ok{Boo{}, flag}, Ok{T_${af.afterAnTT}{}, next}]))`,
+        );
       } else if (act.kind === "io_effect" && act.afterAnTT) {
         const af = model.afters.get(act.afterAnTT)!;
         const argPats: string[] = [];
@@ -4422,7 +4668,9 @@ function emitEffectsAndProofs(
         }
 
         let contExpr: string;
-        if (decAfterInfo.has(af.afterAnTT)) {
+        if (rows?.open === af) {
+          contExpr = `dec_${af.afterAnTT}(next, ans)`;
+        } else if (decAfterInfo.has(af.afterAnTT) || model.foreignSum?.after === af.afterAnTT) {
           const hArgs = hParamNames(remMap);
           contExpr = hArgs.length ? `dec_${af.afterAnTT}(next, ans, ${hArgs.join(", ")})` : `dec_${af.afterAnTT}(next, ans)`;
         } else {
@@ -4497,7 +4745,11 @@ function emitEffectsAndProofs(
           for (const ahu of argHandleUnpacks) if (ahu.consumed) remMap.set(ahu.sp.paramName, "None{}");
           const callStr = argExprs.length ? `cb(${argExprs.join(", ")})` : "cb";
           let innerBody: string;
-          if (act.callIsPure) {
+          if (act.callIsPure && af.afterAnTT === model.replyCheck?.after) {
+            // The second resume law checks the decoder for every pure reply.
+            // Pass the remaining slots only: cb has been consumed.
+            innerBody = `dec_${af.afterAnTT}(next, ${callStr}, ${hParamNames(remMap).join(", ")})`;
+          } else if (act.callIsPure) {
             const ansTi = model.typeByAnTT.get(af.ansAnTT)!;
             let encCall: string;
             if (ansTi.kind === "family") {
@@ -4679,6 +4931,7 @@ function emitEffectsAndProofs(
     const hDecl = hParamDecl();
     const params = [`v: Val`, ...hDecl].join(", ");
     const retTy = `Maybe<&1, ${ti.bend}>`;
+    const cl = ti.kind === "fn" || ti.kind === "io" ? model.closures.get(antt) : undefined;
     if (ti.kind === "handle" && ti.hasHandleCtor) {
       const sp = handleCtx.byAnTT.get(antt)?.[0];
       if (!sp) throw new FallbackReason(`missing handle slot for return ${antt}`);
@@ -4688,19 +4941,16 @@ function emitEffectsAndProofs(
       out.push(
         `def dec_Val_${antt}(${params}) -> ${retTy}:\n  match v:\n    case Ok{${ti.code}{}, M_${ti.handleCtorAnTT}{0n}}:\n      ${body}\n    case _: None{}\n`,
       );
-    } else if ((ti.kind === "fn" || ti.kind === "io") && model.closures.get(antt)?.dispatchDefName) {
-      const cl = model.closures.get(antt)!;
-      if (!cl.isIO && !cl.hasHandle) {
-        out.push(
-          `def dec_Val_${antt}(${params}) -> ${retTy}:\n  match v:\n    case Ok{${ti.code}{}, x}: Some{dec_${antt}(x)}\n    case _: None{}\n`,
-        );
-      } else {
-        const hArgs = hParamNames();
-        const call = hArgs.length ? `dec_${antt}(x, ${hArgs.join(", ")})` : `dec_${antt}(x)`;
-        out.push(
-          `def dec_Val_${antt}(${params}) -> ${retTy}:\n  match v:\n    case Ok{${ti.code}{}, x}: ${call}\n    case _: None{}\n`,
-        );
-      }
+    } else if (projections.boxes.has(antt) || (cl?.dispatchDefName && !cl.isIO && !cl.hasHandle)) {
+      out.push(
+        `def dec_Val_${antt}(${params}) -> ${retTy}:\n  match v:\n    case Ok{${ti.code}{}, x}: Some{dec_${antt}(x)}\n    case _: None{}\n`,
+      );
+    } else if (cl?.dispatchDefName) {
+      const hArgs = hParamNames();
+      const call = hArgs.length ? `dec_${antt}(x, ${hArgs.join(", ")})` : `dec_${antt}(x)`;
+      out.push(
+        `def dec_Val_${antt}(${params}) -> ${retTy}:\n  match v:\n    case Ok{${ti.code}{}, x}: ${call}\n    case _: None{}\n`,
+      );
     } else if (ti.kind === "std" && ti.variants.length > 0) {
       // e.g. `Wrap{Hold{f: Nat -> Nat}}` or `App<Nat>` or `Wrap{Hold{x: IO(Unit)}}`!
       const casesOut: string[] = [];
@@ -4912,9 +5162,10 @@ function emitEffectsAndProofs(
         void rhsExpr;
         void steps;
         const rhsOpt = `run_maybe_io(${sm.resBend}, ${rhsDecIO})`;
+        const proof = model.joins.kind === "action" ? captureProof(fNames) : "  {==}";
         out.push(
           `law mean_${cl.dispatchDefName}_${lc.tag}:\n${fBinders.join("")}  {${decCall} == ${rhsOpt} : IO.OP<Maybe<&1, ${sm.resBend}>>}`,
-          `def mean_${cl.dispatchDefName}_${lc.tag}(${fNames.join(", ")}):\n  {==}\n`,
+          `def mean_${cl.dispatchDefName}_${lc.tag}(${fNames.join(", ")}):\n${proof}\n`,
         );
       }
       if (guarded.of(cl.dispatchDefName)) {
@@ -5092,7 +5343,8 @@ function emitEffectsAndProofs(
             fSteps.push(`%succ(b2r_ans) : {${caseLhs} == ${motiveBody} : ${retTy}}`);
           }
         }
-        fSteps.push("{==}");
+        const left = walk?.left.get(c.tag);
+        fSteps.push(left ? walkSplit("b2r_ans", left.limit, "      ") : "{==}");
         caseLines.push(`    case M_${c.tag}{${patParts.join(", ")}}:\n      ${fSteps.join("\n      ")}`);
       }
     }
@@ -5117,7 +5369,17 @@ function emitEffectsAndProofs(
       `law def_eqs_${af.resumeDefName}:\n  {def_eqs(spec(), ${quote(af.resumeDefName)}) == d_${af.resumeDefName}() : List<&2, Eq>}\ndef def_eqs_${af.resumeDefName}():\n  {==}\n`,
     );
 
-    if (decAfterInfo.has(af.afterAnTT)) {
+    if (rows?.open === af) {
+      out.push(rows.bridge, ...rows.laws);
+      for (const arm of rows.arms) coveredArms.add(arm);
+      checked.push(af.resumeDefName);
+    } else if (model.foreignSum?.after === af.afterAnTT) {
+      const sum = model.foreignSum;
+      out.push(sumProofs(sum, fuel));
+      coveredArms.add(`${af.resumeDefName}:${sum.empty}`);
+      coveredArms.add(`${af.resumeDefName}:${sum.saved}`);
+      checked.push(af.resumeDefName);
+    } else if (decAfterInfo.has(af.afterAnTT)) {
       const sm = model.steps.get(af.stepAnTT)!;
       const ansSlot = opaqueAnsTypes.get(sm.stepAnTT);
       const retTy = sm.isIO ? `IO.OP<Maybe<&1, ${sm.resBend}>>` : `Maybe<&1, ${sm.resBend}>`;
@@ -5195,13 +5457,18 @@ function emitEffectsAndProofs(
 
         // Every proof strategy must discharge the same per-constructor equality.
         const law = `mean_${af.resumeDefName}_${c.tag}`;
+        const saved = walk?.replies.get(c.tag);
         let proof: string;
-        if (files && (af === files.write || af === files.close)) {
+        if (model.replyCheck?.splitTag === c.tag) {
+          proof = model.replyCheck.splitProof;
+        } else if (saved) {
+          proof = `  ${walkSplit(`fv_${saved.field}`, saved.limit, "  ")}`;
+        } else if (files && (af === files.write || af === files.close)) {
           proof = af === files.close ? files.closeProof : `  match b2r_ans:
     case Tuple{f, r}:
       %${files.statusLaw}(r) : {${substVar(lhs, "b2r_ans", "Tuple{f, r}")} == ${substVar(rhs, "b2r_ans", "Tuple{f, _}")} : ${retTy}}
       {==}`;
-        } else if ((af.destructuresAns || af === files?.open) && ansTi.kind === "std" && ansTi.variants.length > 0) {
+        } else if ((af.destructuresAns || af === joinReceive || af === files?.open) && ansTi.kind === "std" && ansTi.variants.length > 0) {
           const ansCases: string[] = [];
           for (const av of ansTi.variants) {
             const avVars: string[] = [];
@@ -5274,8 +5541,9 @@ function emitEffectsAndProofs(
                 return `${indent}%succ(b2r_ans) : {Emit{Some{hv_${hvIdx}(Nat.add(b2r_ans, 1n))}} == Emit{Some{hv_${hvIdx}(_)}} : ${retTy}}\n${indent}{==}`;
               }
             }
-            if (af.ansBend === "String") {
-              return `${indent}%dec_enc_Text(b2r_ans) : {${lhs} == ${substVar(rhs, "b2r_ans", "_")} : ${retTy}}\n${indent}{==}`;
+            const rewrite = af.loopReply?.rewrite ?? (af.ansBend === "String" ? "dec_enc_Text" : undefined);
+            if (rewrite) {
+              return `${indent}%${rewrite}(b2r_ans) : {${lhs} == ${substVar(rhs, "b2r_ans", "_")} : ${retTy}}\n${indent}{==}`;
             }
             // If `dec_After` emits a computed `String` (like `String.append(...)` in `p659`), rewrite `%dec_enc_Text`!
             const rawCtorBody = decAfterInfo.get(af.afterAnTT)?.ctorBodies.get(c.tag);
@@ -5306,6 +5574,12 @@ function emitEffectsAndProofs(
   }
 
   // --- J. Prove `sig_match` + `def_eqs` for `*.then` helpers ---
+  if (model.loopJoin) {
+    for (const name of model.loopJoin.members) {
+      if (!coveredArms.has(name)) reject(`unread IO join helper ${name}`);
+    }
+    out.push(model.loopJoin.law);
+  }
   for (const th of model.thenHelpers) {
     out.push(
       `law sig_match_${th.antt}:\n  {def_sig(spec(), ${quote(th.antt)}) == Some{antt_sig(SigTy{${bendList(th.argCodes.map((c) => `${c}{}`))}, ${th.retCode}{}})} : Maybe<&2, List<&2, String>>}\ndef sig_match_${th.antt}():\n  {==}\n`,
@@ -5340,6 +5614,11 @@ function emitEffectsAndProofs(
       `law def_eqs_${f.antt}:\n  {def_eqs(spec(), ${quote(f.antt)}) == d_${f.antt}() : List<&2, Eq>}\ndef def_eqs_${f.antt}():\n  {==}\n`,
     );
 
+    if (rows?.handler === f) {
+      out.push(rows.handlerLaw);
+      checked.push(f.antt);
+      continue;
+    }
     if (model.link?.consumer === f.antt) {
       out.push(...linkLaws(model.link, model, fuel, guarded));
       checked.push(f.antt);
@@ -5440,13 +5719,13 @@ function emitEffectsAndProofs(
     const projection = projections.records.get(argAnTTs[0] ?? "");
     const resNeedsDecVal = !isStepRes && (containsHandle(f.resultAnTT, model) || containsClosureOrIO(f.resultAnTT, model));
 
-    // Quantify over local closure mirrors (including a proof projection's
-    // record), and pass their decoded values to the original function.
+    // Quantify over local closure and record mirrors. Only the original
+    // function receives their decoded values.
     const closureParamIdxs = new Set<number>();
     for (const p of liveMeanParams) {
       if (p.isFrame || !p.antt) continue;
       const ti = model.typeByAnTT.get(p.antt)!;
-      if ((ti.kind === "fn" && !ti.hasHandleCtor) || projections.records.has(ti.antt)) {
+      if ((ti.kind === "fn" && !ti.hasHandleCtor) || projections.records.has(ti.antt) || projections.boxes.has(ti.antt)) {
         closureParamIdxs.add(p.liveIdx);
         p.type = ti.elType;
       }
@@ -5679,13 +5958,14 @@ function emitEffectsAndProofs(
             const right = subst(only.right, lawNames(only));
             const names = curBinders.filter((b) => !b.erased && !b.proof).map((b) => b.name);
             // A binder by itself is simpler to rewrite in the call on the right than in the whole text.
-            const args = decodedArguments(right, callees).map((a) => right.slice(a.from, a.to));
+            const calls = sm?.isIO ? withTextHandoff(callees, right, sm.actions, liveMeanParams) : callees;
+            const args = decodedArguments(right, calls).map((a) => right.slice(a.from, a.to));
             if (args.some((arg) => !names.includes(arg) && names.some((v) => new RegExp(`(?<![\\w.])${v}(?![\\w.])`).test(arg)))) {
               const motive = (mid: string) => `{${curLhs} == ${isStepRes && sm!.isIO ? liftIOExprToMaybe(mid, sm!.resBend) : `Some{${mid}}`} : ${eqType}}`;
               const steps: string[] = [];
               const plain = args.some((arg) => findCall(arg, "Nat.divmod"))
                 ? rewriteEqualitySteps(right, motive, model, fnHasSuc, fnByBend, fnSpecNames, steps) : right;
-              rewriteArguments(plain, callees, names, motive, model, steps);
+              rewriteArguments(plain, calls, names, motive, model, steps);
               return [...steps, "{==}"].join("\n      ");
             }
           }
@@ -5791,7 +6071,10 @@ function emitEffectsAndProofs(
         for (let i = 0; i < liveMeanParams.length; i++) {
           const mp = liveMeanParams[i]!;
           if (scrutParams.some((sp) => sp.name === mp.name)) {
-            const rawPat = livePats[i] ?? mp.name;
+            const sourcePat = livePats[i] ?? mp.name;
+            const box = mp.antt && projections.boxes.get(mp.antt);
+            const rawPat = box && sourcePat.startsWith(`${box.bend}{`)
+              ? `M_${box.antt}${sourcePat.slice(box.bend.length)}` : sourcePat;
             scrutPats.push(convertPattern(rawPat, dataVars));
             caseExprs[i] = rawPat;
             caseRhsBend = substVar(caseRhsBend, mp.name, rawPat);
@@ -5879,7 +6162,7 @@ function emitEffectsAndProofs(
         );
         const steps: string[] = [];
         if (isStepRes) {
-          if (model.textJoins.has(f.antt)) {
+          if (model.joins.kind === "text" && model.joins.roots.has(f.antt)) {
             // After the Bool split, use the branch as a rewrite motive only.
             // The decoder round-trips both the result and append's operands.
             const slots = new Map(callees);
@@ -6015,30 +6298,14 @@ function emitEffectsAndProofs(
   }
 }
 
-function closing(text: string, open: number): number {
-  for (let i = open, depth = 0; i < text.length; i++) {
-    if (text[i] === "{") depth++;
-    else if (text[i] === "}" && --depth === 0) return i;
-  }
-  return -1;
-}
-
 /** What the decoders in `text` make of each number: a U32 or a Char has 32 bits. */
-function tableRanges(model: CrateModel, text: string, sf: SpecFileAst): Range[] {
-  // Free only if every decoder of this field is there and none of them cuts it.
-  const cases = text.split(/\n(?= {4}case |def |law |type )/).filter((c) => c.startsWith("    case "));
-  const wraps = (head: string, i: number) => {
-    let seen = false;
-    for (const c of cases) {
-      const at = c.indexOf(`${head}{`);
-      const end = at < 0 ? -1 : closing(c, at + head.length);
-      if (end < 0 || end > c.indexOf("\n")) continue;
-      const name = splitCommas(c.slice(at + head.length + 1, end))[i]?.trim().replace(/^\+/, "");
-      if (name === "_" || /^[a-z]\w*$/.test(name ?? "") && !c.includes(`from_nat(${name})`) && !c.includes(`from_bin(${name})`)) seen = true;
-      else return true;
-    }
-    return !seen;
-  };
+function tableRanges(model: CrateModel, text: string, sf: SpecFileAst, adtFields: ReturnType<typeof links>["adtFields"]): Range[] {
+  // An inline print resume runs on open's fields, without a dec_After.
+  // Require the exact Num projection, not just an unconverted pattern.
+  const after = model.headPlan?.after;
+  const inline = new Set(after && !text.includes(`def dec_${after.afterAnTT}(`) &&
+    text.includes(`run(d_${after.resumeDefName}(),`) ? after.constructors.map(c => `M_${c.tag}`) : []);
+  const projected = wholeProjections(text, inline);
   // Bend compares the type of a function or a constructor of the source, so an alias can count as a Nat first.
   const kind = (code: string | undefined, bend: string, unknown = LOW) => (code !== "Num" && code !== "Big" ? FREE : ofType(bend) === FREE ? unknown : ofType(bend));
   const codeOf = (antt: string) => model.typeByAnTT.get(antt)?.code;
@@ -6055,10 +6322,19 @@ function tableRanges(model: CrateModel, text: string, sf: SpecFileAst): Range[] 
   const actions = new Map([...model.steps.values()].flatMap((s) => s.actions.map((a) => [a.ctorAnTT,
     a.kind === "halt" || a.kind === "exit" ? ["U32"] : a.kind === "emit" ? [s.resBend]
       : a.kind === "continue" ? [model.frames.get(a.framesAnTT ?? "")?.ansBend ?? "U32"] : a.kind === "call_handle" ? ["", ...a.callArgBends ?? []] : a.liveArgBends ?? []] as const)));
+  if (model.spawnJoin) variants.set(model.spawnJoin.closeTag, ["Nat"]);
   for (const c of model.ctors) {
     if (["Boo", "Num"].includes(c.result)) continue;
     const known = variants.get(c.antt) ?? actions.get(c.antt) ?? [];
-    const args = c.args.map((code, i) => kind(code, known[i] || ((code === "Num" || code === "Big") && !wraps(`M_${c.antt}`, i) ? "Nat" : "U32"), variants.has(c.antt) ? WHOLE : LOW));
+    // A List Nat head has a source type independent of the proposed
+    // storage. kernel_fits must check that storage against the type.
+    // For an otherwise unknown Num, still require both u64 and a projection.
+    const fields = adtFields.get(model.typeByCode.get(c.result)?.antt ?? "")?.get(c.antt);
+    const heads = model.headPlan?.headSlots.get(c.antt);
+    const args = c.args.map((code, i) => {
+      const inferred = code === "Num" && (heads?.has(i) || fields?.[i] === "u64") && projected(c.elCtor, i);
+      return kind(code, known[i] || (inferred ? "Nat" : "U32"), variants.has(c.antt) ? WHOLE : LOW);
+    });
     out.push({ name: c.antt, args, fields: args, ret: FREE });
   }
   for (const f of model.fns) {
@@ -6075,7 +6351,7 @@ function tableRanges(model: CrateModel, text: string, sf: SpecFileAst): Range[] 
   }
   for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, kind(codeOf(a.ansAnTT), a.ansBend)], ret: FREE });
   for (const h of model.thenHelpers) {
-    out.push({ name: h.antt, args: h.argCodes.map((code, i) => kind(code, code === "Num" && !wraps(`MkCall_${h.antt}`, i) ? "Nat" : "U32")), ret: FREE });
+    out.push({ name: h.antt, args: h.argCodes.map((code, i) => kind(code, code === "Num" && projected(`MkCall_${h.antt}`, i) ? "Nat" : "U32")), ret: FREE });
   }
   const byName = new Map(out.map((r) => [r.name, r]));
   for (const g of model.guards) out.push({ name: g.antt, args: byName.get(g.target)?.args ?? g.argCodes.map((code) => kind(code, "U32")), ret: FREE });
@@ -6231,7 +6507,13 @@ export async function checkEffectsCore(
         }
         const stuck = laws.find((bl) => /^\d+_case\d+$/.test(bl.suffix));
         if (stuck) return await runWholeFileOnly(`a branch that waits for a computed value in ${f.antt}`);
+        if (model.joins.kind === "choice" && (laws.length !== 2 ** f.params.length || laws.some(bl => !/^\d+$/.test(bl.suffix)))) {
+          return await runWholeFileOnly(`a choice that needs more than input splitting in ${f.antt}`);
+        }
         for (const bl of laws) {
+          if (model.spawnJoin && bl.suffix.includes("_reply")) {
+            return await runWholeFileOnly(`IO.join continuation in ${f.antt}`);
+          }
           if (bl.binders.some((v) => v.type.startsWith("Word("))) {
             return await runWholeFileOnly(`Word bit-splitting pattern in ${f.antt}`);
           }
@@ -6247,7 +6529,8 @@ export async function checkEffectsCore(
               successorArms.add(successorArm);
             }
             if (bl.right.includes("IO.join.go(")) {
-              return await runWholeFileOnly(`IO.join continuation in ${f.antt}`);
+              model.directJoin ??= planNatJoin(model);
+              if (!model.directJoin) return await runWholeFileOnly(`IO.join continuation in ${f.antt}`);
             }
           }
           // `g(f(x))`, where the table decodes `f(x)`: a proof would have to use the function `f` twice.
@@ -6255,10 +6538,15 @@ export async function checkEffectsCore(
           if (given.some((g) => given.some((h) => new RegExp(`\\b${g}\\(\\(*${h}\\(`).test(bl.right)))) {
             return await runWholeFileOnly(`a function value applied to the answer of another in ${f.antt}`);
           }
-          const args = decodedArguments(bl.right, callees);
-          // Bend has no function extensionality, so a proof cannot rewrite what depends on the answer of a request.
-          if (args.some((a) => a.bound.length)) {
-            return await runWholeFileOnly(`a value that depends on an answer in ${f.antt}`);
+          const bound = decodedArguments(bl.right, callees).filter(a => a.bound.length);
+          if (bound.length) {
+            const [arg] = bound;
+            const plan = arg && bound.length === 1 && arg.bound.length === 1 &&
+              bl.right.slice(arg.from, arg.to).trim() === arg.bound[0] && planLoopReply(model, catalog, f);
+            if (!plan || arg.antt !== plan.after.ansAnTT || arg.bend !== plan.after.ansBend) {
+              return await runWholeFileOnly(`a value that depends on an answer in ${f.antt}`);
+            }
+            plan.after.loopReply = { rewrite: plan.rewrite, guards: plan.guards };
           }
         }
         knownLaws.set(f.antt, laws);
@@ -6273,6 +6561,13 @@ export async function checkEffectsCore(
         return { wholeFileChecked: false, checked, fallback, outside, errors };
       }
     }
+
+    // A matching layout may still represent a different source continuation.
+    // Check all equation hints first, so a wrong target is not a fallback.
+    if (model.replyCheck && source.tryLaw(model.replyCheck.sourceLaw)) {
+      return await runWholeFileOnly("branching .then IO continuation");
+    }
+    if (model.spawnJoin && !model.spawnJoin.linked) return await runWholeFileOnly("deeply nested closure expansion");
 
     // Account for omitted kernel functions.
     const checkedKeys = new Set([...catalog.functions.values()].map((fn) => fn.key));
@@ -6308,6 +6603,7 @@ export async function checkEffectsCore(
     // and whose `ansAnTT === resAnTT` (so `resume_After*` simply emits `b2r_answer`), carry `ans` opaquely!
     const opaqueAnsTypes = new Map<string, { tyTag: string; emitTag: string; stepAnTT: string; bend: string; antt: string }>();
     for (const af of model.afters.values()) {
+      if (model.foreignSum?.after === af.afterAnTT) continue; // Arithmetic consumes both actual replies.
       const sm = model.steps.get(af.stepAnTT);
       if (!sm || !sm.isIO) continue;
       if (af.destructuresAns) continue;
@@ -6492,6 +6788,7 @@ type Val is Data:
     const hidden = partition ? undefined : hiddenLength(model, catalog);
     if (hidden) tableLines.push(hidden.definitions);
     if (model.prefixProof) tableLines.push(model.prefixProof.table);
+    projections.addFunctionBoxes(preEmittedPureClosures);
     for (const [field, decoder] of projections.decoders) {
       if (!preEmittedPureClosures.has(field)) return await runWholeFileOnly(`cannot decode closure field ${field}`);
       tableLines.push(decoder);
@@ -6648,7 +6945,7 @@ type Val is Data:
         if (f.fixed.has(p.name)) { callArgs.push(f.fixed.get(p.name)!); tplArgs.push(f.fixed.get(p.name)!); continue; }
         const at = argAnTTs[li]!;
         const bt = f.liveParamTypes[li]!;
-        const decoded = preEmittedPureClosures.has(at) || projections.records.has(at);
+        const decoded = preEmittedPureClosures.has(at) || projections.records.has(at) || projections.boxes.has(at);
         const dec = decoded
           ? `dec_${at}(a${li})`
           : simpleDecodeExpr(`a${li}`, bt, at, model);
@@ -6980,6 +7277,8 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
     const typedOut = model.types.filter((t) => t.kind === "std").flatMap(typedConstructors);
     try {
       out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
+      const channelJoin = model.spawnJoin ?? model.directJoin;
+      if (channelJoin) out.push(channelJoin.opacity);
       if (model.callback) {
         const proof = callbackProofs(model.callback);
         out.push(...proof.out);
@@ -6990,7 +7289,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
         const effectsOut: string[] = [];
         emitEffectsAndProofs(model, hidden, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes,
           preEmittedPureClosures, projections, preferSucc, successorArms, guarded, effectsOut, typedOut, checked, coveredArms);
-        out.push(...effectsOut, ...projections.links.values());
+        out.push(...effectsOut, ...projections.links.values(), ...plan.windowProofs);
       }
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -7037,13 +7336,12 @@ def guard_or_cong(a, b, c, d, pa, pb):
       for (const g of model.guards) checked.push(g.antt);
     }
 
-    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(full, out.join("\n"), sf)), ...typedOut);
+    out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(full, out.join("\n"), sf, rows.adtFields)), ...typedOut);
+    if (model.spawnJoin) out.push(model.spawnJoin.proofs);
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
-    if (model.textJoins.size) {
-      for (const h of model.thenHelpers) {
-        if (!usedByReader.has(h.antt)) errors.push({ name: h.antt, reason: "unread auxiliary definition" });
-      }
+    for (const h of model.joins.audit) {
+      if (!usedByReader.has(h.antt)) errors.push({ name: h.antt, reason: "unread auxiliary definition" });
     }
     for (const [genName, origin] of catalog.generated.entries()) {
       if (!/^(resume|apply|start)\./.test(origin)) continue;
@@ -7061,6 +7359,8 @@ def guard_or_cong(a, b, c, d, pa, pb):
 
     try {
       out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(functions)));
+      // Diagnose a lost update or capture at its exact guard before the file-wide check.
+      for (const af of model.afters.values()) if (af.loopReply) out.push(af.loopReply.guards);
       out.push(...guarded.proofs(partition ? "segment()" : "spec()"));
       if (hidden) out.push(hidden.guards);
       if (partition) out.push(...segmentCoverage(partition, kernelText, checked));

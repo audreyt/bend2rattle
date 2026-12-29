@@ -174,6 +174,31 @@ def probe(x: F32) -> F32:
   });
 }, 30_000);
 
+const square = def("probe", "x0: F32", "F32", "F32.square(x0)");
+
+test("F32.square proves self-multiplication and its caller in core", async () => {
+  await withCrate(square, async ({ kernel, crate }) => {
+    const report = await roundtrip(engine, kernel, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.checkedBy).toEqual({ F32_square: "core", probe: "core" });
+    expect(report.equations).toBe(2);
+    expect(report.confirmed).toBe(2);
+  });
+});
+
+test("F32.square rejects doubling instead of squaring", async () => {
+  await withCrate(square, async ({ kernel, crate, spec }) => {
+    const original = readFileSync(spec, "utf8");
+    const changed = original.replace("b2r_arith.mul b2r_float.binary32", "b2r_arith.add b2r_float.binary32");
+    expect(changed).not.toBe(original);
+    writeFileSync(spec, changed);
+    const report = await roundtrip(engine, kernel, crate);
+    expect(report.unread).toContainEqual({ name: "F32_square", reason: expect.stringMatching(/Bend rejected back_F32_square_1:/) });
+    expect(report.confirmed).toBe(0);
+  });
+});
+
 test("leaves a float taken apart into its bits to the reader", async () => {
   await withCrate(def("least", "a: F32, b: F32", "F32", "F32.min(a, b)"), async ({ kernel, crate }) => {
     const core = await checkSpecCore(engine, kernel, crate);
@@ -184,6 +209,28 @@ test("leaves a float taken apart into its bits to the reader", async () => {
     expect(all.checkedBy).toEqual({ F32_min: "reader", least: "reader" });
   });
 });
+
+test("F32.round preserves the half tie through the float re-wrap", async () => {
+  await withCrate(def("probe", "x0: F32", "F32", "F32.round(x0)"), async ({ kernel, crate, spec }) => {
+    const honest = readFileSync(spec, "utf8");
+    const good = await roundtrip(engine, kernel, crate);
+    expect(good.unread).toEqual([]);
+    expect(good.outside).toEqual([]);
+    expect([good.functions, good.equations, good.confirmed, good.laws ?? 0]).toEqual([3, 4, 4, 0]);
+    expect(good.checkedBy).toEqual({ F32_round_zero: "core", F32_round: "reader", probe: "reader" });
+    const reason = "F32 taken apart into its bits";
+    expect(Object.fromEntries((good.fallback ?? []).map(p => [p.name, p.reason]))).toEqual({ F32_round: reason, probe: reason });
+
+    // is_ge reverses its operands: 0.5 <= fraction. With <, +0.5 rounds to zero instead of one.
+    const strict = honest.replace("b2r_compare.le", "b2r_compare.lt");
+    expect(strict).not.toBe(honest);
+    writeFileSync(spec, strict);
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.outside).toEqual([]);
+    const rejected = bad.unread.find(p => p.name === "back_F32_round_1");
+    expect(rejected?.reason).toMatch(/^Bend rejected back_F32_round_1:/);
+  });
+}, 30_000);
 
 test("reports outside for F32.bits and refuses false NaN-canonical laws", async () => {
   // Finding 02: F32.bits in kernel + false Bool law over all F32.

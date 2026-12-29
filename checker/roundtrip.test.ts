@@ -1078,6 +1078,68 @@ def probe(n: Nat) -> Nat:
   }
 }, 30_000);
 
+const appLoopProbe = `import Base
+
+def probe(fuel: Nat, w: Window, s: U32) -> IO(Unit):
+  App.loop(~U32, ~App{+s => (s, Pix{s}), _ => s => IO.pure(Maybe<U32>, Some{s})}, fuel, w, s)
+`;
+
+test("App.loop reads back the always-Some tick and rejects exiting after Window.close", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(appLoopProbe);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.checkedBy).toMatchObject({ probe: "reader", App_loop_0: "reader" });
+    expect([honest.functions, honest.equations, honest.confirmed]).toEqual([6, 10, 10]);
+
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    for (const [wrong, law] of [
+      // Zero fuel returns the close reply. A frame carries its state into the next turn.
+      [original.replace(/(AfterUnitInUnit\d+\s+↦\s+)\(EmitUnit \(b2r_answer\)\)/, "$1(ExitUnit (1))"), "back_App_loop_0_1"],
+      [original.replace(/SomeU32 \(\w+\)/, "SomeU32 (0)"), "back_App_loop_0_2"],
+    ] as const) {
+      expect(wrong, law).not.toBe(original);
+      writeFileSync(path, wrong);
+      const bad = await roundtrip(engine, kernel, crate);
+      expect(bad.unread.find(p => p.name === law)?.reason).toMatch(new RegExp(`^Bend rejected ${law}(:|_reply)`));
+    }
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("Window.close shares only the terminal return, preserving the window and a captured second close", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`${appLoopProbe}
+def choose(order: Cmp, first: Window, second: Window) -> IO(Unit):
+  match order:
+    case LT{}: Window.close(first)
+    case EQ{}:
+      do IO<Unit>:
+        Window.close(first)
+        Window.close(second)
+    case GT{}: Window.close(second)
+`);
+  try {
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest).toMatchObject({ unread: [], outside: [], equations: 13, confirmed: 13, checkedBy: { choose: "reader" } });
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    for (const [wrong, law] of [
+      [original.replace("WindowCloseUnit (first)", "WindowCloseUnit (second)"), "back_choose_1"],
+      [original.replace(/(AfterUnitInUnit\d+ \w+ ↦ )\(WindowCloseUnit \(\w+\) \(AfterUnitInUnit\d+\)\)/, "$1(EmitUnit (b2r_answer))"), "back_choose_2"],
+    ] as const) {
+      expect(wrong, law).not.toBe(original);
+      writeFileSync(path, wrong);
+      const bad = await roundtrip(engine, kernel, crate);
+      expect(bad.unread.find(p => p.name === law)?.reason).toMatch(new RegExp(`^Bend rejected ${law}(:|_reply)`));
+    }
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
 test("reads escaped constructors in laws and rejects a different constructor with the same payload", async () => {
   const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
 type Packet is Data:

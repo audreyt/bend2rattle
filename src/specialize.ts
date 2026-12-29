@@ -1,3 +1,4 @@
+// not Bend: b2r specializes the pinned compiler's lowered terms before emitting structural IR.
 import type { BendDef, LoadedBendBundle, LTerm } from "./loader.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
@@ -41,6 +42,21 @@ interface Rest {
 
 function app(f: LTerm, x: LTerm): LTerm {
   return { $: "App", f, x };
+}
+
+// Both rewraps rebuild the input, not an observation of its NaN payload.
+// Keep the original multiplication and avoid introducing a trip through bits.
+function squareProduct(body: LTerm, input: LTerm): LTerm | undefined {
+  if (input.$ !== "Var" || body.$ !== "Mat" || body.k !== "F32" || body.m.$ !== "Efq" || body.h.$ !== "Lam") return;
+  const { i, f } = body.h;
+  const { head, args } = unapply(f);
+  if (head.$ !== "Ref" || head.k !== "F32.mul" || args.length !== 2) return;
+  for (const operand of args) {
+    if (operand.$ !== "Ctr" || operand.k !== "F32" || operand.x.length !== 1) return;
+    const [word] = operand.x;
+    if (word?.$ !== "Var" || word.i !== i) return;
+  }
+  return apply(head, [input, input]);
 }
 
 function signature(type: LTerm): { readonly arity: number; readonly open: boolean } {
@@ -811,7 +827,9 @@ class Specializer {
       const live = telescope(signature).binders;
       let next = 0;
       const actual = fixed.map((value) => value ?? { $: "Var", k: live[next]!.k, i: live[next++]!.i } as LTerm);
-      const body = live.reduceRight<LTerm>((f, b) => ({ $: "Lam", k: b.k, i: b.i, f }), apply(def.body, actual));
+      const product = def.name === "F32.square" && this.bundle.baseNames.has(def.name) &&
+        actual.length === 1 && actual[0] ? squareProduct(def.body, actual[0]) : undefined;
+      const body = live.reduceRight<LTerm>((f, b) => ({ $: "Lam", k: b.k, i: b.i, f }), product ?? apply(def.body, actual));
       const opened: Definition = {
         name: label,
         type: signature,
