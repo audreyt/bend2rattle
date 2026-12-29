@@ -3,7 +3,7 @@ import { expect, onTestFinished, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compiler } from "../book.ts";
+import { compiler, Source } from "../book.ts";
 import { roundtrip } from "../roundtrip.ts";
 import { checkSpecCore } from "./spec.ts";
 
@@ -91,4 +91,43 @@ test("a matching helper cannot justify a dead sum different from the live succes
   writeFileSync(path, changed);
   const result = await checkSpecCore(engine, kernel, crate);
   expect(result.errors).toContainEqual({ name: "core", reason: expect.stringMatching(/count_probe/) });
+});
+
+const routed = `import Base
+
+def route(-i: Nat, -ok: {Nat.is_lt(i, 2n) == True{} : Bool}, b: Bool, x: Bool, y: Bool) -> Bool:
+  Bool.pick(Bool, b, x, y)
+def probe(+b: Bool, +x: Bool, +y: Bool) -> Bool & Bool:
+  (route(Zero{}, {==}, b, x, y), route(Succ{Zero{}}, {==}, b, y, x))
+`;
+
+test("two indices share a checked table, not the order of the live arguments", async () => {
+  const { kernel, crate, stdout } = emit(routed, ["--read-back", "--require-core"]);
+  expect(stdout).toContain("ROUNDTRIP functions=2 equations=2 confirmed=2 core=2 reader=0 outside=0 unread=0");
+  const work = join(crate, "roundtrip");
+  const proof = readFileSync(join(work, "Back.bend"), "utf8");
+  expect(proof).toContain("law call_index_route:\n  for -e0: Nat\n  for -e1: {Nat.is_lt(e0, 2n) == True{} : Bool}");
+  // Neither the reader's hints nor the AnTT equations change in these replays.
+  const copy = join(work, "Forged.bend");
+  for (const [from, to, failed] of [
+    ["index_witness_route(), a0, a1, a2", "index_witness_route(), a0, a2, a1", /Location:\s+call_index_route\b/],
+    [/(law index_witness_route:\n  \{)Nat\.is_lt\([01]n, 2n\)/, "$1Nat.is_lt(2n, 2n)", /Location:\s+index_witness_route\b/],
+  ] as const) {
+    const forged = proof.replace(from, to);
+    expect(forged).not.toBe(proof);
+    writeFileSync(copy, forged);
+    await expect(new Source(engine, kernel).checkFile(copy)).rejects.toThrow(failed);
+  }
+});
+
+test("repeating the first route in the second field fails the original probe equation", async () => {
+  const wrong = routed.replace("b, y, x))", "b, x, y))");
+  expect(wrong).not.toBe(routed);
+  const { dir, crate } = emit(wrong);
+  const original = join(dir, "original.bend");
+  writeFileSync(original, routed);
+  const report = await roundtrip(engine, original, crate);
+  expect(report.outside).toEqual([]);
+  expect(report.confirmed).toBe(0);
+  expect(report.unread).toEqual([{ name: "probe", reason: expect.stringContaining("Bend rejected back_probe_1:") }]);
 });

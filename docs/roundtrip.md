@@ -227,7 +227,7 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (116 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (6,265 lines), `effects_core.ts` (7,687 lines), `laws.ts` (3,202 lines),
+`spec.ts` (6,312 lines), `effects_core.ts` (7,687 lines), `laws.ts` (3,202 lines),
 `spec_common.ts` (799 lines), `decoded.ts` (191 lines), `f32.ts` (202 lines),
 `kernel_items.ts` (202 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (160 lines).
 

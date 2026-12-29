@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compiler, Source } from "../book.ts";
+import { roundtrip } from "../roundtrip.ts";
 import { checkEffectsCore } from "./effects_core.ts";
 
 const successor = `
@@ -132,4 +133,69 @@ def unchanged(n: Nat) -> Nat:
   expect(bad.checked).toEqual([]);
   expect(bad.fallback).toEqual([]);
   expect(bad.errors.map(e => e.reason).join("\n")).toMatch(/back_make/);
+}, 30_000);
+
+test("a wrapped curried field preserves the stored Nat and the order of both arguments", async () => {
+  const { kernel, crate, path } = translate(`import Base
+
+type Wrap is Type:
+  Hold{f: Nat -> Nat -> Nat}
+def make(k: Nat) -> Wrap:
+  Hold{x => y => Nat.sub(k, Nat.sub(x, y))}
+def call(w: Wrap, a: Nat, b: Nat) -> Nat:
+  match w:
+    case Hold{f}:
+      f(a, b)
+def probe(k: Nat, a: Nat, b: Nat) -> Nat:
+  call(make(k), a, b)
+`);
+  const good = await roundtrip(engine, kernel, crate);
+  expect(good.unread).toEqual([]);
+  expect(good.outside).toEqual([]);
+  expect(good.equations).toBe(3);
+  expect(good.confirmed).toBe(3);
+  expect(good.checkedBy, JSON.stringify(good.fallback)).toEqual({ make: "core", call: "core", probe: "core" });
+
+  const replay = join(crate, "roundtrip/Field.bend");
+  const proof = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8") + `
+law field_probe:
+  for +k: Nat
+  for +a: Nat
+  for +b: Nat
+  {run(d_probe(), "probe", [Ok{Num{}, b}, Ok{Num{}, a}, Ok{Num{}, k}]) == Ok{Num{}, Nat.sub(k, Nat.sub(a, b))} : Val}
+def field_probe(k, a, b):
+  mean_probe(k, a, b)
+
+law field_stored:
+  for +k: Nat
+  {run(d_make(), "make", [Ok{Num{}, k}]) == Ok{T_Wrap{}, M_Hold{M_FnNatNatToNat1{k}}} : Val}
+def field_stored(k):
+  projection_capture_make(k)
+`;
+  writeFileSync(replay, proof);
+  const book = await new Source(engine, kernel).checkFile(replay);
+  for (const fn of ["make", "apply_FnNatNatToNat", "call"]) {
+    expect(book.tlds[`mean_${fn}`]?.$).toBe("Def");
+    expect(book.tlds[`projection_call_${fn}`]?.$).toBe("Def");
+  }
+
+  // Only the nested dispatcher entry is wrong. The reader hints and
+  // d_apply_* still describe the honest equation.
+  const forged = proof.replace("dec_FnNatNatToNat(a0)(a1, a2)", "dec_FnNatNatToNat(a0)(a2, a1)");
+  expect(forged).not.toBe(proof);
+  writeFileSync(replay, forged);
+  await expect(new Source(engine, kernel).checkFile(replay)).rejects.toThrow(/mean_call/);
+
+  // Keep the original source fixed. Mutate only one target equation at a time.
+  const spec = readFileSync(path, "utf8");
+  for (const [reason, changed] of [
+    [/back_call_1/, spec.replace(/^(call w a b = .+)\(a\) \(b\)/m, "$1(b) (a)")],
+    [/back_make_1/, spec.replace("FnNatNatToNat1 (k)", "FnNatNatToNat1 (0)")],
+  ] as const) {
+    expect(changed).not.toBe(spec);
+    writeFileSync(path, changed);
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.confirmed).toBe(0);
+    expect(JSON.stringify(bad.unread)).toMatch(reason);
+  }
 }, 30_000);

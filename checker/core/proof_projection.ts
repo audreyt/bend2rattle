@@ -60,6 +60,20 @@ def projection_call_${fn}(x):
 `;
 }
 
+// fit consumes the last argument first; eval builds name's list in call
+// order. Keep the two arguments independent at both dispatch boundaries.
+function appliedLink(fn: string, input: Mirror): string {
+  const first = `Ok{${input.code}{}, x}`;
+  return `law projection_call_${fn}:
+  for +x: ${input.elType}
+  for +a: Nat
+  for +b: Nat
+  {run(d_${fn}(), ${quote(fn)}, [Ok{Num{}, b}, Ok{Num{}, a}, ${first}]) == name(${quote(fn)}, [${first}, Ok{Num{}, a}, Ok{Num{}, b}]) : Val}
+def projection_call_${fn}(x, a, b):
+  mean_${fn}(x, a, b)
+`;
+}
+
 // Decode local function records in one direction only. There is no
 // encoder for arbitrary affine functions.
 export function proofProjections(model: CrateModel, source: Source, called: ReadonlySet<string>) {
@@ -72,7 +86,7 @@ export function proofProjections(model: CrateModel, source: Source, called: Read
     decoders.push([field, `def dec_${ti.antt}(w: ${ti.elType}) -> ${ti.bend}:\n  match w:\n    case M_${v.antt}{f}: ${v.bend}{dec_${field}(f)}\n`]);
   }
 
-  // Proof-only projections are built from a Nat and consumed as a Nat.
+  // Both projections are built from a Nat and consumed as a Nat.
   const num = model.typeByCode.get("Num");
   for (const ti of model.types) {
     if (ti.kind !== "std" || !ti.mirrored || ti.hasHandleCtor || ti.variants.length !== 1) continue;
@@ -83,12 +97,40 @@ export function proofProjections(model: CrateModel, source: Source, called: Read
     const input = model.typeByAnTT.get(field);
     if (!input || !cl?.dispatchDefName || cl.isIO || cl.hasHandle || cl.stepAnTT || !cl.localCtors.length ||
         cl.localCtors.some(c => c.fieldAnTTs.some(t => t !== "ℕ")) ||
-        cl.bend !== v.liveFieldBends[0] || cl.retBend !== "Nat" || cl.retAnTT !== "ℕ" ||
-        cl.argAnTTs.length || cl.argBends.length !== 1 || !cl.argBends[0]?.startsWith("{")) continue;
+        cl.bend !== v.liveFieldBends[0] || cl.retBend !== "Nat" || cl.retAnTT !== "ℕ") continue;
 
     const makers = model.fns.filter(f => f.resultAnTT === ti.antt && called.has(f.antt));
     const users = model.fns.filter(f => f.argCodes.includes(ti.code));
     if (!makers.length || makers.some(f => !unary(f) || f.liveParamTypes[0] !== "Nat" || f.argCodes[0] !== "Num")) continue;
+
+    // A single local tag stores the producer's argument unchanged. Select
+    // the template by shape, then prove the raw payload before decoding it.
+    // Do not mark the closure proof-only: both arguments must reach apply.
+    const [tag] = cl.localCtors;
+    if (tag && cl.localCtors.length === 1 && tag.fieldAnTTs.join() === "ℕ" &&
+        cl.argAnTTs.join() === "ℕ,ℕ" && cl.argBends.join() === "Nat,Nat" &&
+        !ti.encName && !model.usesBig && users.length && users.every(f =>
+          !f.frame && !f.fixed.size && f.params.length === 3 && f.params.every(p => !p.proof && !p.erased) &&
+          f.argCodes.join() === `${ti.code},Num,Num` && f.liveParamTypes.slice(1).join() === "Nat,Nat" &&
+          f.resultBend === "Nat" && f.resultCode === "Num")) {
+      const stored = (x: string) => `M_${v.antt}{M_${tag.tag}{${x}}}`;
+      if (makers.some(f => mirrorBody(model, f) !== stored("a0"))) continue;
+      records.set(ti.antt, v);
+      addDecoder(ti, v, field);
+      for (const { antt: fn } of makers) {
+        links.set(fn, `law projection_capture_${fn}:
+  for +x: Nat
+  {run(d_${fn}(), ${quote(fn)}, [Ok{Num{}, x}]) == Ok{${ti.code}{}, ${stored("x")}} : Val}
+def projection_capture_${fn}(x):
+  {==}
+${link(fn, num, `projection_capture_${fn}(x)`)}`);
+      }
+      for (const f of users) links.set(f.antt, appliedLink(f.antt, ti));
+      links.set(cl.dispatchDefName, appliedLink(cl.dispatchDefName, input));
+      continue;
+    }
+
+    if (cl.argAnTTs.length || cl.argBends.length !== 1 || !cl.argBends[0]?.startsWith("{")) continue;
     if (!users.length || users.some(f => !unary(f) || f.resultBend !== "Nat" || f.resultCode !== "Num")) continue;
     if (source.tryLaw(`law projection_refl:\n  ${cl.argBends[0]}\ndef projection_refl():\n  {==}\n`)) continue;
 

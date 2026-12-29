@@ -51,7 +51,10 @@ export function qualifyInstance(i: Instance, qualify: (s: string) => string): st
 export function indexedPrefix(source: Source, name: string) {
   const alias = source.kernelAlias;
   if (!alias || !name.startsWith(`${alias}.`)) return;
-  const key = `K:${name.slice(alias.length + 1)}`;
+  return indexedTelescope(source, `K:${name.slice(alias.length + 1)}`);
+}
+
+function indexedTelescope(source: Source, key: string) {
   const decl = source.book.tlds[key];
   if (decl?.$ !== "Def" || !decl.v || decl.u || decl.i || decl.l || decl.x) return;
   const { params, result } = source.signature(decl.T);
@@ -60,6 +63,36 @@ export function indexedPrefix(source: Source, name: string) {
   if (!index?.erased || index.type !== "Nat" || !witness?.erased || !witness.proof ||
       !rest.length || !rest.every(p => live(p) && scalar(p.type)) || !scalar(result)) return;
   return { key, rest, guard: (i: string) => subst(witness.type, new Map([[index.name, i]])) };
+}
+
+function indexWitness(catalog: Catalog, fn: CheckedFunction, guard: (index: string) => string) {
+  const target = fn.def.name;
+  // Prefer a reflexive application from the checked book. With only open
+  // calls, propose zero; a non-reflexive guard there must fail the proof.
+  let at = "0n";
+  for (const [n, h] of catalog.calls.get(fn.key) ?? []) {
+    if (h?.$ !== "Rfl" || (n?.$ !== "Lit" && n?.$ !== "Ctr")) continue;
+    const literal = catalog.source.show(n);
+    if (/^\d+n$/.test(literal)) { at = literal; break; }
+  }
+  const witness = `law index_witness_${target}:
+  ${guard(at)}
+def index_witness_${target}():
+  {==}
+`;
+  return { witness, args: [at, `index_witness_${target}()`] };
+}
+
+// The spec table has no laws-file alias. Start at the checked kernel key,
+// and only propose a prefix for an index-independent Bool triple.
+export function boundedBoolCall(catalog: Catalog, fn: CheckedFunction) {
+  if (!fn.key.startsWith("K:") || fn.fixed.size || fn.prefix.length || fn.frame || fn.caseWrap || fn.typeParamOf ||
+      fn.result !== "Bool" || fn.def.types.length !== 4 || fn.def.types.some(t => t !== "Bool")) return;
+  const prefix = indexedTelescope(catalog.source, fn.key);
+  if (!prefix || prefix.rest.length !== 3 || prefix.rest.some(p => p.type !== "Bool") ||
+      !/^\{Nat\.is_lt\(e0, \d+n\) == True\{\} : Bool\}$/.test(prefix.guard("e0"))) return;
+  const entry = indexWitness(catalog, fn, prefix.guard);
+  if (!catalog.source.tryLaw(entry.witness)) return entry;
 }
 
 // A closed representative makes real_ops total. Prove its guard separately,
@@ -75,25 +108,13 @@ export function indexedOperation(catalog: Catalog, fn: CheckedFunction, name: st
   const code = (ty: string) => ty === "Nat" ? "Num" : "Boo";
   const values = rest.map((p, i) => `Val{${code(p.type)}{}, ${vars[i]}}`).join(", ");
   const binders = rest.map((p, i) => `  for ${vars[i]}: ${p.type}`).join("\n");
-  // Prefer a reflexive application from the checked book. With only open
-  // calls, propose zero; a non-reflexive guard there must fail the proof.
-  let at = "0n";
-  for (const [n, h] of catalog.calls.get(fn.key) ?? []) {
-    if (h?.$ !== "Rfl" || (n?.$ !== "Lit" && n?.$ !== "Ctr")) continue;
-    const literal = catalog.source.show(n);
-    if (/^\d+n$/.test(literal)) { at = literal; break; }
-  }
-  const witness = `law index_witness_${target}:
-  ${guard(at)}
-def index_witness_${target}():
-  {==}
-`;
+  const { witness, args: hidden } = indexWitness(catalog, fn, guard);
   const telescope = `  for -e0: Nat
   for -e1: ${guard("e0")}
 ${binders}`;
   const params = `e0, e1, ${args}`;
   const actual = `${fn.callee}(${params})`;
-  const representative = `${at}, index_witness_${target}(), `;
+  const representative = `${hidden.join(", ")}, `;
   const model = `${fn.callee}(${representative}${args})`;
   const table = `fn_${target}(real_ops(), [${values}])`;
   const result = `${code(fn.result)}{}`;

@@ -52,6 +52,7 @@ import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range
 import { Guards } from "./guard_proofs.ts";
 import { mixedNat, predecessor } from "./spec_calls.ts";
 import { cellCases, cellDispatch, cellMeaning, cellProofs, cellTable, indexedCells } from "./spec_cells.ts";
+import { indexedTransition, transitionCases, transitionFields, transitionProofs, transitionTable } from "./spec_transition.ts";
 import { cycleField, cycleGuard, cycleMeaning, cycleTable, cycleVariants, fieldCycle, type FieldCycle } from "./spec_cycle.ts";
 import { fixedSpine, spineFields, spineMeaning, spineSignature, spineTable, spineVariants, type FixedSpine } from "./spec_fixed_spine.ts";
 import { binaryTree, treeField, treeGuard, treeMeaning, treeSignature, treeTable, type BinaryTree } from "./spec_binary_tree.ts";
@@ -63,6 +64,7 @@ import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec
 import { binaryGuard, GUARD_LEMMAS, natArithmetic, type GuardExpr } from "./spec_guards.ts";
 import { binaryResult, smallChoices } from "./spec_numbers.ts";
 import { callbackGuardSplit, phantomInput, type PhantomInput } from "./spec_phantom.ts";
+import { boundedBoolCall } from "./law_instances.ts";
 import { recursiveProduct } from "./spec_product.ts";
 import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
 import { CaseHelpers, type CharMiss } from "./spec_char_patterns.ts";
@@ -444,7 +446,7 @@ export function isBendData(catalog: Catalog, rawType: string): boolean {
 
 interface TypeInfo {
   readonly cycleCtor?: string;
-  readonly indexedResult?: "family" | "cells" | "maybe";
+  readonly indexedResult?: "family" | "twoIndices" | "maybe";
   code: string;
   antt: string;
   bend: string;
@@ -499,6 +501,7 @@ interface FnEntry {
   resultCode: string;
   erasedWidthRec: ErasedWidthRec | null;
   phantom?: PhantomInput;
+  bounded?: ReturnType<typeof boundedBoolCall>;
 }
 
 interface LitEntry {
@@ -549,7 +552,7 @@ function encExpr(bendType: string, anttType: string, expr: string, typeByAnTT: M
   if (ti.indexedResult) {
     const family = ti.indexedResult === "maybe" ? typeArgs(bendType)[1] : bendType;
     const indices = family ? typeArgs(family) : [];
-    if (indices.length !== (ti.indexedResult === "cells" ? 2 : 1) || indices.some(i => !i)) {
+    if (indices.length !== (ti.indexedResult === "twoIndices" ? 2 : 1) || indices.some(i => !i)) {
       throw new FallbackReason(`missing source index in ${bendType}`);
     }
     return `${ti.encName}(${indices.join(", ")}, ${expr})`;
@@ -1917,6 +1920,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   spine: FixedSpine | undefined;
   tree: BinaryTree | undefined;
   cells: ReturnType<typeof indexedCells>;
+  transition: ReturnType<typeof indexedTransition>;
   nested: IndexedMaybe | undefined;
   types: TypeInfo[];
   typeByAnTT: Map<string, TypeInfo>;
@@ -2039,6 +2043,9 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   const indexed = spine ?? tree;
   const cells = familyFields && !mutualPair && !litDefs.length && !sizeDefs.length && !chain
     ? indexedCells(catalog, specTypes, familyFields) : undefined;
+  const transition = familyFields && !mutualPair && !litDefs.length && !sizeDefs.length && !chain && !cells
+    ? indexedTransition(catalog, specTypes, familyFields) : undefined;
+  const twoIndices = cells ?? transition;
   for (const [anttType] of catalog.specs.data.entries()) {
     if (anttType === "Bool" || anttType === "ℕ") continue;
     if (isEffectStep(anttType) || anttType.startsWith("After") || anttType.startsWith("Frames")) {
@@ -2107,13 +2114,12 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   }>();
 
   for (const anttType of specTypes) {
-    if (cells?.target === anttType) {
-      // Like the fixed spine, the native Bin carrier is only a target type.
-      // Its consumer has a partial dispatch, never an index-free decoder.
+    if (twoIndices?.target === anttType) {
+      // Native target carrier only. Never decode without both indices.
       rawMeta.set(anttType, {
         bend: `M_${anttType}`, isData: true, isEmpty: false, hasHiddenOrProof: false,
         hasLossyField: false, widthParam: false, bendTemplate: null,
-        variants: spineVariants(catalog, anttType), deps: new Set(),
+        variants: cells ? spineVariants(catalog, anttType) : cycleVariants(catalog, anttType), deps: new Set(),
       });
       continue;
     }
@@ -2311,7 +2317,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
         const fb = m.variants[0]!.liveFieldBends[i]!;
         return ft === "Word" || fb === "Bool" || fb === "Nat" || fb === "U32" || fb === "Char";
       });
-    const indexedResult = anttType === indexed?.outer ? "family" : anttType === cells?.target ? "cells"
+    const indexedResult = anttType === indexed?.outer ? "family" : anttType === twoIndices?.target ? "twoIndices"
       : anttType === nested?.one ? "maybe" : undefined;
     const info: TypeInfo = {
       code, antt: anttType, bend: bendStr, elType, mirrored,
@@ -2380,7 +2386,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     const liveParams = fn.params.filter((p) => !p.erased && !p.proof && !fn.fixed.has(p.name));
     const liveParamTypes: string[] = [];
     for (const p of liveParams) {
-      const pt = cells || (tree && typeRoot(p.type) === tree.family) ? p.type : normAlias(p.type, bound);
+      const pt = twoIndices || (tree && typeRoot(p.type) === tree.family) ? p.type : normAlias(p.type, bound);
       const ex = mentionsExcludedType(pt);
       if (ex) throw new FallbackReason(`${ex} parameter in ${anttName}`);
       liveParamTypes.push(pt);
@@ -2426,6 +2432,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     }
 
     let phantom: PhantomInput | undefined;
+    let bounded: ReturnType<typeof boundedBoolCall>;
     if (calledNames.has(anttName)) {
       for (const ac of argCodes) {
         const ti = typeByCode.get(ac)!;
@@ -2436,14 +2443,15 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
         if (input && !input.mirrored && resCode === "Num") {
           phantom = phantomInput(catalog, fn, input.code, input.bend);
         }
-        if (!phantom) throw new FallbackReason(`called fn ${anttName} has free erased/proof param`);
+        if (!phantom) bounded = boundedBoolCall(catalog, fn);
+        if (!phantom && !bounded) throw new FallbackReason(`called fn ${anttName} has free erased/proof param`);
       }
     }
     fns.push({
       antt: anttName, bend: uniform?.name ?? fn.callee, uniform, prefix: fn.prefix, fixed: fn.fixed,
       params: tree ? fn.params : fn.params.map((p) => ({ ...p, type: normAlias(p.type, bound) })),
       liveParamTypes, argCodes, resultBend: uniform ? "Bool" : resBend, resultCode: resCode,
-      erasedWidthRec, ...(phantom && { phantom }),
+      erasedWidthRec, ...(phantom && { phantom }), ...(bounded && { bounded }),
     });
   }
 
@@ -2492,7 +2500,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { cycle, spine, tree, cells, nested, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
+  return { cycle, spine, tree, cells, transition, nested, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
 }
 
 export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "variants">): string[] {
@@ -2574,7 +2582,7 @@ function tableRanges(
 }
 
 function renderTable(
-  { cycle, spine, tree, cells, nested, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
+  { cycle, spine, tree, cells, transition, nested, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
   calledNames: Set<string>,
   schemaMap: Map<string, Map<string, string[]>>,
   usesCharOrU32: boolean,
@@ -2588,6 +2596,7 @@ function renderTable(
   if (spine) out.push(spineTable(spine));
   if (tree) out.push(treeTable(tree));
   if (cells) out.push(cellTable(cells));
+  if (transition) out.push(transitionTable(transition));
   if (nested) out.push(indexedMaybeTable(nested));
 
   for (const info of types) {
@@ -3370,6 +3379,11 @@ type Val is Data:
   if (f32Src !== null) for (const [name, call] of f32Calls) fnCallTemplates.set(name, call);
   const fnEmitInfo: { f: FnEntry; canEmit: boolean; body: string }[] = [];
   for (const f of fns) {
+    if (transition?.read.def.name === f.antt) {
+      fnCallTemplates.set(f.antt, { tpl: "transition_read($0, $1, $2)", argCodes: f.argCodes, resCode: f.resultCode });
+      fnEmitInfo.push({ f, canEmit: true, body: "transition_read(a0, a1, a2)" });
+      continue;
+    }
     if (tree?.count === f.antt) {
       // Both ordinary and guard calls must use the same total extension.
       fnCallTemplates.set(f.antt, { tpl: "tree_fold($0, $1, $2)", argCodes: f.argCodes, resCode: f.resultCode });
@@ -3386,7 +3400,7 @@ type Val is Data:
       f.argCodes.every((ac) => {
         const ti = typeByCode.get(ac)!;
         return !ti.mirrored || ti.decName !== null;
-      }) && (!freeHidden || f.erasedWidthRec !== null || !!f.phantom);
+      }) && (!freeHidden || f.erasedWidthRec !== null || !!f.phantom || !!f.bounded);
     if (!canEmit && !calledNames.has(f.antt)) {
       fnEmitInfo.push({ f, canEmit: false, body: "" });
       continue;
@@ -3399,7 +3413,13 @@ type Val is Data:
       tplSubst.set(rec.paramName, `${rec.ti.lenName}($${rec.liveIdx})`);
     }
     const callArgs: string[] = [...f.prefix];
-    const tplArgs: string[] = [...f.prefix];
+    // The representative belongs only to the table. Never put it in fixed:
+    // mean_* and call_index_* must quantify over both erased arguments.
+    if (f.bounded) {
+      out.push(f.bounded.witness);
+      callArgs.push(...f.bounded.args);
+    }
+    const tplArgs = [...callArgs];
     let liveIdx = 0;
     for (const p of f.params) {
       const fv = f.phantom?.param === p.name ? f.phantom.literal : f.fixed.get(p.name);
@@ -5634,7 +5654,7 @@ export async function checkSpecCore(
       throw e;
     }
 
-    const { cycle, spine, tree, cells, nested, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const { cycle, spine, tree, cells, transition, nested, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
     const fns = tableData.fns.filter(f => !part?.omitted.has(f.antt));
 
     // 4. Discover Bend equations in-memory for each function.
@@ -5829,7 +5849,8 @@ export async function checkSpecCore(
     const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
     for (const d of datas) {
       const ti = typeByAnTT.get(d.name)!;
-      if (!spine && !cells && d.name !== tree?.outer) out.push(...typedConstructors(ti));
+      if (transition?.target === d.name) out.push(transitionFields(transition));
+      else if (!spine && !cells && d.name !== tree?.outer) out.push(...typedConstructors(ti));
       out.push(
         `law data_count_${d.name}:\n  {data_ctor_count(spec(), ${quote(d.name)}) == Some{${d.ctors.length}n} : Maybe<&2, Nat>}\ndef data_count_${d.name}():\n  {==}\n`,
       );
@@ -5929,6 +5950,8 @@ export async function checkSpecCore(
         f.argCodes.some((ac) => typeByCode.get(ac)!.widthParam) || typeByCode.get(f.resultCode)!.widthParam;
       if (cells) {
         out.push(`def sig_type_${f.antt}() -> cell_fn_type(sig_${f.antt}()):\n  r => c => x => ${f.bend}(r, c, x)\n`);
+      } else if (transition?.read.def.name === f.antt) {
+        out.push(`def sig_type_${f.antt}() -> fn_type(sig_${f.antt}()):\n  a => b => m => transition_read(a, b, m)\n`);
       } else if (nested && f.antt === nested.producer.def.name) {
         out.push(indexedMaybeSignature(nested));
       } else if (spine) {
@@ -6038,6 +6061,17 @@ export async function checkSpecCore(
       const rhsValExpr = `Ok{${outResCode}{}, ${wrapRes(`${f.bend}(${fullCallArgs.join(", ")})`)}}`;
       const meanHeader = `law mean_${f.antt}:\n${binderLines}  {${runExpr(liveMeanParams.map((p) => p.name))} == ${rhsValExpr} : Val}`;
 
+      if (f.bounded) {
+        // eval_m builds name's arguments in application order, unlike run's
+        // reversed pattern spine. Check the actual dispatch on open inputs.
+        const args = liveMeanParams.map(p => `Ok{${p.code}{}, ${p.name}}`);
+        out.push(`law call_index_${f.antt}:
+${binderLines}  {name(${quote(f.antt)}, ${bendList(args)}) == ${rhsValExpr} : Val}
+def call_index_${f.antt}(${meanParams.map(p => p.name).join(", ")}):
+  {==}
+`);
+      }
+
       if (fold) {
         if (guarded.of(f.antt)) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
         out.push(fold.meaning(def, meanHeader));
@@ -6053,6 +6087,19 @@ export async function checkSpecCore(
           out.push(guarded.show(f.antt, binderLines, xs, revArgsExpr(xs),
             "  match a0:\n    case 0n: {==}\n    case 1n+p:\n      match a2:\n        case Tuple{x, y}: {==}"));
         }
+        checked.push(f.antt);
+        continue;
+      }
+      if (transition) {
+        const consumer = f.antt === transition.read.def.name;
+        const args = liveMeanParams.map(p => p.name);
+        const proof = consumer ? transitionCases(transition) : "  {==}";
+        if (guarded.of(f.antt)) {
+          if (!consumer) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
+          out.push(guarded.show(f.antt, binderLines, args, revArgsExpr(args), proof));
+        }
+        out.push(meanHeader, `def mean_${f.antt}(${args.join(", ")}):\n${proof}\n`);
+        if (consumer) out.push(transitionProofs(transition));
         checked.push(f.antt);
         continue;
       }
