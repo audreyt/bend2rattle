@@ -14,11 +14,11 @@ runtime content: Bend checks it and the translator erases it.
 For shared arrays the tests run the left lane first. Bend can give this
 answer, but a race on one cell can give another when the lanes run together.
 
-**630 of 631 tested or proof only, 630 accepted, 0 refused.**
+**638 of 639 tested or proof only, 638 accepted, 0 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 95 | 95 of 96 |
+| [syntax](#syntax) | 103 | 103 of 104 |
 | [type](#type) | 24 | 24 of 24 |
 | [Word](#word) | 25 | 25 of 25 |
 | [File](#file) | 12 | 12 of 12 |
@@ -152,6 +152,14 @@ answer, but a race on one cell can give another when the lanes run together.
 | import of a package by its name | tested on 8 inputs |
 | dotted constructors with a shared suffix | tested on 16 inputs |
 | destructuring a dotted prelude name | tested on 2 inputs |
+| reusable Nat let under a second let | tested on 8 inputs |
+| reusable list of options inside an affine option | tested on 7 inputs |
+| string patterns with a shared astral head and a bit 16 split | tested on 9 inputs |
+| three live arguments after an erased bound at two indices | tested on 8 inputs |
+| a let between IO binds and a branch on the second reply | tested on 24 inputs |
+| opposite projections in a two-index datatype family | tested on 64 inputs |
+| curried closure applied through a matched field | tested on 48 inputs |
+| caller binds an unpacked IO field | tested on 9 inputs |
 
 ## type
 

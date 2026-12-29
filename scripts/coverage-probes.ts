@@ -117,6 +117,76 @@ export const syntaxProbes: Record<string, string> = {
 def probe(p: Packet) -> Bool:
   Wire.Copy{b} = p
   Bool.not(b)`,
+  "reusable Nat let under a second let": `def probe(n: Nat) -> Nat:
+  +x = Nat.add(n, 1n)
+  +y = Nat.add(x, 1n)
+  Nat.add(Nat.add(x, x), Nat.add(y, y))`,
+  "reusable list of options inside an affine option": `def probe(batch: Maybe<&1, List<&2, Maybe<&2, Nat>>>) -> List<&2, Maybe<&2, Nat>>:
+  match batch:
+    case None{}:
+      []
+    case Some{+xs}:
+      match xs:
+        case Nil{}:
+          []
+        case Con{None{}, _}:
+          Some{0n} <> xs
+        case Con{Some{n}, _}:
+          Some{n} <> xs`,
+  "string patterns with a shared astral head and a bit 16 split": String.raw`def probe(s: String) -> String:
+  match s:
+    case "\u{10061}b": "L"
+    case "\u{10061}\u{10062}": "H"
+    case other: other`,
+  "three live arguments after an erased bound at two indices": `def route(-i: Nat, -ok: {Nat.is_lt(i, 2n) == True{} : Bool}, b: Bool, x: Bool, y: Bool) -> Bool:
+  Bool.pick(Bool, b, x, y)
+def probe(+b: Bool, +x: Bool, +y: Bool) -> Bool & Bool:
+  (route(Zero{}, {==}, b, x, y), route(Succ{Zero{}}, {==}, b, y, x))`,
+  "a let between IO binds and a branch on the second reply": `def probe(earliest: Nat, reserve: Nat -> IO(Bool)) -> IO(Nat):
+  do IO<Nat>:
+    +now : Nat <- IO.now()
+    +slot : Nat = Nat.max(now, earliest)
+    ok : Bool <- reserve(slot)
+    return Bool.pick(Nat, ok, slot, now)`,
+  "opposite projections in a two-index datatype family": `type Steady is Data:
+  Steady{}
+type Delays is Data:
+  Delays{rise: Nat, fall: Nat}
+def Transition(a: Bool, b: Bool) -> Data:
+  match a b:
+    case False{} True{}: Delays
+    case True{} False{}: Delays
+    case _ _: Steady
+def delay(a: Bool, b: Bool, d: Transition(a, b)) -> Nat:
+  match a b:
+    case False{} True{}:
+      Delays{rise, fall} = d
+      rise
+    case True{} False{}:
+      Delays{rise, fall} = d
+      fall
+    case _ _: 0n
+def probe(+x: Nat, +y: Nat) -> Nat & Nat:
+  (delay(False{}, True{}, Delays{x, y}), delay(True{}, False{}, Delays{x, y}))`,
+  "curried closure applied through a matched field": `type Wrap is Type:
+  Hold{f: Nat -> Nat -> Nat}
+def make(k: Nat) -> Wrap:
+  Hold{x => y => Nat.sub(k, Nat.sub(x, y))}
+def call(w: Wrap, a: Nat, b: Nat) -> Nat:
+  match w:
+    case Hold{f}:
+      f(a, b)
+def probe(k: Nat, a: Nat, b: Nat) -> Nat:
+  call(make(k), a, b)`,
+  "caller binds an unpacked IO field": `type Job is Type:
+  Hold{task: IO(Unit)}
+def make(s: String) -> Job:
+  Hold{IO.print(s)}
+def unpack(job: Job) -> IO(Unit):
+  Hold{task} = job
+  task
+def probe(s: String) -> IO(Unit):
+  IO.bind(Unit, Unit, unpack(make(s)), u => IO.print("next"))`,
 };
 
 /** What a probe needs beside it, by file name. */
