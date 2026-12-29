@@ -1,5 +1,6 @@
+// not Bend: b2r's TypeScript harness runs the independent checker on real crates.
 import { expect, onTestFinished, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compiler } from "../book.ts";
@@ -38,6 +39,30 @@ function emit(source: string, flags: readonly string[]) {
   ], { env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 12_000 });
   expect(result.exitCode, result.stderr.toString()).toBe(0);
   return { dir, crate, stdout: result.stdout.toString() };
+}
+
+const longestPath = join(import.meta.dir, "../../examples/proof-names/kernel.bend");
+const longest = readFileSync(longestPath, "utf8");
+// enc_Text already worked before the fix; keep it as a positive control.
+for (const binder of ["run", "trans", "d_longest", "enc_Text"]) {
+  test(`strict core keeps the carried ${binder} distinct from the proof helper`, () => {
+    const { stdout } = emit(longest.replaceAll("run", binder), ["--read-back", "--require-core"]);
+    expect(stdout).toContain("ROUNDTRIP functions=1 equations=2 confirmed=2 core=1 reader=0 outside=0 unread=0");
+  });
+}
+
+for (const [original, changed, equation] of [
+  ["\n      run\n", "\n      Bool.not(run)\n", 1],
+  ["longest(t, Bool.not(run))", "longest(t, run)", 2],
+] as const) {
+  test(`rejects a changed answer in longest equation ${equation} despite helper shadowing`, async () => {
+    const { crate } = emit(longest.replace(original, changed), []);
+    const report = await roundtrip(await compiler(), longestPath, crate);
+    expect(report.unread).toContainEqual({
+      name: "longest", reason: expect.stringContaining(`Bend rejected back_longest_${equation}:`),
+    });
+    expect(report.confirmed).toBe(0);
+  });
 }
 
 test("strict core proves all four scan equations even when inactive rows leave state unknown", () => {

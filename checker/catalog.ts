@@ -1,3 +1,4 @@
+// not Bend: b2r's read-back adapter walks the pinned compiler's checked book.
 import { cover, typeArguments, typeHead, type Clause, type Definition, type Expr, type Specs } from "./antt.ts";
 import { obligation, replace } from "./clauses.ts";
 import { type Signature, type Source, subst, type Term } from "./book.ts";
@@ -5,6 +6,7 @@ import { args, arrow, io, label, live, root, specialize, Types } from "./types.t
 import { model, type Model } from "./words.ts";
 import { rustArgs, type links } from "./contracts.ts";
 import { reject } from "./source.ts";
+import { forwarded, typeLevel } from "./forwarded.ts";
 
 export type Function = Signature & {
   frame?: { answer: string; result: string; target: string };
@@ -14,7 +16,7 @@ export type Function = Signature & {
 };
 export type Problem = { name: string; reason: string };
 export const message = (e: unknown) => e instanceof Error ? e.message : String(e);
-export const typeLevel = (t: string) => /^(Data$|Type$|Kind\()/.test(t);
+export { typeLevel };
 const simple = (name: string) => name.replace(/^[KL]:|^(?:\.\.\/)+|^0x[0-9a-f]+\//, "");
 const stem = (name: string) => simple(name).replace(/\W/g, "_");
 const matches = (key: string, name: string) => {
@@ -26,7 +28,7 @@ const matches = (key: string, name: string) => {
 // terms from a manifest into a law.
 function calls(source: Source, callers: Map<string, Set<string>>) {
   const found = new Map<string, Term[][]>();
-  const imported = new Set<string>();
+  const visited = new Set<string>();
   let bindings = new Map<number, Term>();
   let caller: string | undefined;
   function reference(key: string) {
@@ -53,21 +55,17 @@ function calls(source: Source, callers: Map<string, Set<string>>) {
         found.set(h.k, rows);
         // Follow closed static arguments forwarded to helpers (for example
         // List.length(q, A, xs)). Do not evaluate or inline run-time arguments.
-        const decl = source.book.tlds[h.k];
-        if (h.k.includes(":") && !/^[KL]:/.test(h.k) && decl?.$ === "Def" && decl.v && !decl.i && !decl.u) {
-          const fixed = new Map<number, Term>();
-          for (const [i, p] of source.signature(decl.T).params.entries()) {
-            const a = actual[i];
-            if (a && (p.type === "Quant" || typeLevel(p.type)) && (a.$ === "Qua" || a.$ === "Ref" || a.$ === "ADT")) fixed.set(i, a);
-          }
+        const next = forwarded(source, h.k, actual);
+        if (next) {
+          const { fixed, body } = next;
           const id = JSON.stringify([h.k, ...fixed]);
-          if (!imported.has(id)) {
-            imported.add(id);
+          if (!visited.has(id)) {
+            visited.add(id);
             const outer = bindings;
             const parent = caller;
             bindings = fixed;
             caller = h.k;
-            visit(JSON.parse(source.bend.term_key(source.bend.term_lower(decl.v))));
+            visit(JSON.parse(source.bend.term_key(source.bend.term_lower(body))));
             bindings = outer;
             caller = parent;
           }

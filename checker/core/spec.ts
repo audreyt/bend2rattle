@@ -1,3 +1,4 @@
+// not Bend: b2r's TypeScript generator assembles the independently checked Bend proofs.
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -53,7 +54,9 @@ import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec
 import { binaryGuard, GUARD_LEMMAS, natArithmetic, type GuardExpr } from "./spec_guards.ts";
 import { binaryResult, smallChoices } from "./spec_numbers.ts";
 import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
-import { decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
+import { CaseHelpers, type CharMiss } from "./spec_char_patterns.ts";
+import { poolLink, u32Pool } from "./spec_list.ts";
+import { caseBinders, decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
 import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
@@ -143,6 +146,7 @@ interface BackLaw {
 
 function parseEmittedLaws(text: string, anttName: string): BackLaw[] {
   const out: BackLaw[] = [];
+  const forCase = caseBinders(text);
   for (const block of text.split(/\n(?=law )/)) {
     const trimmed = block.trim();
     if (!trimmed.startsWith("law back_")) continue;
@@ -151,18 +155,19 @@ function parseEmittedLaws(text: string, anttName: string): BackLaw[] {
     if (!hm) continue;
     const law = hm[1]!;
     const suffix = law.slice(5 + anttName.length + 1);
-    const binders: { name: string; type: string; erased: boolean }[] = [];
+    const params: BackLaw["binders"] = [];
     let claimLine = "";
     let defStart = -1;
     for (let i = 1; i < lines.length; i++) {
       const l = lines[i]!;
       const fm = /^  for ([-+]?)(\w+): (.*)$/.exec(l);
-      if (fm) binders.push({ name: fm[2]!, type: fm[3]!.trim(), erased: fm[1] === "-" });
+      if (fm) params.push({ name: fm[2]!, type: fm[3]!.trim(), erased: fm[1] === "-" });
       else if (l.startsWith("  {") && !claimLine) claimLine = l.trim();
       else if (l.startsWith("def ")) { defStart = i + 1; break; }
     }
     const body = defStart >= 0 ? lines.slice(defStart).join("\n").trim() : "";
-    const cm = /^\{([A-Za-z0-9_.]+)\((.*)\) == (.*) : (.*)\}$/.exec(claimLine);
+    const { binders, equation } = forCase(params, claimLine);
+    const cm = /^\{([A-Za-z0-9_.]+)\((.*)\) == (.*) : (.*)\}$/.exec(equation);
     if (!cm) {
       if (claimLine === "{True{} == False{} : Bool}") {
         out.push({
@@ -461,6 +466,7 @@ interface LitEntry {
   resAnTT: string;
   resCode: string;
   valExpr: string;
+  definition?: string;
 }
 
 interface SizeEntry {
@@ -1873,7 +1879,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   const allDefs = collectDefs(sf);
   const defsByName = new Map(allDefs.map((d) => [d.name, d]));
 
-  const litDefNames: string[] = [];
+  const litDefs: DefAst[] = [];
   const sizeDefs: DefAst[] = [];
   const guardDefs: DefAst[] = [];
   let unpackName: string | null = null;
@@ -1894,7 +1900,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       continue;
     }
     if ((d.name.startsWith("lit_") || d.name.startsWith("b2r_any_")) && d.sig.length === 1 && d.eqs.length === 1) {
-      litDefNames.push(d.name);
+      litDefs.push(d);
       continue;
     }
     if (d.name.endsWith("-calls") && !calledNames.has(d.name)) continue;
@@ -2328,19 +2334,24 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
   const litVals = new Map<string, string>();
   const lits: LitEntry[] = [];
+  const [only] = fns;
+  const pool = only && fns.length === 1 && !only.params.length
+    ? u32Pool(litDefs, typeByCode.get(only.resultCode))
+    : undefined;
   let litChars = 0;
-  for (const name of litDefNames) {
-    const d = defsByName.get(name)!;
+  for (const d of litDefs) {
+    const { name } = d;
     const resAnTT = d.sig[0]!;
     const resInfo = typeByAnTT.get(resAnTT);
     if (!resInfo) throw new FallbackReason(`unknown lit type ${resAnTT}`);
     const isBigLit = resInfo.code === "Num" && findLargeNumeral(d.eqs[0]!.r, 9_999n) !== null;
     const resCode = isBigLit ? "Big" : resInfo.code;
-    const valExpr = renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals, resCode);
-    litChars += valExpr.length;
+    const chunk = pool?.get(name);
+    const valExpr = chunk?.valExpr ?? renderLitValue(d.eqs[0]!.r, ctorByAnTT, litVals, resCode);
+    litChars += valExpr.length + (chunk?.definition.length ?? 0);
     if (lits.length >= 1 && litChars > 16_000) throw new FallbackReason("large pooled literal");
     litVals.set(name, valExpr);
-    lits.push({ antt: name, resAnTT, resCode, valExpr });
+    lits.push({ antt: name, resAnTT, resCode, valExpr, ...chunk });
   }
 
   const sizes: SizeEntry[] = [];
@@ -3345,7 +3356,10 @@ type Val is Data:
   const fields = (n: number) => Array.from({ length: n }, (_, i) => `a${i}`).join(", ");
 
   for (const c of ctors) entry(c.antt, "c", c.args, c.result, `${c.elCtor}{${fields(c.args.length)}}`);
-  for (const lit of lits) entry(lit.antt, "l", [], lit.resCode, lit.valExpr);
+  for (const lit of lits) {
+    if (lit.definition) out.push(lit.definition);
+    entry(lit.antt, "l", [], lit.resCode, lit.valExpr);
+  }
   for (const s of sizes) entry(s.antt, "s", [s.dataCode], "Num", `size_${s.dataName}(a0)`);
   for (const g of guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
   if (unpackName !== null) entry(unpackName, "h", ["Num", "Big"], "T_Word", "spec_m_u32_to_word(a0, a1)");
@@ -4531,7 +4545,7 @@ function buildBitSplitProof(
   typeByCode: Map<string, TypeInfo>,
   typeByAnTT: Map<string, TypeInfo>,
   defsByName: Map<string, DefAst>,
-): string | null {
+): { proof: string; misses: CharMiss[] } | null {
   const varPats = new Map<string, { bendPat: string; code: string; bendType: string }>();
   const curEnv: string[] = [];
   for (let i = matchedEnv.length - 1; i >= 0; i--) {
@@ -4546,6 +4560,7 @@ function buildBitSplitProof(
     cps.reduceRight((acc, cp) => `SCon{Chr{${cp}}, ${acc}}`, "SNil{}");
 
   const rewrites: string[] = [];
+  const misses: CharMiss[] = [];
 
   function walk(t: Tree, env: string[]): boolean {
     const node = peelPa(t);
@@ -4613,6 +4628,7 @@ function buildBitSplitProof(
       if (diffBit < 0) return false;
       const cExpr = `B.bin_is_eq(B.u32_to_bin(${bp.u32Expr}), B.u32_to_bin(${k}))`;
       const neq = `u32_bin_neq_at(${diffBit}n, ${bp.u32Expr}, ${k}, {==})`;
+      if (vp.bendType === "Char") misses.push({ code: bp.u32Expr, comparison: cExpr, witness: neq });
       rewrites.push(`%Equal.sym(Bool, ${cExpr}, False{}, ${neq}) : ${condMotive}`);
       return walk(elseTree, env);
     }
@@ -4658,7 +4674,7 @@ function buildBitSplitProof(
   }
 
   if (!walk(matchedR, curEnv) || rewrites.length === 0) return null;
-  return `(${rewrites.join("; ")}; {==})`;
+  return { proof: `(${rewrites.join("; ")}; {==})`, misses: misses.length === rewrites.length ? misses : [] };
 }
 
 function buildCaseProof(
@@ -4676,7 +4692,7 @@ function buildCaseProof(
   livePats: string[],
   runExpr: (xs: string[]) => string,
   meanParams: { name: string; type: string; erased: boolean; proof: boolean; liveIdx: number; code: string | null }[],
-  splitHelpers: string[],
+  helpers: CaseHelpers,
   useValToBin: boolean,
   defsByName: Map<string, DefAst>,
   fnResCodes: Map<string, string>,
@@ -4987,7 +5003,7 @@ function buildCaseProof(
         helperCases.push(`    case ${patStr}:\n      ${cSteps.join("\n      ")}`);
       }
 
-      splitHelpers.push(`def ${helperName}(${helperParamList}) -> {${helperLhs} == ${helperRhs} : Val}:\n  match b2r_s:\n${helperCases.join("\n")}\n`);
+      helpers.definitions.push(`def ${helperName}(${helperParamList}) -> {${helperLhs} == ${helperRhs} : Val}:\n  match b2r_s:\n${helperCases.join("\n")}\n`);
       outSteps.push(`${helperName}(${[...outerCallArgs, newScrut].join(", ")})`);
     };
 
@@ -5117,16 +5133,27 @@ function buildCaseProof(
         }
       }
     }
+    let misses: readonly CharMiss[] = [];
     if (lhsToFinal === "{==}" && hasWordBitSplit && matchedR && matchedEnv) {
       const bitProof = buildBitSplitProof(
         matchedR, matchedEnv, toReify, targetVal, useValToBin,
         typeByCode, typeByAnTT, defsByName,
       );
-      if (bitProof) lhsToFinal = bitProof;
+      if (bitProof) {
+        lhsToFinal = bitProof.proof;
+        misses = bitProof.misses;
+      }
     }
     if (rhsSteps.length > 0) {
       const rhsProof = [...rhsSteps.map((s) => s.replaceAll("__LHS__", rhsFinalVal)), "{==}"].join("; ");
-      steps.push(`trans(Val, ${lhsRun}, ${rhsFinalVal}, ${rhsOrig}, ${lhsToFinal}, (${rhsProof}))`);
+      const trans = (end: string) => `trans(Val, ${lhsRun}, ${rhsFinalVal}, ${end}, ${lhsToFinal}, (${rhsProof}))`;
+      if (misses.length && curPats === livePats && !steps.length && !toReify.length &&
+          curPats.some(p => p.startsWith(`SCon{Chr{${misses[0]?.code}},`)) && !/\b\d{5,}n\b/.test(curRight)) {
+        const result = `Ok{${outResCode}{}, ${wrapRes(curRight)}}`;
+        const shared = helpers.charDefault(b, { run: lhsRun, result, proof: trans(result), misses });
+        if (shared) return shared;
+      }
+      steps.push(trans(rhsOrig));
       return steps.join("; ");
     }
     steps.push(lhsToFinal);
@@ -5655,6 +5682,7 @@ export async function checkSpecCore(
         `law def_eqs_${lit.antt}:\n  {def_eqs(spec(), ${quote(lit.antt)}) == ${eqsOf(lit.antt)} : List<&2, Eq>}\ndef def_eqs_${lit.antt}():\n  {==}\n`,
         `law mean_${lit.antt}:\n  {${litRun} == Ok{${lit.resCode}{}, ${lit.valExpr}} : Val}\ndef mean_${lit.antt}():\n  {==}\n`,
       );
+      if (lit.definition) out.push(poolLink(lit.antt));
       checked.push(lit.antt);
     }
     if (sizeProofsText) {
@@ -5821,13 +5849,14 @@ export async function checkSpecCore(
         }
       }
 
-      const splitHelpers: string[] = [];
+      const helpers = new CaseHelpers();
+      const splitHelpers = helpers.definitions;
       const fnSpecNames = new Set<string>();
       for (const { r } of eqTrees) collectTreeNames(r, fnSpecNames);
 
       try {
         if (liveMeanParams.length === 0) {
-          const proof = buildCaseProof(catalog, f, resInfo, topLaws[0]!, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, [], runExpr, meanParams, splitHelpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
+          const proof = buildCaseProof(catalog, f, resInfo, topLaws[0]!, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, [], runExpr, meanParams, helpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
           if (splitHelpers.length) out.push(splitHelpers.join("\n"));
           out.push(meanHeader, `def mean_${f.antt}(${meanParams.map((p) => p.name).join(", ")}):\n  ${proof}\n`);
         } else {
@@ -5846,7 +5875,7 @@ export async function checkSpecCore(
               matchRows.push({ pats: casePats, body: `match ${emptyVar.name}:` });
               continue;
             }
-            const proof = buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, splitHelpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
+            const proof = buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, helpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
             matchRows.push(...hoistSplit({ pats: casePats, body: proof }));
           }
           const matchBlock = renderNestedMatch(scrutinees, matchRows, "  ");

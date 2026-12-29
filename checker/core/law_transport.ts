@@ -1,11 +1,13 @@
+// not Bend: b2r's proof generator proposes the two headers checked by Bend.
 import { qualifyInstance, type Instance, type Sep } from "./law_instances.ts";
 import { FallbackReason, quote } from "./spec_common.ts";
 import { reject } from "../source.ts";
 
 export type BT =
-  | { readonly tag: "BVar" | "BNat" | "BStr"; readonly s: string }
+  | { readonly tag: "BVar" | "BNat" | "BStr" | "BChar"; readonly s: string }
   | { readonly tag: "BSucc"; readonly x: BT }
-  | { readonly tag: "BCons"; readonly h: BT; readonly s1: Sep; readonly s2: Sep; readonly t: BT }
+  | { readonly tag: "BCons" | "BAppend"; readonly h: BT; readonly s1: Sep; readonly s2: Sep; readonly t: BT }
+  | { readonly tag: "BParen"; readonly pre: Sep; readonly x: BT; readonly post: Sep }
   | { readonly tag: "BCon"; readonly name: string; readonly args: BT }
   | { readonly tag: "BCall"; readonly name: string; readonly inst: Instance; readonly args: BT }
   | { readonly tag: "BList"; readonly items: BT }
@@ -72,6 +74,7 @@ export function proposition(ctx: Context, prop: BProp): Part {
       case "BVar": return unchanged(ctx.variable(t.s, operand));
       case "BNat": return unchanged(`${t.s}n`);
       case "BStr": return unchanged(quote(t.s));
+      case "BChar": return unchanged(t.s);
       case "BSucc": {
         const x = term(t.x, true);
         const literal = join("1n+", x);
@@ -82,6 +85,8 @@ export function proposition(ctx: Context, prop: BProp): Part {
         };
       }
       case "BCons": return join("(", child(t.h), " <> ", child(t.t), ")");
+      case "BAppend": return join("String.append(", child(t.h), ", ", child(t.t), ")");
+      case "BParen": return child(t.x);
       case "BCon": return join(`${ctx.ctor(t.name)}{`, child(t.args), "}");
       case "BCall": {
         const name = ctx.call(t.name);

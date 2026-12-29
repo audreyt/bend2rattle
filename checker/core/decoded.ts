@@ -1,3 +1,4 @@
+// not Bend: b2r's TypeScript proof generator prepares terms for Bend to check.
 /**
  * The arguments that the table decodes in the right side of an equation. For `K.f(e)` the
  * specification gives `K.f(dec(enc(e)))`, and a proof has to rewrite `e` there.
@@ -54,6 +55,32 @@ export function insideTilde(text: string, offset: number): boolean {
     if (offset < end) return true;
   }
   return false;
+}
+
+type Binder = { readonly name: string; readonly type: string; readonly erased: boolean };
+
+/** A back_* law is called positionally. Give its variables a separate namespace
+ * in mean_* cases, where names such as run, trans and d_<function> are in scope.
+ * A nested case extends its parent's telescope, so use the same prefix throughout. */
+export function caseBinders(laws: string) {
+  let prefix = "case_arg_";
+  while (laws.includes(prefix)) prefix += "_";
+  return (params: readonly Binder[], claim: string) => {
+    const names = new Map<string, string>();
+    // Keep literals, qualified names, constructors and closed template arguments intact.
+    const rename = (text: string) => text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[\w.]+/g,
+      (word: string, at: number) => {
+        const local = names.get(word);
+        return local && text[at + word.length] !== "{" && !insideTilde(text, at) ? local : word;
+      });
+    const binders = params.map((p, i) => {
+      const name = `${prefix}${i}`;
+      const type = rename(p.type);
+      names.set(p.name, name);
+      return { ...p, name, type };
+    });
+    return { binders, equation: rename(claim) };
+  };
 }
 
 export function substVar(text: string, name: string, rep: string): string {

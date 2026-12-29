@@ -1,3 +1,4 @@
+// not Bend: b2r's typed constructor table generator for the Bend interpreter.
 import { quote } from "./spec_common.ts";
 
 interface Constructor {
@@ -22,7 +23,7 @@ export function bendConstructors(constructors: Iterable<Constructor>, kernelPref
   const fields: string[] = [];
   const values: string[] = [];
   for (const c of constructors) {
-    if (c.kind !== "plain") continue;
+    if (c.kind === "proof_record") continue;
     const name = c.spelling ?? c.bname.replace(/^L\./, "").replace(/^K\./, kernelPrefix);
     const pat = `${c.ret}{} ${quote(name)}`;
     if (c.args.length) fields.push(`    case ${pat}: ${typeList(c.args)}`);

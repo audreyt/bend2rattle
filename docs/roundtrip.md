@@ -176,17 +176,17 @@ reader, nor the proofs that the generators write. You trust:
 | `checker/core/contracts.bend` | 383 | `src/kernel.rt` in full: each type with its model, each function with its contract, and Rust types against the range table |
 | `checker/core/f32.bend` | 211 | The table of the F32 operations (excluding `F32.bits`), used only if a file has floats |
 | **Spec core subtotal** | **2,190** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
-| `checker/core/laws_core.bend` | 915 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
-| **Total trusted Bend core** | **3,105** | **All eight trusted `.bend` modules** |
+| `checker/core/laws_core.bend` | 961 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
+| **Total trusted Bend core** | **3,151** | **All eight trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
-| `checker/crate.ts` | 295 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
+| `checker/crate.ts` | 302 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
 | `checker/book.ts` | 419 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
 | `checker/segments.ts` | 130 | Partitions large books and joins the results of the pinned checker |
 
 On Windows, `checker/bend-paths.ts` checks the pinned `bend.ts` digest and adapts
 the compiler's path handling in memory. The installed compiler stays unchanged.
 
-These TypeScript files import others. Together that is 6 files with 1,005 lines, for both
+These TypeScript files import others. Together that is 6 files with 1,012 lines, for both
 functions and laws. This count excludes the generated table in each proof file.
 
 `--checker legacy` keeps a single `book_valid` pass. With more than one
@@ -227,8 +227,8 @@ the proof file.
 Everything else in `checker/core/` only writes proofs, or proves lemmas: `bin.bend` (259 lines),
 `bin_lemmas.bend` (3,433 lines), `word_lemmas.bend` (1,838 lines), `u32_lemmas.bend`
 (974 lines), `laws_lemmas.bend` (98 lines), `law_limit_lemmas.bend` (93 lines),
-`spec.ts` (5,971 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,902 lines),
-`spec_common.ts` (799 lines), `decoded.ts` (129 lines), `f32.ts` (162 lines),
+`spec.ts` (6,000 lines), `effects_core.ts` (6,940 lines), `laws.ts` (2,951 lines),
+`spec_common.ts` (799 lines), `decoded.ts` (156 lines), `f32.ts` (162 lines),
 `kernel_items.ts` (202 lines), `ranges.ts` (63 lines) and `guard_proofs.ts` (158 lines).
 
 ### Binary numbers
@@ -739,10 +739,10 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 3,105-line Bend core
+For crates checked by the Bend core (`core`), trust the 3,151-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin_spec.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `contracts.bend`, `laws_core.bend`), the per-crate table of names, `checker/crate.ts`,
-and `checker/book.ts` (1,005 lines with their imports). For crates that fall
+and `checker/book.ts` (1,012 lines with their imports). For crates that fall
 back to `reader`, trust the fallback TypeScript reader (`checker/`), including its treatment of
 data and its table of primitives. Without `--verdict`, trust Bend's checker.
 With `--verdict`, trust the translation from Bend's checked book to the text

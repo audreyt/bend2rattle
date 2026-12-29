@@ -1,0 +1,11 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "leave the first row first",
+      "find": "List.reverse(&2, Row, rows)",
+      "replace": "rows",
+      "expect": {"law": "the_last_comes_first"}
+    }
+  ]
+}

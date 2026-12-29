@@ -1,3 +1,4 @@
+// not Bend: b2r's independent check of theorem headers in the loaded Bend book.
 import type { Book, Source } from "./book.ts";
 import type { Expr, Statement } from "./antt.ts";
 import { reject } from "./source.ts";
@@ -238,6 +239,12 @@ export function checkLawsProof(
   if (tyDecl?.$ !== "ADT") reject("missing Ty");
   for (const c of tyDecl.c) {
     if (["Bad", "Num", "Boo"].includes(c.k)) continue;
+    if (c.k === "Ch") {
+      if (showType("char_type") !== "{El(real_ops, Ch{}) == Char : Type}" ||
+          showType("char_source") !== '{bend_type_of("Char") == Ch{} : Ty}' ||
+          showType("char_binder") !== '{rt_type_of("ℕ") == Num{} : Ty}') reject("bad literal Char correspondence");
+      continue;
+    }
     if (c.k === "F32Input") {
       const expected = [
         '{El(real_ops, F32Input{}) == F32 : Type}',

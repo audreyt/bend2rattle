@@ -281,8 +281,11 @@ type BT is Data:
   BVar{s: String}
   BNat{s: String}
   BStr{s: String}
+  BChar{spelling: String, value: Char}
   BSucc{x: BT}
   BCons{h: BT, s1: Sep, s2: Sep, t: BT}
+  BAppend{l: BT, s1: Sep, s2: Sep, r: BT}
+  BParen{pre: Sep, x: BT, post: Sep}
   BCon{name: String, args: BT}
   BCall{name: String, inst: Instance, args: BT}
   BList{items: BT}
@@ -295,8 +298,11 @@ def show_bt(t: BT) -> String:
     case BVar{s}: s
     case BNat{s}: cat([s, "n"])
     case BStr{s}: cat(["\"", s, "\""])
+    case BChar{s, _}: cat(["'", s, "'"])
     case BSucc{x}: cat(["1n+", show_bt(x)])
     case BCons{h, s1, s2, tl}: cat([show_bt(h), show_sep(s1), "<>", show_sep(s2), show_bt(tl)])
+    case BAppend{l, s1, s2, r}: cat([show_bt(l), show_sep(s1), "++", show_sep(s2), show_bt(r)])
+    case BParen{pre, x, post}: cat(["(", show_sep(pre), show_bt(x), show_sep(post), ")"])
     case BCon{name, args}: cat([name, "{", show_bt(args), "}"])
     case BCall{name, inst, args}: cat([name, "(", show_instance(inst), show_bt(args), ")"])
     case BList{items}: cat(["[", show_bt(items), "]"])
@@ -421,6 +427,21 @@ def is_plain(s: String) -> Bool:
     case SCon{+c, r}:
       Bool.and(Bool.not(Bool.or(Char.is_eq(c, Chr{34}), Bool.or(Char.is_eq(c, Chr{92}), Char.is_eq(c, Chr{10})))), is_plain(r))
 
+# The spelling includes the escape, not the surrounding single quotes.
+# Recompute it from the value, including optional zero padding in hex.
+def char_hex_ok(s: String, +digits: String) -> Bool:
+  match s:
+    case SCon{'0', r}: char_hex_ok(r, digits)
+    case rest: String.eq(String.to_lower(rest), String.append(digits, "}"))
+
+def char_spelling(+s: String, +c: Char) -> Bool:
+  match s:
+    case SCon{'\\', SCon{'u', SCon{'{', +rest}}}:
+      Bool.and(Nat.is_le(String.length(rest), 7n),
+        Bool.and(Bool.not(String.eq(rest, "}")), char_hex_ok(rest, U32.hex(Char.to_u32(c)))))
+    case "\\\"": Char.is_eq(c, '"')
+    case text: String.eq(text, Char.quote(39, c))
+
 def are_items(t: BT) -> Bool:
   match t:
     case BTNil{}: True{}
@@ -433,21 +454,27 @@ def is_empty(t: BT) -> Bool:
     case BTNil{}: True{}
     case _: False{}
 
-def is_cons(t: BT) -> Bool:
+# Both operators have precedence 5 and associate to the right. A bare
+# infix tree cannot be the left operand of either, even if its text fits.
+def is_infix(t: BT) -> Bool:
   match t:
     case BCons{_, _, _, _}: True{}
+    case BAppend{_, _, _, _}: True{}
     case _: False{}
 
 def is_atom(+t: BT) -> Bool:
-  Bool.not(Bool.or(are_items(t), is_cons(t)))
+  Bool.not(Bool.or(are_items(t), is_infix(t)))
 
 def bt_reads(t: BT) -> Bool:
   match t:
     case BVar{s}: is_bend_name(s)
     case BNat{s}: is_number(s)
     case BStr{s}: is_plain(s)
+    case BChar{s, c}: char_spelling(s, c)
     case BSucc{+x}: Bool.and(is_atom(x), bt_reads(x))
     case BCons{+h, _, _, +tl}: Bool.and(Bool.and(is_atom(h), bt_reads(h)), Bool.and(Bool.not(are_items(tl)), bt_reads(tl)))
+    case BAppend{+l, _, _, +r}: Bool.and(Bool.and(is_atom(l), bt_reads(l)), Bool.and(Bool.not(are_items(r)), bt_reads(r)))
+    case BParen{_, +x, _}: Bool.and(Bool.not(are_items(x)), bt_reads(x))
     case BCon{name, +args}: Bool.and(is_bend_name(name), Bool.and(are_items(args), bt_reads(args)))
     case BCall{+name, inst, +args}: Bool.and(Bool.and(is_bend_name(name), instance_reads(name, inst)), Bool.and(are_items(args), bt_reads(args)))
     case BList{+items}: Bool.and(are_items(items), bt_reads(items))
@@ -534,6 +561,11 @@ type LawNat is Data:
 
 # --- What src/laws.rt says ---
 
+# Ch represents literal values, never the domain of a target binder.
+def char_type() -> {El(real_ops(), Ch{}) == Char : Type}: {==}
+def char_source() -> {bend_type_of("Char") == Ch{} : Ty}: {==}
+def char_binder() -> {rt_type_of("ℕ") == Num{} : Ty}: {==}
+
 def law_digits(+s: String, ns: List<&2, LawNat>) -> Nat:
   match ns:
     case Nil{}: digits(s, 0n)
@@ -545,11 +577,20 @@ def eval_name(+ops: Ops, m: Maybe<&2, Val<Ty, El(ops)>>, +s: String, +xs: List<&
     case Some{v} Nil{}: k(v)
     case Some{_} _: k(bad(ops))
     case None{} +xs: call_name(ops, s, xs, k)
+# A decimal literal in a character slot must fit before conversion. Use
+# binary digits, not a unary chain of U32.inc for a large code point.
+def rt_char(-ops: Ops, t: T) -> Val<Ty, El(ops)>:
+  match t:
+    case Pa{x}: rt_char(ops, x)
+    case Nu{+s}: Bool.pick(Val<Ty, El(ops)>, is_char_code(Nu{s}), Val{Ch{}, B.char_from_bin(B.dec_to_bin(s))}, bad(ops))
+    case _: bad(ops)
+
 def eval_rt(+ops: Ops, t: T, +env: List<&2, Bind<Ty, El(ops)>>, +xs: List<&2, Val<Ty, El(ops)>>, k: Val<Ty, El(ops)> -> Type) -> Type:
   match t xs:
     case Nm{+s} +xs: eval_name(ops, look_env(Ty, El(ops), env, s), s, xs, k)
-    case Nu{s} Nil{}: k(mk_num(ops, law_digits(s, law_nats())))
-    case Ap{f, x} +xs: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, f, env, vx <> xs, k))
+    case Nu{+s} Nil{}: k(Bool.pick(Val<Ty, El(ops)>, direct_char(), rt_char(ops, Nu{s}), mk_num(ops, law_digits(s, law_nats()))))
+    case Ap{+f, +x} +xs: eval_rt(ops, x, env, Nil{}, vx =>
+      eval_rt(ops, f, env, Bool.pick(Val<Ty, El(ops)>, is_scon(f), rt_char(ops, x), vx) <> xs, k))
     case Pa{u} +xs: eval_rt(ops, u, env, xs, k)
     case Op{o, x, y} Nil{}: eval_rt(ops, x, env, Nil{}, vx => eval_rt(ops, y, env, Nil{}, vy => k(op_val(ops, o, vx, vy))))
     case _ _: k(bad(ops))
@@ -557,7 +598,7 @@ def eval_lit(+ops: Ops, t: T, +xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops
   match t xs:
     case Nm{s} xs: name_val(ops, s, xs)
     case Nu{s} Nil{}: mk_num(ops, digits(s, 0n))
-    case Ap{f, x} xs: eval_lit(ops, f, eval_lit(ops, x, Nil{}) <> xs)
+    case Ap{+f, +x} xs: eval_lit(ops, f, Bool.pick(Val<Ty, El(ops)>, is_scon(f), rt_char(ops, x), eval_lit(ops, x, Nil{})) <> xs)
     case Pa{u} xs: eval_lit(ops, u, xs)
     case Op{o, x, y} Nil{}: op_val(ops, o, eval_lit(ops, x, Nil{}), eval_lit(ops, y, Nil{}))
     case _ _: bad(ops)
@@ -752,10 +793,15 @@ def eval_bt(+ops: Ops, t: BT, +env: List<&2, Bind<Ty, El(ops)>>, +ts: List<&2, T
     case BVar{+s}: [Maybe.default(&2, Val<Ty, El(ops)>, look_env(Ty, El(ops), env, s), bad(ops))]
     case BNat{s}: [mk_num(ops, law_digits(s, law_nats()))]
     case BStr{s}: [bend_str(ops, s)]
+    case BChar{_, c}: [Val{Ch{}, c}]
     case BSucc{+x}: [bend_succ(ops, numeral(x), one_val(ops, eval_bt(ops, x, env, [Num{}])))]
     case BCons{h, _, _, tl}:
       +ty = expected(ts)
       [bend_ctr(ops, ty, "Con", [one_val(ops, eval_bt(ops, h, env, bend_fields(ty, "Con"))), one_val(ops, eval_bt(ops, tl, env, [ty]))])]
+    case BAppend{l, _, _, r}:
+      +params = bend_params("String.append")
+      [bend_call(ops, "String.append", [one_val(ops, eval_bt(ops, l, env, params)), one_val(ops, eval_bt(ops, r, env, List.tail(&2, Ty, params)))])]
+    case BParen{_, x, _}: eval_bt(ops, x, env, ts)
     case BCon{+name, args}:
       +ty = expected(ts)
       [bend_ctr(ops, ty, name, eval_bt(ops, args, env, bend_fields(ty, name)))]

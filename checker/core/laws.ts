@@ -1,3 +1,4 @@
+// not Bend: b2r's law reader proposes syntax trees and proof terms for laws_core.bend.
 import { copyFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseSpecs, type Claim, type Specs } from "../antt.ts";
@@ -444,16 +445,33 @@ class BendParser {
     const left = this.parseBtAtom();
     const save = this.i;
     const s1 = this.takeWs();
-    if (this.peek(2) === "<>") {
+    const op = this.peek(2);
+    if (op === "<>" || op === "++") {
       this.i += 2;
       const s2 = this.takeWs();
-      return { tag: "BCons", h: left, s1, s2, t: this.parseBt() };
+      return { tag: op === "<>" ? "BCons" : "BAppend", h: left, s1, s2, t: this.parseBt() };
     }
     this.i = save;
     return left;
   }
   parseBtAtom(): BT {
     const ch = this.peek();
+    if (ch === "(") {
+      this.i++;
+      const pre = this.takeWs();
+      const x = this.parseBt();
+      if (x.tag !== "BAppend") fallback("expected a grouped append");
+      const post = this.takeWs();
+      this.expect(")");
+      return { tag: "BParen", pre, x, post };
+    }
+    if (ch === "'") {
+      // Keep the spelling, not a host-decoded code unit. Only splice a complete literal.
+      const literal = /^'(?:[^'\\\r\n]|\\(?:['"\\nrt0]|u\{[0-9a-fA-F]{1,6}\}))'/u.exec(this.s.slice(this.i));
+      if (!literal) fallback(`unsupported Bend character at ${this.i}`);
+      this.i += literal[0].length;
+      return { tag: "BChar", s: literal[0] };
+    }
     if (ch === '"') {
       this.i++;
       const j = this.s.indexOf('"', this.i);
@@ -596,8 +614,10 @@ function showBt(t: BT): string {
     case "BVar": return t.s;
     case "BNat": return `${t.s}n`;
     case "BStr": return `"${t.s}"`;
+    case "BChar": return t.s;
     case "BSucc": return `1n+${showBt(t.x)}`;
-    case "BCons": return showBt(t.h) + showSep(t.s1) + "<>" + showSep(t.s2) + showBt(t.t);
+    case "BCons": case "BAppend": return showBt(t.h) + showSep(t.s1) + (t.tag === "BCons" ? "<>" : "++") + showSep(t.s2) + showBt(t.t);
+    case "BParen": return `(${showSep(t.pre)}${showBt(t.x)}${showSep(t.post)})`;
     case "BCon": return `${t.name}{${showBt(t.args)}}`;
     case "BCall": return `${t.name}(${showInstance(t.inst, showSep)}${showBt(t.args)})`;
     case "BList": return `[${showBt(t.items)}]`;
@@ -633,8 +653,10 @@ function showBendLaw(b: BendLaw): string {
 function emitBt(t: BT): string {
   switch (t.tag) {
     case "BVar": case "BNat": case "BStr": return `${t.tag}{${quote(t.s)}}`;
+    case "BChar": return `BChar{${quote(t.s.slice(1, -1))}, ${t.s}}`;
     case "BSucc": return `BSucc{${emitBt(t.x)}}`;
-    case "BCons": return `BCons{${emitBt(t.h)}, ${emitSep(t.s1)}, ${emitSep(t.s2)}, ${emitBt(t.t)}}`;
+    case "BCons": case "BAppend": return `${t.tag}{${emitBt(t.h)}, ${emitSep(t.s1)}, ${emitSep(t.s2)}, ${emitBt(t.t)}}`;
+    case "BParen": return `BParen{${emitSep(t.pre)}, ${emitBt(t.x)}, ${emitSep(t.post)}}`;
     case "BCon": return `BCon{${quote(t.name)}, ${emitBt(t.args)}}`;
     case "BCall": return `BCall{${quote(t.name)}, ${emitInstance(t.inst, emitSep)}, ${emitBt(t.args)}}`;
     case "BList": return `BList{${emitBt(t.items)}}`;
@@ -823,7 +845,10 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
   const annotations = new Set<string>();
   const claims = new Set<string>();
   let floatBinder = false;
+  let charLiteral = false;
+  let natLiteral = false;
   let usesGt = false;
+  let usesAppend = false;
   const checkQual = (s: string, data = false) => {
     for (const m of s.matchAll(/(?<![\w.])([A-Za-z_]\w*)\./g)) {
       if (data && imported.note(m[1] ?? "")) continue;
@@ -858,9 +883,14 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
         }
       }
       visitBt(t.args);
-    } else if (t.tag === "BSucc") visitBt(t.x);
-    else if (t.tag === "BCons") { visitBt(t.h); visitBt(t.t); }
-    else if (t.tag === "BCon") { checkQual(t.name, true); visitBt(t.args); }
+    } else if (t.tag === "BChar") charLiteral = true;
+    else if (t.tag === "BNat") natLiteral = true;
+    else if (t.tag === "BSucc" || t.tag === "BParen") visitBt(t.x);
+    else if (t.tag === "BCons" || t.tag === "BAppend") {
+      usesAppend ||= t.tag === "BAppend";
+      visitBt(t.h);
+      visitBt(t.t);
+    } else if (t.tag === "BCon") { checkQual(t.name, true); visitBt(t.args); }
     else if (t.tag === "BList") visitBt(t.items);
     else if (t.tag === "BTOne") visitBt(t.x);
     else if (t.tag === "BTMore") { visitBt(t.x); visitBt(t.rest); }
@@ -874,13 +904,16 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
   };
   const visitLaw = (b: BLaw) => {
     if (b.tag === "BLawEnd") visitProp(b.prop);
-    else if (b.tag === "BLawForVal") { checkQual(b.ty, true); annotations.add(b.ty); floatBinder ||= b.ty === "F32"; visitLaw(b.rest); }
+    else if (b.tag === "BLawForVal") {
+      if (b.ty === "Char") fallback("the law core reads ℕ as Nat, not Char");
+      checkQual(b.ty, true); annotations.add(b.ty); floatBinder ||= b.ty === "F32"; visitLaw(b.rest);
+    }
     else { visitProp(b.prop); visitLaw(b.rest); }
   };
   for (const t of trees) visitLaw(t.body);
   const floatInputOnly = floatBinder && claims.size === 1 && claims.has("Bool") && !pickTypes.has("F32") &&
     [...annotations].every(t => t === "F32" || t === "Bool" || t === "Nat");
-  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, floatInputOnly, constants, imported };
+  return { tplCalls: found, annotations, listCalls, pickTypes, usesGt, usesAppend, floatInputOnly, constants, imported, charLiteral, natLiteral };
 }
 
 // ===========================================================================
@@ -1043,7 +1076,7 @@ function buildLawsCoreSource(
       }
     }
   }
-  const { tplCalls, annotations, listCalls, pickTypes, usesGt, floatInputOnly, constants, imported } =
+  const { tplCalls, annotations, listCalls, pickTypes, usesGt, usesAppend, floatInputOnly, constants, imported, charLiteral, natLiteral } =
     collectBendUses(lawPairs.map(p => p.bend), catalog);
   for (const target of constants.targets.keys()) usedNames.add(target);
   for (const target of imported.targets.keys()) usedNames.add(target);
@@ -1055,6 +1088,7 @@ function buildLawsCoreSource(
     if (/^\+?(List|Maybe)</.test(ty)) spellings.set(ty, source.normalize(toK(ty), []));
   }
   for (const [name, fn] of catalog.functions) {
+    if (usesAppend && fn.key === "String.append") usedNames.add(name);
     const calls = listCalls.get(fn.key);
     if (!calls) continue;
     const instance = listInstance(fn);
@@ -1111,7 +1145,12 @@ function buildLawsCoreSource(
       for (const c of decl.c) for (const p of source.signature(c.T).params) if (live(p)) batchTypes.push(p.type);
     }
   }
+  // Outside SCon, ℕ has just one interpretation per table. Split mixed
+  // batches rather than turning a Nat literal, binder or field into a Char.
+  const directChar = charLiteral && batchTypes.includes("Char");
+  if (directChar && (natLiteral || batchTypes.some(t => /\bNat\b/.test(t)))) fallback("mixed Char and Nat law");
   for (const ty of batchTypes) {
+    if (directChar && ty === "Char") continue;
     if (/\b(Char|U32)\b/.test(ty)) fallback(`the law core reads ℕ as Nat, not ${ty}`);
   }
   const containers = containerTypes(catalog, batchTypes);
@@ -1127,6 +1166,7 @@ function buildLawsCoreSource(
   const tyByAntt = new Map<string, string>([["ℕ", "Num"], ["Bool", "Boo"]]);
   const types = new Map<string, TypeEntry>([
     ["Num", { code: "Num", antt: "ℕ", bend: "Nat", el: "Nat", realEl: "Nat", kind: "builtin" }],
+    ["Ch", { code: "Ch", antt: "ℕ", bend: "Char", el: "Char", realEl: "Char", kind: "builtin" }],
     ["Boo", { code: "Boo", antt: "Bool", bend: "Bool", el: "Bool", realEl: "Bool", kind: "builtin" }],
   ]);
   let textCode: string | undefined;
@@ -1259,7 +1299,7 @@ function buildLawsCoreSource(
         if (cname === "SNil") {
           ctrs.set(cname, { bname: "SNil", args: [], ret: code, kind: "plain" });
         } else if (cname === "SCon") {
-          ctrs.set(cname, { bname: "SCon", args: fcodes, ret: code, kind: "scon" });
+          ctrs.set(cname, { bname: "SCon", args: ["Ch", code], ret: code, kind: "scon" });
         }
       } else if (info.kind === "list") {
         const bname = fcodes.length === 0 ? "Nil" : "Con";
@@ -1392,8 +1432,9 @@ function buildLawsCoreSource(
       literals.set(anttName, { valStr: litText(anttName), rhs, tree: parseRtTerm(rhs) });
       continue;
     }
-    const acodes = argTs.map((t) => tyByAntt.get(t)!);
-    const rcode = tyByAntt.get(retT)!;
+    const slot = (t: string) => directChar && t === "ℕ" ? "Ch" : tyByAntt.get(t)!;
+    const acodes = argTs.map(slot);
+    const rcode = slot(retT);
     const bname = manifestDefs.get(anttName) ?? (helperDefs.has(anttName) ? anttName : undefined);
     if (!bname) fallback(`no Bend mapping for ${anttName}`);
     let bendKey: string;
@@ -1627,10 +1668,12 @@ function buildLawsCoreSource(
   );
   out.push(`def bad(-ops: Ops) -> Val<Ty, El(ops)>:\n  Val{Bad{}, Unit{}}\n`);
   out.push(`def mk_num(-ops: Ops, n: Nat) -> Val<Ty, El(ops)>:\n  Val{Num{}, n}\n`);
+  out.push(`def direct_char() -> Bool:\n  ${directChar ? "True" : "False"}{}\n`);
 
   // rt_type_of / bend_type_of (via trie)
   const rtTyEntries: [string, string][] = [];
   for (const c of codes) {
+    if (c === "Ch") continue; // Never reinterpret an ℕ binder as a character.
     const antt = types.get(c)!.antt;
     rtTyEntries.push([antt, `${c}{}`]);
     if (qualifiedTypes.has(`specs.${antt}`)) rtTyEntries.push([`specs.${antt}`, `${c}{}`]);
@@ -1679,9 +1722,7 @@ function buildLawsCoreSource(
   for (const [anttC, c] of ctrs) {
     if (c.kind === "proof_record") continue;
     const hname = `c_${anttC}`;
-    const body = c.kind === "scon"
-      ? `Val{${c.ret}{}, SCon{Char.from_u32(U32.from_nat(a0)), a1}}`
-      : `Val{${c.ret}{}, ${c.bname}{${fieldsS(c.args.length)}}}`;
+    const body = `Val{${c.ret}{}, ${c.bname}{${fieldsS(c.args.length)}}}`;
     out.push(`def ${hname}(-ops: Ops, xs: List<&2, Val<Ty, El(ops)>>) -> Val<Ty, El(ops)>:\n  match xs:\n    case ${listPat(c.args)}: ${body}\n    case _: bad(ops)\n`);
     addRtEntry(anttC, hname);
   }
@@ -2324,6 +2365,9 @@ def real_pick_${t.code}(b, x, y):
     if (!grouped) return [];
     const gs = new Set<number>();
     const addField = (fld: string) => { const loc = fieldLoc.get(fld); if (loc) gs.add(loc.g); };
+    const addFunction = (key: string) => {
+      for (const f of funcs.values()) if (f.bendKey === key || f.bendKey.startsWith(`${key}#`)) addField(f.field);
+    };
     const visitBt = (t: BT) => {
       if (t.tag === "BCall") {
         const key = t.name + (t.inst.tag === "Templates" ? t.inst.ts.map((x) => `~${x}`).join("") : "");
@@ -2332,10 +2376,15 @@ def real_pick_${t.code}(b, x, y):
         if (key === "Nat.is_gt") addField("p_ltb");
         if (t.inst.tag === "PickOf") for (const pick of picks) addField(`pick_${pick.code}`);
         for (const [, [bn, , , fn]] of Object.entries(ANTT_OPS)) if (bn === key) addField(fn);
-        for (const f of funcs.values()) if (f.bendKey === key || f.bendKey.startsWith(`${key}#`)) addField(f.field);
+        addFunction(key);
         visitBt(t.args);
       } else if (t.tag === "BSucc") { addField("o_add"); visitBt(t.x); }
-      else if (t.tag === "BCons") { visitBt(t.h); visitBt(t.t); }
+      else if (t.tag === "BParen") visitBt(t.x);
+      else if (t.tag === "BCons" || t.tag === "BAppend") {
+        if (t.tag === "BAppend") addFunction("String.append");
+        visitBt(t.h);
+        visitBt(t.t);
+      }
       else if (t.tag === "BCon") visitBt(t.args);
       else if (t.tag === "BList") visitBt(t.items);
       else if (t.tag === "BTOne") visitBt(t.x);

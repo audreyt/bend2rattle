@@ -251,8 +251,8 @@ AI agents wrote most of this project, directed by
 is right for every program. That is why [`checker/`](checker) reads each
 translation back without using the translator's code.
 
-With `--require-core` you trust the **3,105-line Bend core**, a table of names
-written for each program, 1,005 lines of TypeScript with all that they import
+With `--require-core` you trust the **3,151-line Bend core**, a table of names
+written for each program, 1,012 lines of TypeScript with all that they import
 and Bend's own checker. [The details](docs/roundtrip.md#what-is-trusted-now)
 explain each part, and `bun scripts/trusted-lines.ts` lists the files. For
 `F32` you also trust [a table](docs/roundtrip.md#f32) of what each operation
