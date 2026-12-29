@@ -67,7 +67,8 @@ def bound_var(t: T) -> String:
     case _: ""
 def bound_args(f: T, n: T) -> String:
   match f n:
-    case Ap{Nm{"leb"}, x} Nu{"4294967295"}: bound_var(law_unwrap(x))
+    case Ap{Nm{f}, x} Nu{max}:
+      Bool.pick(String, Bool.and(String.eq(f, "leb"), String.eq(max, "4294967295")), bound_var(law_unwrap(x)), "")
     case _ _: ""
 def bound_lhs(t: T, r: T) -> String:
   match t r:
@@ -176,20 +177,22 @@ type SpecPart is Data:
   SOther{line: String}
 
 # The binder refers to the pinned import, not a local ADT with the same name.
+def is_float_import(mod: String, alias: String) -> Bool:
+  Bool.and(String.eq(mod, "RattleIeee.Float"), String.eq(alias, "b2r_float"))
 def float_spec_import(ps: List<&2, SpecPart>) -> Bool:
   match ps:
     case Nil{}: False{}
-    case SImp{ImpUse{"RattleIeee.Float", "b2r_float"}} <> _: True{}
+    case SImp{ImpUse{mod, alias}} <> r: Bool.or(is_float_import(mod, alias), float_spec_import(r))
     case _ <> r: float_spec_import(r)
 def float_law_import(ps: List<&2, Part>) -> Bool:
   match ps:
     case Nil{}: False{}
-    case Uses{ImpUse{"RattleIeee.Float", "b2r_float"}} <> _: True{}
+    case Uses{ImpUse{mod, alias}} <> r: Bool.or(is_float_import(mod, alias), float_law_import(r))
     case _ <> r: float_law_import(r)
 def float_kernel_import(ks: List<&2, KItem>) -> Bool:
   match ks:
     case Nil{}: False{}
-    case KGhost{"RattleIeee.Float", "b2r_float"} <> _: True{}
+    case KGhost{mod, alias} <> r: Bool.or(is_float_import(mod, alias), float_kernel_import(r))
     case _ <> r: float_kernel_import(r)
 
 def show_spec_part(p: SpecPart) -> List<&2, String>:
@@ -1055,7 +1058,8 @@ def data_pr_ok(+ops: Ops, ds: List<&2, DataDecl>, +dname: String, +ty: Ty,
   data_pr_ok_go(ops, find_data_go(ds, dname), dname, ty, fold)
 def data_is_text_go(m: Maybe<&2, DataDecl>) -> Bool:
   match m:
-    case Some{DataDecl{_, Con{CtorDecl{"SNil", Nil{}, "Text"}, Con{CtorDecl{"SCon", Con{"ℕ", Con{"Text", Nil{}}}, "Text"}, Nil{}}}}}: True{}
+    case Some{DataDecl{_, Con{CtorDecl{nil, Nil{}, a}, Con{CtorDecl{cons, fs, b}, Nil{}}}}}:
+      Bool.and(str_list_eq([nil, a, cons, b], ["SNil", "Text", "SCon", "Text"]), str_list_eq(fs, ["ℕ", "Text"]))
     case _: False{}
 def data_is_text(ds: List<&2, DataDecl>) -> Bool:
   data_is_text_go(find_data_go(ds, "Text"))

@@ -259,14 +259,16 @@ def imported_names(imps: List<&2, Imp>) -> List<&2, String>:
     case Nil{}: Nil{}
     case ImpFrom{_, items} <> r: List.append(&2, String, items, imported_names(r))
     case ImpUse{_, alias} <> r: alias <> imported_names(r)
+# Match on the first character of a name and compare the rest. Bend splits a
+# literal pattern on every bit of every character, and copies the default row
+# into each branch, so a whole name is slow to load. A comparison with every
+# name in turn is slow to run, and a large specification asks at every node.
 def needs_import(s: String) -> Bool:
   match s:
-    case "bit_and": True{}
-    case "bit_or": True{}
-    case "bit_xor": True{}
-    case "zero": True{}
-    case "suc": True{}
-    case "text_eq": True{}
+    case SCon{'b', r}: str_in(r, ["it_and", "it_or", "it_xor"])
+    case SCon{'z', r}: String.eq(r, "ero")
+    case SCon{'s', r}: String.eq(r, "uc")
+    case SCon{'t', r}: String.eq(r, "ext_eq")
     case _: False{}
 def expr_ops_ok(t: T, +imp_names: List<&2, String>) -> Bool:
   match t:
@@ -444,13 +446,18 @@ def is_name_rest(s: String, +joint: Bool) -> Bool:
     case SCon{c, r}: name_step(name_char(c), joint, j => is_name_rest(r, j))
 # The first character must be a letter. Only the rest may contain
 # digits, underscores or joints.
-def is_name(s: String) -> Bool:
+def name_shape(s: String) -> Bool:
   match s:
     case SNil{}: False{}
-    case "let": False{}
-    case "in": False{}
-    case "elim": False{}
     case SCon{c, r}: name_step(alpha_char(c), True{}, j => is_name_rest(r, j))
+def is_keyword(s: String) -> Bool:
+  match s:
+    case SCon{'l', r}: String.eq(r, "et")
+    case SCon{'i', r}: String.eq(r, "n")
+    case SCon{'e', r}: String.eq(r, "lim")
+    case _: False{}
+def is_name(+s: String) -> Bool:
+  Bool.and(Bool.not(is_keyword(s)), name_shape(s))
 def is_type(+s: String) -> Bool:
   Bool.or(str_in(s, ["ℕ", "List ℕ"]), is_name(s))
 def level(+o: String) -> Nat:

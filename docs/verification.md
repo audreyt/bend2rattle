@@ -357,8 +357,8 @@ or discrete GPUs for this release.
   merged into the generator) and 2 hit stack limits while passing
   `--check-only`.
 * Trusted lines counted by `scripts/trusted-lines.ts --check` rose from
-  3,105 to 3,303 lines of Bend (+198, 8 files) and from 1,005 to 1,019
-  lines of TypeScript (+14, 6 files), 4,322 lines total.
+  3,105 to 3,312 lines of Bend (+207, 8 files) and from 1,005 to 1,019
+  lines of TypeScript (+14, 6 files), 4,331 lines total.
 
 **0.6.0 (2026-12-28).** The desktop measurements below used a shared
 x86-64 Linux machine, Core Ultra 9 285K and Bun 1.4.4. We did not test

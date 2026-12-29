@@ -242,17 +242,15 @@ def rust_names(ks: List<&2, KItem>) -> List<&2, String>:
     case KLaw{_, rust, _, _} <> r: rust <> rust_names(r)
     case _ <> r: rust_names(r)
 # Ghost models can only follow the Rust imports, in the writer's order.
-def ghost_rank(alias: String) -> Nat:
-  match alias:
-    case "b2r_arith": 1n
-    case "b2r_bits": 2n
-    case "b2r_compare": 3n
-    case "b2r_convert": 4n
-    case "b2r_float": 5n
-    case "b2r_integer": 6n
-    case "b2r_numbers": 7n
-    case "b2r_core": 8n
-    case _: 0n
+def ghost_rank(+alias: String) -> Nat:
+  Bool.pick(Nat, String.eq(alias, "b2r_arith"), 1n,
+  Bool.pick(Nat, String.eq(alias, "b2r_bits"), 2n,
+  Bool.pick(Nat, String.eq(alias, "b2r_compare"), 3n,
+  Bool.pick(Nat, String.eq(alias, "b2r_convert"), 4n,
+  Bool.pick(Nat, String.eq(alias, "b2r_float"), 5n,
+  Bool.pick(Nat, String.eq(alias, "b2r_integer"), 6n,
+  Bool.pick(Nat, String.eq(alias, "b2r_numbers"), 7n,
+  Bool.pick(Nat, String.eq(alias, "b2r_core"), 8n, 0n))))))))
 def ghost_order_ok(ks: List<&2, KItem>, +last: Nat, +header: Bool) -> Bool:
   match ks:
     case Nil{}: True{}

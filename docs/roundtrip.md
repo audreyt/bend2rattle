@@ -168,16 +168,16 @@ reader, nor the proofs that the generators write. You trust:
 
 | Component | Lines | Role |
 | --- | ---: | --- |
-| `checker/core/syntax.bend` | 530 | Whole-file `SpecFile` AST, exact printer, pinned imports, constructor/head checks, AnTT readability |
+| `checker/core/syntax.bend` | 537 | Whole-file `SpecFile` AST, exact printer, pinned imports, constructor/head checks, AnTT readability |
 | `checker/core/meaning.bend` | 132 | Strict operational semantics, fail-closed `decided` patterns, lazy dispatch |
 | `checker/core/bin_spec.bend` | 184 | What each operation on binary numbers means, as a law about `Nat`. Bend proves these laws, so the count leaves the proofs out |
 | `checker/core/ranges.bend` | 345 | Numbers below `2^32` and words of the right width wherever the table decodes one |
 | `checker/core/guards.bend` | 442 | What a `_fits` guard may ask for, and where it may be false |
-| `checker/core/contracts.bend` | 383 | `src/kernel.rt` in full: each type with its model, each function with its contract, and Rust types against the range table |
+| `checker/core/contracts.bend` | 381 | `src/kernel.rt` in full: each type with its model, each function with its contract, and Rust types against the range table |
 | `checker/core/f32.bend` | 211 | The table of the F32 operations (excluding `F32.bits`), used only if a file has floats |
-| **Spec core subtotal** | **2,227** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
-| `checker/core/laws_core.bend` | 1,076 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
-| **Total trusted Bend core** | **3,303** | **All eight trusted `.bend` modules** |
+| **Spec core subtotal** | **2,232** | **Zero `@unsafe`, zero `sorry`, zero axioms, zero holes** |
+| `checker/core/laws_core.bend` | 1,080 | Laws around the terms of `syntax.bend`, the terms of `LAWS.bend`, `pub data` of `specs/Lib.antt`, ADT isomorphisms, domain conditions and what both sides say |
+| **Total trusted Bend core** | **3,312** | **All eight trusted `.bend` modules** |
 | Per-crate table | generated | Maps spec names to Bend definitions. Bend typechecks every entry against the original module, and the kind of each number in it. The rest you have to trust; see the next paragraph |
 | `checker/crate.ts` | 309 | Checks `src/lib.rt`, `BUILD.bazel`, the set of laws, their actual headers, the limits on what they say, and required theorems in `LawsCore.bend` |
 | `checker/book.ts` | 419 | Runs the pinned Bend compiler, checks the copies of the original modules, and refuses `@unsafe`, foreign, or incomplete definitions in proof files |
@@ -749,7 +749,7 @@ the two, we use the fact that exhaustive equations with terminating
 recursion have one solution. AnTT checks termination of the definitions.
 The comparison applies where the target preconditions hold.
 
-For crates checked by the Bend core (`core`), trust the 3,303-line Bend core
+For crates checked by the Bend core (`core`), trust the 3,312-line Bend core
 (`syntax.bend`, `meaning.bend`, `bin_spec.bend`, `ranges.bend`, `f32.bend`,
 `guards.bend`, `contracts.bend`, `laws_core.bend`), the per-crate table of names, `checker/crate.ts`,
 and `checker/book.ts` (1,019 lines with their imports). For crates that fall
