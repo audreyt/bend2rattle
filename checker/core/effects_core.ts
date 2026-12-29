@@ -45,12 +45,15 @@ import { fileReplies, opaqueSlots } from "./file_replies.ts";
 import { fileRows } from "./effects_file_rows.ts";
 import { planNatJoin } from "./io_join.ts";
 import { drawReplies } from "./draw_replies.ts";
+import { foldStep } from "./fold_step.ts";
 import { viewStep } from "./view_step.ts";
 import { linkGuardCases, linkLaws, nextLink, type NextLink } from "./next_link.ts";
 import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { decodedArguments, wholeProjections, type Callee } from "./decoded.ts";
 import { storedMatchLink } from "./stored_match.ts";
+import { storedBind, storedCalls, storedCases, storedProofs } from "./stored_bind.ts";
 import { callbackListProof } from "./callback_list.ts";
+import { applicationProofs } from "./array_application.ts";
 import { arrayClosure, arrayDecoders, arrayMeaning, captureAddition, type ArrayClosure } from "./array_closure.ts";
 import { foreignSum, foreignSumSource, sumDecoder, sumProofs, type ForeignSum, type ForeignTrace } from "./foreign_sum.ts";
 import { localReentry, storedSuccessorArm } from "./callback_resumes.ts";
@@ -629,7 +632,7 @@ interface CtorEntry {
 
 export interface StepActionMeta {
   ctorAnTT: string;
-  kind: "emit" | "halt" | "exit" | "continue" | "join" | "call_handle" | "io_effect";
+  kind: "emit" | "halt" | "exit" | "continue" | "stored" | "join" | "call_handle" | "io_effect";
   stepAnTT: string;
   fieldAnTTs: string[];
   // For io_effect:
@@ -854,6 +857,10 @@ function resolveStepConstructor(
   }).sort((a, b) => b.prefix.length - a.prefix.length);
 
   const effect = effects[0];
+  if (!effect && !hint && stepAnTT === "StepUnit" && ctorAnTT === "ContinueUnitInUnit2" &&
+      fieldAnTTs.join() === "Unit,AfterUnitInUnit" && typeByAnTT.get("AfterUnitInUnit")?.kind === "after") {
+    return { ctorAnTT, kind: "stored", stepAnTT, fieldAnTTs, afterAnTT: "AfterUnitInUnit" };
+  }
   if (!effect && !hint && ctorAnTT === `ContinueBoolIn${resSuffix}` && fieldAnTTs.length === 2 &&
       fieldAnTTs[0] === "Bool" && fieldAnTTs[1] === `AfterBoolIn${resSuffix}`) {
     return { ctorAnTT, kind: "join", stepAnTT, fieldAnTTs, afterAnTT: fieldAnTTs[1] };
@@ -2058,6 +2065,7 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
 // ---------------------------------------------------------------------------
 
 export interface CrateModel {
+  readonly stored?: ReturnType<typeof storedBind>;
   readonly loopJoin?: ReturnType<typeof recursiveJoin>;
   directJoin?: ReturnType<typeof planNatJoin>;
   spawnJoin?: NonNullable<ReturnType<typeof spawnJoinPlan>> & { linked: boolean };
@@ -2065,6 +2073,7 @@ export interface CrateModel {
   readonly windowReply?: AfterMeta;
   readonly draw?: ReturnType<typeof drawReplies>;
   readonly view?: ReturnType<typeof viewStep>;
+  readonly fold?: ReturnType<typeof foldStep>;
   readonly passiveRecord?: string;
   readonly arrayAdder?: ArrayClosure;
   foreignSum?: ForeignSum;
@@ -3087,7 +3096,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       af.inlineOnlyReason ??= reason;
     }
     if (
-      resBend === "U32" &&
+      resBend === "U32" && arrayAdder?.application?.add.def.name !== anttName &&
       (fn.callee === "U32.div" || fn.callee === "U32.mod" ||
         (defsByName.get(anttName)?.eqs.some((eq) => eq.rawR.includes(" / ") || eq.rawR.includes(" % ")) ?? false))
     ) {
@@ -3114,6 +3123,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   // (detected before Bend checking so honest unsupported crates fall back cleanly while
   // supported crates still fail closed on any mutation).
   const callback = callbackFrames(catalog, { steps, frames, afters, closures, fns, defsByName });
+  const stored = storedBind(catalog, { steps, frames, afters, closures, fns, defsByName, typeByAnTT, usesBig });
   for (const fr of frames.values()) {
     const st = steps.get(fr.stepAnTT);
     if (!st || (!st.isIO && !callback)) throw new FallbackReason(`pure recursive Frames (${fr.framesAnTT})`);
@@ -3157,6 +3167,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     [...closures.values()].some((cl) => io(cl.retBend) !== undefined);
   let passiveRecord: string | undefined;
   let view: ReturnType<typeof viewStep>;
+  let fold: ReturnType<typeof foldStep>;
   let draw: ReturnType<typeof drawReplies>;
   let windowReply: AfterMeta | undefined;
   let windowProofs: string[] = [];
@@ -3183,11 +3194,15 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     }
     passiveRecord = t.antt;
   } else if (ui && hasApp) {
-    // App.step needs both the source link and the four-role reply plan.
-    // A partial match must not fall through to a standalone Window proof.
-    if (!frames.size) view = viewStep({ fns, steps, afters, typeByCode, typeByAnTT }, catalog.source);
-    if (view) draw = drawReplies({ steps, afters, closures, typeByAnTT }, view);
-    if (!draw) throw new FallbackReason("App/Window multi-step UI continuation");
+    // App.fold starts at tick, not at view. Neither protocol may use a
+    // partial match or fall through to a standalone Window proof.
+    if (!frames.size) {
+      const app = { fns, steps, afters, closures, typeByCode, typeByAnTT };
+      view = viewStep(app, catalog.source);
+      if (view) draw = drawReplies(app, view);
+      else fold = foldStep(app, catalog.source);
+    }
+    if (!draw && !fold) throw new FallbackReason("App/Window multi-step UI continuation");
   } else if (ui) {
     // Standalone draw, turn and direct App.next have three, two and one
     // After types respectively. Only the last uses windowStepProofs.
@@ -3211,6 +3226,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     if (fnByAnTT.has(d.name)) continue;
     const genOrigin = catalog.generated.get(d.name);
     if (genOrigin && /^(resume|apply|start)\./.test(genOrigin)) continue;
+    if (stored?.bind === d.name) continue;
     if (catalog.specs.guards.has(d.name)) {
       const m = /^(.+?)_fits(?:_here)*$/.exec(d.name);
       const target = m?.[1];
@@ -3307,7 +3323,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     steps.size > 0;
 
   const full: CrateModel = {
-    draw, view,
+    draw, view, fold, stored,
     ...(windowReply && { windowReply }),
     ...(passiveRecord && { passiveRecord }),
     ...(arrayAdder ? { arrayAdder } : {}),
@@ -4157,6 +4173,13 @@ function emitEffectsAndProofs(
   // One step for each continuation of the program: a program that prints five times goes through five of them.
   const continuations = [...model.afters.values()].reduce((n, af) => n + af.constructors.length, 0);
   const fuel = `${Math.max(4, continuations + model.thenHelpers.length + 3)}n`;
+  const literal = model.lits[0];
+  if (model.stored && (handleCtx.slots.length || opaqueAnsTypes.size ||
+      model.lits.length !== 1 || literal?.resAnTT !== "Text")) {
+    throw new FallbackReason("unsupported stored print frame");
+  }
+  const stored = model.stored && literal && storedProofs(model.stored, literal.valExpr, fuel);
+  if (stored) out.push(stored.evaluate);
   if (model.link && (handleCtx.slots.length !== 1 || handleCtx.slots[0]!.antt !== model.link.callback)) {
     throw new FallbackReason(`multiple handle slots for recursive link ${model.link.chain}`);
   }
@@ -4448,15 +4471,16 @@ function emitEffectsAndProofs(
   const frameAfters = new Set<string>();
   const joinReceive = model.directJoin?.receive ?? model.spawnJoin?.receive;
   const draw = model.draw;
+  const slots = (draw ?? model.fold)?.slots;
+  if (slots && (handleCtx.slots.length !== slots.length || new Set(slots).size !== slots.length ||
+      slots.some(t => handleCtx.byAnTT.get(t)?.length !== 1))) {
+    throw new FallbackReason("ambiguous frame or callback slot");
+  }
   if (draw) {
-    if (handleCtx.slots.length !== draw.slots.length || new Set(draw.slots).size !== draw.slots.length ||
-        draw.slots.some(t => handleCtx.byAnTT.get(t)?.length !== 1)) {
-      throw new FallbackReason("ambiguous frame or callback slot");
-    }
     useDecAfter.add(draw.shown.afterAnTT);
     useDecAfter.add(draw.next.afterAnTT);
   }
-  if (draw || model.windowReply || model.view) {
+  if (draw || model.windowReply || model.view || model.fold) {
     // A literal handle with id zero would otherwise decode to the very
     // same slot. Prove opacity for the window and all callbacks.
     out.push(opaqueSlots(model.types.flatMap(t => t.handleCtorAnTT ? [t.handleCtorAnTT] : [])));
@@ -4481,7 +4505,7 @@ function emitEffectsAndProofs(
     }
     // The folded view link supplies no reader coverage for downstream arms.
     // Each must have its own decoder and a proof against run.
-    if (model.windowReply || model.view || af.loopReply || af.destructuresAns ||
+    if (model.windowReply || model.view || af === model.fold?.after || af.loopReply || af.destructuresAns ||
         frameAfters.has(af.afterAnTT) || af === joinReceive || af === model.directJoin?.close ||
         af.constructors.some(c => successorArms.has(c.tag))) {
       useDecAfter.add(af.afterAnTT);
@@ -4574,7 +4598,7 @@ function emitEffectsAndProofs(
       let bodyExpr = af === joinReceive ? "IO.join.go(Nat, hv_0, b2r_ans)(Maybe<&1, Nat>, v => Emit{Some{v}})"
         : af === model.directJoin?.close ? "IO.pure(Nat, fv0)(Maybe<&1, Nat>, v => Emit{Some{v}})"
         : model.view?.after === af ? model.view.body
-        : model.replyCheck?.bodies.get(c.tag) ?? draw?.body(af) ?? null;
+        : model.fold?.bodies.get(c.tag) ?? model.replyCheck?.bodies.get(c.tag) ?? draw?.body(af) ?? null;
       const wantResTy = stepMeta.isIO ? `IO.OP<${stepMeta.resBend}>` : stepMeta.resBend;
       const pass = files?.pass(af);
       if (pass) {
@@ -4748,6 +4772,9 @@ function emitEffectsAndProofs(
         const hArgs = hParamNames();
         const call = hArgs.length ? `dec_${fm.framesAnTT}(fr, ${valDec}, ${hArgs.join(", ")})` : `dec_${fm.framesAnTT}(fr, ${valDec})`;
         casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{val, fr}}:\n      ${call}`);
+      } else if (act.kind === "stored") {
+        if (!stored || decAfterInfo.size) throw new FallbackReason(`unsupported stored resume ${act.ctorAnTT}`);
+        casesOut.push(stored.decoder);
       } else if (act.kind === "continue" && act.afterAnTT) {
         const entry = localReentry(model, act, fuel);
         if (decAfterInfo.has(act.afterAnTT) || hDecl.length ||
@@ -4957,6 +4984,10 @@ function emitEffectsAndProofs(
 
     // Deferred `Call_*` cases for functions returning this `Step*`!
     for (const fnName of deferredCallFns) {
+      if (model.stored?.bind === fnName) {
+        casesOut.push(`    case 1n+f Ok{TC_${fnName}{}, p}:\n      dec_${sm.stepAnTT}(f, stored_force(${fuel}, Ok{TC_${fnName}{}, p}))`);
+        continue;
+      }
       // 1. `*.then` generated helper returning this `Step*`
       const th = model.thenHelpers.find((h) => h.antt === fnName && h.retAnTT === sm.stepAnTT);
       if (th) {
@@ -5065,6 +5096,12 @@ function emitEffectsAndProofs(
 
     casesOut.push(`    case 1n+_ _:\n      ${failExpr}`);
     out.push(`def dec_${sm.stepAnTT}(${decParams}) -> ${retTy}:\n  match fuel v:\n${casesOut.join("\n")}\n`);
+  }
+
+  if (stored && model.stored) {
+    out.push(...stored.laws);
+    for (const arm of stored.arms) coveredArms.add(arm);
+    checked.push(model.stored.bind);
   }
 
   // --- F. Emit `dec_Val_*` for non-Step types containing handles or closures/IO ---
@@ -5639,7 +5676,7 @@ function emitEffectsAndProofs(
             ? `      %${roundTrip}(img) : {${substVar(lhs, "b2r_ans", "Tuple{s, img}")} == ${substVar(rhs, "b2r_ans", "Tuple{s, _}")} : ${retTy}}\n`
             : "";
           proof = `  match b2r_ans:\n    case Tuple{s, img}:\n${rewrite}      {==}`;
-        } else if ((af.destructuresAns || af === joinReceive || af === files?.open || af === model.windowReply || af === draw?.next) &&
+        } else if ((af.destructuresAns || af === model.fold?.after || af === joinReceive || af === files?.open || af === model.windowReply || af === draw?.next) &&
                    ansTi.kind === "std" && ansTi.variants.length > 0) {
           const ansCases: string[] = [];
           for (const av of ansTi.variants) {
@@ -6558,7 +6595,7 @@ function tableRanges(model: CrateModel, text: string, sf: SpecFileAst, adtFields
   }
   for (const c of model.closures.values()) {
     if (!c.dispatchDefName) continue;
-    if (model.callback) {
+    if (model.callback?.kind === "double") {
       out.push({ name: model.callback.apply, args: [FREE, WHOLE], ret: FREE },
         { name: model.callback.into, args: [FREE, WHOLE, FREE], ret: FREE });
       continue;
@@ -6566,6 +6603,7 @@ function tableRanges(model: CrateModel, text: string, sf: SpecFileAst, adtFields
     out.push({ name: c.dispatchDefName, args: [FREE, ...c.argAnTTs.map((a, i) => kind(codeOf(a), c.argBends[i] ?? ""))], ret: c.stepAnTT ? FREE : kind(codeOf(c.retAnTT), c.retBend) });
   }
   for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, kind(codeOf(a.ansAnTT), a.ansBend)], ret: FREE });
+  if (model.stored) out.push({ name: model.stored.bind, args: [FREE, FREE], ret: FREE });
   for (const h of model.thenHelpers) {
     out.push({ name: h.antt, args: h.argCodes.map((code, i) => kind(code, code === "Num" && projected(`MkCall_${h.antt}`, i) ? "Nat" : "U32")), ret: FREE });
   }
@@ -6713,10 +6751,11 @@ export async function checkEffectsCore(
     const knownLaws = new Map<string, BackLaw[]>();
     const successorArms = new Set<string>();
     const callees = calleesOf(model);
+    const app = model.view ?? model.fold;
     for (const f of model.fns) {
       try {
-        const laws = model.view?.entry === f.antt
-          ? parseEmittedLaws(model.view.link, f.antt)
+        const laws = app?.entry === f.antt
+          ? parseEmittedLaws(app.link, f.antt)
           : discoverFnLaws(catalog, model, f, usedByReader);
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
@@ -6756,7 +6795,9 @@ export async function checkEffectsCore(
             return await runWholeFileOnly(`a function value applied to the answer of another in ${f.antt}`);
           }
           const bound = decodedArguments(bl.right, callees).filter(a => a.bound.length);
-          if (bound.length) {
+          // A closed leaf maker has a separate raw capture equation and
+          // pointwise dispatch proof. No rewrite under its lambda is used.
+          if (bound.length && model.arrayAdder?.application?.make.def.name !== f.antt) {
             const [arg] = bound;
             const plan = arg && bound.length === 1 && arg.bound.length === 1 &&
               bl.right.slice(arg.from, arg.to).trim() === arg.bound[0] && planLoopReply(model, catalog, f);
@@ -6796,11 +6837,17 @@ export async function checkEffectsCore(
 
     // 4. Identify deferred calls (`TC_*` tags in `Ty`) and opaque `Ans_*` carriers.
     const deferredCallFns = new Set<string>();
+    if (model.stored) {
+      const { bind, start, pop, reply } = model.stored;
+      for (const name of [bind, start, pop, reply]) deferredCallFns.add(name);
+    }
     if (model.callback) {
-      // Both dispatchers have the same domain. Keep both as distinct machine
-      // transitions, even if a changed equation no longer calls one of them.
-      const { rec, apply, into, pop } = model.callback;
-      for (const name of [rec.antt, apply, into, pop]) deferredCallFns.add(name);
+      // Keep the expected transitions even if a changed equation drops one.
+      const { rec, into, pop } = model.callback;
+      deferredCallFns.add(rec.antt);
+      if (model.callback.kind === "double") deferredCallFns.add(model.callback.apply);
+      deferredCallFns.add(into);
+      deferredCallFns.add(pop);
     }
     for (const th of model.thenHelpers) if (calledNames.has(th.antt)) deferredCallFns.add(th.antt);
     for (const fm of model.frames.values()) if (calledNames.has(fm.resumeDefName)) deferredCallFns.add(fm.resumeDefName);
@@ -6823,7 +6870,7 @@ export async function checkEffectsCore(
       if (model.foreignSum?.after === af.afterAnTT) continue; // Arithmetic consumes both actual replies.
       const sm = model.steps.get(af.stepAnTT);
       if (!sm || !sm.isIO) continue;
-      if (af.destructuresAns) continue;
+      if (af.destructuresAns || af === model.fold?.after) continue;
       if (af.ansAnTT !== sm.resAnTT || af.ansBend !== sm.resBend) continue;
       // Only needed when `ansAnTT` is non-primitive (`ℕ`/`Bool` are already native) or `ansBend === "U32"` / `"Char"`,
       // and NEVER for handle types (which already have dedicated handle slots)!
@@ -6865,7 +6912,8 @@ export async function checkEffectsCore(
       const argCodes = model.fnByAnTT.get(fnName)?.argCodes
         ?? def.sig.slice(0, -1).map((a) => model.typeByAnTT.get(a)!.code);
       const flds = argCodes.map((c, i) => `a${i}: ${model.typeByCode.get(c)!.elType}`).join(", ");
-      tableLines.push(`type DCall_${fnName} is Data:\n  MkCall_${fnName}{${flds}}\n`);
+      const extra = model.stored?.bind === fnName ? storedCases : "";
+      tableLines.push(`type DCall_${fnName} is Data:\n  MkCall_${fnName}{${flds}}${extra}\n`);
       callRecords.push({ fnName, argCodes });
     }
 
@@ -6953,6 +7001,11 @@ type Val is Data:
     const preEmittedPureClosures = new Set<string>();
     const projections = proofProjections(model, source, calledNames);
     for (const cl of model.closures.values()) {
+      if (model.arrayAdder?.application?.outer === cl.antt) {
+        // Emitted alongside the leaf decoder, independent of declaration order.
+        preEmittedPureClosures.add(cl.antt);
+        continue;
+      }
       if (model.arrayAdder?.closure === cl.antt) {
         tableLines.push(arrayDecoders(model.arrayAdder));
         preEmittedPureClosures.add(cl.antt);
@@ -7283,7 +7336,10 @@ type Val is Data:
     for (const lit of model.lits) entry(lit.antt, "l", [], lit.resCode, lit.valExpr);
     for (const s of model.sizes) entry(s.antt, "s", [s.dataCode], "Num", `size_${s.dataName}(a0)`);
     for (const g of model.guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
-    for (const cr of callRecords) entry(cr.fnName, "k", cr.argCodes, `TC_${cr.fnName}`, `MkCall_${cr.fnName}{${fields(cr.argCodes.length)}}`);
+    for (const cr of callRecords) {
+      const extra = model.stored?.bind === cr.fnName ? storedCalls(model.stored) : [];
+      entry(cr.fnName, "k", cr.argCodes, `TC_${cr.fnName}`, `MkCall_${cr.fnName}{${fields(cr.argCodes.length)}}`, extra);
+    }
     for (const fe of fnEmitInfo) entry(fe.name, "f", fe.argCodes, fe.resultCode, fe.body, [], fe.when);
     for (const [name, [bend, argCodes, result]] of Object.entries(PRIM_FUNCTIONS)) {
       if (model.usesBig && argCodes.length === 2 && argCodes[0] === "Num" && argCodes[1] === "Num") {
@@ -7383,7 +7439,8 @@ type Val is Data:
 
     // 6. Assemble the unified single-tree proof file EffectsCore.bend!
     const eqRefs = new Set<string>([
-      ...(model.callback ? [model.callback.apply, model.callback.into] : []),
+      ...(model.stored ? [model.stored.bind] : []),
+      ...(model.callback?.kind === "double" ? [model.callback.apply, model.callback.into] : []),
       ...model.fns.map((f) => f.antt),
       ...model.lits.map((l) => l.antt),
       ...model.sizes.map((s) => s.antt),
@@ -7439,7 +7496,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
       maybeIOHelpers,
       mirrorLemmas.join("\n"),
       ...emitWholeFileProofs(sf, specText, eqRefs),
-      ...(model.view ? [model.view.link, model.view.request] : []),
+      ...(app ? [app.link, app.request] : []),
       ...projections.closedLinks,
       ...(partition ? segmentProofs(partition) : []),
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
@@ -7493,15 +7550,16 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
 
     // Emit effects decoders (`dec_Fn*`, `dec_IO*`, `dec_Frames*`, `dec_After*`, `dec_Step*`, `dec_Val_*`)
     // and meaning proofs for every function and dispatch!
-    // The two callback dispatchers must each prove both arms independently of reader hints.
-    const coveredArms = model.callback ? new Set<string>() : new Set<string>(usedByReader);
+    // Callback, closed array and stored bind proofs must cover their own arms without reader hints.
+    const application = model.arrayAdder?.application;
+    const coveredArms = model.callback || application || model.stored ? new Set<string>() : new Set<string>(usedByReader);
     const typedOut = model.types.filter((t) => t.kind === "std").flatMap(typedConstructors);
     try {
       out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
       const channelJoin = model.spawnJoin ?? model.directJoin;
       if (channelJoin) out.push(channelJoin.opacity);
-      if (model.callback) {
-        const proof = callbackProofs(model.callback);
+      const proof = model.callback ? callbackProofs(model.callback) : application && applicationProofs(application);
+      if (proof) {
         out.push(...proof.out);
         typedOut.push(...proof.types);
         for (const arm of proof.arms) coveredArms.add(arm);

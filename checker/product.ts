@@ -157,5 +157,7 @@ def ${id}(n):
   %${produce}(n) : {${observe}(${run}(n)) == ${finish}(_) : Nat}
   ${id}_apply(${run}(n))
 `;
-  return { text, used: new Set([def.name]), count: 3 };
+  // The core also needs the very same fold and observer as its table
+  // witnesses. Their equations against the parsed file are separate goals.
+  return { text, used: new Set([def.name]), count: 3, key, def, pair, run, next, observe, id };
 }

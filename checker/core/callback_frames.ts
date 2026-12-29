@@ -3,15 +3,19 @@ import type { Catalog } from "../catalog.ts";
 import type { CrateModel } from "./effects_core.ts";
 import { typed } from "./ranges.ts";
 import { quote } from "./spec_common.ts";
+import { callbackMap, mapProofs } from "./callback_map.ts";
 
-type Shape = Pick<CrateModel, "steps" | "frames" | "afters" | "closures" | "fns" | "defsByName">;
+export type CallbackShape = Pick<CrateModel, "steps" | "frames" | "afters" | "closures" | "fns" | "defsByName">;
 
-// One unary endomorphism, a self-capturing constructor, and a pending second
-// application. Distinguish the two dispatchers by signature, not file order.
-export function callbackFrames(catalog: Catalog, model: Shape) {
+export function callbackFrames(catalog: Catalog, model: CallbackShape) {
   const { steps, frames, afters, closures, fns, defsByName } = model;
   if (steps.size !== 1 || frames.size !== 1 || afters.size !== 1 || closures.size !== 1 ||
-      fns.length !== 2 || catalog.generated.size !== 4 || catalog.specs.guards.size) return;
+      catalog.specs.guards.size) return;
+  if (fns.length === 3) return callbackMap(catalog, model);
+
+  // One unary endomorphism, a self-capturing constructor, and a pending second
+  // application. Distinguish the two dispatchers by signature, not file order.
+  if (fns.length !== 2 || catalog.generated.size !== 4) return;
   const [step] = steps.values(), [frame] = frames.values(), [after] = afters.values(), [fn] = closures.values();
   if (!step || step.isIO || step.resAnTT !== "ℕ" || step.resBend !== "Nat" || !frame || !after ||
       !fn?.handleCtor || fn.isIO || fn.localCtors.length !== 1 || fn.argBends.join() !== "Nat" || fn.retBend !== "Nat") return;
@@ -59,7 +63,7 @@ def cb_shape(n, f, x):
   {==}
 `)) return;
   }
-  return { F, S, R, A, rec, entry, apply, into, pop, reply, handle: fn.handleCtor, wrap: wrap.tag,
+  return { kind: "double" as const, F, S, R, A, rec, entry, apply, into, pop, reply, handle: fn.handleCtor, wrap: wrap.tag,
     done: done.tag, more: more.tag, last: last.tag, push: push.tag, stackFirst: push.fieldAnTTs[0] === R,
     emit: emit.ctorAnTT, call: call.ctorAnTT };
 }
@@ -67,14 +71,15 @@ def cb_shape(n, f, x):
 type Machine = NonNullable<ReturnType<typeof callbackFrames>>;
 
 export function callbackProofs(m: Machine) {
-  const { F, S, R, A, rec, entry, apply, into, pop, reply, handle, wrap, done, more, last, push, emit, call } = m;
-  const pushed = `M_${push}{${m.stackFirst ? "r, p" : "p, r"}}`;
-  const args = ["Num", `T_${F}`, "Num"];
-  const dispatchArgs = [`T_${F}`, "Num"];
-  const signatures = new Map([
-    [rec.antt, args], [entry.antt, args], [apply, dispatchArgs], [into, [...dispatchArgs, `T_${R}`]],
-    [pop, [`T_${R}`, "Num"]], [reply, [`T_${A}`, "Num"]],
-  ]);
+  const { F, S, R, A, rec, entry, into, pop, reply, handle, more, last, push, emit, call } = m;
+  const item = m.kind === "map" ? `T_${m.L}` : "Num";
+  const dispatchArgs = [`T_${F}`, item];
+  const args = m.kind === "map" ? dispatchArgs : ["Num", ...dispatchArgs];
+  const signatures = new Map<string, string[]>([[rec.antt, args], [entry.antt, args]]);
+  if (m.kind === "double") signatures.set(m.apply, dispatchArgs);
+  signatures.set(into, [...dispatchArgs, `T_${R}`]);
+  signatures.set(pop, [`T_${R}`, item]);
+  signatures.set(reply, [`T_${A}`, "Num"]);
   const out: string[] = [];
   for (const [name, codes] of signatures) {
     const sig = `SigTy{[${codes.map(c => `${c}{}`).join(", ")}], T_${S}{}}`;
@@ -89,6 +94,18 @@ def def_eqs_${name}():
 `);
   }
 
+  const run = (name: string, ...values: string[]) => {
+    const codes = signatures.get(name);
+    if (!codes || codes.length !== values.length) throw new RangeError(`callback signature: ${name}`);
+    const vs = values.map((v, i) => `Ok{${codes[i]}{}, ${v}}`).reverse().join(", ");
+    return `run(d_${name}(), ${quote(name)}, [${vs}])`;
+  };
+  if (m.kind === "map") {
+    const proof = mapProofs(m, run);
+    return { ...proof, out: [...out, ...proof.out], checked: [...signatures.keys()] };
+  }
+  const { apply, wrap, done } = m;
+  const pushed = `M_${push}{${m.stackFirst ? "r, p" : "p, r"}}`;
   // Observe the result by equality with an arbitrary y. Only the mirror
   // data are copied. The callback environment and arguments to k are erased.
   const host = "-h: Nat -> Nat -> Nat";
@@ -128,12 +145,6 @@ def cb_observe(v: Val, ${host}, -y: Nat) -> Data:
     case _: Empty
 `);
 
-  const run = (name: string, ...values: string[]) => {
-    const codes = signatures.get(name);
-    if (!codes || codes.length !== values.length) throw new RangeError(`callback signature: ${name}`);
-    const vs = values.map((v, i) => `Ok{${codes[i]}{}, ${v}}`).reverse().join(", ");
-    return `run(d_${name}(), ${quote(name)}, [${vs}])`;
-  };
   const binders = [`  for ${host}`, "  for -y: Nat"].join("\n");
   const stack = `M_${R}`;
   const fn = `M_${F}`;

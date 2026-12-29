@@ -1,6 +1,6 @@
 // not Bend: exercise b2r's CLI and independent core checker against real translations.
 import { expect, onTestFinished, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compiler, Source } from "../book.ts";
@@ -76,3 +76,45 @@ test("App.next rejects an exit after the callback reply", async () => {
 `, "back_probe_2_reply");
   expect(reason).toMatch(/expected : Emit\{answer0\}.*observed : Exit\{1\}/s);
 }, 30_000);
+
+const fold = `import Base
+
+def probe(x0: App<Nat>, x1: List<&1, Event>, x2: Nat, x3: @_:Nat -> IO(Maybe<&1, Nat>)) -> IO(Maybe<&1, Nat>):
+  App.fold(Nat, x0, x1, x2, x3)
+`;
+
+test("App.fold proves tick, both Maybe branches and the independent final reply in strict read-back", async () => {
+  const { kernel, crate } = translate(fold, "--read-back", "--require-core");
+  const book = await new Source(engine, kernel).checkFile(join(crate, "roundtrip/Back.bend"));
+  const after = "AfterMaybeNatInMaybeNat";
+  for (const name of ["back_probe_1", "fold_tick", "fold_none", "fold_some", "fold_reply",
+    "file_handle_opaque", "mean_probe", ...[0, 1].map(i => `mean_resume_${after}_${after}${i}`)]) {
+    expect(book.tlds[name]?.$, name).toBe("Def");
+  }
+}, 30_000);
+
+// Mutate the actual equations, not the proposed proof. The first two
+// substitutions agree on empty events or equal state and handle numbers.
+for (const [fault, pattern, replacement, law] of [
+  ["drops events", /\(x1\) \(x2\)/, "(NilEvent) (x2)", "fold_tick"],
+  ["aliases the saved callback ID to the input state", /AfterMaybeNatInMaybeNat1 \(x3\)/,
+    "AfterMaybeNatInMaybeNat1 ((FnNatToIOMaybeNatHandle (x2)))", "fold_tick"],
+  ["calls rest on None", /NoneNat ↦ \(EmitMaybeNat \(NoneNat\)\)/,
+    "NoneNat ↦ (CallFnNatToIOMaybeNatMaybeNat (x3) (0) (AfterMaybeNatInMaybeNat0))", "fold_none"],
+  ["resets the Some payload", /\(b2r_local\d+\) \(AfterMaybeNatInMaybeNat0\)/,
+    "(0) (AfterMaybeNatInMaybeNat0)", "fold_some"],
+  ["discards the final reply", /EmitMaybeNat \(b2r_answer\)/, "EmitMaybeNat (NoneNat)", "fold_reply"],
+] as const) {
+  test(`App.fold rejects a translation that ${fault}`, async () => {
+    const { kernel, crate } = translate(fold);
+    const path = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const changed = spec.replace(pattern, replacement);
+    expect(changed).not.toBe(spec);
+    writeFileSync(path, changed);
+    const result = await checkEffectsCore(engine, kernel, crate);
+    expect(result.checked).toEqual([]);
+    expect(result.fallback).toEqual([]);
+    expect(result.errors).toEqual([{ name: "effects-core", reason: expect.stringContaining(law) }]);
+  }, 30_000);
+}

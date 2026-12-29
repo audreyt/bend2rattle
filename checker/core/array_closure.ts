@@ -3,6 +3,7 @@ import { expr } from "../antt.ts";
 import type { Catalog } from "../catalog.ts";
 import { reduce, select } from "../clauses.ts";
 import { arrow, live } from "../types.ts";
+import { arrayApplication } from "./array_application.ts";
 import { quote } from "./spec_common.ts";
 
 // A captured number is an arbitrary Bin in the mirror, NOT necessarily
@@ -22,6 +23,7 @@ def array_capture_add(x, n):
 `;
 
 export function arrayClosure(c: Catalog, dispatch: string) {
+  if (c.generated.size === 2) return arrayApplication(c, dispatch);
   if (c.generated.size !== 1 || !c.generated.get(dispatch)?.startsWith("apply.")) return;
   const apply = c.specs.defs.get(dispatch);
   const closure = apply?.types[0];
@@ -65,15 +67,21 @@ export function arrayClosure(c: Catalog, dispatch: string) {
   const tree = reduce(c, entry.args[0]);
   if (tree.head !== leaf.tag || !tree.args[0] || reduce(c, tree.args[0]).head !== capture) return;
   return { closure, capture, array, dispatch, walk: walk.def.name, caller: caller.def.name,
-    leaf: leaf.tag, node: node.tag };
+    leaf: leaf.tag, node: node.tag, application: undefined };
 }
 
 export type ArrayClosure = NonNullable<ReturnType<typeof arrayClosure>>;
 
-export function arrayDecoders({ closure, capture, array, leaf, node }: ArrayClosure) {
-  return `def dec_${closure}(f: M_${closure}) -> U32 -> U32:
+export function arrayDecoders({ closure, capture, array, leaf, node, application }: ArrayClosure) {
+  const body = application ? `${application.add.callee}(B.u32_from_bin(x), y)` : "U32.add(B.u32_from_bin(x), y)";
+  const outer = application ? `def dec_${application.outer}(f: M_${application.outer}) -> (U32 -> U32) -> U32:
   match f:
-    case M_${capture}{x}: y => U32.add(B.u32_from_bin(x), y)
+    case M_${application.invoke}{}: g => g(${application.k})
+
+` : "";
+  return `${outer}def dec_${closure}(f: M_${closure}) -> U32 -> U32:
+  match f:
+    case M_${capture}{x}: y => ${body}
 
 def dec_${array}(a: M_${array}) -> Array<(U32 -> U32)>:
   match a:

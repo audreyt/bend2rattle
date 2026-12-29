@@ -1027,7 +1027,7 @@ def probe(s: S) -> Maybe<&2, M(s)>:
   }
 });
 
-test("reads the ordered recursive product, not just its final sum", async () => {
+for (const by of ["core", "reader"] as const) test(`${by} reads the ordered recursive product, not just its final sum`, async () => {
   const { kernel, crate, cleanup } = await translateCrate(`import Base
 
 def Packed() -> Type:
@@ -1041,18 +1041,37 @@ def probe(n: Nat) -> Nat:
   build(n)(Nat, Nat.add)
 `);
   try {
+    const path = join(crate, "specs/Lib.antt");
+    const emitted = readFileSync(path, "utf8");
+    // Exercise the original reader separately on import-free equations.
+    // The core must check the entire, unchanged file including the imports.
+    const original = by === "core" ? emitted : emitted.replace(/^from .+\n/gm, "");
+    if (by === "reader") writeFileSync(path, original);
     const run = () => roundtrip(engine, kernel, crate);
     const honest = await run();
     expect(honest.unread).toEqual([]);
-    expect(honest).toMatchObject({ outside: [], checkedBy: { probe: "reader" }, equations: 3, confirmed: 3 });
+    expect(honest).toMatchObject({ outside: [], checkedBy: { probe: by }, equations: 3, confirmed: 3 });
     expect(honest.expanded).toContainEqual({ name: "K.build", reason: "uses covered by K.probe" });
+    if (by === "core") {
+      expect(honest.fallback).toBeUndefined();
+      // Keep the induction and spec intact but restart the table call at zero.
+      // The outer consumer must use the product at its actual argument.
+      const back = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8");
+      const stale = back.replace(/^def f_build_product\([^\n]*(?:\n +[^\n]*)+/m,
+        call => call.replace("back_probe_1_run(a0)", "back_probe_1_run(0n)"));
+      expect(stale).not.toBe(back);
+      const replay = join(crate, "roundtrip/StaleProduct.bend");
+      writeFileSync(replay, stale);
+      await expect(new Source(engine, kernel).checkFile(replay)).rejects.toThrow(/Location: mean_probe\b/);
+    }
 
     // pack(product(n)) == build(n) for all n. Swapping the seed preserves
     // the sum at *every* n, but breaks this law already at zero.
-    const path = join(crate, "specs/Lib.antt");
-    const original = readFileSync(path, "utf8");
     for (const [changed, law] of [
       [original.replace("TupleNatNat (1) (2)", "TupleNatNat (2) (1)"), "back_probe_1_product"],
+      // Swap the actual output fields, not their binder names. At n=2
+      // this gives (3,2) instead of (2,3), still with the same sum.
+      [original.replace(/^(build_product \(suc .+?↦ \(TupleNatNat )(\(\w+\)) (\(\(\(\w+\) \+ \(1\)\)\))/m, "$1$3 $2"), "back_probe_1_product"],
       // Rebind the ordered fields: (x, y) -> (x, 1+y) also preserves the sum.
       [original.replace(/^(build_product \(suc .+? \[ TupleNatNat )(\w+) (\w+) ↦/m, "$1$3 $2 ↦"), "back_probe_1_product"],
       [original.replace(/^(build_product \(suc .+? \+ )\(1\)/m, "$1(2)"), "back_probe_1_product"],
@@ -1062,8 +1081,9 @@ def probe(n: Nat) -> Nat:
       writeFileSync(path, changed);
       const bad = await run();
       expect(bad.confirmed).toBe(0);
-      expect(bad.unread.map((p) => p.name)).toEqual(expect.arrayContaining(["back_probe_1", "K.build", "build_product"]));
-      expect(bad.unread.find((p) => p.name === "back_probe_1")?.reason).toMatch(new RegExp(`Location: ${law}\\b`));
+      const failure = by === "core" ? "core" : "back_probe_1";
+      expect(bad.unread.map((p) => p.name)).toEqual(expect.arrayContaining([failure, "K.build", "build_product"]));
+      expect(bad.unread.find((p) => p.name === failure)?.reason).toMatch(new RegExp(`Location: ${law}\\b`));
     }
 
     // A product-shaped result alone cannot justify an induction on p.
@@ -1749,7 +1769,7 @@ def main() -> IO(Unit):
   }
 }, 30_000);
 
-test("stored IO forwards the original request and runs the caller's frame after its reply", async () => {
+for (const by of ["core", "reader"] as const) test(`${by}: stored IO forwards the original request and runs the caller's frame after its reply`, async () => {
   // For every s, probe(s)(Unit, Emit) = print(s, _ => print("done", Emit)).
   const { kernel, crate, cleanup } = await translateCrate(`import Base
 
@@ -1767,26 +1787,38 @@ def probe(s: String) -> IO(Unit):
   run(make(s))
 `);
   try {
+    const path = join(crate, "specs/Lib.antt");
+    const emitted = readFileSync(path, "utf8");
+    // Exercise the equation reader without imports, and the unmodified
+    // crate with every continuation proof in the core.
+    const spec = by === "core" ? emitted : emitted.replace(/^from .+\n/gm, "");
+    if (by === "reader") {
+      expect(spec).not.toBe(emitted);
+      writeFileSync(path, spec);
+    }
     const honest = await roundtrip(engine, kernel, crate);
     expect(honest.unread).toEqual([]);
     expect(honest.outside).toEqual([]);
     expect(honest.confirmed).toBe(honest.equations);
-    expect(honest.checkedBy?.probe).toBe("reader");
+    expect(honest.checkedBy).toEqual({ make: by, probe: by });
     expect(honest.expanded?.map((p) => p.name)).toContain("K.run");
 
-    const path = join(crate, "specs/Lib.antt");
-    const spec = readFileSync(path, "utf8");
-    for (const changed of [
-      spec.replace("SCon (100)", "SCon (101)"), // "done" -> "eone"
-      spec.replace(/IOPrintUnit \(\w+\) \(\(AfterUnitInUnit/, "IOPrintUnit (SNil) ((AfterUnitInUnit"),
+    for (const [changed, reason] of [
+      [spec.replace("SCon (100)", "SCon (101)"), /^Bend rejected back_probe_1_reply:/], // "done" -> "eone"
+      [spec.replace(/IOPrintUnit \(\w+\) \(\(AfterUnitInUnit/, "IOPrintUnit (SNil) ((AfterUnitInUnit"),
+        /^changed request IOPrintUnit in bind_UnitInUnit/],
       // Drop the caller stack on a forwarded Continue, even though this print never takes that arm.
-      spec.replace(/bind_UnitInUnit \(\((resume_FramesUnitInUnit \(\w+\) \(\w+\))\)\) \(\w+\)/, "$1"),
-    ]) {
+      [spec.replace(/bind_UnitInUnit \(\((resume_FramesUnitInUnit \(\w+\) \(\w+\))\)\) \(\w+\)/, "$1"),
+        /^changed forwarding in bind_UnitInUnit: resume for ContinueUnitInUnit/],
+    ] as const) {
       expect(changed).not.toBe(spec);
       writeFileSync(path, changed);
       const bad = await roundtrip(engine, kernel, crate);
-      expect(bad.unread.map((p) => p.name)).toContain("back_probe_1");
+      const blame = by === "core" ? "probe" : "back_probe_1";
+      expect(bad.unread.find(p => p.name === blame)?.reason).toMatch(reason);
       expect(bad.unread.map((p) => p.name)).toContain("K.run");
+      expect(bad.checkedBy?.probe).toBeUndefined();
+      if (by === "core") expect(bad.confirmed).toBe(0);
     }
   } finally {
     cleanup();

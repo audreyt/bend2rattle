@@ -51,8 +51,11 @@ import {
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { Guards } from "./guard_proofs.ts";
 import { mixedNat, predecessor } from "./spec_calls.ts";
+import { cellCases, cellDispatch, cellMeaning, cellProofs, cellTable, indexedCells } from "./spec_cells.ts";
 import { cycleField, cycleGuard, cycleMeaning, cycleTable, cycleVariants, fieldCycle, type FieldCycle } from "./spec_cycle.ts";
 import { fixedSpine, spineFields, spineMeaning, spineSignature, spineTable, spineVariants, type FixedSpine } from "./spec_fixed_spine.ts";
+import { binaryTree, treeField, treeGuard, treeMeaning, treeSignature, treeTable, type BinaryTree } from "./spec_binary_tree.ts";
+import { indexedMaybe, indexedMaybeMeaning, indexedMaybeSignature, indexedMaybeTable, type IndexedMaybe } from "./spec_indexed_maybe.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { specTypeScope } from "./spec_type_scope.ts";
 import { cycleConstructor, cycleModels } from "./spec_cycles.ts";
@@ -60,6 +63,7 @@ import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec
 import { binaryGuard, GUARD_LEMMAS, natArithmetic, type GuardExpr } from "./spec_guards.ts";
 import { binaryResult, smallChoices } from "./spec_numbers.ts";
 import { callbackGuardSplit, phantomInput, type PhantomInput } from "./spec_phantom.ts";
+import { recursiveProduct } from "./spec_product.ts";
 import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
 import { CaseHelpers, type CharMiss } from "./spec_char_patterns.ts";
 import { poolLink, u32Pool } from "./spec_list.ts";
@@ -268,7 +272,7 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
   return reject(`Bend rejected ${name}: ${why}`);
 }
 
-function discoverFnLaws(c: Catalog, name: string, fn: CatalogFn): BackLaw[] {
+function discoverFnLaws(c: Catalog, name: string, fn: CatalogFn, onFailure?: (law: string) => void): BackLaw[] {
   const blocks: string[] = [];
   const cycles = new Map<string, ReturnType<typeof obligation>>();
   let n = 0;
@@ -283,7 +287,10 @@ function discoverFnLaws(c: Catalog, name: string, fn: CatalogFn): BackLaw[] {
         blocks.push(discoverDirect(c, goal, row, lawName));
       } catch (err) {
         const tbl = table(c, goal, row.body, lawName);
-        if (!tbl) throw err;
+        if (!tbl) {
+          onFailure?.(lawName);
+          throw err;
+        }
         blocks.push(tbl.text);
       }
     }
@@ -437,7 +444,7 @@ export function isBendData(catalog: Catalog, rawType: string): boolean {
 
 interface TypeInfo {
   readonly cycleCtor?: string;
-  readonly indexedResult?: boolean;
+  readonly indexedResult?: "family" | "cells" | "maybe";
   code: string;
   antt: string;
   bend: string;
@@ -539,7 +546,14 @@ function encExpr(bendType: string, anttType: string, expr: string, typeByAnTT: M
   if (bendType === "Char") return `B.char_to_bin(${expr})`;
   const ti = typeByAnTT.get(anttType);
   if (!ti?.encName) return expr;
-  if (ti.indexedResult) return `${ti.encName}(${typeArgs(bendType)[0]}, ${expr})`;
+  if (ti.indexedResult) {
+    const family = ti.indexedResult === "maybe" ? typeArgs(bendType)[1] : bendType;
+    const indices = family ? typeArgs(family) : [];
+    if (indices.length !== (ti.indexedResult === "cells" ? 2 : 1) || indices.some(i => !i)) {
+      throw new FallbackReason(`missing source index in ${bendType}`);
+    }
+    return `${ti.encName}(${indices.join(", ")}, ${expr})`;
+  }
   if (ti.widthParam) {
     const w = extractWidthArg(bendType);
     if (!w) throw new FallbackReason(`cannot extract Word width from ${bendType}`);
@@ -1901,6 +1915,9 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   fields: ReturnType<typeof links>["adtFields"] | undefined): {
   cycle: FieldCycle | undefined;
   spine: FixedSpine | undefined;
+  tree: BinaryTree | undefined;
+  cells: ReturnType<typeof indexedCells>;
+  nested: IndexedMaybe | undefined;
   types: TypeInfo[];
   typeByAnTT: Map<string, TypeInfo>;
   typeByCode: Map<string, TypeInfo>;
@@ -1914,6 +1931,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   unpackName: string | null;
   packName: string | null;
 } {
+  const nested = fields && !products.size ? indexedMaybe(catalog, sf, fields) : undefined;
+  containerTypes(catalog, nested?.signatures ?? signatureTypes(catalog));
   if (catalog.generated.size > 0) {
     for (const first of catalog.generated.keys()) {
       const m = catalog.models.get(first);
@@ -2014,7 +2033,12 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
 
   const specTypes = [...catalog.specs.data.keys()].filter((t) => t !== "Bool" && t !== "ℕ");
   const mutualPair = sf.items.some(it => it.k === "IMutData" && it.ds.length === 2);
-  const spine = mutualPair && fields ? fixedSpine(catalog, specTypes, fields) : undefined;
+  const familyFields = products.size || nested ? undefined : fields;
+  const spine = mutualPair && familyFields ? fixedSpine(catalog, specTypes, familyFields) : undefined;
+  const tree = mutualPair && familyFields && !spine ? binaryTree(catalog, specTypes, familyFields) : undefined;
+  const indexed = spine ?? tree;
+  const cells = familyFields && !mutualPair && !litDefs.length && !sizeDefs.length && !chain
+    ? indexedCells(catalog, specTypes, familyFields) : undefined;
   for (const [anttType] of catalog.specs.data.entries()) {
     if (anttType === "Bool" || anttType === "ℕ") continue;
     if (isEffectStep(anttType) || anttType.startsWith("After") || anttType.startsWith("Frames")) {
@@ -2027,7 +2051,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
       continue;
     }
     // The pair is internal to the indexed encoding, not a source signature.
-    if (anttType !== spine?.inner && !catalog.byTarget.has(anttType)) {
+    if (anttType !== indexed?.inner && !catalog.byTarget.has(anttType)) {
       const schema = catalog.data.get(anttType);
       if (anttType === "Empty") {
         catalog.byTarget.set("Empty", "Empty");
@@ -2068,7 +2092,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   }
 
   const cycle = mutualPair ? fieldCycle(catalog, specTypes) : undefined;
-  const carriers = cycle ?? spine;
+  const carriers = cycle ?? indexed;
   const rawMeta = new Map<string, {
     readonly cycleCtor?: string;
     bend: string;
@@ -2083,14 +2107,25 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
   }>();
 
   for (const anttType of specTypes) {
-    if (carriers) {
-      // The two native carriers are declared together by cycleTable or spineTable.
-      // Neither is a representative *source* index.
+    if (cells?.target === anttType) {
+      // Like the fixed spine, the native Bin carrier is only a target type.
+      // Its consumer has a partial dispatch, never an index-free decoder.
       rawMeta.set(anttType, {
         bend: `M_${anttType}`, isData: true, isEmpty: false, hasHiddenOrProof: false,
         hasLossyField: false, widthParam: false, bendTemplate: null,
-        variants: spine ? spineVariants(catalog, anttType) : cycleVariants(catalog, anttType),
-        deps: new Set([anttType === carriers.outer ? carriers.inner : carriers.outer]),
+        variants: spineVariants(catalog, anttType), deps: new Set(),
+      });
+      continue;
+    }
+    // Only the pair shares a reciprocal edge. Cmp and the Maybe index stay ordinary ADTs.
+    const paired = carriers && (anttType === carriers.outer || anttType === carriers.inner);
+    if (paired || (nested && [nested.union, nested.one, nested.two].includes(anttType))) {
+      const variants = spine ? spineVariants(catalog, anttType) : cycleVariants(catalog, anttType);
+      rawMeta.set(anttType, {
+        bend: `M_${anttType}`, isData: true, isEmpty: false, hasHiddenOrProof: false,
+        hasLossyField: false, widthParam: false, bendTemplate: null, variants,
+        deps: new Set(paired ? [anttType === carriers.outer ? carriers.inner : carriers.outer]
+          : variants.flatMap(v => v.liveFieldAnTTs).filter(t => t !== "ℕ")),
       });
       continue;
     }
@@ -2276,12 +2311,14 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
         const fb = m.variants[0]!.liveFieldBends[i]!;
         return ft === "Word" || fb === "Bool" || fb === "Nat" || fb === "U32" || fb === "Char";
       });
+    const indexedResult = anttType === indexed?.outer ? "family" : anttType === cells?.target ? "cells"
+      : anttType === nested?.one ? "maybe" : undefined;
     const info: TypeInfo = {
       code, antt: anttType, bend: bendStr, elType, mirrored,
       canReify: canDec && !lossy && !m.widthParam,
       canReifyLossy: canDec && lossy && !m.widthParam,
-      indexedResult: anttType === spine?.outer,
-      encName: mirrored || anttType === spine?.outer ? "enc_" + anttType : null,
+      indexedResult,
+      encName: mirrored || indexedResult ? "enc_" + anttType : null,
       decName: canDec ? "dec_" + anttType : null,
       decEncName: canDec ? "dec_enc_" + anttType : null,
       widthParam: m.widthParam,
@@ -2337,18 +2374,19 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
   };
   const fns: FnEntry[] = [];
-  for (const [anttName, fn] of [...catalog.functions, ...products]) {
+  for (const [anttName, original] of [...catalog.functions, ...products]) {
+    const fn = nested && anttName === nested.carrier.def.name ? nested.carrier : original;
     const bound = fn.params.map((p) => p.name);
     const liveParams = fn.params.filter((p) => !p.erased && !p.proof && !fn.fixed.has(p.name));
     const liveParamTypes: string[] = [];
     for (const p of liveParams) {
-      const pt = normAlias(p.type, bound);
+      const pt = cells || (tree && typeRoot(p.type) === tree.family) ? p.type : normAlias(p.type, bound);
       const ex = mentionsExcludedType(pt);
       if (ex) throw new FallbackReason(`${ex} parameter in ${anttName}`);
       liveParamTypes.push(pt);
     }
-    // Normalizing the fixed index here would lose the depth in the outer Sigma.
-    const resBend = spine ? fn.result : normAlias(fn.result, bound);
+    // Keep the family application so encExpr receives the original indices in order.
+    const resBend = indexed || cells ? fn.result : normAlias(fn.result, bound);
     const rex = mentionsExcludedType(resBend);
     if (rex) throw new FallbackReason(`${rex} result in ${anttName}`);
     const argCodes = fn.def.types.slice(0, -1).map((t, i) => {
@@ -2365,7 +2403,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     if (!resCode) throw new FallbackReason(`unknown result type ${fn.def.types.at(-1)} in ${anttName}`);
     const resNoWordWidth = replaceFirstWordWidth(resBend, "0n") ?? resBend;
     let uniform: ReturnType<typeof uniformBool>;
-    if (!spine && fn.params.some((p) => !p.erased && !p.proof && new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resNoWordWidth))) {
+    if (!spine && anttName !== tree?.build && cells?.make !== fn && fn !== nested?.producer &&
+        fn.params.some((p) => !p.erased && !p.proof && new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resNoWordWidth))) {
       uniform = uniformBool(catalog, fn, typeByCode.get(argCodes[0]!));
       if (!uniform) throw new FallbackReason(`dependent result type (${resBend}) in ${anttName}`);
     }
@@ -2402,7 +2441,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     }
     fns.push({
       antt: anttName, bend: uniform?.name ?? fn.callee, uniform, prefix: fn.prefix, fixed: fn.fixed,
-      params: fn.params.map((p) => ({ ...p, type: normAlias(p.type, bound) })),
+      params: tree ? fn.params : fn.params.map((p) => ({ ...p, type: normAlias(p.type, bound) })),
       liveParamTypes, argCodes, resultBend: uniform ? "Bool" : resBend, resultCode: resCode,
       erasedWidthRec, ...(phantom && { phantom }),
     });
@@ -2453,7 +2492,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>,
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { cycle, spine, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
+  return { cycle, spine, tree, cells, nested, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
 }
 
 export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "variants">): string[] {
@@ -2535,7 +2574,7 @@ function tableRanges(
 }
 
 function renderTable(
-  { cycle, spine, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
+  { cycle, spine, tree, cells, nested, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
   calledNames: Set<string>,
   schemaMap: Map<string, Map<string, string[]>>,
   usesCharOrU32: boolean,
@@ -2547,6 +2586,9 @@ function renderTable(
   const mirrorLemmas: string[] = [];
   if (cycle) out.push(cycleTable(cycle));
   if (spine) out.push(spineTable(spine));
+  if (tree) out.push(treeTable(tree));
+  if (cells) out.push(cellTable(cells));
+  if (nested) out.push(indexedMaybeTable(nested));
 
   for (const info of types) {
     if (!info.mirrored) continue;
@@ -3169,6 +3211,7 @@ type Val is Data:
   Ok{t: Ty, v: El(t)}
   Bad{}
 `);
+  if (cells) out.push(cellDispatch(cells));
 
   // Structural size helpers for `b2r_size_*` (supports mutual sizes via a single tagged SizeKey).
   const sizeProofs: string[] = [];
@@ -3327,6 +3370,16 @@ type Val is Data:
   if (f32Src !== null) for (const [name, call] of f32Calls) fnCallTemplates.set(name, call);
   const fnEmitInfo: { f: FnEntry; canEmit: boolean; body: string }[] = [];
   for (const f of fns) {
+    if (tree?.count === f.antt) {
+      // Both ordinary and guard calls must use the same total extension.
+      fnCallTemplates.set(f.antt, { tpl: "tree_fold($0, $1, $2)", argCodes: f.argCodes, resCode: f.resultCode });
+      fnEmitInfo.push({ f, canEmit: true, body: "tree_fold(a0, a1, a2)" });
+      continue;
+    }
+    if (cells?.read.def.name === f.antt) {
+      fnEmitInfo.push({ f, canEmit: true, body: "cell_read(a0, a1, a2)" });
+      continue;
+    }
     if (f.uniform) out.push(f.uniform.proof);
     const freeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
     const canEmit =
@@ -3425,7 +3478,8 @@ type Val is Data:
   const names: [string, string][] = [];
   const entry = (name: string, prefix: string, argCodes: string[], result: string, body: string) => {
     if (usesBin && argCodes.some((c) => c === "Big" || c === "Num")) {
-      let expr = `match_nil(r${argCodes.length}, Ok{${result}{}, ${body}})`;
+      const value = prefix === "f" && cells?.read.def.name === name ? body : `Ok{${result}{}, ${body}}`;
+      let expr = `match_nil(r${argCodes.length}, ${value})`;
       for (let i = argCodes.length - 1; i >= 0; i--) {
         const inList = i === 0 ? "xs" : `r${i}`;
         expr = `with_${argCodes[i]!}(${inList}, +a${i} => r${i + 1} => ${expr})`;
@@ -3566,6 +3620,8 @@ function expandEncPattern(
   }
   const ti = typeByCode.get(code)!;
   if (!ti.encName) return trimmed;
+  // Guard patterns already bind native target carriers, including recursive children.
+  if (ti.indexedResult && bendType === ti.elType) return trimmed;
   const width = ti.widthParam ? extractWidthArg(bendType) : null;
   for (const v of ti.variants) {
     if (trimmed.startsWith(v.bend + "{") && trimmed.endsWith("}")) {
@@ -5567,17 +5623,18 @@ export async function checkSpecCore(
     // Keep the reader's catalog unchanged: it still expands the generated
     // call in the caller's back law. Only the core proves a separate meaning.
     const products = f32?.productParts(catalog) ?? new Map<string, CatalogFn>();
+    const fold = f32 || part?.omitted.size ? undefined : recursiveProduct(catalog, rows);
+    if (fold) products.set(fold.producer.def.name, fold.producer);
     let tableData: ReturnType<typeof buildTable>;
     try {
       if (!part?.omitted.size) bindWideAdds(catalog, rows);
-      containerTypes(catalog, signatureTypes(catalog));
       tableData = buildTable(catalog, read, calledNames, products, part?.omitted.size || f32 ? undefined : rows.adtFields);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
 
-    const { cycle, spine, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const { cycle, spine, tree, cells, nested, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
     const fns = tableData.fns.filter(f => !part?.omitted.has(f.antt));
 
     // 4. Discover Bend equations in-memory for each function.
@@ -5600,9 +5657,14 @@ export async function checkSpecCore(
     let columns: ReturnType<typeof wordColumns>;
     let largeWordTable: ReturnType<typeof wordTable>;
     for (const f of fns) {
-      const catFn = catalog.functions.get(f.antt) ?? products.get(f.antt)!;
+      // The two product meanings share a single induction. Neither the
+      // generated auxiliary nor its observer is a direct source equation.
+      if (fold) continue;
+      const catFn = nested && f.antt === nested.generic.def.name ? nested.generic : catalog.functions.get(f.antt) ?? products.get(f.antt)!;
+      let blame = f.antt;
       try {
-        const laws = discoverFnLaws(hints, f.antt, catFn);
+        // Preserve the failing source equation for indexed specializations.
+        const laws = discoverFnLaws(hints, f.antt, catFn, nested ? law => { blame = law; } : undefined);
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
@@ -5643,7 +5705,7 @@ export async function checkSpecCore(
         const msg = source.explain(e);
         if (/- expected : %/.test(msg)) return await runWholeFileOnly(`rewrite transport in ${f.antt}`);
         if (f32 && /F32\{/.test(msg)) return await runWholeFileOnly(TAKEN_APART);
-        errors.push({ name: f.antt, reason: msg });
+        errors.push({ name: blame, reason: msg });
         return { wholeFileChecked: false, checked, fallback, outside, errors };
       }
     }
@@ -5725,6 +5787,7 @@ export async function checkSpecCore(
     ];
     const out: string[] = [
       imports.join("\n") + "\n",
+      ...(fold ? [fold.text] : []),
       stripLeadingImportBase(syntaxSrc),
       tableText,
       meaningSrc,
@@ -5760,11 +5823,13 @@ export async function checkSpecCore(
     const datas = collectDatas(sf);
     if (cycle) out.push(cycleField(cycle));
     if (spine) out.push(spineFields(spine));
+    if (tree) out.push(treeField(tree));
+    if (cells) out.push(cellProofs(cells));
     if (datas.length) out.push(RULE, "# Datatype & constructor bijections against spec().", RULE);
     const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
     for (const d of datas) {
       const ti = typeByAnTT.get(d.name)!;
-      if (!spine) out.push(...typedConstructors(ti));
+      if (!spine && !cells && d.name !== tree?.outer) out.push(...typedConstructors(ti));
       out.push(
         `law data_count_${d.name}:\n  {data_ctor_count(spec(), ${quote(d.name)}) == Some{${d.ctors.length}n} : Maybe<&2, Nat>}\ndef data_count_${d.name}():\n  {==}\n`,
       );
@@ -5842,6 +5907,7 @@ export async function checkSpecCore(
     }
     const fnResCodes = new Map(fns.map((fn) => [fn.antt, fn.resultCode]));
     const litResCodes = new Map(lits.map((lit) => [lit.antt, lit.resCode]));
+    let foldEquations = 0;
 
     out.push(RULE, "# Signature ties and meaning proofs for every function, read from spec().", RULE);
     for (const f of fns) {
@@ -5861,8 +5927,14 @@ export async function checkSpecCore(
       const hasFreeHidden = f.params.some((p) => (p.erased || p.proof) && !f.fixed.has(p.name));
       const hasWidthParam =
         f.argCodes.some((ac) => typeByCode.get(ac)!.widthParam) || typeByCode.get(f.resultCode)!.widthParam;
-      if (spine) {
+      if (cells) {
+        out.push(`def sig_type_${f.antt}() -> cell_fn_type(sig_${f.antt}()):\n  r => c => x => ${f.bend}(r, c, x)\n`);
+      } else if (nested && f.antt === nested.producer.def.name) {
+        out.push(indexedMaybeSignature(nested));
+      } else if (spine) {
         out.push(spineSignature(spine, f.antt, f.bend));
+      } else if (tree && (f.antt === tree.build || f.antt === tree.count)) {
+        out.push(treeSignature(tree, f.antt));
       } else if (!hasFreeHidden && !hasWidthParam) {
         const pnames = f.argCodes.map((_, i) => `a${i}`);
         const lamHead = pnames.map((p) => `${p} => `).join("");
@@ -5925,7 +5997,7 @@ export async function checkSpecCore(
         });
       const useFastRun = canFastRun;
       const fnHasLargeNum = def.eqs.some((eq) => findLargeNumeral(eq.r, 9_999n) !== null);
-      const fnAllLaws = known.get(f.antt)!;
+      const fnAllLaws = fold ? [] : known.get(f.antt)!;
       const fnLawText = columns?.name === f.antt ? "" : fnAllLaws.map((b) => b.rawText).join("\n");
       const useValToBin =
         f.resultCode === "Big" ||
@@ -5958,16 +6030,46 @@ export async function checkSpecCore(
       const binderLines = meanParams
         .map((p) => {
           const liveErasedWidth = p.erased && p.type === "Nat" && hasWidthParam;
-          const mod = p.erased && !liveErasedWidth ? "-" : !p.proof && isBendData(catalog, p.type) ? "+" : "";
+          const treeArg = tree && typeRoot(p.type) === tree.family;
+          const mod = p.erased && !liveErasedWidth ? "-" : !p.proof && (treeArg || isBendData(catalog, p.type)) ? "+" : "";
           return `  for ${mod}${p.name}: ${p.type}\n`;
         })
         .join("");
       const rhsValExpr = `Ok{${outResCode}{}, ${wrapRes(`${f.bend}(${fullCallArgs.join(", ")})`)}}`;
       const meanHeader = `law mean_${f.antt}:\n${binderLines}  {${runExpr(liveMeanParams.map((p) => p.name))} == ${rhsValExpr} : Val}`;
 
-      if (spine) {
+      if (fold) {
         if (guarded.of(f.antt)) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
-        out.push(meanHeader, spineMeaning(spine, f.antt, f.bend));
+        out.push(fold.meaning(def, meanHeader));
+        foldEquations += def.eqs.length;
+        checked.push(f.antt);
+        continue;
+      }
+      if (tree && (f.antt === tree.build || f.antt === tree.count || f.antt === tree.entry)) {
+        out.push(treeMeaning(tree, f.antt, meanHeader));
+        if (guarded.of(f.antt)) {
+          if (f.antt !== tree.count) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
+          const xs = liveMeanParams.map(p => p.name);
+          out.push(guarded.show(f.antt, binderLines, xs, revArgsExpr(xs),
+            "  match a0:\n    case 0n: {==}\n    case 1n+p:\n      match a2:\n        case Tuple{x, y}: {==}"));
+        }
+        checked.push(f.antt);
+        continue;
+      }
+      if (cells) {
+        if (guarded.of(f.antt)) {
+          if (f.antt !== cells.read.def.name) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
+          const args = liveMeanParams.map(p => p.name);
+          out.push(guarded.show(f.antt, binderLines, args, revArgsExpr(args), cellCases(cells, "{==}", "{==}")));
+        }
+        out.push(meanHeader, cellMeaning(cells, f.antt));
+        checked.push(f.antt);
+        continue;
+      }
+      const indexedMeaning = nested ? indexedMaybeMeaning(nested, f.antt) : spine ? spineMeaning(spine, f.antt, f.bend) : undefined;
+      if (indexedMeaning) {
+        if (guarded.of(f.antt)) return await runWholeFileOnly(`the guard of ${f.antt} rules out an input`);
+        out.push(meanHeader, indexedMeaning);
         checked.push(f.antt);
         continue;
       }
@@ -6131,6 +6233,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
   {==}
 `;
       out.push(RULE, "# `_fits` guard proofs read directly from spec() using exact fits_u64.", RULE, guardCong, binaryGuards ? GUARD_LEMMAS : "", guardProofsText);
+      for (const g of guards) if (tree && g.target === tree.count) out.push(treeGuard(tree, g.antt));
       for (const g of guards) checked.push(g.antt);
     }
 
@@ -6147,7 +6250,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
     try {
       const book = await source.checkFile(proofFile);
       const attribution = part?.omitted.size ? verifiedSegment(part, catalog, { book, names: checked }) : { fallback };
-      const equations = [...known.values()].reduce((n, ls) => n + ls.length, 0);
+      const equations = [...known.values()].reduce((n, ls) => n + ls.length, foldEquations);
       return { wholeFileChecked: true, checked, ...attribution, outside, errors, equations, proofFile: ownedTmp ? undefined : proofFile };
     } catch (e) {
       if (message(e) === TOO_LARGE) return overflow();
