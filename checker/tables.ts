@@ -1,3 +1,4 @@
+// not Bend: b2r's AnTT table traversal and Bend proof emission.
 import type { Expr } from "./antt.ts";
 import type { Catalog } from "./catalog.ts";
 import { arms, bind, type obligation, possible, reduce, type Scope } from "./clauses.ts";
@@ -36,6 +37,31 @@ function row(c: Catalog, e: Expr, used: Set<string>) {
     const chars = sequence(c, key!, "String", used);
     if (chars) return { x: subject!.head, key: chars, body: body!, fallback: fallback!, successor: false, floatBits: false };
   }
+}
+
+// A high differing bit can expose billions of unary successors. Force just
+// the two heads in the *type*, so Bend starts a fresh rigid comparison on
+// their tails. The zero branches still demand the original equality.
+function compareNatHeads(law: string, lhs: string, rhs: string): string {
+  const tail = /^  for (\w+): Word\(0n\)$/m.exec(law)?.[1];
+  const proof = String.raw`
+  -view = {\{Zero: b => {Zero{} == b : Nat};
+             Succ: p => \{Zero: {Succ{p} == Zero{} : Nat}; Succ: q => {p == q : Nat}}} : Nat -> Nat -> Type}
+  lift = {\{Zero: b => h => h;
+            Succ: p => \{Zero: h => h; Succ: q => h => Equal.cong(Nat, Nat, n => Succ{n}, p, q, h)}}
+          : @a:Nat -> @b:Nat -> view(a, b) -> {a == b : Nat}}
+  lift(${lhs}, ${rhs}, {==})
+`;
+  // At full width the source may still test WNil (a missing exact key).
+  // Bend prints failures in strong normal form. First check a necessary
+  // projection bounded by Base's small Nat literal limit, then the full law.
+  const body = tail ? `
+  match ${tail}:
+    case WNil{}:
+      prefix = {{==} : {Nat.min(256n, ${lhs}) == Nat.min(256n, ${rhs}) : Nat}}
+${proof.slice(1).replace(/^  /gm, "      ")}` : proof;
+  return law.replace(/^  for (\w+): Word\(/m, "  for +$1: Word(")
+    .replace(/\n  \{==\}\n$/, () => body);
 }
 
 // Each path binds the fields left open by that pattern. For a second column
@@ -134,7 +160,14 @@ export function table(c: Catalog, goal: ReturnType<typeof obligation>, body: Exp
     for (let attempt = 0; ; attempt++) {
       const reader = new Reader(c, attempt);
       const rhs = reader.read(e, goal.type, scope);
-      const law = goal.law(`${name}_row${laws.length + 1}`, rhs, lhs, env);
+      const direct = goal.law(`${name}_row${laws.length + 1}`, rhs, lhs, env);
+      const field = scope.get(e.head);
+      // Only a direct widening with a known set bit exposes a successor.
+      // An all-zero prefix with a free tail can still be neutral.
+      const law = goal.type === "Nat" && !e.args.length && field?.inline && field.type === "U32" &&
+        field.text.startsWith("U32{WCon{") && field.text.includes("True{}") &&
+        env.size === 1 && lhs.includes(field.text)
+        ? compareNatHeads(direct, lhs, rhs) : direct;
       const error = c.source.tryLaw(law);
       if (!error) {
         for (const h of reader.used) used.add(h);

@@ -1,3 +1,4 @@
+// not Bend: b2r's test harness emits crates and mutates the inputs to the Bend checker.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -131,6 +132,68 @@ def keep_list(items: List<&2, Nat>) -> List<&2, Nat> & Nat:
     expect(bad.errors[0]?.reason).toMatch(/Bend rejected back_tag_0_1:.*expected : \(items, 3n\).*observed : \(items, 4n\)/s);
   });
 });
+
+test("core rules out a recursive payload but still checks the inhabited None equation", async () => {
+  const kernel = `import Base
+
+type Endless is Data:
+  Again{next: Endless}
+def probe(m: Maybe<&2, Endless>) -> Nat:
+  match m:
+    case None{}:
+      7n
+    case Some{Again{e}}:
+      8n
+`;
+  await withInlineCrate("disjunction", kernel, async (dir, path) => {
+    const { roundtrip } = await import("../roundtrip.ts");
+    const honest = await roundtrip(engine, path, dir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.checkedBy).toEqual({ probe: "core" });
+    expect(honest.equations).toBe(2);
+    expect(honest.confirmed).toBe(2);
+
+    // Specialize the exported theorem at a concrete, inhabited input.
+    const back = join(dir, "roundtrip/Back.bend");
+    const replay = join(dir, "roundtrip/Reachable.bend");
+    writeFileSync(replay, readFileSync(back, "utf8") + `
+law reachable_none:
+  {run(d_probe(), "probe", [Ok{T_MaybeEndless{}, enc_MaybeEndless(None{})}]) == Ok{Num{}, 7n} : Val}
+def reachable_none():
+  mean_probe(None{})
+`);
+    await new Source(engine, path).checkFile(replay);
+
+    const file = join(dir, "specs/Lib.antt");
+    const spec = readFileSync(file, "utf8");
+    const changed = spec.replace(/\b7\b/, "8");
+    expect(changed).not.toBe(spec);
+    writeFileSync(file, changed);
+    const wrong = await roundtrip(engine, path, dir);
+    expect(wrong.confirmed).toBe(0);
+    expect(wrong.unread[0]?.reason).toMatch(/Bend rejected back_probe_\d+:.*7n.*8n/s);
+    writeFileSync(file, spec);
+
+    // A nullary model alone would also match an inhabited, zero-field Rust struct.
+    const rt = join(dir, "src/kernel.rt");
+    const original = readFileSync(rt, "utf8");
+    const forged = original.replace("    pub never: Infallible,\n", "").replace("λ never. specs.EndlessNever", "specs.EndlessNever");
+    expect(forged).not.toBe(original);
+    writeFileSync(rt, forged);
+    const forgedModel = await roundtrip(engine, path, dir);
+    expect(forgedModel.confirmed).toBe(0);
+    expect(forgedModel.unread[0]?.reason).toContain("cycle_model_Endless");
+    writeFileSync(rt, original);
+
+    // The original target is no evidence of emptiness if the source has a base case.
+    writeFileSync(path, kernel.replace("  Again{", "  Stop{}\n  Again{")
+      .replace("    case Some{", "    case Some{Stop{}}: 9n\n    case Some{"));
+    const inhabited = await roundtrip(engine, path, dir);
+    expect(inhabited.checkedBy?.probe).toBeUndefined();
+    expect(inhabited.unread[0]?.reason).toMatch(/datatype shape K\.Endless/);
+  });
+}, 30_000);
 
 test("checks transfer example (whole file, mirrors, functions, _fits guards)", async () => {
   await withExample("transfer", "examples/transfer/kernel.bend", "examples/transfer/LAWS.bend", async (dir, k, l) => {
@@ -644,6 +707,70 @@ def edge_u32(x: U32) -> U32:
   },
   30_000,
 );
+
+test("core proves overlapping word defaults and refuses changed priority or a lost binder", async () => {
+  // For every x,y, the encoded result of the actual AnTT equation must equal
+  // the original: (1,2) wins first, and a double miss returns x, not y.
+  const kernel = `import Base
+
+def probe(x: U32, y: U32) -> U32:
+  match x y:
+    case 1 2: 5
+    case _ 2: 6
+    case 1 _: 7
+    case a _: a
+`;
+  await withInlineCrate("word_defaults", kernel, async (dir, path, workDir) => {
+    const specPath = join(dir, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    const honest = await checkSpecCore(engine, path, dir, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toContain("probe");
+    expect(honest.equations).toBe(33 * 33);
+
+    const changed = spec.replace("(5)", "(6)");
+    expect(changed).not.toBe(spec);
+    writeFileSync(specPath, changed);
+    const bad = await checkSpecCore(engine, path, dir);
+    expect(bad.checked).not.toContain("probe");
+    expect(bad.errors[0]?.reason).toContain("Bend rejected literal case");
+
+    // Replay the proof without discovery. The same translation is wrong
+    // against a source that returns the second word instead (e.g. 9,0).
+    const swapped = kernel.replace("case a _: a", "case _ b: b");
+    expect(swapped).not.toBe(kernel);
+    writeFileSync(path, swapped);
+    const source = new Source(engine, path);
+    const proof = join(workDir, "CoreSpec.bend");
+    await source.load(proof);
+    await expect(source.checkFile(proof)).rejects.toThrow(/expected :/);
+  });
+}, 30_000);
+
+test("keeps the flat Word table limit when the second test depends on the first", async () => {
+  const kernel = `import Base
+
+def choose(x: U32, y: U32) -> U32:
+  match x:
+    case 3:
+      match y:
+        case 4: 5
+        case _: 6
+    case a:
+      match y:
+        case 5: 7
+        case _: a
+`;
+  await withInlineCrate("different_keys", kernel, async (dir, path) => {
+    const result = await checkSpecCore(engine, path, dir, { deferWholeFile: true });
+    expect(result.errors).toEqual([]);
+    expect(result.checked).toEqual([]);
+    expect(result.fallback).toEqual([{ name: "choose", reason: "large Word bit-split table (1089 cases in choose)" }]);
+  });
+}, 30_000);
 
 test("checks a program without Base, and leaves one with a name of Base to the reader", async () => {
   const kernel = (type: string) => `type ${type} is Data:

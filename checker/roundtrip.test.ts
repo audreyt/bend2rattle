@@ -1,3 +1,4 @@
+// not Bend: b2r's TypeScript roundtrip harness mutates emitted files.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1017,6 +1018,27 @@ law copy_bit:
   }
 });
 
+test("checks the full dotted constructor name even when both tags end in Hit", async () => {
+  const source = readFileSync(join(REPO, "examples/dotted-constructors/kernel.bend"), "utf8");
+  const { kernel, crate, cleanup } = await translateCrate(source);
+  try {
+    const run = () => roundtrip(engine, kernel, crate);
+    expect(await run()).toMatchObject({ equations: 4, confirmed: 4, unread: [], outside: [] });
+
+    const path = join(crate, "bend2rattle.manifest.json");
+    const original = readFileSync(path, "utf8");
+    for (const [first, second] of [["Cache.Hit", "Http.Hit"], ["Hit", "Hit"]] as const) {
+      const forged = original.replace(/"bend_constructors":\s*\[\s*"Http\.Hit",\s*"Cache\.Hit"\s*\]/,
+        `"bend_constructors": ["${first}", "${second}"]`);
+      expect(forged).not.toBe(original);
+      writeFileSync(path, forged);
+      expect((await run()).unread.map((p) => p.reason).join("\n")).toContain(`manifest names wrong constructor ${first} for Hit`);
+    }
+  } finally {
+    cleanup();
+  }
+});
+
 test("keeps Copy distinct from a real MkCopy and rejects swapped source names", async () => {
   const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
 type Packet is Data:
@@ -1734,6 +1756,38 @@ def main() -> Entry:
     writeFileSync(specPath, orig.replace("IOPrintUnit (lit_alias)", "IOPrintUnit (lit_runs)"));
     const bad = await roundtrip(engine, kernel, crate);
     expect(bad.unread.length).toBeGreaterThan(0);
+  } finally {
+    cleanup();
+  }
+}, 30_000);
+
+test("checks a recursive family over types in core and rejects an off-by-one empty list", async () => {
+  const { kernel, crate, cleanup } = await translateCrate(`import Base
+
+def count(-F: Data -> Data, xs: List<&2, F(Nat)>) -> Nat:
+  match xs:
+    case Nil{}:
+      0n
+    case x <> rest:
+      1n+count(F, rest)
+def probe(xs: List<&2, Maybe<&2, Nat>>) -> Nat:
+  count(A => Maybe<&2, A>, xs)
+`);
+  try {
+    // For M = A => Maybe<&2, A>, check count(M, []) = 0,
+    // count(M, x <> rest) = 1 + count(M, rest), and probe(xs) = count(M, xs).
+    const honest = await roundtrip(engine, kernel, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest).toMatchObject({ functions: 2, equations: 3, confirmed: 3, outside: [] });
+    expect(honest.checkedBy).toEqual({ count_MaybeParam0: "core", probe: "core" });
+
+    const path = join(crate, "specs/Lib.antt");
+    const original = readFileSync(path, "utf8");
+    const forged = original.replace("count_MaybeParam0 NilMaybeNat = 0", "count_MaybeParam0 NilMaybeNat = 1");
+    expect(forged).not.toBe(original);
+    writeFileSync(path, forged);
+    const bad = await roundtrip(engine, kernel, crate);
+    expect(bad.unread.map((p) => p.reason).join("\n")).toContain("Bend rejected back_count_MaybeParam0_1");
   } finally {
     cleanup();
   }

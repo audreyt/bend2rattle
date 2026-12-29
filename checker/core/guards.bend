@@ -403,3 +403,40 @@ def rules_out_go(names: List<&2, String>, +sf: SpecFile) -> List<&2, String>:
       Bool.pick(List<&2, String>, loses(def_eqs(sf, name)), name <> rest, rest)
 def rules_out(+sf: SpecFile, functions: List<&2, String>) -> List<&2, String>:
   rules_out_go(guards_of(file_defs(sf), all_def_names(file_defs(sf)), functions), sf)
+
+# Two-Nat predecessor recursion. Count this invocation plus the tail call,
+# preserving the row, its arguments and its let. No{} cannot be a printed RHS.
+def pred_arg(t: T) -> Bool:
+  match t:
+    case Nm{_}: True{}
+    case Nu{_}: True{}
+    case Ap{Nm{s}, Nm{_}}: String.eq(s, "suc")
+    case _: False{}
+
+# The unused binding may only repeat the successor passed as the live first
+# argument. found still ignores it: the live call alone must justify the guard.
+def pred_prefix(+v: String, x: T, t: T) -> Bool:
+  match t:
+    case Ap{Ap{Nm{+f}, Ap{Nm{+s}, Nm{+p}}}, Nm{+q}}:
+      Bool.and(Bool.not(str_in(v, [f, s, p, q])),
+        Bool.and(String.eq(s, "suc"), t_eq(x, Op{"+", Nm{p}, Nu{"1"}})))
+    case _: False{}
+
+def pred_tail(+f: String, t: T) -> T:
+  match t:
+    case Pa{u}: Pa{pred_tail(f, u)}
+    case Le{+v, Some{+ty}, +x, +u}:
+      Bool.pick(T, Bool.and(String.eq(ty, "ℕ"), pred_prefix(v, flat(x), flat(u))),
+        Le{v, Some{ty}, x, pred_tail(f, u)}, No{})
+    case Ap{Ap{Nm{g}, +x}, +y}:
+      Bool.pick(T, Bool.and(String.eq(f, g), Bool.and(pred_arg(flat(x)), pred_arg(flat(y)))),
+        Ap{Ap{Nm{f ++ "-calls"}, x}, y}, No{})
+    case Nm{_}: Nu{"0"}
+    case _: No{}
+
+def pred_counts(+f: String, es: List<&2, Eq>) -> List<&2, Eq>:
+  match es:
+    case Nil{}: []
+    case Eq{Ap{Ap{Nm{g}, x}, y}, r} <> rest:
+      Eq{Ap{Ap{Nm{g ++ "-calls"}, x}, y}, Pa{Op{"+", Pa{Nu{"1"}}, Pa{pred_tail(f, r)}}}} <> pred_counts(f, rest)
+    case _: [Eq{No{}, No{}}]

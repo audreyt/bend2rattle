@@ -114,6 +114,48 @@ const indexedScan = scan.slice(0, scan.indexOf("def scan(")) + `def scan(xs: Lis
                 case 1n+less: scan(tail, less, 1n+index)
 `;
 
+const literalField = `import Base
+
+type Item is Data:
+  End{}
+  Code{code: U32}
+def probe(it: Item) -> Nat:
+  match it:
+    case End{}: 0n
+    case Code{2}: 7n
+    case Code{k}: U32.to_nat(k)
+`;
+
+// For every k, probe(Code{k}) returns 7 at 2 and the widened field otherwise.
+// End, the exact hit and all 32 first-difference classes (including 2 + 2^31).
+test("strict core proves the literal constructor field and its entire Nat default", () => {
+  const { stdout } = emit(literalField, ["--read-back", "--require-core"]);
+  expect(stdout).toContain("ROUNDTRIP functions=1 equations=34 confirmed=34 core=1 reader=0 outside=0 unread=0");
+});
+
+for (const [originalArm, wrongArm] of [["7n", "8n"], ["U32.to_nat(k)", "0n"]] as const) {
+  test(`literal constructor field rejects translating ${originalArm} as ${wrongArm}`, async () => {
+    const changed = literalField.replace(originalArm, wrongArm);
+    expect(changed).not.toBe(literalField);
+    const { dir, crate } = emit(changed, []);
+    const original = join(dir, "original.bend");
+    writeFileSync(original, literalField);
+    const report = await roundtrip(await compiler(), original, crate);
+    expect(report.unread).toContainEqual({ name: "probe", reason: expect.stringMatching(/Bend rejected literal case/) });
+    expect(report.confirmed).toBe(0);
+  });
+}
+
+test("literal constructor field rejects dropping the key differing only at bit 31", async () => {
+  const { dir, crate } = emit(literalField, []);
+  const original = join(dir, "original.bend");
+  writeFileSync(original, literalField.replace("    case Code{k}", "    case Code{2147483650}: 9n\n    case Code{k}"));
+  const report = await roundtrip(await compiler(), original, crate);
+  expect(report.unread).toContainEqual({ name: "probe", reason: expect.stringMatching(/Bend rejected literal case/) });
+  expect(report.unread[0]?.reason).toMatch(/Bend rejected literal case 3:.*expected : 9n.*observed : 256n/s);
+  expect(report.confirmed).toBe(0);
+});
+
 test("splitting a carried Nat leaves it intact while the index advances", () => {
   const { stdout } = emit(indexedScan, ["--read-back", "--require-core"]);
   expect(stdout).toContain("ROUNDTRIP functions=1 equations=5 confirmed=5 core=1 reader=0");

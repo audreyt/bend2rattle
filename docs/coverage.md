@@ -14,11 +14,11 @@ runtime content: Bend checks it and the translator erases it.
 For shared arrays the tests run the left lane first. Bend can give this
 answer, but a race on one cell can give another when the lanes run together.
 
-**628 of 629 tested or proof only, 628 accepted, 0 refused.**
+**630 of 631 tested or proof only, 630 accepted, 0 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
-| [syntax](#syntax) | 93 | 93 of 94 |
+| [syntax](#syntax) | 95 | 95 of 96 |
 | [type](#type) | 24 | 24 of 24 |
 | [Word](#word) | 25 | 25 of 25 |
 | [File](#file) | 12 | 12 of 12 |
@@ -150,6 +150,8 @@ answer, but a race on one cell can give another when the lanes run together.
 | import of another file | tested on 8 inputs |
 | import of a published package | tested on 8 inputs |
 | import of a package by its name | tested on 8 inputs |
+| dotted constructors with a shared suffix | tested on 16 inputs |
+| destructuring a dotted prelude name | tested on 2 inputs |
 
 ## type
 

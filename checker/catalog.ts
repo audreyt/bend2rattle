@@ -383,6 +383,41 @@ export class Catalog extends Types {
     }
   }
 
+  // A unary family A => D<q..., A> is named at Param0, not at the
+  // particular type used inside the function. Only the source supplies D,
+  // the quantities and the lambda. A recursive call forwarding F cannot.
+  private familyInstance(key: string, sig: Signature, suffix: string) {
+    const [p, ...rest] = sig.params;
+    if (!key.startsWith("K:") || !p?.erased || !p.type.startsWith("@") ||
+        !rest.every((v) => live(v) && v.name !== p.name)) return;
+    const { inputs, result } = arrow(p.type);
+    if (inputs.length !== 1 || inputs[0] !== "Data" || result !== "Data") return;
+    const decl = this.source.book.tlds[key];
+    if (decl?.$ !== "Def" || decl.x || decl.u || decl.i || !decl.v) return;
+    let witness: Term | undefined;
+    for (const [arg] of this.calls.get(key) ?? []) {
+      if (arg?.$ !== "Lam" || !("i" in arg) || arg.f.$ !== "ADT") continue;
+      const body = arg.f;
+      if (!("r" in body) || !Array.isArray(body.r) || body.r.length) continue;
+      const slot = body.x.at(-1);
+      if (slot?.$ !== "Var" || slot.i !== arg.i || slot.k !== arg.k ||
+          !body.x.slice(0, -1).every((x) => x.$ === "Qua")) continue;
+      if (`${label(this.source.name(body.k))}Param0` !== suffix) continue;
+      if (witness && this.source.argument(witness) !== this.source.argument(arg)) reject(`ambiguous family for ${key}.${suffix}`);
+      witness = arg;
+    }
+    if (!witness) return;
+
+    // Open the actual telescope with the closed lambda. Bend beta-reduces
+    // applications even inside ADT arguments; textual substitution cannot.
+    const { bend } = this.source;
+    const head = bend.term_force(decl.T);
+    if (!head || typeof head !== "object" || !("B" in head) || typeof head.B !== "function" ||
+        !("term_higher" in bend) || typeof bend.term_higher !== "function") reject(`cannot instantiate family of ${key}`);
+    const tail = this.source.signature(head.B(bend.term_higher(witness)));
+    return { signature: { ...tail, params: [p, ...tail.params] }, param: p.name, value: this.source.argument(witness) };
+  }
+
   private resolve(name: string, def: Definition): Function | undefined {
     const book = this.source.book;
     const base = name.replace(/ \d+$/, "");
@@ -391,6 +426,7 @@ export class Catalog extends Types {
     const keys = [`K:${name}`, name, ...Object.keys(book.tlds).filter((k) => k.includes(":") && simple(k) === name)];
     let key = keys.find((k) => book.tlds[k]?.$ === "Def");
     const fixed = new Map<string, string>();
+    let familySig: Signature | undefined;
     let witnessed = false;
     if (!key) {
       // A suffix on an instance records the type parameters but not quantities.
@@ -400,7 +436,15 @@ export class Catalog extends Types {
         if (!k) continue;
         const sig = this.source.signature(book.tlds[k]!.T);
         const allTypes = sig.params.filter((p) => typeLevel(p.type));
-        if (!allTypes.length) continue;
+        if (!allTypes.length) {
+          if (def.typeParams?.length) continue;
+          const family = this.familyInstance(k, sig, base.slice(cut + 1));
+          if (!family) continue;
+          familySig = family.signature;
+          fixed.set(family.param, family.value);
+          key = k;
+          break;
+        }
         const suffix = base.slice(cut + 1).split(".");
         const nPoly = def.typeParams?.length ?? 0;
         const polyMatch = (p: { name: string }) => def.typeParams!.includes(p.name);
@@ -442,7 +486,7 @@ export class Catalog extends Types {
     if (!key) return;
     const d = book.tlds[key];
     if (d?.$ !== "Def" || !d.v) reject(`no checked body for ${key}`);
-    let sig = specialize(this.source.signature(d.T), fixed);
+    let sig = familySig ?? specialize(this.source.signature(d.T), fixed);
     const prefix = [...(this.instances.get(key) ?? [])];
     // A law is erased, so its closed ~ call need not have a live instance
     // in book.tmps. Reapply only witnessed type/quantity parameters; the

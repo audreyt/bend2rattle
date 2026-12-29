@@ -1,5 +1,6 @@
-// Every syntax form and every Base definition, as one closed module each.
-import { mkdirSync, writeFileSync } from "node:fs";
+// not Bend: b2r's TypeScript probe inventory and fixture loader.
+// allow: SIZE_OK — one data table for the syntax and program probes.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { importBend, resolveCompilerCache, type LTerm } from "../src/loader.ts";
@@ -108,6 +109,14 @@ export const syntaxProbes: Record<string, string> = {
   "import of another file": "import ./other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
   "import of a published package": "import 0x5e38b3ff933d6ffd03b7174387d6eaa5/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
   "import of a package by its name": "import bigger@1.0.0.0/other.bend as Other\n\ndef probe(n: Nat) -> Nat:\n  Other.f(n)",
+  "dotted constructors with a shared suffix": readFileSync(join(import.meta.dir, "../examples/dotted-constructors/kernel.bend"), "utf8")
+    .replace(/^import Base\r?\n\r?\n/, "").trimEnd(),
+  "destructuring a dotted prelude name": `type Packet is Data:
+  Wire.Copy{bit: Bool}
+
+def probe(p: Packet) -> Bool:
+  Wire.Copy{b} = p
+  Bool.not(b)`,
 };
 
 /** What a probe needs beside it, by file name. */

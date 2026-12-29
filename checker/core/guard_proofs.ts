@@ -1,5 +1,6 @@
-// Asks guards.bend about every `_fits` guard, and shows where a guard that says false is out of reach.
+// not Bend: b2r emits proof obligations for guards.bend and unreachable branches.
 import { reject } from "../source.ts";
+import { countProof } from "./spec_calls.ts";
 import { FallbackReason, collectDefs, peelPa, quote, renderTree, splitCommas, type DefAst, type SpecFileAst, type Tree } from "./spec_common.ts";
 
 const strings = (xs: Iterable<string>) => `[${[...xs].map(quote).join(", ")}]`;
@@ -61,7 +62,7 @@ export class Guards {
   private readonly defs: Map<string, DefAst>;
   private readonly deadOwner?: string;
 
-  constructor(sf: SpecFileAst, functions: string[]) {
+  constructor(sf: SpecFileAst, functions: string[], private readonly predecessors: ReadonlySet<string> = new Set()) {
     const defs = collectDefs(sf);
     this.defs = new Map(defs.map((d) => [d.name, d]));
     const names = new Set(defs.map((d) => d.name));
@@ -72,7 +73,7 @@ export class Guards {
       if (seenOwners.has(owner)) reject(`duplicate guard for ${owner}`);
       seenOwners.add(owner);
       const ownerDef = this.defs.get(owner);
-      if (!this.deadOwner && ownerDef?.eqs.some((e) => hasDeadLet(e.r))) this.deadOwner = owner;
+      if (!this.deadOwner && !predecessors.has(owner) && ownerDef?.eqs.some((e) => hasDeadLet(e.r))) this.deadOwner = owner;
       if (!d.eqs.some((e) => saysFalse(e.r))) continue;
       this.open.set(owner, d.name);
       this.order.push(d.name);
@@ -151,6 +152,7 @@ def never_${guard}_${constructor}(${params.join(", ")}):\n  {==}\n`;
     if (unproven) reject(`guard ${unproven} was not proved unreachable`);
     return [
       ...this.last,
+      ...[...this.predecessors].map(countProof),
       `def file_guards_ok() -> {guards_ok(spec(), functions(kernel()), required(kernel())) == True{} : Bool}:\n  {==}\n`,
       `def file_rules_out() -> {rules_out(${scope}, functions(kernel())) == ${strings(this.order)} : List<&2, String>}:\n  {==}\n`,
     ];

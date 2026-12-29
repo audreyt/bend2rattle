@@ -1,3 +1,4 @@
+// not Bend: b2r's TypeScript adapter matches manifest names against the checked Bend book.
 import { typeArguments, typeHead, type Data, type Specs } from "./antt.ts";
 import { subst, type Source, type Signature, type Param } from "./book.ts";
 import type { ManifestAdt } from "./contracts.ts";
@@ -309,7 +310,8 @@ export class Types {
     const tags = [...schema.keys()];
     if (manifestEntry?.bendConstructors) {
       for (let i = 0; i < adt.c.length; i++) {
-        const local = adt.c[i]!.k.split(/[.:]/).at(-1)!;
+        // Only ':' separates the book namespace. Http.Hit and Cache.Hit are distinct local names.
+        const local = adt.c[i]!.k.split(":").at(-1)!;
         const claimed = manifestEntry.bendConstructors.get(tags[i]!);
         if (claimed !== local && claimed !== adt.c[i]!.k && claimed !== this.source.name(adt.c[i]!.k)) {
           reject(`manifest names wrong constructor ${claimed ?? "(missing)"} for ${tags[i]} in ${t} (expected ${local})`);

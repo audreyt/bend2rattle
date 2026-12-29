@@ -1,3 +1,4 @@
+// not Bend: b2r's own proof generator assembles the laws checked by Bend.
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,10 +28,13 @@ import {
   splitCommas,
 } from "./spec_common.ts";
 import { Guards } from "./guard_proofs.ts";
+import { hiddenLength } from "./hidden_length.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { effectCalls, effectScope } from "./effects_segments.ts";
 import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
+import { storedMatchLink } from "./stored_match.ts";
+import { callbackListProof } from "./callback_list.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
   used?: string[];
@@ -661,7 +665,7 @@ interface ClosureMeta {
   fitsDefName: string | null;     // apply_Fn*_fits or start_IO*_fits
   hasHandle: boolean;
   handleCtor: string | null;
-  localCtors: { tag: string; fieldAnTTs: string[] }[];
+  localCtors: { tag: string; fieldAnTTs: string[]; boolDecoder?: string }[];
   argAnTTs: string[];
   argBends: string[];
   retAnTT: string;
@@ -1775,7 +1779,8 @@ function parseEmittedLaws(text: string, anttName: string): BackLaw[] {
   return out;
 }
 
-function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, name: string, used: Set<string>, depth = 0): string {
+function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Clause, name: string, used: Set<string>, depth = 0,
+  stored?: () => string | undefined): string {
   if (depth > 48) reject("continuation expansion limit");
   if (/\.then(?: |$)/.test(c.generated.get(row.body.head) ?? "")) {
     const def = c.specs.defs.get(row.body.head) ?? reject("missing continuation");
@@ -1868,10 +1873,11 @@ function discoverDirect(c: Catalog, goal: ReturnType<typeof obligation>, row: Cl
       }
     }
   }
-  return reject(`Bend rejected ${name}: ${why}`);
+  return stored?.() ?? reject(`Bend rejected ${name}: ${why}`);
 }
 
-function discoverFnLaws(c: Catalog, name: string, fn: CatalogFn, used: Set<string>): BackLaw[] {
+function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set<string>): BackLaw[] {
+  const { antt: name, catFn: fn } = entry;
   const blocks: string[] = [];
   let n = 0;
   for (const clause of fn.def.clauses) {
@@ -1881,7 +1887,7 @@ function discoverFnLaws(c: Catalog, name: string, fn: CatalogFn, used: Set<strin
       if (!goal) continue;
       const lawName = `back_${name}_${++n}`;
       try {
-        blocks.push(discoverDirect(c, goal, row, lawName, used));
+        blocks.push(discoverDirect(c, goal, row, lawName, used, 0, () => storedMatchLink(c, model, entry, goal, lawName)));
       } catch (err) {
         const tbl = table(c, goal, row.body, lawName);
         if (!tbl) throw err;
@@ -3770,6 +3776,7 @@ function checkAccountOmitted(catalog: Catalog, checkedKeys: Set<string>): { name
  */
 function emitEffectsAndProofs(
   model: CrateModel,
+  hidden: ReturnType<typeof hiddenLength>,
   catalog: Catalog,
   knownLaws: Map<string, BackLaw[]>,
   handleCtx: ReturnType<typeof collectCrateHandleParams>,
@@ -3870,7 +3877,8 @@ function emitEffectsAndProofs(
         let bodyText = hint.text;
         for (const [k, v] of postSubst) bodyText = substVar(bodyText, k, v);
         const lamHead = argNames.map((a) => `${a} => `).join("");
-        casesOut.push(`    case M_${lc.tag}{${patVars}}:\n      (${lamHead}${bodyText})`);
+        const decoder = lc.boolDecoder ?? `(${lamHead}${bodyText})`;
+        casesOut.push(`    case M_${lc.tag}{${patVars}}:\n      ${decoder}`);
       }
       out.push(`def dec_${cl.antt}(+f: M_${cl.antt}) -> ${cl.bend}:\n  match f:\n${casesOut.join("\n")}\n`);
     } else if (cl.localCtors.length > 0) {
@@ -4221,7 +4229,10 @@ function emitEffectsAndProofs(
   }
 
   // --- E. Synthesize `dec_Step*` for every `Step*` datatype ---
+  // The list fold has its own decreasing decoder and exact resume law.
+  const listProof = decAfterInfo.size ? undefined : callbackListProof(model, catalog.source, deferredCallFns);
   for (const sm of model.steps.values()) {
+    if (listProof?.step === sm.stepAnTT) continue;
     const resTi = model.typeByAnTT.get(sm.resAnTT)!;
     const retTy = sm.isIO
       ? `IO.OP<Maybe<&1, ${sm.resBend}>>`
@@ -4758,7 +4769,7 @@ function emitEffectsAndProofs(
             steps,
           );
         }
-        steps.push("{==}");
+        steps.push(lc.boolDecoder ? "match a0:\n        case True{}: {==}\n        case False{}: {==}" : "{==}");
         caseLines.push(`    case ${pat}:\n      ${steps.join("\n      ")}`);
       }
       out.push(
@@ -5226,6 +5237,7 @@ function emitEffectsAndProofs(
 
   // --- L. Prove every program function `f` in `model.fns`! ---
   out.push(RULE, "# Signature ties and meaning proofs for every program function, read from spec().", RULE);
+  if (hidden) out.push(hidden.bridges);
   for (const f of model.fns) {
     const def = model.defsByName.get(f.antt)!;
     const resTi = model.typeByAnTT.get(f.resultAnTT)!;
@@ -5315,6 +5327,14 @@ function emitEffectsAndProofs(
     const callK = `${f.bend}(${fullCallArgs.join(", ")})`;
     const substResBend = subst(f.resultBend, paramSubst);
     if (def.sig.includes("ℕ")) typedOut.push(typed(f.antt, "rg_needs", meanParams.filter((p) => !p.isFrame), substResBend, callK));
+
+    // A list can carry arbitrarily many opaque elements, not one handle slot.
+    const spineProof = listProof?.fn === f.antt ? listProof.text : hidden?.meanings.get(f.antt);
+    if (spineProof) {
+      out.push(spineProof);
+      checked.push(f.antt);
+      continue;
+    }
 
     // Check if any parameter is a handle, closure, or record holding a handle/Hidden!
     const paramHasHandle = liveMeanParams.some((p) => !p.isFrame && p.antt !== null && containsHandle(p.antt, model));
@@ -6077,7 +6097,7 @@ export async function checkEffectsCore(
     const callees = calleesOf(model);
     for (const f of model.fns) {
       try {
-        const laws = discoverFnLaws(catalog, f.antt, f.catFn, usedByReader);
+        const laws = discoverFnLaws(catalog, model, f, usedByReader);
         if (!laws.length) {
           errors.push({ name: f.antt, reason: "no reachable equation proved" });
           return { wholeFileChecked: false, checked, fallback, outside, errors };
@@ -6316,7 +6336,8 @@ type Val is Data:
           let bodyStr = hint.text;
           for (const [k, v] of postSubst) bodyStr = substVar(bodyStr, k, v);
           const lamHead = argNames.map((a) => `${a} => `).join("");
-          casesOut.push(`    case M_${lc.tag}{${patVars}}:\n      (${lamHead}${bodyStr})`);
+          const decoder = lc.boolDecoder ?? `(${lamHead}${bodyStr})`;
+          casesOut.push(`    case M_${lc.tag}{${patVars}}:\n      ${decoder}`);
         }
       } catch {
         canPreEmit = false;
@@ -6326,6 +6347,9 @@ type Val is Data:
         preEmittedPureClosures.add(cl.antt);
       }
     }
+
+    const hidden = partition ? undefined : hiddenLength(model, catalog);
+    if (hidden) tableLines.push(hidden.definitions);
 
     // Build call templates for non-deferred program functions + `apply_Fn*` + `hide_*`!
     const fnCallTemplates = new Map<string, string>();
@@ -6362,6 +6386,12 @@ type Val is Data:
 
     for (const f of model.fns) {
       if (deferredCallFns.has(f.antt)) continue;
+      const spine = hidden?.calls.get(f.antt);
+      if (spine) {
+        fnCallTemplates.set(f.antt, `${spine}($0)`);
+        fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `${spine}(a0)` });
+        continue;
+      }
       const argAnTTs = f.catFn.def.types.slice(0, -1);
       const resTi = model.typeByAnTT.get(f.resultAnTT)!;
 
@@ -6830,7 +6860,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
     try {
       out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
       const effectsOut: string[] = [];
-      emitEffectsAndProofs(model, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, guarded, effectsOut, typedOut, checked, coveredArms);
+      emitEffectsAndProofs(model, hidden, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, guarded, effectsOut, typedOut, checked, coveredArms);
       out.push(...effectsOut);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
@@ -6897,6 +6927,7 @@ def guard_or_cong(a, b, c, d, pa, pb):
     try {
       out.push(...kernelProofs(readFileSync(join(CORE_DIR, "contracts.bend"), "utf8"), kernelText, new Set(functions)));
       out.push(...guarded.proofs(partition ? "segment()" : "spec()"));
+      if (hidden) out.push(hidden.guards);
       if (partition) out.push(...segmentCoverage(partition, kernelText, checked));
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);

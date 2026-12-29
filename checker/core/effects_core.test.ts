@@ -1,3 +1,4 @@
+// not Bend: b2r's own integration harness emits crates and mutates AnTT for Bend to check.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -184,6 +185,53 @@ def probe(f: F, x: Nat) -> Nat:
   });
 });
 
+test("the core follows a list of callbacks in order and resumes on the entire tail with the reply", async () => {
+  const kernel = `import Base
+
+def probe(fs: List<&1, Nat -> Nat>, n: Nat) -> Nat:
+  match fs:
+    case Nil{}:
+      n
+    case f <> rest:
+      probe(rest, f(n))
+`;
+  await withInlineCrate("callback_list", kernel, async (crateDir, kernelPath, workDir) => {
+    const honest = await checkEffectsCore(engine, kernelPath, crateDir, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toEqual(expect.arrayContaining(["probe", "resume_AfterNatInNat"]));
+    const report = await roundtrip(engine, kernelPath, crateDir);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.checkedBy?.probe).toBe("core");
+    expect(report.confirmed).toBe(report.equations);
+
+    // Leave both the spec and reader hints honest. Bend itself must reject a
+    // deferred-call table that silently resets the accumulator.
+    const proof = readFileSync(join(workDir, "EffectsCore.bend"), "utf8");
+    const forged = proof.replace("MkCall_probe{a0, a1}", "MkCall_probe{a0, 0n}");
+    expect(forged).not.toBe(proof);
+    const path = join(workDir, "LostReply.bend");
+    writeFileSync(path, forged);
+    await expect(new Source(engine, kernelPath).checkFile(path)).rejects.toThrow(/mean_resume_AfterNatInNat/);
+
+    const specPath = join(crateDir, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    for (const [label, replacement] of [
+      ["discard remaining callbacks", "(probe (NilFnNatToNat) ($2))"],
+      ["discard callback reply", "(probe ($1) (0))"],
+    ] as const) {
+      const changed = spec.replace(/\(probe \((\w+)\) \((\w+)\)\)/, replacement);
+      expect(changed, label).not.toBe(spec);
+      writeFileSync(specPath, changed);
+      const bad = await checkEffectsCore(engine, kernelPath, crateDir);
+      expect(bad.errors.length, label).toBeGreaterThan(0);
+    }
+  });
+}, 30_000);
+
 test("verifies IO.try and refuses mutated IO.try halt", async () => {
   const tryKernel = `import Base
 
@@ -222,6 +270,61 @@ def probe(x0: String, x1: String) -> IO(Result<&1, &1, Pair(U32, String), File>)
   });
 
 });
+
+test("hiding list elements preserves length and every checked successor in the core", async () => {
+  const kernel = `import Base
+
+type Pack is Type:
+  Pack{-A: Type, x: List<A>}
+def count(p: Pack) -> Nat:
+  match p:
+    case Pack{A, xs}:
+      List.length(&1, A, xs)
+def probe(xs: List<Bool>) -> Nat:
+  count(Pack{Bool, xs})
+`;
+  await withInlineCrate("hidden_length", kernel, async (crate, path) => {
+    const file = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(file, "utf8");
+    const core = await checkEffectsCore(engine, path, crate);
+    expect(core.errors).toEqual([]);
+    expect(core.fallback).toEqual([]);
+    expect(core.outside).toEqual([]);
+    expect(core.wholeFileChecked).toBe(true);
+    expect(core.checked).toEqual(expect.arrayContaining([
+      "hide_ListBool_as_ListHidden", "List_length_Hidden", "count", "probe",
+      "List_length_Hidden_fits", "count_fits", "probe_fits",
+    ]));
+    const report = await roundtrip(engine, path, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.confirmed).toBe(report.equations);
+    expect(report.checkedBy).toEqual({ List_length_Hidden: "core", count: "core", probe: "core" });
+
+    for (const [label, from, to, reason] of [
+      ["count twice per cons", /^(List_length_Hidden .* = .* \+ )\(1\)/m, "$1(2)", /Bend rejected back_List_length_Hidden/],
+      ["drop the packed spine", /^(hide_ListBool_as_ListHidden \(ConBool .*?\) = ).+$/m, "$1NilHidden", /changed packing/],
+      ["forget the successor bound", /^(List_length_Hidden_fits \(ConHidden .*?\) = ).+$/m, "$1true", /Location: hl_guard/],
+      ["skip the tail guard", /^(List_length_Hidden_fits .* = )\(.* && (.*)\)$/m, "$1$2", /Location: hl_guard/],
+      ["forget the consumer guard", /^(count_fits \w+ = ).+$/m, "$1true", /Location: hl_consume_guard/],
+      ["forget to propagate the guard", /^(probe_fits \w+ = ).+$/m, "$1true", /Location: hl_caller_guard/],
+    ] as const) {
+      const changed = spec.replace(from, to);
+      expect(changed, label).not.toBe(spec);
+      writeFileSync(file, changed);
+      const bad = await checkEffectsCore(engine, path, crate);
+      expect(bad.errors[0]?.reason, label).toMatch(reason);
+    }
+    writeFileSync(file, spec);
+    const rt = join(crate, "src/kernel.rt");
+    const original = readFileSync(rt, "utf8");
+    const removed = original.replace(/^    requires fits \{ specs\.count_fits .*\}\n/m, "");
+    expect(removed).not.toBe(original);
+    writeFileSync(rt, removed);
+    const missing = await checkEffectsCore(engine, path, crate);
+    expect(missing.errors[0]?.reason).toMatch(/Location: hl_required/);
+  });
+}, 30_000);
 
 test("verifies Hidden across IO", async () => {
   const hiddenKernel = `import Base
@@ -280,6 +383,42 @@ def probe(b: Bool) -> IO(Unit):
 // ---------------------------------------------------------------------------
 // 5. Closures (stored lambda + recursive closure): mutated apply_Fn* refused.
 // ---------------------------------------------------------------------------
+
+test("core proves the stored match on both Bool inputs and refuses either changed dispatch arm", async () => {
+  const kernel = `import Base
+
+type Wrap is Type:
+  Hold{f: Bool -> Bool}
+def choose(f: Bool -> Bool, x: Bool) -> Bool:
+  match x:
+    case True{}:
+      False{}
+    case False{}:
+      True{}
+def probe() -> Wrap:
+  Hold{choose(x => x)}
+`;
+  await withInlineCrate("stored_match", kernel, async (crateDir, kernelPath) => {
+    const path = join(crateDir, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    const honest = await roundtrip(engine, kernelPath, crateDir);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.checkedBy).toEqual({ probe: "core" });
+    expect(honest.confirmed).toBe(honest.equations);
+    expect(honest.expanded?.map((p) => p.name)).toContain("K.choose");
+
+    // mean_apply must prove run(apply, [b, tag]) = Ok(Boo, dec(tag)(b)) for every b.
+    for (const [from, to] of [["true ↦ false", "true ↦ true"], ["false ↦ true", "false ↦ false"]] as const) {
+      const changed = spec.replace(from, to);
+      expect(changed).not.toBe(spec);
+      writeFileSync(path, changed, "utf8");
+      const bad = await roundtrip(engine, kernelPath, crateDir);
+      expect(bad.confirmed).toBe(0);
+      expect(bad.unread.some((p) => p.reason.includes("mean_apply_FnBoolToBool"))).toBe(true);
+    }
+  });
+});
 
 test("verifies stored lambda and recursive closure, and refuses mutated apply_Fn*", async () => {
   const storedKernel = `import Base
