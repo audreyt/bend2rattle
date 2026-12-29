@@ -1,7 +1,10 @@
+// not Bend: b2r's untrusted proof generator proposes rows for Bend to check.
 // Finds the trees of the F32 table (f32.bend) in a specification. Nothing here
 // is trusted: Bend puts each tree back and compares it with the file.
+import type { Catalog, Function as CatalogFn } from "../catalog.ts";
+import { wideParts } from "./wide_parts.ts";
 import { FREE, LOW } from "./ranges.ts";
-import { collectDefs, FallbackReason, parseExprTree, type SpecFileAst, type Tree } from "./spec_common.ts";
+import { collectDefs, FallbackReason, parseExprTree, quote, unwindLhs, type SpecFileAst, type Tree } from "./spec_common.ts";
 
 export const F32_TYPE = "b2r_float.Float";
 export const TAKEN_APART = "F32 taken apart into its bits";
@@ -116,6 +119,18 @@ function fold(t: Tree, calls: Call[]): Tree {
 
 const nameOf = (call: Call) => (call.f.k === "Ap" ? call.f.f : call.f) as Extract<Tree, { k: "Nm" }>;
 
+// The caller uses `name` in application order; `run` matches the LHS from
+// the right. Require the same result even for pairs no caller ever supplies.
+export function productDispatch(part: string): string {
+  return `law dispatch_${part}:
+  for +x: F32
+  for +y: F32
+  {run(d_${part}(), ${quote(part)}, [Ok{F32T{}, y}, Ok{F32T{}, x}]) == name(${quote(part)}, [Ok{F32T{}, x}, Ok{F32T{}, y}]) : Val}
+def dispatch_${part}(x, y):
+  mean_${part}(x, y)
+`;
+}
+
 export class F32Spec {
   private readonly calls = new Map<string, Call[]>();
   constructor(readonly file: SpecFileAst) {}
@@ -131,6 +146,31 @@ export class F32Spec {
       if (calls.length) spec.calls.set(d.name, calls);
     }
     return spec;
+  }
+
+  // A wide recursive step can put its products in a separate definition.
+  // Suggest the pinned primitive as the goal, not as a replacement for the
+  // equation: mean_* must still run the helper's own tree on two free inputs.
+  productParts(catalog: Catalog): Map<string, CatalogFn> {
+    const parts = new Map<string, CatalogFn>();
+    const key = "F32.mul";
+    const decl = catalog.source.engine.base.tlds[key];
+    if (decl?.$ !== "Def" || !catalog.generated.size) return parts;
+    const defs = new Map(collectDefs(this.file).map(d => [d.name, d]));
+    for (const { name, parent, def } of wideParts(catalog, key)) {
+      const part = defs.get(name);
+      if (!defs.has(parent.name) || !part || part.eqs.length !== 1 ||
+          part.sig.length !== 3 || !part.sig.every(t => t === F32_TYPE)) continue;
+      const [eq] = part.eqs;
+      if (!eq) continue;
+      const { l, r } = eq;
+      const args = unwindLhs(l);
+      const [x, y] = args;
+      if (args.length !== 2 || x?.k !== "Nm" || y?.k !== "Nm" || x.s === y.s ||
+          !same(l, named(name, args)) || !same(r, named("#mul", args))) continue;
+      parts.set(name, { ...catalog.source.signature(decl.T), def, key, callee: key, prefix: [], fixed: new Map() });
+    }
+    return parts;
   }
 
   /** Two operations can have one tree. Take the one that the source has. */

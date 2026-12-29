@@ -50,18 +50,22 @@ import {
 import { FREE, LOW, ofType, rangeProofs, typed, WHOLE, wide, widthOf, type Range } from "./ranges.ts";
 import { Guards } from "./guard_proofs.ts";
 import { mixedNat, predecessor } from "./spec_calls.ts";
+import { cycleField, cycleGuard, cycleMeaning, cycleTable, cycleVariants, fieldCycle, type FieldCycle } from "./spec_cycle.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { cycleConstructor, cycleModels } from "./spec_cycles.ts";
 import { segment, segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { binaryGuard, GUARD_LEMMAS, natArithmetic, type GuardExpr } from "./spec_guards.ts";
 import { binaryResult, smallChoices } from "./spec_numbers.ts";
+import { callbackGuardSplit, phantomInput, type PhantomInput } from "./spec_phantom.ts";
 import { LiteralProofs, rewriteLiterals } from "./spec_literals.ts";
 import { CaseHelpers, type CharMiss } from "./spec_char_patterns.ts";
 import { poolLink, u32Pool } from "./spec_list.ts";
 import { caseBinders, decodedArguments, insideTilde, substVar, type Callee } from "./decoded.ts";
 import { wordColumns } from "./spec_word_columns.ts";
 import { uniformBool } from "./spec_uniform.ts";
-import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, TAKEN_APART } from "./f32.ts";
+import { natTable, suffixProofs, tableMeaning, wordTable, wordTableProof, type NatTable } from "./spec_tables.ts";
+import { bindWideAdds } from "./wide_parts.ts";
+import { F32_FILE_PROOF, F32_LEMMAS, F32_TYPE, F32Spec, f32Calls, f32Literal, f32Ranges, productDispatch, TAKEN_APART } from "./f32.ts";
 
 export interface CoreSpecResult {
   readonly wholeFileChecked: boolean;
@@ -484,6 +488,7 @@ interface FnEntry {
   resultBend: string;
   resultCode: string;
   erasedWidthRec: ErasedWidthRec | null;
+  phantom?: PhantomInput;
 }
 
 interface LitEntry {
@@ -815,10 +820,11 @@ function renderGuardExpr(
   fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
   guardMap: Map<string, GuardEntry>,
   binary = false,
+  callbackFlag?: string,
 ): GuardExpr {
   const float = f32Literal(t);
   if (float) return { code: float, isBin: false, ty: "F32" };
-  const rec = (u: Tree) => renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap, binary);
+  const rec = (u: Tree) => renderGuardExpr(u, varTypes, letSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap, binary, callbackFlag);
   switch (t.k) {
     case "Pa": return rec(t.t);
     case "Nu":
@@ -937,7 +943,7 @@ function renderGuardExpr(
       const val = rec(t.x);
       const nextSubst = new Map(letSubst);
       nextSubst.set(t.v, val);
-      return renderGuardExpr(t.t, varTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap, binary);
+      return renderGuardExpr(t.t, varTypes, nextSubst, ctorByAnTT, typeByCode, fnCallMap, guardMap, binary, callbackFlag);
     }
     case "El": {
       const firstCtor = t.arms[0] && ctorByAnTT.get(t.arms[0].c);
@@ -951,6 +957,11 @@ function renderGuardExpr(
         if (ta && fa) {
           const tb = rec(ta.body);
           const fb = rec(fa.body);
+          // In a sum's overflow test the selected callback returns Nat,
+          // although the surrounding guard itself returns Bool.
+          if (scrutCode === callbackFlag && tb.ty === "Nat" && fb.ty === "Nat") {
+            return { code: `Bool.pick(Nat, ${scrutCode}, ${tb.code}, ${fb.code})`, isBin: false, ty: "Nat" };
+          }
           return { code: `Bool.pick(Bool, ${scrutCode}, ${tb.code}, ${fb.code})`, isBin: false };
         }
       }
@@ -987,6 +998,8 @@ function emitGuardDefAndProof(
   fnCallMap: Map<string, { tpl: string; argCodes: string[]; resCode: string }>,
   guardMap: Map<string, GuardEntry>,
   eqsOf: (name: string) => string,
+  phantomCalls: ReadonlySet<string>,
+  cycle?: FieldCycle,
 ): { defCode: string; proofCode: string; binary: boolean } {
   const params = g.argCodes.map((c, i) => `+a${i}: ${typeByCode.get(c)!.elType}`);
   const pNames = g.argCodes.map((_, i) => `a${i}`);
@@ -997,6 +1010,7 @@ function emitGuardDefAndProof(
     body: Tree;
     bodyCode: string;
     binaryProof?: string;
+    callbackProof?: string;
   }
 
   /** What `run` binds: the name in the specification, and its value as a pattern. */
@@ -1036,7 +1050,7 @@ function emitGuardDefAndProof(
     }
     const varTypes = new Map<string, string>();
     const pats = patTrees.map((p, i) => renderGuardPat(p, g.argCodes[i]!, ctorByAnTT, typeByCode, varTypes));
-    return [{ pats, varTypes, body, bound }];
+    return [{ pats, varTypes, body: cycle && hasEl(body) ? cycleGuard(body, cycle) : body, bound }];
   }
 
   const patternTable = { ctorByAnTT, typeByCode, typeByAnTT: new Map([...typeByCode.values()].map(t => [t.antt, t])) };
@@ -1088,8 +1102,9 @@ function emitGuardDefAndProof(
     const patTrees = unwindLhs(eq.l);
     for (const raw of expandClause(patTrees, eq.r, patTrees.flatMap((p, j) => boundBy(p, g.argCodes[j]!)))) {
       const binary = proveBinary(raw, i, branches.length);
-      const bodyCode = binary?.code ?? renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardMap).code;
-      branches.push({ ...raw, bodyCode, binaryProof: binary?.proof });
+      const callback = callbackGuardSplit(raw.body, raw.varTypes, phantomCalls);
+      const bodyCode = binary?.code ?? renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardMap, false, callback?.flag).code;
+      branches.push({ ...raw, bodyCode, binaryProof: binary?.proof, callbackProof: callback?.proof });
     }
   }
 
@@ -1264,7 +1279,7 @@ function emitGuardDefAndProof(
     if (br.binaryProof) return br.binaryProof;
     const scope: ScopeVar[] = [...br.varTypes.entries()].map(([n, ty]) => ({ bend: n, code: codeOf(ty)!, elType: ty }));
     const envItems = scope.map((v) => `Bind{${quote(v.bend)}, Ok{${v.code}{}, ${v.bend}}}`);
-    const proof = proveNode(br.body, scope, new Map(), envItems, true);
+    const proof = br.callbackProof ?? proveNode(br.body, scope, new Map(), envItems, true);
     return proveGuardCase(patternSlots(br.pats), proof);
   };
 
@@ -1878,13 +1893,15 @@ def str_eq_hd_neq(d, u, k, r1, r2, h):
 // Table construction, rendering, and meaning proof synthesis.
 // ---------------------------------------------------------------------------
 
-function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>): {
+function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>, products: ReadonlyMap<string, CatalogFn>): {
+  cycle: FieldCycle | undefined;
   types: TypeInfo[];
   typeByAnTT: Map<string, TypeInfo>;
   typeByCode: Map<string, TypeInfo>;
   ctors: CtorEntry[];
   fns: FnEntry[];
   lits: LitEntry[];
+  chain: NatTable | undefined;
   sizes: SizeEntry[];
   guards: GuardEntry[];
   defsByName: Map<string, DefAst>;
@@ -1897,12 +1914,13 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       if (m) continue;
       if (first.startsWith("resume_") || first.startsWith("start_")) throw new FallbackReason(`IO continuation (${first})`);
       if (first.startsWith("apply_")) throw new FallbackReason(`closure dispatch (${first})`);
-      throw new FallbackReason(`generated helper (${first})`);
+      if (!products.has(first)) throw new FallbackReason(`generated helper (${first})`);
     }
   }
 
   const allDefs = collectDefs(sf);
   const defsByName = new Map(allDefs.map((d) => [d.name, d]));
+  const chain = natTable(catalog, defsByName);
 
   const litDefs: DefAst[] = [];
   const sizeDefs: DefAst[] = [];
@@ -1911,7 +1929,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   let packName: string | null = null;
   for (const d of allDefs) {
     if (isStrHelperDef(d)) continue;
-    if (catalog.functions.has(d.name)) continue;
+    if (catalog.functions.has(d.name) || products.has(d.name) || chain?.helpers.has(d.name)) continue;
     const model = catalog.models.get(d.name);
     if (model === "unpack") { unpackName = d.name; continue; }
     if (model === "pack") { packName = d.name; continue; }
@@ -2039,6 +2057,8 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   }
 
   const specTypes = [...catalog.specs.data.keys()].filter((t) => t !== "Bool" && t !== "ℕ");
+  const cycle = sf.items.some(it => it.k === "IMutData" && it.ds.length === 2)
+    ? fieldCycle(catalog, specTypes) : undefined;
   const rawMeta = new Map<string, {
     readonly cycleCtor?: string;
     bend: string;
@@ -2053,6 +2073,17 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
   }>();
 
   for (const anttType of specTypes) {
+    if (cycle) {
+      // The two native carriers are declared together by cycleTable.
+      // Neither is a representative *source* index.
+      rawMeta.set(anttType, {
+        bend: `M_${anttType}`, isData: true, isEmpty: false, hasHiddenOrProof: false,
+        hasLossyField: false, widthParam: false, bendTemplate: null,
+        variants: cycleVariants(catalog, anttType),
+        deps: new Set([anttType === cycle.outer ? cycle.inner : cycle.outer]),
+      });
+      continue;
+    }
     if (anttType === "Word") {
       rawMeta.set("Word", {
         bend: "Word(0n)",
@@ -2295,7 +2326,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
   };
   const fns: FnEntry[] = [];
-  for (const [anttName, fn] of catalog.functions.entries()) {
+  for (const [anttName, fn] of [...catalog.functions, ...products]) {
     const bound = fn.params.map((p) => p.name);
     const liveParams = fn.params.filter((p) => !p.erased && !p.proof && !fn.fixed.has(p.name));
     const liveParamTypes: string[] = [];
@@ -2343,20 +2374,25 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
       }
     }
 
+    let phantom: PhantomInput | undefined;
     if (calledNames.has(anttName)) {
       for (const ac of argCodes) {
         const ti = typeByCode.get(ac)!;
         if (ti.mirrored && !ti.decName) throw new FallbackReason(`called fn ${anttName} takes non-invertible mirror ${ti.antt}`);
       }
       if (freeHidden.length > 0 && !erasedWidthRec) {
-        throw new FallbackReason(`called fn ${anttName} has free erased/proof param`);
+        const input = argCodes.length === 1 && typeByCode.get(argCodes[0]!);
+        if (input && !input.mirrored && resCode === "Num") {
+          phantom = phantomInput(catalog, fn, input.code, input.bend);
+        }
+        if (!phantom) throw new FallbackReason(`called fn ${anttName} has free erased/proof param`);
       }
     }
     fns.push({
       antt: anttName, bend: uniform?.name ?? fn.callee, uniform, prefix: fn.prefix, fixed: fn.fixed,
       params: fn.params.map((p) => ({ ...p, type: normAlias(p.type, bound) })),
       liveParamTypes, argCodes, resultBend: uniform ? "Bool" : resBend, resultCode: resCode,
-      erasedWidthRec,
+      erasedWidthRec, ...(phantom && { phantom }),
     });
   }
 
@@ -2405,7 +2441,7 @@ function buildTable(catalog: Catalog, sf: SpecFileAst, calledNames: Set<string>)
     guards.push({ antt: d.name, target, argCodes: fn.argCodes, def: d });
   }
 
-  return { types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, defsByName, unpackName, packName };
+  return { cycle, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, defsByName, unpackName, packName };
 }
 
 export function typedConstructors({ bend, variants }: Pick<TypeInfo, "bend" | "variants">): string[] {
@@ -2428,7 +2464,7 @@ export function lawLimitRange({ name, sig }: DefAst): Range {
 
 /** What the crate table decodes: numbers of 32 bits, and words whose width something else gives. */
 function tableRanges(
-  { types, typeByAnTT, typeByCode, fns, lits, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
+  { types, typeByAnTT, typeByCode, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
   sf: SpecFileAst,
 ): Range[] {
   const out: Range[] = [];
@@ -2469,6 +2505,7 @@ function tableRanges(
     out.push(range);
   }
   for (const lit of lits) out.push({ name: lit.antt, args: [], ret: lit.resAnTT === "ℕ" ? WHOLE : FREE });
+  for (const name of chain?.helpers ?? []) out.push({ name, args: [WHOLE], ret: WHOLE });
   for (const s of sizes) out.push({ name: s.antt, args: [s.dataName === "Word" ? "Own{}" : FREE], ret: WHOLE });
   for (const g of guards) out.push({ name: g.antt, args: byFn.get(g.target)?.args ?? [WHOLE, "Own{}"], ret: FREE });
   for (const d of collectDefs(sf)) {
@@ -2486,25 +2523,17 @@ function tableRanges(
 }
 
 function renderTable(
-  types: TypeInfo[],
-  typeByAnTT: Map<string, TypeInfo>,
-  typeByCode: Map<string, TypeInfo>,
-  ctors: CtorEntry[],
-  fns: FnEntry[],
-  lits: LitEntry[],
-  sizes: SizeEntry[],
-  guards: GuardEntry[],
+  { cycle, types, typeByAnTT, typeByCode, ctors, fns, lits, chain, sizes, guards, unpackName, packName }: ReturnType<typeof buildTable>,
   calledNames: Set<string>,
   schemaMap: Map<string, Map<string, string[]>>,
   usesCharOrU32: boolean,
   usesBin: boolean,
-  unpackName: string | null,
-  packName: string | null,
   f32Src: string | null,
   eqsOf: (name: string) => string,
 ): { tableText: string; mirrorLemmasText: string; guardProofsText: string; sizeProofsText: string; binaryGuards: boolean } {
   const out: string[] = ["", RULE, "# Crate table (constructors, signatures, and bijections proved against spec()).", RULE];
   const mirrorLemmas: string[] = [];
+  if (cycle) out.push(cycleTable(cycle));
 
   for (const info of types) {
     if (!info.mirrored) continue;
@@ -3078,22 +3107,27 @@ def ${info.encName}(x: ${info.bend}) -> ${info.elType}:
 
   // `Bad` is strictly disjoint from `Ty`: `type Val is Data: Ok{t: Ty, v: El(t)} | Bad{}`.
   const origScalarExtra = usesCharOrU32 ? ["U32T", "ChrT"] : [];
-  out.push("type Ty is Data:", "  Big{}", ...types.map((t) => `  ${t.code}{}`), ...origScalarExtra.map((c) => `  ${c}{}`), "");
+  const views = cycle?.views ?? [];
+  out.push("type Ty is Data:", "  Big{}", ...types.map((t) => `  ${t.code}{}`), ...origScalarExtra.map((c) => `  ${c}{}`),
+    ...views.map(v => `  ${v.code}{}`), "");
   out.push(
     "def El(t: Ty) -> Data:\n  match t:\n    case Big{}: B.Bin",
     ...types.map((t) => `    case ${t.code}{}: ${t.elType}`),
+    ...views.map(v => `    case ${v.code}{}: M_${cycle!.outer}`),
     ...(usesCharOrU32 ? ["    case U32T{}: B.Bin", "    case ChrT{}: B.Bin"] : []),
     "",
   );
   out.push(
     "def OrigTy(t: Ty) -> Type:\n  match t:\n    case Big{}: B.Bin",
     ...types.map((t) => `    case ${t.code}{}: ${t.widthParam ? t.elType : t.bend}`),
+    ...views.map(v => `    case ${v.code}{}: ${v.type}`),
     ...(usesCharOrU32 ? ["    case U32T{}: U32", "    case ChrT{}: Char"] : []),
     "",
   );
   out.push(
     'def antt_type(t: Ty) -> String:\n  match t:\n    case Big{}: "ℕ"',
     ...types.map((t) => `    case ${t.code}{}: ${quote(t.antt)}`),
+    ...views.map(v => `    case ${v.code}{}: ${quote(cycle!.outer)}`),
     ...(usesCharOrU32 ? ['    case U32T{}: "ℕ"', '    case ChrT{}: "ℕ"'] : []),
     "",
   );
@@ -3286,7 +3320,7 @@ type Val is Data:
       f.argCodes.every((ac) => {
         const ti = typeByCode.get(ac)!;
         return !ti.mirrored || ti.decName !== null;
-      }) && (!freeHidden || f.erasedWidthRec !== null);
+      }) && (!freeHidden || f.erasedWidthRec !== null || !!f.phantom);
     if (!canEmit && !calledNames.has(f.antt)) {
       fnEmitInfo.push({ f, canEmit: false, body: "" });
       continue;
@@ -3302,8 +3336,8 @@ type Val is Data:
     const tplArgs: string[] = [...f.prefix];
     let liveIdx = 0;
     for (const p of f.params) {
-      if (f.fixed.has(p.name)) {
-        const fv = f.fixed.get(p.name)!;
+      const fv = f.phantom?.param === p.name ? f.phantom.literal : f.fixed.get(p.name);
+      if (fv !== undefined) {
         callArgs.push(fv);
         tplArgs.push(fv);
         argSubst.set(p.name, fv);
@@ -3320,8 +3354,9 @@ type Val is Data:
         } else {
           const ptCall = subst(f.liveParamTypes[liveIdx]!, argSubst);
           const ptTpl = subst(f.liveParamTypes[liveIdx]!, tplSubst);
-          callArgs.push(decExpr(ptCall, ti.antt, `a${liveIdx}`, typeByAnTT));
-          tplArgs.push(decExpr(ptTpl, ti.antt, `$${liveIdx}`, typeByAnTT));
+          const view = views.find(v => v.type === ptCall);
+          callArgs.push(view ? `dec_${view.code}(a${liveIdx})` : decExpr(ptCall, ti.antt, `a${liveIdx}`, typeByAnTT));
+          tplArgs.push(view ? `dec_${view.code}($${liveIdx})` : decExpr(ptTpl, ti.antt, `$${liveIdx}`, typeByAnTT));
         }
         argSubst.set(p.name, `a${liveIdx}`);
         tplSubst.set(p.name, `$${liveIdx}`);
@@ -3355,8 +3390,9 @@ type Val is Data:
       "law fits_u64_zero:\n  {B.fits_u64(0n) == True{} : Bool}\ndef fits_u64_zero():\n  {==}\n",
     );
   }
+  const phantomCalls = new Set(fns.filter(f => f.phantom).map(f => f.antt));
   for (const g of guards) {
-    const { defCode, proofCode, binary } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap, eqsOf);
+    const { defCode, proofCode, binary } = emitGuardDefAndProof(g, typeByCode, ctorByAnTT, fnCallTemplates, guardMap, eqsOf, phantomCalls, cycle);
     binaryGuards ||= binary;
     out.push(defCode);
     guardProofs.push(proofCode);
@@ -3399,6 +3435,10 @@ type Val is Data:
   for (const lit of lits) {
     if (lit.definition) out.push(lit.definition);
     entry(lit.antt, "l", [], lit.resCode, lit.valExpr);
+  }
+  if (chain) {
+    out.push(...chain.models);
+    for (const name of chain.helpers) entry(name, "l", ["Num"], "Num", `tab_${name}(a0)`);
   }
   for (const s of sizes) entry(s.antt, "s", [s.dataCode], "Num", `size_${s.dataName}(a0)`);
   for (const g of guards) entry(g.antt, "g", g.argCodes, "Boo", `fits_${g.antt}(${fields(g.argCodes.length)})`);
@@ -4820,6 +4860,9 @@ function buildCaseProof(
   const rawRunExpr = runExpr(f.argCodes.map(() => "x"));
   const runFn = rawRunExpr.includes("run_fast(") ? "run_fast" : "run";
   const makeExpandedRun = (pats: string[]) => {
+    // A native phantom wrapper is not a mirror. expandEncPattern would
+    // leave an open Box<i> in the concrete table instead of reindexing it.
+    if (f.phantom) return runExpr(pats);
     const lts = liveTypesFor(pats);
     const revArgs = f.argCodes
       .map((c, i) => `Ok{${c}{}, ${expandEncPattern(lts[i]!, c, pats[i]!, typeByCode, typeByAnTT)}}`)
@@ -5508,16 +5551,20 @@ export async function checkSpecCore(
       for (const eq of d.eqs) collectTreeNames(eq.r, calledNames);
     }
 
+    // Keep the reader's catalog unchanged: it still expands the generated
+    // call in the caller's back law. Only the core proves a separate meaning.
+    const products = f32?.productParts(catalog) ?? new Map<string, CatalogFn>();
     let tableData: ReturnType<typeof buildTable>;
     try {
+      if (!part?.omitted.size) bindWideAdds(catalog, rows);
       containerTypes(catalog, signatureTypes(catalog));
-      tableData = buildTable(catalog, read, calledNames);
+      tableData = buildTable(catalog, read, calledNames, products);
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
     }
 
-    const { types, typeByAnTT, typeByCode, ctors, lits, sizes, guards, defsByName, unpackName, packName } = tableData;
+    const { cycle, types, typeByAnTT, typeByCode, ctors, lits, chain, sizes, guards, defsByName, unpackName, packName } = tableData;
     const fns = tableData.fns.filter(f => !part?.omitted.has(f.antt));
 
     // 4. Discover Bend equations in-memory for each function.
@@ -5538,8 +5585,9 @@ export async function checkSpecCore(
     const known = new Map<string, BackLaw[]>();
     const predecessors = new Set<string>();
     let columns: ReturnType<typeof wordColumns>;
+    let largeWordTable: ReturnType<typeof wordTable>;
     for (const f of fns) {
-      const catFn = catalog.functions.get(f.antt)!;
+      const catFn = catalog.functions.get(f.antt) ?? products.get(f.antt)!;
       try {
         const laws = discoverFnLaws(hints, f.antt, catFn);
         if (!laws.length) {
@@ -5552,10 +5600,15 @@ export async function checkSpecCore(
           f32.choose(f.antt, laws.map((bl) => bl.right).join("\n"));
         }
         if (laws.length > 300 && laws.some((bl) => bl.binders.some((v) => wordWidthOf(v.type) !== null))) {
-          // Never send this product to the flat proof generator. Budget one
-          // pair of single-key U32 splits per file, with no component cut.
-          if (!columns && !part?.omitted.size && !f32) columns = wordColumns(catFn, laws.length);
-          if (columns?.name !== f.antt) {
+          // Budget one two-column split or a standalone unary table, never a component cut.
+          if (!columns && !part?.omitted.size && !f32) {
+            columns = wordColumns(catFn, laws.length);
+            if (fns.length === 1 && f.params.length === 1 && !f.prefix.length &&
+                f.liveParamTypes[0] === "U32" && f.resultBend === "U32") {
+              largeWordTable = wordTable(catFn.def);
+            }
+          }
+          if (columns?.name !== f.antt && !largeWordTable) {
             return await runWholeFileOnly(`large Word bit-split table (${laws.length} cases in ${f.antt})`);
           }
         }
@@ -5618,7 +5671,7 @@ export async function checkSpecCore(
     let tableRendered: ReturnType<typeof renderTable>;
     try {
       tableRendered = renderTable(
-        types, typeByAnTT, typeByCode, ctors, fns, lits, sizes, guards, calledNames, catalog.data, usesU32 || usesChar, usesBin, unpackName, packName,
+        { ...tableData, fns }, calledNames, catalog.data, usesU32 || usesChar, usesBin,
         f32 ? readFileSync(join(CORE_DIR, "f32.bend"), "utf8") : null, eqsOf,
       );
     } catch (e) {
@@ -5647,6 +5700,7 @@ export async function checkSpecCore(
       ...fns.map((f) => f.antt),
       ...allDefs.filter((d) => isLawLimitHelper(d.name)).map((d) => d.name),
       ...lits.map((l) => l.antt),
+      ...(chain?.helpers ?? []),
       ...sizes.map((s) => s.antt),
       ...guards.map((g) => g.antt),
       ...(unpackName ? [unpackName] : []),
@@ -5690,6 +5744,7 @@ export async function checkSpecCore(
 
     // Datatype bijection & exhaustiveness proofs for every `pub data`.
     const datas = collectDatas(sf);
+    if (cycle) out.push(cycleField(cycle));
     if (datas.length) out.push(RULE, "# Datatype & constructor bijections against spec().", RULE);
     const ctorByAnTT = new Map(ctors.map((c) => [c.antt, c]));
     for (const d of datas) {
@@ -5723,6 +5778,10 @@ export async function checkSpecCore(
     }
 
     // Helper proofs: `lit_*` and `b2r_size_*`.
+    for (const name of chain?.helpers ?? []) {
+      out.push(suffixProofs(name));
+      checked.push(name);
+    }
     for (const lit of lits) {
       const litRun = lit.resCode === "Big" ? `val_to_bin(run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{}))` : `run(d_${lit.antt}(), ${quote(lit.antt)}, Nil{})`;
       out.push(
@@ -5776,7 +5835,8 @@ export async function checkSpecCore(
 
       // Signature tie against `spec()` (and against `K.f`/`L.f` when no free erased/proof params).
       const origCode = (bt: string, ac: string) => (bt === "U32" ? "U32T" : bt === "Char" ? "ChrT" : ac);
-      const sigArgCodes = f.argCodes.map((ac, i) => origCode(f.liveParamTypes[i]!, ac));
+      const view = cycle?.views.find(v => v.type === f.liveParamTypes[0]);
+      const sigArgCodes = f.argCodes.map((ac, i) => view?.code ?? origCode(f.liveParamTypes[i]!, ac));
       const sigRetCode = origCode(f.resultBend, f.resultCode);
       out.push(
         `def sig_${f.antt}() -> SigTy:\n  SigTy{${bendList(sigArgCodes.map((c) => `${c}{}`))}, ${sigRetCode}{}}\n`,
@@ -5821,13 +5881,16 @@ export async function checkSpecCore(
       }
       const liveMeanParams = meanParams.filter((p) => p.liveIdx >= 0);
 
+      if (f.phantom) out.push(f.phantom.proof);
       const wrapArg = (idx: number, e: string, xs: string[]) => {
+        if (f.phantom) return `${f.phantom.encode}(${paramSubst.get(f.phantom.param)!}, ${e})`;
         const sm = new Map(paramSubst);
         let li = 0;
         for (const p of f.params) {
           if (!f.fixed.has(p.name) && !p.erased && !p.proof) sm.set(p.name, xs[li++]!);
         }
         const pt = subst(f.liveParamTypes[idx]!, sm);
+        if (view) return `enc_${view.code}(${e})`;
         return encExpr(pt, typeByCode.get(f.argCodes[idx]!)!.antt, e, typeByAnTT);
       };
       const nonDataLive = liveMeanParams.filter((p) => !isBendData(catalog, p.type));
@@ -5891,6 +5954,15 @@ export async function checkSpecCore(
         checked.push(f.antt);
         continue;
       }
+      if (cycle && view) {
+        out.push(cycleMeaning(cycle, view, f.antt, f.bend, meanHeader));
+        if (guarded.of(f.antt)) {
+          out.push(guarded.show(f.antt, binderLines, ["a0"], revArgsExpr(["a0"]),
+            `  match a0:\n    case ${cycle.empty}{}: {==}\n    case ${cycle.link}{x}: {==}`));
+        }
+        checked.push(f.antt);
+        continue;
+      }
 
       const allLaws = fnAllLaws;
       const topLaws = allLaws.filter((b) => /^\d+(?:_row\d+)?$/.test(b.suffix));
@@ -5916,6 +5988,7 @@ export async function checkSpecCore(
           out.push(meanHeader, `def mean_${f.antt}(${meanParams.map((p) => p.name).join(", ")}):\n  ${proof}\n`);
         } else {
           const scrutinees = meanParams.filter((p) => !p.erased && !p.proof);
+          const natRoot = chain?.root === f.antt;
           const matchRows: { pats: string[]; body: string }[] = [];
           // Even a forwarding equation with a neutral index must prove
           // run(...) == Ok{Boo{}, uniform_f(i)} at every source constructor.
@@ -5934,7 +6007,9 @@ export async function checkSpecCore(
               matchRows.push({ pats: casePats, body: `match ${emptyVar.name}:` });
               continue;
             }
-            const proof = buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, helpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
+            // Table cases prove model = source (including the first mismatching
+            // bit for wt_hit). The separate run = model proof below is mandatory.
+            const proof = largeWordTable || natRoot ? "{==}" : buildCaseProof(catalog, f, resInfo, b, subLawsByBase, eqTrees, ctorByAnTT, fnSpecNames, typeByCode, typeByBend, fnByBend, livePats, caseRunExpr, meanParams, helpers, useValToBin, defsByName, fnResCodes, litResCodes, unpackName, packName);
             matchRows.push(...hoistSplit({ pats: casePats, body: proof }));
           }
           const matchBlock = renderNestedMatch(scrutinees, matchRows, "  ");
@@ -5944,7 +6019,10 @@ export async function checkSpecCore(
             out.push(byBits ?? guarded.show(f.antt, binderLines, meanParams.map((p) => p.name), revArgsExpr(liveMeanParams.map((p) => p.name)), renderNestedMatch(scrutinees, rows, "  ")));
           }
           if (splitHelpers.length) out.push(splitHelpers.join("\n"));
-          if (useFastRun) {
+          if (largeWordTable || natRoot) {
+            const goal = { header: meanHeader, run: (largeWordTable ? rawRunExpr : runExpr)(["a0"]), rhs: rhsValExpr, cases: matchBlock };
+            out.push(largeWordTable ? wordTableProof(largeWordTable, f.antt, goal) : tableMeaning(f.antt, goal));
+          } else if (useFastRun) {
             const liveNames = liveMeanParams.map((p) => p.name);
             const allNames = meanParams.map((p) => p.name);
             const wrapBridge = (idx: number, curLive: string[], curFull: string[], curAll: string[], indent: number): string => {
@@ -5998,6 +6076,7 @@ export async function checkSpecCore(
         const args = revArgsExpr(liveMeanParams.map((p) => p.name));
         out.push(guarded.show(f.antt, binderLines, meanParams.map((p) => p.name), args, `  Empty.absurd(${guarded.goal(f.antt, args)}, ${f.bend}(${fullCallArgs.join(", ")}))`));
       }
+      if (products.has(f.antt)) out.push(productDispatch(f.antt));
       checked.push(f.antt);
     }
 

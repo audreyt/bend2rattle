@@ -11,11 +11,12 @@ import { roundtrip } from "../roundtrip.ts";
 const REPO = resolve(import.meta.dir, "../..");
 const engine = await compiler();
 
-function emitCrate(name: string, kernelPath: string, outDir: string): void {
+function emitCrate(name: string, kernelPath: string, outDir: string, strict: boolean): void {
   const args = [
     "bun",
     join(REPO, "src/cli.ts"),
     "--structural",
+    ...(strict ? ["--read-back", "--require-core"] : []),
     "--compiler-lock",
     join(REPO, "bend-compiler.lock.json"),
     "--crate-name",
@@ -25,7 +26,7 @@ function emitCrate(name: string, kernelPath: string, outDir: string): void {
     "--out",
     outDir,
   ];
-  const res = Bun.spawnSync(args, { cwd: REPO, stderr: "pipe", stdout: "pipe" });
+  const res = Bun.spawnSync(args, { cwd: REPO, env: process.env, stderr: "pipe", stdout: "pipe" });
   if (res.exitCode !== 0) {
     throw new Error(`cli.ts failed for ${name}: ${res.stderr.toString()}`);
   }
@@ -35,6 +36,7 @@ async function withInlineCrate(
   name: string,
   kernelCode: string,
   fn: (crateDir: string, kernelPath: string, workDir: string) => Promise<void>,
+  strict = false,
 ) {
   const root = mkdtempSync(join(tmpdir(), `b2r-eff-core-${name}-`));
   try {
@@ -43,7 +45,7 @@ async function withInlineCrate(
     const workDir = join(root, "work");
     mkdirSync(workDir, { recursive: true });
     writeFileSync(kernelPath, kernelCode, "utf8");
-    emitCrate(name, kernelPath, crateDir);
+    emitCrate(name, kernelPath, crateDir, strict);
     await fn(crateDir, kernelPath, workDir);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -323,6 +325,115 @@ def probe(xs: List<Bool>) -> Nat:
     writeFileSync(rt, removed);
     const missing = await checkEffectsCore(engine, path, crate);
     expect(missing.errors[0]?.reason).toMatch(/Location: hl_required/);
+  });
+}, 30_000);
+
+test("a list of hidden values: take preserves each opaque head, not just the length", async () => {
+  const kernel = `import Base
+
+type Pack is Type:
+  Pack{-A: Type, x: List<A>}
+def probe(p: Pack) -> Pack:
+  match p:
+    case Pack{A, xs}:
+      Pack{A, List.take(&1, A, xs, 2n)}
+`;
+  await withInlineCrate("hidden_prefix", kernel, async (crate, path, workDir) => {
+    const honest = await checkEffectsCore(engine, path, crate, { workDir });
+    expect(honest.errors).toEqual([]);
+    expect(honest.fallback).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.wholeFileChecked).toBe(true);
+    expect(honest.checked).toEqual(expect.arrayContaining(["List_take_Hidden", "probe"]));
+    const report = await roundtrip(engine, path, crate);
+    expect(report.unread).toEqual([]);
+    expect(report.outside).toEqual([]);
+    expect(report.confirmed).toBe(report.equations);
+    expect(report.checkedBy).toEqual({ List_take_Hidden: "core", probe: "core" });
+
+    // A single slot for every cell would preserve length but lose the second value.
+    if (!honest.proofFile) throw new Error("missing hidden prefix proof");
+    const proof = readFileSync(honest.proofFile, "utf8");
+    const collapsed = proof.replace("M_HiddenHandle{i}", "M_HiddenHandle{0n}");
+    expect(collapsed).not.toBe(proof);
+    const forged = join(workDir, "Collapsed.bend");
+    writeFileSync(forged, collapsed);
+    await expect(new Source(engine, path).checkFile(forged)).rejects.toThrow(/hv_restore/);
+
+    // Leave the reader's equations intact but break the evaluator's call table.
+    const reset = proof.replace("hv_take(a0, a1)", "hv_take(a0, 0n)");
+    expect(reset).not.toBe(proof);
+    const wrongCall = join(workDir, "Reset.bend");
+    writeFileSync(wrongCall, reset);
+    await expect(new Source(engine, path).checkFile(wrongCall)).rejects.toThrow(/mean_List_take_Hidden|hv_handles/);
+
+    const specPath = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(specPath, "utf8");
+    for (const [why, rx, replacement] of [
+      ["shorter prefix", /(\bList_take_Hidden\s+\(\w+\)\s+)\(2\)/, "$1(1)"],
+      ["stop after the first cell", /(\bList_take_Hidden\s+\(\w+\)\s+)\([a-zA-Z_]\w*\)/, "$1(0)"],
+    ] as const) {
+      const changed = spec.replace(rx, replacement);
+      expect(changed, why).not.toBe(spec);
+      writeFileSync(specPath, changed);
+      const bad = await checkEffectsCore(engine, path, crate);
+      expect(bad.errors.length, why).toBeGreaterThan(0);
+      expect(bad.checked, why).toEqual([]);
+    }
+  }, true);
+}, 30_000);
+
+test("a fallible open hands the returned file to close before propagating the write result", async () => {
+  const kernel = `import Base
+
+def release(reply: File & Result<&1, &1, U32 & String, Unit>) -> IO(Unit):
+  (handle, status) = reply
+  do IO<Unit>:
+    File.close(handle)
+    IO.pass(Unit, status)
+
+def save(path: String, data: String) -> IO(Unit):
+  do IO<Unit>:
+    handle : File <- IO.try(File, File.open(path, "w"))
+    reply : File & Result<&1, &1, U32 & String, Unit> <- File.write(handle, data)
+    release(reply)
+`;
+  await withInlineCrate("file_reply", kernel, async (crate, source) => {
+    const honest = await roundtrip(engine, source, crate);
+    expect(honest.unread).toEqual([]);
+    expect(honest.outside).toEqual([]);
+    expect(honest.fallback ?? []).toEqual([]);
+    expect(honest.equations).toBeGreaterThan(0);
+    expect(honest.confirmed).toBe(honest.equations);
+    expect(honest.checkedBy).toEqual({ release: "core", save: "core" });
+
+    // A reader check cannot detect a wrong slot in the independent decoder.
+    const proof = readFileSync(join(crate, "roundtrip/Back.bend"), "utf8");
+    const wrongSlot = proof.replace(/MkCall_release\{M_\w+\{M_FileHandle\{0n/, (s) => s.replace("0n", "1n"));
+    expect(wrongSlot).not.toBe(proof);
+    const forged = join(crate, "roundtrip/WrongSlot.bend");
+    writeFileSync(forged, wrongSlot);
+    await expect(new Source(engine, source).checkFile(forged)).rejects.toThrow(/mean_resume_AfterPairFile/);
+
+    const path = join(crate, "specs/Lib.antt");
+    const spec = readFileSync(path, "utf8");
+    // Even the right slot number must come from the reply, not a literal.
+    const invented = spec.replace(/\bFileCloseUnit \(\w+\)/, "FileCloseUnit ((FileHandle (0)))");
+    expect(invented).not.toBe(spec);
+    writeFileSync(path, invented);
+    expect((await roundtrip(engine, source, crate)).unread.length).toBeGreaterThan(0);
+
+    // Law: both failure paths preserve the original code, including after close.
+    // Change each independently to report a constant while keeping its message.
+    const halts = [...spec.matchAll(/\bHaltUnit \(\w+\)/g)];
+    expect(halts).toHaveLength(2);
+    for (const halt of halts) {
+      const changed = spec.slice(0, halt.index) + "HaltUnit (99)" + spec.slice(halt.index + halt[0].length);
+      expect(changed).not.toBe(spec);
+      writeFileSync(path, changed);
+      const bad = await roundtrip(engine, source, crate);
+      expect(bad.unread.length).toBeGreaterThan(0);
+    }
   });
 }, 30_000);
 

@@ -1,3 +1,4 @@
+// not Bend: b2r's Bun harness translates a fixture and mutates the target before Bend checks it.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,8 +16,8 @@ async function withCrate(kernelCode: string, fn: (at: { kernel: string; crate: s
     const at = { kernel: join(root, "floats.bend"), crate: join(root, "crate"), work: join(root, "work"), spec: join(root, "crate/specs/Lib.antt") };
     mkdirSync(at.work);
     writeFileSync(at.kernel, `import Base\n\n${kernelCode}`);
-    const made = Bun.spawnSync(["bun", join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
-      "--crate-name", "floats", "--kernel", at.kernel, "--out", at.crate], { cwd: REPO, stderr: "pipe" });
+    const made = Bun.spawnSync([process.execPath, join(REPO, "src/cli.ts"), "--structural", "--compiler-lock", join(REPO, "bend-compiler.lock.json"),
+      "--crate-name", "floats", "--kernel", at.kernel, "--out", at.crate], { cwd: REPO, env: process.env, stdin: "ignore", stderr: "pipe" });
     if (made.exitCode) throw new Error(made.stderr.toString());
     await fn(at);
   } finally {
@@ -117,6 +118,61 @@ test("Bend refuses forged proof files about F32", async () => {
     }
   });
 }, 60_000);
+
+test("the wide step proves the extracted product for every pair and the rotation for every input", async () => {
+  await withCrate(`def halve(n: Nat, a: F32, b: F32, c: F32, d: F32, e: F32, f: F32, g: F32, h: F32) -> F32:
+  match n:
+    case 0n: a
+    case 1n+p:
+      halve(p, F32.mul(b, 0.5), F32.mul(c, 0.5), F32.mul(d, 0.5), F32.mul(e, 0.5),
+        F32.mul(f, 0.5), F32.mul(g, 0.5), F32.mul(h, 0.5), F32.mul(a, 0.5))
+def probe(x: F32) -> F32:
+  halve(8n, x, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+`, async ({ kernel, crate, work, spec }) => {
+    const honest = readFileSync(spec, "utf8");
+    const core = await checkSpecCore(engine, kernel, crate, { workDir: work });
+    expect(core.errors).toEqual([]);
+    expect(core.outside).toEqual([]);
+    expect(core.fallback).toEqual([]);
+    expect(core.wholeFileChecked).toBe(true);
+    expect(core.checked).toContain("halve_F32_mul");
+    const all = await roundtrip(engine, kernel, crate);
+    expect(all.unread).toEqual([]);
+    expect(all.outside).toEqual([]);
+    expect(all.checkedBy).toEqual({ halve: "core", probe: "core" });
+    expect(all.confirmed).toBe(all.equations);
+
+    // Change both the tree and its printed text. Even with the caller table
+    // unchanged, run(d_helper(), [y, x]) must equal F32.mul(x, y), not division.
+    if (!core.proofFile) throw new Error("missing checked product proof");
+    const proof = readFileSync(core.proofFile, "utf8");
+    const divided = proof.replace('Ap{Nm{"#mul"},', 'Ap{Nm{"#div"},');
+    expect(divided).not.toBe(proof);
+    // Every actual call supplies 0.5. A dispatch entry that ignores the
+    // second operand would satisfy those calls, but not the two-input law.
+    const specialized = proof.replace(": Ok{F32T{}, F32.mul(a0, a1)}", ": Ok{F32T{}, F32.mul(a0, 0.5)}");
+    for (const [forged, reason] of [
+      [divided.replaceAll("b2r_arith.mul b2r_float.binary32", "b2r_arith.div b2r_float.binary32"), /mean_halve_F32_mul/],
+      [specialized, /dispatch_halve_F32_mul/],
+    ] as const) {
+      expect(forged).not.toBe(proof);
+      const path = join(work, "WrongProduct.bend");
+      writeFileSync(path, forged);
+      await expect(new Source(engine, kernel).checkFile(path)).rejects.toThrow(reason);
+    }
+
+    for (const changed of [
+      honest.replace("b2r_arith.mul", "b2r_arith.div"),
+      honest.replaceAll("1056964608", "1048576000"), // correct helper, but 0.25 instead of 0.5
+    ]) {
+      expect(changed).not.toBe(honest);
+      writeFileSync(spec, changed);
+      const bad = await checkSpecCore(engine, kernel, crate);
+      expect(bad.errors.length + bad.fallback.length).toBeGreaterThan(0);
+      expect((await roundtrip(engine, kernel, crate)).unread.length).toBeGreaterThan(0);
+    }
+  });
+}, 30_000);
 
 test("leaves a float taken apart into its bits to the reader", async () => {
   await withCrate(def("least", "a: F32, b: F32", "F32", "F32.min(a, b)"), async ({ kernel, crate }) => {

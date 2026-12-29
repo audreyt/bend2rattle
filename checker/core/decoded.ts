@@ -131,7 +131,9 @@ export function decodedArguments(text: string, callees: Map<string, Callee[]>, s
     if (word) {
       const after = i + word.length;
       if (/^ =>/.test(text.slice(after, after + 3))) scopes.at(-1)!.push(word);
-      else if (text[after] === "(" && i >= start) {
+      // The text Step decoder also decodes the payload of Emit{...}.
+      // Only scan this constructor when a proof explicitly supplies its slot.
+      else if (i >= start && (text[after] === "(" || (word === "Emit" && text[after] === "{" && callees.has(word)))) {
         const ranges = argumentRanges(text, after);
         const texts = ranges.map(([a, b]) => squeeze(text.slice(a, b)));
         const shape = callees.get(word)?.find((want) => want.length === texts.length && want.every((w, k) => typeof w !== "string" || squeeze(w) === texts[k]));

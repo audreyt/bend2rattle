@@ -29,12 +29,20 @@ import {
 } from "./spec_common.ts";
 import { Guards } from "./guard_proofs.ts";
 import { hiddenLength } from "./hidden_length.ts";
+import { proofProjections } from "./proof_projection.ts";
 import { kernelProofs } from "./kernel_items.ts";
 import { effectCalls, effectScope } from "./effects_segments.ts";
+import { callbackFrames, callbackProofs } from "./callback_frames.ts";
+import { hiddenPrefix } from "./hidden_prefix.ts";
+import { splitTextFlags, textJoinPlan } from "./effects_text_joins.ts";
+import { fileReplies } from "./file_replies.ts";
+import { linkGuardCases, linkLaws, nextLink, type NextLink } from "./next_link.ts";
 import { segmentCoverage, segmentProofs, verifiedSegment } from "./spec_segments.ts";
 import { decodedArguments, type Callee } from "./decoded.ts";
 import { storedMatchLink } from "./stored_match.ts";
 import { callbackListProof } from "./callback_list.ts";
+import { arrayClosure, arrayDecoders, arrayMeaning, captureAddition, type ArrayClosure } from "./array_closure.ts";
+import { localReentry, storedSuccessorArm } from "./callback_resumes.ts";
 
 export type EffectsCoreResult = CoreSpecResult & {
   used?: string[];
@@ -607,7 +615,7 @@ interface CtorEntry {
   result: string;
 }
 
-interface StepActionMeta {
+export interface StepActionMeta {
   ctorAnTT: string;
   kind: "emit" | "halt" | "exit" | "continue" | "call_handle" | "io_effect";
   stepAnTT: string;
@@ -623,9 +631,9 @@ interface StepActionMeta {
   callArgBends?: string[];
   callResultBend?: string;
   callIsPure?: boolean;
-  // For io_effect / call_handle:
+  // For io_effect / call_handle / local dispatcher re-entry:
   afterAnTT?: string;
-  // For continue:
+  // For a return to a recursive frame:
   framesAnTT?: string;
 }
 
@@ -638,7 +646,7 @@ interface StepMeta {
   actions: StepActionMeta[];
 }
 
-interface AfterMeta {
+export interface AfterMeta {
   afterAnTT: string;
   resumeDefName: string;
   ansAnTT: string;
@@ -832,6 +840,12 @@ function resolveStepConstructor(
   }).sort((a, b) => b.prefix.length - a.prefix.length);
 
   const effect = effects[0];
+  // A cycle through a local dispatcher suspends its first argument (the
+  // closure), not an IO reply or a Frames stack. Never override a foreign action.
+  if (!effect && !hint && ctorAnTT.startsWith("Continue") && fieldAnTTs.length === 2 &&
+      typeByAnTT.get(fieldAnTTs[0]!)?.kind === "fn" && typeByAnTT.get(fieldAnTTs[1]!)?.kind === "after") {
+    return { ctorAnTT, kind: "continue", stepAnTT, fieldAnTTs, afterAnTT: fieldAnTTs[1]! };
+  }
   if (!effect) throw new FallbackReason(`unknown IO action ${ctorAnTT}`);
   if (effects[1]?.prefix === effect.prefix) throw new FallbackReason(`ambiguous IO action ${ctorAnTT}`);
 
@@ -1170,6 +1184,7 @@ function emitGuardDefAndProof(
   ctorByAnTT: Map<string, CtorEntry>,
   fnCallMap: Map<string, string>,
   guardSet: Set<string>,
+  linkCases?: ReturnType<typeof linkGuardCases>,
 ): { defCode: string; proofCode: string } {
   const params = g.argCodes.map((c, i) => `+a${i}: ${typeByCode.get(c)!.elType}`);
   const pNames = g.argCodes.map((_, i) => `a${i}`);
@@ -1208,13 +1223,11 @@ function emitGuardDefAndProof(
     return [{ pats, varTypes, body }];
   }
 
-  const branches: GuardBranch[] = [];
-  for (const eq of g.def.eqs) {
-    for (const raw of expandClause(unwindLhs(eq.l), eq.r)) {
-      const bodyCode = renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardSet);
-      branches.push({ ...raw, bodyCode });
-    }
-  }
+  const branches = linkCases ?? g.def.eqs.flatMap(eq =>
+    expandClause(unwindLhs(eq.l), eq.r).map(raw => ({
+      ...raw, bodyCode: renderGuardExpr(raw.body, raw.varTypes, new Map(), ctorByAnTT, typeByCode, fnCallMap, guardSet),
+    })),
+  );
 
   const defLines: string[] = [];
   const proofLines: string[] = [];
@@ -1348,7 +1361,10 @@ function emitGuardDefAndProof(
     return `${pName}(${[...scope.map((v) => v.bend), scrutCode].join(", ")})`;
   };
 
-  const renderBranchProof = (br: GuardBranch): string => {
+  const renderBranchProof = (br: GuardBranch | ReturnType<typeof linkGuardCases>[number]): string => {
+    // The link split exposes both tags, so the actual guard must reduce
+    // definitionally even on ill-indexed mirrors. No hint from the reader.
+    if (!("body" in br)) return "{==}";
     const scope: ScopeVar[] = [...br.varTypes.entries()].map(([n, ty]) => {
       const code = [...typeByCode.values()].find((ti) => ti.elType === ty)!.code;
       return { bend: n, code, elType: ty };
@@ -1880,7 +1896,7 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
   const { antt: name, catFn: fn } = entry;
   const blocks: string[] = [];
   let n = 0;
-  for (const clause of fn.def.clauses) {
+  for (const clause of model.textJoins.has(name) ? splitTextFlags(c, fn.def) : fn.def.clauses) {
     const parts = cases(c, clause);
     for (const row of parts) {
       const goal = possible(() => obligation(c, fn, row));
@@ -1904,6 +1920,9 @@ function discoverFnLaws(c: Catalog, model: CrateModel, entry: FnEntry, used: Set
 // ---------------------------------------------------------------------------
 
 export interface CrateModel {
+  readonly callback: ReturnType<typeof callbackFrames>;
+  readonly arrayAdder?: ArrayClosure;
+  link?: NextLink;
   types: ExtTypeInfo[];
   typeByAnTT: Map<string, ExtTypeInfo>;
   typeByCode: Map<string, ExtTypeInfo>;
@@ -1916,6 +1935,7 @@ export interface CrateModel {
   guards: GuardEntry[];
   hides: HideEntry[];
   thenHelpers: ThenHelperEntry[];
+  readonly textJoins: ReadonlySet<string>;
   steps: Map<string, StepMeta>;
   afters: Map<string, AfterMeta>;
   frames: Map<string, FramesMeta>;
@@ -1925,6 +1945,7 @@ export interface CrateModel {
   usesU32OrChar: boolean;
   usesBig: boolean;
   hasHidden: boolean;
+  readonly prefixProof: ReturnType<typeof hiddenPrefix>;
 }
 
 function inferArrowOrIOBendType(
@@ -2018,6 +2039,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     }
   }
   let usesBig = false;
+  let arrayAdder: ArrayClosure | undefined;
   for (const d of allDefs) {
     if (isStrHelperDef(d) || (isLawLimitHelper(d.name) && !calledNames.has(d.name))) continue;
     if (catalog.specs.guards.has(d.name)) continue;
@@ -2025,7 +2047,9 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       const big = findLargeNumeral(eq.r, 9_999n);
       if (big !== null) {
         if (big === "4294967296" || big === "4294967295") {
-          throw new FallbackReason(`U32 wrap arithmetic (${big} in ${d.name})`);
+          const plan = big === "4294967296" && arrayClosure(catalog, d.name);
+          if (!plan) throw new FallbackReason(`U32 wrap arithmetic (${big} in ${d.name})`);
+          arrayAdder = plan;
         }
         usesBig = true;
       }
@@ -2062,6 +2086,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   }
 
   // Discover nested datatype targets by walking known ADT variants.
+  const link = nextLink(catalog);
   let discovered = true;
   while (discovered) {
     discovered = false;
@@ -2105,7 +2130,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       const adt = key ? catalog.source.book.tlds[key] : undefined;
       if (adt?.$ === "Def" && !["Pair", "Or", "Set"].includes(base)) {
         // If closed application like `K.T(K.Double{K.Double{K.Single{}}})` (p777), normalize it to concrete ADT!
-        if (!/\([a-z]\w*\)/.test(bend)) {
+        if (link?.family !== anttType && !/\([a-z]\w*\)/.test(bend)) {
           try {
             const normClosed = normBendType(catalog.normalize(bend, []));
             if (normClosed && normClosed !== bend) {
@@ -2116,7 +2141,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
           } catch {}
         }
         // Dependent family like Pick(b) or T(b): inspect its cases!
-        const fam = analyzeFamilyDef(catalog, anttType, bend);
+        const fam = link?.family === anttType ? link : analyzeFamilyDef(catalog, anttType, bend);
         if (fam) {
           for (const fc of fam.cases) {
             if (fc.fieldAnTT !== "ℕ" && fc.fieldAnTT !== "Bool" && !catalog.byTarget.has(fc.fieldAnTT) && catalog.specs.data.has(fc.fieldAnTT)) {
@@ -2468,12 +2493,12 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
 
     // 8. Dependent Type Family (`def Pick(b: Bool) -> Type`, `def T(b: Bool) -> Data`)
     if (adt?.$ === "Def" && !["Pair", "Or", "Set"].includes(base)) {
-      const fam = analyzeFamilyDef(catalog, anttType, normTarget);
+      const fam = link?.family === anttType ? { paramType: "Bool", cases: link.cases } : analyzeFamilyDef(catalog, anttType, normTarget);
       if (!fam) throw new FallbackReason(`unsupported dependent family ${anttType} (${normTarget})`);
       const info: ExtTypeInfo = {
         code, antt: anttType, bend: normTarget, elType: "M_" + anttType, kind: "family",
         mirrored: true, isData: isBendData(catalog, normTarget), isDataHandle: false, hasHandleCtor: false, handleCtorAnTT: null, localCtors: allCtorTags,
-        encName: "enc_" + anttType, decName: null, decEncName: null, canReify: false, variants: [],
+        encName: link?.family === anttType ? null : "enc_" + anttType, decName: null, decEncName: null, canReify: false, variants: [],
         indexParams: [], familyParamType: fam.paramType, familyCases: fam.cases,
         depSigmaKind: null, depSigmaExtra: null,
       };
@@ -2589,7 +2614,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       code, antt: anttType, bend: bendStr, elType: mirrored ? "M_" + anttType : bendStr, kind: "std",
       mirrored, isData: isD, isDataHandle: false, hasHandleCtor: false, handleCtorAnTT: null, localCtors: allCtorTags,
       encName: mirrored && canEnc ? "enc_" + anttType : null,
-      decName: canDec ? "dec_" + anttType : null,
+      decName: canDec || arrayAdder?.array === anttType ? "dec_" + anttType : null,
       decEncName: canDec ? "dec_enc_" + anttType : null,
       canReify,
       variants,
@@ -2620,6 +2645,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     for (const [tag, flds] of schema.entries()) {
       const vMatch = info.variants.find((v) => v.antt === tag);
       const argCodes = flds.map((ft, idx) => {
+        if (arrayAdder?.capture === tag && info.antt === arrayAdder.closure) return "Big";
         if (usesBig && vMatch && (vMatch.liveFieldBends[idx] === "U32" || vMatch.liveFieldBends[idx] === "Char")) {
           return "Big";
         }
@@ -2780,6 +2806,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   }
 
   // Collect program functions.
+  const prefixProof = typeByAnTT.has("Hidden") ? hiddenPrefix(catalog, typeByAnTT) : undefined;
   const normAlias = (t: string, bound: string[]) => {
     try { return normBendType(catalog.normalize(t, bound)); } catch { return normBendType(t); }
   };
@@ -2808,7 +2835,8 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     const resultCode = usesBig && (resBend === "U32" || resBend === "Char") ? "Big" : resTi.code;
     if (
       fn.params.some((p) => new RegExp(`\\b${p.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(resBend)) &&
-      resTi.kind !== "family" && resTi.kind !== "indexed" && !resTi.depSigmaKind
+      resTi.kind !== "family" && resTi.kind !== "indexed" && !resTi.depSigmaKind &&
+      prefixProof?.helper !== anttName
     ) {
       throw new FallbackReason(`dependent return type (${resBend}) in ${anttName}`);
     }
@@ -2839,9 +2867,10 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
   // Structural pre-checks for shapes whose proofs require features outside this emitter
   // (detected before Bend checking so honest unsupported crates fall back cleanly while
   // supported crates still fail closed on any mutation).
+  const callback = callbackFrames(catalog, { steps, frames, afters, closures, fns, defsByName });
   for (const fr of frames.values()) {
     const st = steps.get(fr.stepAnTT);
-    if (!st?.isIO) throw new FallbackReason(`pure recursive Frames (${fr.framesAnTT})`);
+    if (!st || (!st.isIO && !callback)) throw new FallbackReason(`pure recursive Frames (${fr.framesAnTT})`);
     if (fr.ansAnTT !== st.resAnTT) throw new FallbackReason(`heterogeneous Frames (${fr.framesAnTT})`);
   }
   for (const f of fns) {
@@ -2931,16 +2960,6 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     throw new FallbackReason(`unsupported auxiliary definition (${d.name})`);
   }
 
-  const treeHasEl = (t: Tree): boolean => {
-    switch (t.k) {
-      case "El": return true;
-      case "Ap": case "ApNl": return treeHasEl(t.f) || treeHasEl(t.x);
-      case "Pa": return treeHasEl(t.t);
-      case "Op": return treeHasEl(t.x) || treeHasEl(t.y);
-      case "Le": return treeHasEl(t.x) || treeHasEl(t.t);
-      default: return false;
-    }
-  };
   const treeMaxDepth = (t: Tree): number => {
     switch (t.k) {
       case "Ap": case "ApNl": return 1 + Math.max(treeMaxDepth(t.f), treeMaxDepth(t.x));
@@ -2961,9 +2980,7 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
       default: return false;
     }
   };
-  if (thenHelpers.some((th) => th.def.eqs.some((eq) => treeHasEl(eq.r) || eq.rawR.includes("String_append")))) {
-    throw new FallbackReason("branching .then IO continuation");
-  }
+  const textJoins = textJoinPlan(catalog, { thenHelpers, steps, afters, fns, frames, closures, typeByAnTT, defsByName }, calledNames);
   for (const af of afters.values()) {
     const def = defsByName.get(af.resumeDefName);
     if (def?.eqs.some((eq) => treeHasBoolEl(eq.r))) {
@@ -2976,11 +2993,14 @@ function buildExtendedModel(catalog: Catalog, sf: SpecFileAst) {
     steps.size > 0;
 
   const full: CrateModel = {
-    types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers,
+    ...(arrayAdder ? { arrayAdder } : {}),
+    ...(link && { link }),
+    types, typeByAnTT, typeByCode, ctors, ctorByAnTT, fns, fnByAnTT, lits, sizes, guards, hides, thenHelpers, textJoins,
     steps, afters, frames, closures, defsByName, usesF32Pass, usesU32OrChar, usesBig,
-    hasHidden: typeByAnTT.has("Hidden"),
+    hasHidden: typeByAnTT.has("Hidden"), callback, prefixProof,
   };
   const { model, part } = effectScope(sf, catalog, full);
+  if (part && prefixProof) throw new FallbackReason("hidden list prefix needs the full crate");
   if (closures.size > 0 && allDefs.some((d) => d.eqs.some((eq) => treeMaxDepth(eq.r) > 22))) {
     throw new FallbackReason("deeply nested closure expansion");
   }
@@ -3275,7 +3295,7 @@ function emitTypeMirrors(model: CrateModel, catalog: Catalog): { mirrorDefs: str
       continue;
     }
 
-    if (info.kind === "family") {
+    if (info.kind === "family" && info.encName) {
       const fnName = info.bend.slice(0, info.bend.indexOf("("));
       mirrorDefs.push(`def ${info.encName}(b: ${info.familyParamType}, x: ${fnName}(b)) -> ${info.elType}:\n  match b:`);
       for (const fc of info.familyCases) {
@@ -3783,7 +3803,9 @@ function emitEffectsAndProofs(
   deferredCallFns: Set<string>,
   opaqueAnsTypes: Map<string, { tyTag: string; emitTag: string; stepAnTT: string; bend: string; antt: string }>,
   preEmittedPureClosures: Set<string>,
+  projections: ReturnType<typeof proofProjections>,
   preferSucc: boolean,
+  successorArms: ReadonlySet<string>,
   guarded: Guards,
   out: string[],
   typedOut: string[],
@@ -3802,6 +3824,9 @@ function emitEffectsAndProofs(
   // One step for each continuation of the program: a program that prints five times goes through five of them.
   const continuations = [...model.afters.values()].reduce((n, af) => n + af.constructors.length, 0);
   const fuel = `${Math.max(4, continuations + model.thenHelpers.length + 3)}n`;
+  if (model.link && (handleCtx.slots.length !== 1 || handleCtx.slots[0]!.antt !== model.link.callback)) {
+    throw new FallbackReason(`multiple handle slots for recursive link ${model.link.chain}`);
+  }
 
   // Format handle parameters list for dec_* functions (placed AFTER v: Val!).
   const hParamDecl = (excludeAnTT?: string) => {
@@ -3906,7 +3931,8 @@ function emitEffectsAndProofs(
           }
         }
         const ctorExpr = expr(lc.tag, ...lc.fieldAnTTs.map((_, i) => expr(`cap_${i}`)));
-        const hint = readHintExpr(catalog, ctorExpr, cl.bend, scope, decFnUsed, preferSucc);
+        // Keep Nat.add inside the stored callback. Rewrite only its applied result.
+        const hint = readHintExpr(catalog, ctorExpr, cl.bend, scope, decFnUsed, preferSucc && model.link?.callback !== cl.antt);
         let bodyText = hint.text;
         for (const [k, v] of postSubst) bodyText = substVar(bodyText, k, v);
         const patParts = lc.fieldAnTTs.map((ft, i) => {
@@ -4086,9 +4112,15 @@ function emitEffectsAndProofs(
   // - If `resume_After*` DOES destructure `ans` (like `p143` `IO.try`, `p158` `IO.join`, `p621` `share`, `p658`, `p660`, `p662`, `p663`):
   //   Use `dec_After*` + `mean_resume_After*`! That handles stuck `IO.pass`, `IO.join.go`, and nested `match ans` cleanly without funext!
   const useDecAfter = new Set<string>();
+  const files = handleCtx.slots.length === 1 && handleCtx.slots[0]?.bend === "File"
+    ? fileReplies(model, deferredCallFns) : undefined;
+  if (files) {
+    out.push(files.opacity);
+    for (const af of [files.open, files.write, files.close]) useDecAfter.add(af.afterAnTT);
+  }
   // Check if any `resume_After*` has `+ (1)` while `preferSucc` is true (e.g. `p710`: avoids needing funext for `Nat.add(ans, 1n) == 1n+ans` inside lambdas!)
   for (const af of model.afters.values()) {
-    if (af.destructuresAns) {
+    if (af.destructuresAns || af.constructors.some(c => successorArms.has(c.tag))) {
       useDecAfter.add(af.afterAnTT);
       continue;
     }
@@ -4155,11 +4187,29 @@ function emitEffectsAndProofs(
       scope.set("b2r_ans", { text: "b2r_ans", type: af.ansBend });
       const ctorExpr = expr(c.tag, ...c.fieldAnTTs.map((_, i) => expr(`af_${i}`)));
       const selected = select(catalog, resumeDef, [ctorExpr, expr("b2r_ans")]);
+      if (files && af === files.write && (selected.head !== files.target || selected.args.length !== 1 ||
+        selected.args[0]?.head !== "b2r_ans" || selected.args[0].args.length)) {
+        throw new FallbackReason(`write reply not forwarded intact in ${af.resumeDefName}`);
+      }
 
       // Check if any BackLaw has a `_reply` matching this continuation!
       let bodyExpr: string | null = null;
       const wantResTy = stepMeta.isIO ? `IO.OP<${stepMeta.resBend}>` : stepMeta.resBend;
+      const pass = files?.pass(af);
+      if (pass) {
+        const input = scope.get(pass.input);
+        if (!input || selected.head !== "elim" || selected.args[0]?.head !== pass.input) {
+          throw new FallbackReason(`expected a Result split in ${af.resumeDefName}`);
+        }
+        const done = expr(pass.tag, expr("file_value"));
+        const next = pass.input === "b2r_ans" ? [ctorExpr, done] : [expr(c.tag, done), expr("b2r_ans")];
+        const inner = new Map(scope);
+        inner.set("file_value", { text: "file_value", type: pass.type });
+        const hint = readHintExpr(catalog, select(catalog, resumeDef, next), wantResTy, inner, new Set());
+        bodyExpr = `IO.pass(${pass.type}, ${input.text})(Maybe<&1, Unit>, file_value => ${liftIOExprToMaybe(hint.text, "Unit")})`;
+      }
       for (const laws of knownLaws.values()) {
+        if (bodyExpr) break;
         const replyLaw = laws.find(
           (bl) =>
             bl.suffix.endsWith("_reply") &&
@@ -4191,7 +4241,9 @@ function emitEffectsAndProofs(
         }
       }
       if (!bodyExpr) {
-        const hint = readHintExpr(catalog, selected, stepMeta.isIO ? `IO.OP<${stepMeta.resBend}>` : stepMeta.resBend, scope, new Set());
+        // Match dec_IO's successor spelling on this arm only. The run of
+        // the actual AnTT addition is related to it by mean_resume below.
+        const hint = readHintExpr(catalog, selected, wantResTy, scope, new Set(), successorArms.has(c.tag));
         bodyExpr = stepMeta.isIO ? liftIOExprToMaybe(hint.text, stepMeta.resBend) : `Some{${hint.text}}`;
       }
 
@@ -4231,6 +4283,7 @@ function emitEffectsAndProofs(
   // --- E. Synthesize `dec_Step*` for every `Step*` datatype ---
   // The list fold has its own decreasing decoder and exact resume law.
   const listProof = decAfterInfo.size ? undefined : callbackListProof(model, catalog.source, deferredCallFns);
+  const reentries = new Map<string, ReturnType<typeof localReentry>>();
   for (const sm of model.steps.values()) {
     if (listProof?.step === sm.stepAnTT) continue;
     const resTi = model.typeByAnTT.get(sm.resAnTT)!;
@@ -4313,6 +4366,14 @@ function emitEffectsAndProofs(
         const hArgs = hParamNames();
         const call = hArgs.length ? `dec_${fm.framesAnTT}(fr, ${valDec}, ${hArgs.join(", ")})` : `dec_${fm.framesAnTT}(fr, ${valDec})`;
         casesOut.push(`    case 1n+_ Ok{T_${sm.stepAnTT}{}, M_${act.ctorAnTT}{val, fr}}:\n      ${call}`);
+      } else if (act.kind === "continue" && act.afterAnTT) {
+        const entry = localReentry(model, act, fuel);
+        if (decAfterInfo.has(act.afterAnTT) || hDecl.length ||
+            !deferredCallFns.has(entry.dispatch) || reentries.has(entry.antt)) {
+          throw new FallbackReason(`unsupported closure continuation ${act.ctorAnTT}`);
+        }
+        reentries.set(entry.antt, entry);
+        casesOut.push(entry.decoder);
       } else if (act.kind === "io_effect" && act.afterAnTT) {
         const af = model.afters.get(act.afterAnTT)!;
         const argPats: string[] = [];
@@ -4539,6 +4600,13 @@ function emitEffectsAndProofs(
       // 4. Program function (including `*_into_*` frame workers!) returning this `Step*`
       const fn = model.fnByAnTT.get(fnName);
       if (fn && fn.resultAnTT === sm.stepAnTT) {
+        // Replay the actual deferred equations. The mirror is not a source
+        // chain: its two payload tags are meaningful only at their own index.
+        if (model.link?.consumer === fnName) {
+          casesOut.push(`    case 1n+f Ok{TC_${fnName}{}, MkCall_${fnName}{xs}}:
+      dec_${sm.stepAnTT}(f, run(d_${fnName}(), ${quote(fnName)}, [Ok{T_${model.link.chain}{}, xs}]), ${passH()})`);
+          continue;
+        }
         const argAnTTs = fn.catFn.def.types.slice(0, -1);
         const avars = argAnTTs.map((_, i) => `a${i}`);
         const patParts: string[] = [];
@@ -4557,6 +4625,12 @@ function emitEffectsAndProofs(
             patParts.push(`M_${fTi.handleCtorAnTT}{0n}`);
             handleUnpacks.push({ sp, varName: `hv_${li}`, consumed: !sp.isData });
             callArgs.push(`hv_${li}`);
+          } else if (files && fnName === files.target && ft === files.write.ansAnTT) {
+            const sp = handleCtx.byAnTT.get(files.handle)?.[0];
+            if (!sp) throw new FallbackReason(`missing file slot for deferred ${fnName}`);
+            patParts.push(`M_${files.tuple}{${files.handleMirror}, a${li}}`);
+            handleUnpacks.push({ sp, varName: `hv_${li}`, consumed: true });
+            callArgs.push(`Tuple{hv_${li}, ${files.statusDecoder}(a${li})}`);
           } else {
             patParts.push(`a${li}`);
             const dec = simpleDecodeExpr(`a${li}`, fb, ft, model);
@@ -4697,7 +4771,12 @@ function emitEffectsAndProofs(
       `law def_eqs_${cl.dispatchDefName}:\n  {def_eqs(spec(), ${quote(cl.dispatchDefName)}) == d_${cl.dispatchDefName}() : List<&2, Eq>}\ndef def_eqs_${cl.dispatchDefName}():\n  {==}\n`,
     );
 
-    if (!cl.isIO && !closureNeedsHandles(cl) && !cl.stepAnTT) {
+    const reentry = reentries.get(cl.antt);
+    if (reentry) {
+      out.push(...reentry.laws);
+      for (const arm of reentry.arms) coveredArms.add(arm);
+      checked.push(cl.dispatchDefName);
+    } else if (!cl.isIO && !closureNeedsHandles(cl) && !cl.stepAnTT) {
       // Pure local closure `apply_Fn*`! Prove for EVERY constructor of `M_Fn*`!
       const argBinders = cl.argBends.map((bt, i) => `  for ${isBendData(catalog, bt) ? "+" : ""}a${i}: ${bt}\n`).join("");
       const argNames = cl.argBends.map((_, i) => `a${i}`);
@@ -4733,6 +4812,7 @@ function emitEffectsAndProofs(
       const hasSuc = def.eqs.some((eq) => treeHasSucApp(eq.r));
 
       const caseLines: string[] = [];
+      if (model.arrayAdder?.dispatch === cl.dispatchDefName) out.push(captureAddition);
       for (const lc of cl.localCtors) {
         coveredArms.add(`${cl.dispatchDefName}:${lc.tag}`);
         const fVars = lc.fieldAnTTs.map((_, i) => `+fv${i}`);
@@ -4742,8 +4822,12 @@ function emitEffectsAndProofs(
         const lhsCase = lhsRun.replace(`Ok{T_${cl.antt}{}, f}`, `Ok{T_${cl.antt}{}, ${ctorVal}}`);
         // Check if RHS needs `succ` / `dec_enc` rewrites!
         const steps: string[] = [];
+        if (model.arrayAdder?.dispatch === cl.dispatchDefName) {
+          steps.push(`%array_capture_add(fv0, a0) : {Ok{Big{}, _} == Ok{Big{}, B.u32_to_bin(dec_${cl.antt}(${ctorVal})(a0))} : Val}`);
+        }
         // In `p701`: `apply_FnNatToNat FnNatToNat1 a0 = a0 + 1` vs `dec_Fn(M_Fn1{})(a0) = 1n+a0` -> `%succ(a0)`!
-        if (!hasSuc && (cl.retBend === "Nat" || retNeedsDec) && cl.argBends.length === 1 && cl.argBends[0] === "Nat") {
+        const proofOnly = projections.closures.has(cl.antt);
+        if (!hasSuc && (cl.retBend === "Nat" || retNeedsDec) && cl.argBends.length === 1 && (proofOnly || cl.argBends[0] === "Nat")) {
           const dispDef = catalog.specs.defs.get(cl.dispatchDefName)!;
           const scope: Scope = new Map();
           const postSubst = new Map<string, string>();
@@ -4754,8 +4838,9 @@ function emitEffectsAndProofs(
             scope.set(`c${i}`, { text: `c${i}`, type: fb });
             postSubst.set(`c${i}`, ft === cl.antt ? `dec_${cl.antt}(${fPlain[i]!})` : fPlain[i]!);
           }
-          scope.set("a0", { text: "a0", type: "Nat" });
-          const sel = select(catalog, dispDef, [expr(lc.tag, ...fPlain.map((_, i) => expr(`c${i}`))), expr("a0")]);
+          if (!proofOnly) scope.set("a0", { text: "a0", type: "Nat" });
+          const tag = expr(lc.tag, ...fPlain.map((_, i) => expr(`c${i}`)));
+          const sel = select(catalog, dispDef, proofOnly ? [tag] : [tag, expr("a0")]);
           const hint = readHintExpr(catalog, sel, cl.retBend, scope, new Set(), preferSucc);
           let bodyStr = hint.text;
           for (const [k, v] of postSubst) bodyStr = substVar(bodyStr, k, v);
@@ -5086,9 +5171,13 @@ function emitEffectsAndProofs(
         }
 
         const nextVal = `M_${c.tag}{${fieldMirrors.join(", ")}}`;
+        const fileEval = files?.evaluator(af, fuel);
         let ansValExpr: string;
         let stepAnsSlotArg = "None{}";
-        if (!af.destructuresAns && ansSlot && ansSlot.antt === af.ansAnTT && ansSlot.bend === af.ansBend) {
+        if (fileEval) {
+          out.push(fileEval);
+          ansValExpr = "b2r_ans";
+        } else if (!af.destructuresAns && ansSlot && ansSlot.antt === af.ansAnTT && ansSlot.bend === af.ansBend) {
           ansValExpr = `Ok{${ansSlot.tyTag}{}, 0n}`;
           stepAnsSlotArg = "Some{b2r_ans}";
         } else if (ansTi.hasHandleCtor) {
@@ -5099,11 +5188,20 @@ function emitEffectsAndProofs(
           ansValExpr = `Ok{${codeFor(af.ansBend, af.ansAnTT, model)}{}, ${enc ? `${enc}(b2r_ans)` : "b2r_ans"}}`;
         }
         const stepArgs = [...hPassArgs, ...(ansSlot ? [stepAnsSlotArg] : [])];
-        const lhs = `dec_${sm.stepAnTT}(${fuel}, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [${ansValExpr}, Ok{T_${af.afterAnTT}{}, ${nextVal}}])` +
-          (stepArgs.length ? `, ${stepArgs.join(", ")}` : "") + `)`;
+        const lhs = fileEval ? `run_${af.resumeDefName}(${nextVal}, ${ansValExpr})`
+          : `dec_${sm.stepAnTT}(${fuel}, run(d_${af.resumeDefName}(), ${quote(af.resumeDefName)}, [${ansValExpr}, Ok{T_${af.afterAnTT}{}, ${nextVal}}])` +
+            (stepArgs.length ? `, ${stepArgs.join(", ")}` : "") + `)`;
         const rhs = hPassArgs.length ? `dec_${af.afterAnTT}(${nextVal}, b2r_ans, ${hPassArgs.join(", ")})` : `dec_${af.afterAnTT}(${nextVal}, b2r_ans)`;
 
-        if (af.destructuresAns && ansTi.kind === "std" && ansTi.variants.length > 0) {
+        // Every proof strategy must discharge the same per-constructor equality.
+        const law = `mean_${af.resumeDefName}_${c.tag}`;
+        let proof: string;
+        if (files && (af === files.write || af === files.close)) {
+          proof = af === files.close ? files.closeProof : `  match b2r_ans:
+    case Tuple{f, r}:
+      %${files.statusLaw}(r) : {${substVar(lhs, "b2r_ans", "Tuple{f, r}")} == ${substVar(rhs, "b2r_ans", "Tuple{f, _}")} : ${retTy}}
+      {==}`;
+        } else if ((af.destructuresAns || af === files?.open) && ansTi.kind === "std" && ansTi.variants.length > 0) {
           const ansCases: string[] = [];
           for (const av of ansTi.variants) {
             const avVars: string[] = [];
@@ -5163,14 +5261,11 @@ function emitEffectsAndProofs(
             }
             ansCases.push(`    case ${ansPat}:\n${body}`);
           }
-          out.push(
-            `law mean_${af.resumeDefName}_${c.tag}:\n${ctorBinders.join("")}  {${lhs} == ${rhs} : ${retTy}}`,
-            `def mean_${af.resumeDefName}_${c.tag}(${ctorParams.join(", ")}):\n  match b2r_ans:\n${ansCases.join("\n")}\n`,
-          );
+          proof = `  match b2r_ans:\n${ansCases.join("\n")}`;
         } else {
           const rDef = model.defsByName.get(af.resumeDefName)!;
           const boolFieldIdx = c.fieldAnTTs.findIndex((ft) => ft === "Bool");
-          const needsSucc = preferSucc && af.ansBend === "Nat" && rDef.eqs.some((e) => e.rawR.includes(") + (1)"));
+          const needsSucc = successorArms.has(c.tag) || (preferSucc && af.ansBend === "Nat" && rDef.eqs.some((e) => e.rawR.includes(") + (1)")));
           const emitBody = (indent: string): string => {
             if (needsSucc) {
               // e.g. `p710`: `Emit{Some{hv_0(Nat.add(b2r_ans, 1n))}} == Emit{Some{hv_0(1n+b2r_ans)}}`
@@ -5194,18 +5289,14 @@ function emitEffectsAndProofs(
             }
             return `${indent}{==}`;
           };
-          if (boolFieldIdx >= 0) {
-            out.push(
-              `law mean_${af.resumeDefName}_${c.tag}:\n${ctorBinders.join("")}  {${lhs} == ${rhs} : ${retTy}}`,
-              `def mean_${af.resumeDefName}_${c.tag}(${ctorParams.join(", ")}):\n  match fv_${boolFieldIdx}:\n    case True{}:\n${emitBody("      ")}\n    case False{}:\n${emitBody("      ")}\n`,
-            );
-          } else {
-            out.push(
-              `law mean_${af.resumeDefName}_${c.tag}:\n${ctorBinders.join("")}  {${lhs} == ${rhs} : ${retTy}}`,
-              `def mean_${af.resumeDefName}_${c.tag}(${ctorParams.join(", ")}):\n${emitBody("  ")}\n`,
-            );
-          }
+          proof = boolFieldIdx >= 0
+            ? `  match fv_${boolFieldIdx}:\n    case True{}:\n${emitBody("      ")}\n    case False{}:\n${emitBody("      ")}`
+            : emitBody("  ");
         }
+        out.push(
+          `law ${law}:\n${ctorBinders.join("")}  {${lhs} == ${rhs} : ${retTy}}`,
+          `def ${law}(${ctorParams.join(", ")}):\n${proof}\n`,
+        );
       }
       checked.push(af.resumeDefName);
     } else {
@@ -5248,6 +5339,12 @@ function emitEffectsAndProofs(
       `law sig_match_${f.antt}:\n  {def_sig(spec(), ${quote(f.antt)}) == Some{antt_sig(SigTy{${bendList(f.argCodes.map((c) => `${c}{}`))}, ${f.resultCode}{}})} : Maybe<&2, List<&2, String>>}\ndef sig_match_${f.antt}():\n  {==}\n`,
       `law def_eqs_${f.antt}:\n  {def_eqs(spec(), ${quote(f.antt)}) == d_${f.antt}() : List<&2, Eq>}\ndef def_eqs_${f.antt}():\n  {==}\n`,
     );
+
+    if (model.link?.consumer === f.antt) {
+      out.push(...linkLaws(model.link, model, fuel, guarded));
+      checked.push(f.antt);
+      continue;
+    }
 
     // Prepare mean_* parameter list (substituting dependent types across params!).
     const meanParams: {
@@ -5328,35 +5425,30 @@ function emitEffectsAndProofs(
     const substResBend = subst(f.resultBend, paramSubst);
     if (def.sig.includes("ℕ")) typedOut.push(typed(f.antt, "rg_needs", meanParams.filter((p) => !p.isFrame), substResBend, callK));
 
-    // A list can carry arbitrarily many opaque elements, not one handle slot.
-    const spineProof = listProof?.fn === f.antt ? listProof.text : hidden?.meanings.get(f.antt);
-    if (spineProof) {
-      out.push(spineProof);
+    // Recursive containers need a meaning for the whole mirror, not a fixed slot per handle.
+    const containerProof = model.arrayAdder?.walk === f.antt ? arrayMeaning(model.arrayAdder, f.bend)
+      : listProof?.fn === f.antt ? listProof.text
+      : hidden?.meanings.get(f.antt) ?? model.prefixProof?.proofs.get(f.antt);
+    if (containerProof) {
+      out.push(containerProof);
       checked.push(f.antt);
       continue;
     }
 
     // Check if any parameter is a handle, closure, or record holding a handle/Hidden!
     const paramHasHandle = liveMeanParams.some((p) => !p.isFrame && p.antt !== null && containsHandle(p.antt, model));
-    const paramHasPureClosure = liveMeanParams.some((p) => {
-      if (p.isFrame || !p.antt) return false;
-      const ti = model.typeByAnTT.get(p.antt)!;
-      return ti.kind === "fn" && !ti.hasHandleCtor;
-    });
+    const projection = projections.records.get(argAnTTs[0] ?? "");
     const resNeedsDecVal = !isStepRes && (containsHandle(f.resultAnTT, model) || containsClosureOrIO(f.resultAnTT, model));
 
-    // Special case: parameter is a local-only closure `Fn*` (like `p701` `go(n, f, x)` or `p703` `sum(xs, k)`):
-    // Quantify over `+a1: M_Fn*` and pass `dec_Fn*(a1)` to `K.go(n, dec_Fn*(a1), x)`!
+    // Quantify over local closure mirrors (including a proof projection's
+    // record), and pass their decoded values to the original function.
     const closureParamIdxs = new Set<number>();
-    if (paramHasPureClosure) {
-      for (const p of meanParams) {
-        if (p.liveIdx >= 0 && !p.isFrame && p.antt) {
-          const ti = model.typeByAnTT.get(p.antt)!;
-          if (ti.kind === "fn" && !ti.hasHandleCtor) {
-            closureParamIdxs.add(p.liveIdx);
-            p.type = `M_${p.antt}`;
-          }
-        }
+    for (const p of liveMeanParams) {
+      if (p.isFrame || !p.antt) continue;
+      const ti = model.typeByAnTT.get(p.antt)!;
+      if ((ti.kind === "fn" && !ti.hasHandleCtor) || projections.records.has(ti.antt)) {
+        closureParamIdxs.add(p.liveIdx);
+        p.type = ti.elType;
       }
     }
 
@@ -5526,6 +5618,12 @@ function emitEffectsAndProofs(
         .join("");
 
       const paramNames = thmBinders.map((b) => b.name);
+      const emitMean = (proof: string) => {
+        out.push(
+          `law ${thmName}:\n${binderLines}  {${lhsExpr} == ${rhsExpr} : ${eqType}}`,
+          `def ${thmName}(${paramNames.join(", ")}):\n  ${proof}\n`,
+        );
+      };
       const neverFalse = (proof: string) => {
         if (guarded.of(f.antt)) out.push(guarded.show(f.antt, binderLines, paramNames, revArgs, proof));
       };
@@ -5573,6 +5671,9 @@ function emitEffectsAndProofs(
         };
 
         if (isStepRes || resNeedsDecVal) {
+          if (model.link?.caller === f.antt && preferSucc) {
+            return `%succ(a0) : {${curLhs} == Some{_} : ${eqType}}\n  {==}`;
+          }
           const only = topLaws.length === 1 && !f.frame && !(isStepRes && sm!.useElReturn) ? topLaws[0]! : null;
           if (only) {
             const right = subst(only.right, lawNames(only));
@@ -5610,6 +5711,7 @@ function emitEffectsAndProofs(
           return `match ${boolSplit.name}:\n    case True{}: {==}\n    case False{}: {==}`;
         }
         const hasCalledCrate = [...fnSpecNames].some((n) => model.fnByAnTT.has(n));
+        if (model.arrayAdder?.caller === f.antt) return rewriteTarget(curLhs, curRhs);
         // Arithmetic under a lambda stays as it is on both sides.
         if (topLaws.length === 1 && topLaws[0]!.right && !(hasCalledCrate && topLaws[0]!.right.includes("=>"))) {
           const rSteps: string[] = [];
@@ -5627,6 +5729,13 @@ function emitEffectsAndProofs(
         return hasCalledCrate ? rewriteTarget(curLhs, curRhs) : "{==}";
       };
 
+      if (projection) {
+        // Split the target record, not the affine source closure. This
+        // covers every tag and capture through the decoded field.
+        const proof = `match a0:\n    case M_${projection.antt}{f}: {==}`;
+        neverFalse(`  ${proof}`);
+        return emitMean(proof);
+      }
       if (!needsMatch || topLaws.length <= 1) {
         // Check if single law has an empty parameter or pattern destructuring (e.g. `Pair(A, B)` or `Wrap<Pick>` or `Vec<n>`)
         const onlyLaw = topLaws[0];
@@ -5637,24 +5746,14 @@ function emitEffectsAndProofs(
         });
         if (!hasCtorPat) {
           neverFalse(flag ? `  match ${flag.name}:\n    case True{}: {==}\n    case False{}: {==}` : "  {==}");
-          const proofBody = buildSimpleProof(lhsExpr, rhsExpr, thmBinders);
-          out.push(
-            `law ${thmName}:\n${binderLines}  {${lhsExpr} == ${rhsExpr} : ${eqType}}`,
-            `def ${thmName}(${paramNames.join(", ")}):\n  ${proofBody}\n`,
-          );
-          return;
+          return emitMean(buildSimpleProof(lhsExpr, rhsExpr, thmBinders));
         }
       }
 
       // Case split on live non-frame scrutinees!
       const scrutParams = thmBinders.filter((b) => !b.erased && !b.proof && !b.type.startsWith("M_Frames") && !b.type.startsWith("M_Fn") && !b.type.startsWith("@") && !b.type.startsWith("IO("));
       if (!scrutParams.length || !topLaws.length) {
-        const proofBody = buildSimpleProof(lhsExpr, rhsExpr, thmBinders);
-        out.push(
-          `law ${thmName}:\n${binderLines}  {${lhsExpr} == ${rhsExpr} : ${eqType}}`,
-          `def ${thmName}(${paramNames.join(", ")}):\n  ${proofBody}\n`,
-        );
-        return;
+        return emitMean(buildSimpleProof(lhsExpr, rhsExpr, thmBinders));
       }
 
       // Build `match` cases from `topLaws`!
@@ -5780,7 +5879,31 @@ function emitEffectsAndProofs(
         );
         const steps: string[] = [];
         if (isStepRes) {
+          if (model.textJoins.has(f.antt)) {
+            // After the Bool split, use the branch as a rewrite motive only.
+            // The decoder round-trips both the result and append's operands.
+            const slots = new Map(callees);
+            slots.set("Emit", [[{ bend: "String", antt: "Text" }]]);
+            if (decodedArguments(bl.right, slots).some(a => a.bound.length)) {
+              throw new FallbackReason(`a value that depends on an answer in ${f.antt}`);
+            }
+            const motive = (mid: string) => `{${caseLhs} == ${liftIOExprToMaybe(mid, "String")} : ${eqType}}`;
+            rewriteArguments(bl.right, slots, caseBinders.map(b => b.name), motive, model, steps);
+            caseLines.push(`    case ${scrutPats.join(" ")}:\n      ${[...steps, "{==}"].join("\n      ")}`);
+            continue;
+          }
           const body = buildSimpleProof(caseLhs, caseRhs, caseBinders);
+          // run must see the closure constructor to select the dispatch arm.
+          const local = liveMeanParams.find(p => {
+            const entry = p.antt && reentries.get(p.antt);
+            return entry && fnSpecNames.has(entry.action);
+          });
+          const entry = local?.antt && reentries.get(local.antt);
+          if (local && entry && body === "{==}") {
+            const split = entry.split(local.name, "      ");
+            caseLines.push(`    case ${scrutPats.join(" ")}:\n      ${split}`);
+            continue;
+          }
           if (hasNestedCtorPat && body === "{==}") {
             const splitVar = [...bl.binders].reverse().find((vb) => {
               if (vb.erased) return false;
@@ -5849,11 +5972,9 @@ function emitEffectsAndProofs(
         }
       }
 
-      neverFalse(`  match ${scrutParams.map((s) => s.name).join(" ")}:\n${caseLines.map((c) => `${c.split("\n")[0]}\n      {==}`).join("\n")}`);
-      out.push(
-        `law ${thmName}:\n${binderLines}  {${lhsExpr} == ${rhsExpr} : ${eqType}}`,
-        `def ${thmName}(${paramNames.join(", ")}):\n  match ${scrutParams.map((s) => s.name).join(" ")}:\n${caseLines.join("\n")}\n`,
-      );
+      const match = `match ${scrutParams.map((s) => s.name).join(" ")}:`;
+      neverFalse(`  ${match}\n${caseLines.map((c) => `${c.split("\n")[0]}\n      {==}`).join("\n")}`);
+      emitMean(`${match}\n${caseLines.join("\n")}`);
     };
 
     // Emit theorem (unpacking handle-holding record params cleanly if needed, e.g. `p4` `F{g}` or `p676` `Pack{A, x}`)!
@@ -5945,6 +6066,11 @@ function tableRanges(model: CrateModel, text: string, sf: SpecFileAst): Range[] 
   }
   for (const c of model.closures.values()) {
     if (!c.dispatchDefName) continue;
+    if (model.callback) {
+      out.push({ name: model.callback.apply, args: [FREE, WHOLE], ret: FREE },
+        { name: model.callback.into, args: [FREE, WHOLE, FREE], ret: FREE });
+      continue;
+    }
     out.push({ name: c.dispatchDefName, args: [FREE, ...c.argAnTTs.map((a, i) => kind(codeOf(a), c.argBends[i] ?? ""))], ret: c.stepAnTT ? FREE : kind(codeOf(c.retAnTT), c.retBend) });
   }
   for (const a of [...model.afters.values(), ...model.frames.values()]) out.push({ name: a.resumeDefName, args: [FREE, kind(codeOf(a.ansAnTT), a.ansBend)], ret: FREE });
@@ -6094,6 +6220,7 @@ export async function checkEffectsCore(
     // 3. Discover Bend equations in-memory (untrusted hints + static arm coverage tracking).
     const usedByReader = new Set<string>();
     const knownLaws = new Map<string, BackLaw[]>();
+    const successorArms = new Set<string>();
     const callees = calleesOf(model);
     for (const f of model.fns) {
       try {
@@ -6111,12 +6238,13 @@ export async function checkEffectsCore(
           if ([...bl.right.matchAll(/\b(\d{5,})n\b/g)].some((m) => BigInt(m[1]!) > 40_000n)) {
             return await runWholeFileOnly(`large unary Nat literal in Bend source (${f.antt})`);
           }
-          // Pre-detect IO continuation lambdas that require rewriting under a binder
-          // (impossible without funext in Bend 2): Succ on IO answer, IO.join.go, or
-          // calling a crate function on mirrored Text/ListText/Result inside an IO lambda.
+          // Refuse rewrites under a binder unless the resume arm can be
+          // proved separately for every answer.
           if (/answer\d+ =>/.test(bl.right)) {
             if (model.closures.size > 0 && bl.right.includes("IO.now(") && /\(1n\+answer\d+\)/.test(bl.right)) {
-              return await runWholeFileOnly(`add-one rewrite inside IO continuation in ${f.antt}`);
+              const successorArm = storedSuccessorArm(model, catalog, f.resultAnTT);
+              if (!successorArm) return await runWholeFileOnly(`add-one rewrite inside IO continuation in ${f.antt}`);
+              successorArms.add(successorArm);
             }
             if (bl.right.includes("IO.join.go(")) {
               return await runWholeFileOnly(`IO.join continuation in ${f.antt}`);
@@ -6156,6 +6284,12 @@ export async function checkEffectsCore(
 
     // 4. Identify deferred calls (`TC_*` tags in `Ty`) and opaque `Ans_*` carriers.
     const deferredCallFns = new Set<string>();
+    if (model.callback) {
+      // Both dispatchers have the same domain. Keep both as distinct machine
+      // transitions, even if a changed equation no longer calls one of them.
+      const { rec, apply, into, pop } = model.callback;
+      for (const name of [rec.antt, apply, into, pop]) deferredCallFns.add(name);
+    }
     for (const th of model.thenHelpers) if (calledNames.has(th.antt)) deferredCallFns.add(th.antt);
     for (const fm of model.frames.values()) if (calledNames.has(fm.resumeDefName)) deferredCallFns.add(fm.resumeDefName);
     for (const cl of model.closures.values()) {
@@ -6301,7 +6435,13 @@ type Val is Data:
 
     // Emit `dec_Fn*` BEFORE `name` for pure local-only closures (so `f_apply_Fn*` and `f_go` in `name` can call them directly!).
     const preEmittedPureClosures = new Set<string>();
+    const projections = proofProjections(model, source, calledNames);
     for (const cl of model.closures.values()) {
+      if (model.arrayAdder?.closure === cl.antt) {
+        tableLines.push(arrayDecoders(model.arrayAdder));
+        preEmittedPureClosures.add(cl.antt);
+        continue;
+      }
       const needsH = cl.hasHandle || cl.localCtors.some((lc) => lc.fieldAnTTs.some((ft) => model.typeByAnTT.get(ft)?.hasHandleCtor));
       if (cl.isIO || needsH || !cl.dispatchDefName || cl.stepAnTT) continue;
       // Only emit pre-table if its body doesn't need `dec_Step*` (pure local closure!).
@@ -6329,9 +6469,10 @@ type Val is Data:
             }
           }
           const argNames = cl.argBends.map((_, i) => `arg${i}`);
-          for (let i = 0; i < argNames.length; i++) scope.set(argNames[i]!, { text: argNames[i]!, type: cl.argBends[i]! });
+          const liveArgs = projections.closures.has(cl.antt) ? [] : argNames;
+          for (const [i, text] of liveArgs.entries()) scope.set(text, { text, type: cl.argBends[i]! });
           const ctorExpr = expr(lc.tag, ...lc.fieldAnTTs.map((_, i) => expr(`cap_${i}`)));
-          const selected = select(catalog, dispDef, [ctorExpr, ...argNames.map((a) => expr(a))]);
+          const selected = select(catalog, dispDef, [ctorExpr, ...liveArgs.map((a) => expr(a))]);
           const hint = readHintExpr(catalog, selected, cl.retBend, scope, new Set(), preferSucc);
           let bodyStr = hint.text;
           for (const [k, v] of postSubst) bodyStr = substVar(bodyStr, k, v);
@@ -6350,6 +6491,11 @@ type Val is Data:
 
     const hidden = partition ? undefined : hiddenLength(model, catalog);
     if (hidden) tableLines.push(hidden.definitions);
+    if (model.prefixProof) tableLines.push(model.prefixProof.table);
+    for (const [field, decoder] of projections.decoders) {
+      if (!preEmittedPureClosures.has(field)) return await runWholeFileOnly(`cannot decode closure field ${field}`);
+      tableLines.push(decoder);
+    }
 
     // Build call templates for non-deferred program functions + `apply_Fn*` + `hide_*`!
     const fnCallTemplates = new Map<string, string>();
@@ -6370,6 +6516,10 @@ type Val is Data:
           return dec ?? `$${i + 1}`;
         });
         const enc = encFor(cl.retBend, cl.retAnTT, model.typeByAnTT, model.usesBig);
+        if (projections.closures.has(cl.antt)) {
+          callArgs.push("{==}");
+          tplArgs.push("{==}");
+        }
         const rawCall = `dec_${cl.antt}(a0)(${callArgs.join(", ")})`;
         const rawTpl = `dec_${cl.antt}($0)(${tplArgs.join(", ")})`;
         fnCallTemplates.set(cl.dispatchDefName, enc ? `${enc}(${rawTpl})` : rawTpl);
@@ -6386,10 +6536,11 @@ type Val is Data:
 
     for (const f of model.fns) {
       if (deferredCallFns.has(f.antt)) continue;
-      const spine = hidden?.calls.get(f.antt);
+      const spine = model.prefixProof?.helper === f.antt ? "hv_take" : hidden?.calls.get(f.antt);
       if (spine) {
-        fnCallTemplates.set(f.antt, `${spine}($0)`);
-        fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: `${spine}(a0)` });
+        const call = (prefix: string) => `${spine}(${f.argCodes.map((_, i) => `${prefix}${i}`).join(", ")})`;
+        fnCallTemplates.set(f.antt, call("$"));
+        fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: call("a") });
         continue;
       }
       const argAnTTs = f.catFn.def.types.slice(0, -1);
@@ -6480,46 +6631,11 @@ type Val is Data:
 
       // Special case: non-recursive constructor-building function returning a closure/IO-holding record (e.g. `p707` `make s = Hold (IOUnit1 s)`)!
       if (calledNames.has(f.antt) && resTi.mirrored && !resTi.encName && !resTi.hasHandleCtor && resTi.kind === "std") {
-        const defAst = model.defsByName.get(f.antt)!;
-        if (defAst.eqs.length === 1) {
-          const lhsPats = unwindLhs(defAst.eqs[0]!.l);
-          const pVarMap = new Map<string, string>();
-          let allVars = lhsPats.length === f.argCodes.length;
-          for (let i = 0; i < lhsPats.length && allVars; i++) {
-            const p = peelPa(lhsPats[i]!);
-            if (p.k === "Nm" && !model.ctorByAnTT.has(p.s)) pVarMap.set(p.s, `a${i}`);
-            else allVars = false;
-          }
-          const renderPureMirror = (t: Tree): string | null => {
-            const u = peelPa(t);
-            if (u.k === "Nu") return `${u.s}n`;
-            if (u.k === "Nm") {
-              if (pVarMap.has(u.s)) return pVarMap.get(u.s)!;
-              const c = model.ctorByAnTT.get(u.s);
-              if (c && c.args.length === 0) return `${c.elCtor}{}`;
-              return null;
-            }
-            if (u.k === "Ap") {
-              const xs: Tree[] = [];
-              let cur: Tree = u;
-              while (cur.k === "Ap" || cur.k === "Pa") {
-                if (cur.k === "Pa") cur = cur.t;
-                else { xs.unshift(cur.x); cur = cur.f; }
-              }
-              if (cur.k !== "Nm") return null;
-              const c = model.ctorByAnTT.get(cur.s);
-              if (!c || c.args.length !== xs.length) return null;
-              const rendered = xs.map(renderPureMirror);
-              if (rendered.some((x) => x === null)) return null;
-              return `${c.elCtor}{${rendered.join(", ")}}`;
-            }
-            return null;
-          };
-          const mBody = allVars ? renderPureMirror(defAst.eqs[0]!.r) : null;
-          if (mBody) {
-            fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: mBody });
-            continue;
-          }
+        const mirror = projections.mirrorCall(f, resTi, preEmittedPureClosures);
+        if (mirror) {
+          if (mirror.template) fnCallTemplates.set(f.antt, mirror.template);
+          fnEmitInfo.push({ name: f.antt, argCodes: f.argCodes, resultCode: f.resultCode, body: mirror.body });
+          continue;
         }
       }
 
@@ -6532,10 +6648,11 @@ type Val is Data:
         if (f.fixed.has(p.name)) { callArgs.push(f.fixed.get(p.name)!); tplArgs.push(f.fixed.get(p.name)!); continue; }
         const at = argAnTTs[li]!;
         const bt = f.liveParamTypes[li]!;
-        const dec = preEmittedPureClosures.has(at)
+        const decoded = preEmittedPureClosures.has(at) || projections.records.has(at);
+        const dec = decoded
           ? `dec_${at}(a${li})`
           : simpleDecodeExpr(`a${li}`, bt, at, model);
-        const decTpl = preEmittedPureClosures.has(at)
+        const decTpl = decoded
           ? `dec_${at}($${li})`
           : simpleDecodeExpr(`$${li}`, bt, at, model);
         if (!dec || !decTpl) { canCall = false; break; }
@@ -6588,7 +6705,8 @@ type Val is Data:
     }
     try {
       for (const g of model.guards) {
-        const { defCode, proofCode } = emitGuardDefAndProof(g, model.typeByCode, model.ctorByAnTT, fnCallTemplates, guardSet);
+        const linkCases = model.link?.consumer === g.target ? linkGuardCases(model.link, model) : undefined;
+        const { defCode, proofCode } = emitGuardDefAndProof(g, model.typeByCode, model.ctorByAnTT, fnCallTemplates, guardSet, linkCases);
         tableLines.push(defCode);
         guardProofs.push(proofCode);
       }
@@ -6748,6 +6866,7 @@ type Val is Data:
 
     // 6. Assemble the unified single-tree proof file EffectsCore.bend!
     const eqRefs = new Set<string>([
+      ...(model.callback ? [model.callback.apply, model.callback.into] : []),
       ...model.fns.map((f) => f.antt),
       ...model.lits.map((l) => l.antt),
       ...model.sizes.map((s) => s.antt),
@@ -6767,6 +6886,7 @@ type Val is Data:
       copyFileSync(join(CORE_DIR, "word_lemmas.bend"), join(workDir, "word_lemmas.bend"));
       copyFileSync(join(CORE_DIR, "u32_lemmas.bend"), join(workDir, "u32_lemmas.bend"));
       imports.push("import ./u32_lemmas.bend as UL");
+      if (model.arrayAdder) imports.push("import ./word_lemmas.bend as WL");
     }
     const maybeIOHelpers = `def maybe_bind(-A: Type, -B: Type, m: Maybe<&1, A>, none: Unit -> B, k: A -> B) -> B:
   match m:
@@ -6802,6 +6922,7 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
       maybeIOHelpers,
       mirrorLemmas.join("\n"),
       ...emitWholeFileProofs(sf, specText, eqRefs),
+      ...projections.closedLinks,
       ...(partition ? segmentProofs(partition) : []),
       `def file_constructors_ok() -> {constructors_known(List.append(&2, String, ["true", "false", "zero", "suc"], all_ctor_names(file_datas(spec())))) == True{} : Bool}:\n  {==}\n`,
     ];
@@ -6854,14 +6975,23 @@ def run_maybe_pure_app1(-A: Type, -R: Type, m: Maybe<&1, A -> R>, x: A) -> Maybe
 
     // Emit effects decoders (`dec_Fn*`, `dec_IO*`, `dec_Frames*`, `dec_After*`, `dec_Step*`, `dec_Val_*`)
     // and meaning proofs for every function and dispatch!
-    // Remove pre-emitted pure closures from re-emission inside emitEffectsAndProofs by filtering in place:
-    const coveredArms = new Set<string>(usedByReader);
+    // The two callback dispatchers must each prove both arms independently of reader hints.
+    const coveredArms = model.callback ? new Set<string>() : new Set<string>(usedByReader);
     const typedOut = model.types.filter((t) => t.kind === "std").flatMap(typedConstructors);
     try {
       out.push(readFileSync(join(CORE_DIR, "guards.bend"), "utf8"));
-      const effectsOut: string[] = [];
-      emitEffectsAndProofs(model, hidden, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes, preEmittedPureClosures, preferSucc, guarded, effectsOut, typedOut, checked, coveredArms);
-      out.push(...effectsOut);
+      if (model.callback) {
+        const proof = callbackProofs(model.callback);
+        out.push(...proof.out);
+        typedOut.push(...proof.types);
+        for (const arm of proof.arms) coveredArms.add(arm);
+        checked.push(...proof.checked);
+      } else {
+        const effectsOut: string[] = [];
+        emitEffectsAndProofs(model, hidden, catalog, knownLaws, handleCtx, deferredCallFns, opaqueAnsTypes,
+          preEmittedPureClosures, projections, preferSucc, successorArms, guarded, effectsOut, typedOut, checked, coveredArms);
+        out.push(...effectsOut, ...projections.links.values());
+      }
     } catch (e) {
       if (e instanceof FallbackReason) return await runWholeFileOnly(e.message);
       throw e;
@@ -6910,6 +7040,11 @@ def guard_or_cong(a, b, c, d, pa, pb):
     out.push(...rangeProofs(readFileSync(join(CORE_DIR, "ranges.bend"), "utf8"), tableRanges(full, out.join("\n"), sf)), ...typedOut);
 
     // 7. Coverage audit: every constructor arm of every `resume_*`, `apply_*`, `start_*` MUST be covered or excluded!
+    if (model.textJoins.size) {
+      for (const h of model.thenHelpers) {
+        if (!usedByReader.has(h.antt)) errors.push({ name: h.antt, reason: "unread auxiliary definition" });
+      }
+    }
     for (const [genName, origin] of catalog.generated.entries()) {
       if (!/^(resume|apply|start)\./.test(origin)) continue;
       const def = spec.defs.get(genName);
