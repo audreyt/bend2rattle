@@ -84,7 +84,7 @@ function primitive(name: string, op: IrPrimitiveOp, [x, y, z]: string[]): string
 
 function definition(def: IrDef, id: string, ids: ReadonlyMap<string, string>, text: string | undefined): string {
   const name = def.shortName;
-  const env = new Map(def.params.map((p, i) => [p.name, `p${i}`]));
+  const env = new Map(def.params.map((p, i) => [p.rustName, `p${i}`]));
   const lines = [`def ${id}(${[...env.values()].join(", ")}):`];
   let serial = 0;
   const fresh = () => `v${serial++}`;

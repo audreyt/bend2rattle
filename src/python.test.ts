@@ -147,3 +147,23 @@ test.if(Boolean(python) && hasWasm && Boolean(resolveAnTT()))("Unicode probes bi
   expect(receipt.comparison.results).toMatchObject([{ python: true }, { python: false }]);
   expect(receipt.binaryEquivalence).toBe("not-proved");
 }, 45_000);
+
+test.if(Boolean(python))("Python emitter binds renamed IR parameters (reserved words, camelCase, wildcards, collisions)", () => {
+  using work = mkdtempDisposableSync(join(tmpdir(), "b2r-python-"));
+  const { result, path } = emit(work.path, `import Base
+
+def helper(x: Nat) -> Nat:
+  Nat.add(x, 1n)
+
+def renamed(total: Nat, maxBytes: Nat, _: Nat, helper: Nat) -> Bool:
+  Nat.is_le(Nat.add(total, helper), maxBytes)
+`);
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  const probe = run([python!, "-I", "-S", "-B", "-c", `# not Bend: verify renamed parameter bindings execute accurately.
+import runpy, sys
+k = runpy.run_path(sys.argv[1])
+assert k['renamed'](3, 5, 99, 2) is True
+assert k['renamed'](4, 5, 99, 2) is False
+`, path]);
+  expect(probe.exitCode, probe.stderr.toString()).toBe(0);
+}, 30_000);
