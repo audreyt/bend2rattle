@@ -25,6 +25,7 @@ import { infer } from "./primitives.ts";
 import { reject } from "./source.ts";
 import { checkerCommand, deepen } from "./stack.ts";
 import { args, arrow, io, label, split } from "./types.ts";
+import { checkReadbackBaseUnsafe, refuseBaseUnsafeReason } from "../src/policy/base_unsafe_policy.ts";
 
 export type CheckedBy = "core" | "reader";
 export type Report = {
@@ -817,6 +818,55 @@ export async function roundtrip(
     rows.check(spec.data);
     const source = new Source(engine, kernel, laws);
     await source.load(back);
+    const sharedCells = spec.data.get("Cells");
+    const hasCells = Boolean(
+      sharedCells?.has("NoCells") && sharedCells.has("MoreCells") &&
+      rows.rows.some((row) => row.antt_name.endsWith("_with_cells") && spec.defs.get(row.antt_name)?.types.includes("Cells")),
+    );
+    const mentionedRefs = (root: unknown): string[] => {
+      const seen = new Set<object>();
+      const queue: object[] = [];
+      if (typeof root === "object" && root !== null) { seen.add(root); queue.push(root); }
+      const refs: string[] = [];
+      for (let i = 0; i < queue.length; i++) {
+        const node = queue[i]! as Record<string, unknown>;
+        if ((node.$ === "Ref" || node.$ === "ADT") && typeof node.k === "string") refs.push(node.k);
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "s") continue;
+          if (typeof v === "object" && v !== null && !seen.has(v)) { seen.add(v); queue.push(v); }
+        }
+      }
+      return refs;
+    };
+    const reachable = new Set<string>();
+    for (const [key, d] of Object.entries(source.book.tlds)) {
+      if (key in engine.base.tlds) continue;
+      const terms = d.$ === "Def" ? [d.T, d.v] : d.c.map((c) => c.T);
+      for (const term of terms) {
+        if (term) for (const k of mentionedRefs(source.bend.term_lower(term))) reachable.add(k);
+      }
+    }
+    for (const row of rows.rows) {
+      for (const [baseKey, baseDecl] of Object.entries(engine.base.tlds)) {
+        if (baseDecl.$ === "Def" && baseDecl.u && (row.bend_name === baseKey || row.bend_name.startsWith(`${baseKey}.`))) {
+          reachable.add(baseKey);
+        }
+      }
+    }
+    const allowCells = hasCells && !laws && !rejectUnsafe;
+    for (const key of reachable) {
+      const d = source.book.tlds[key] ?? engine.base.tlds[key];
+      if (!d) continue;
+      if (key in engine.base.tlds && d.$ === "Def" && d.u) {
+        const refusal = refuseBaseUnsafeReason(key, checkReadbackBaseUnsafe(key, true, allowCells), Boolean(laws));
+        if (refusal) report.unread.push({ name: refusal.subject, reason: refusal.reason });
+        continue;
+      }
+      const terms = d.$ === "Def" ? [d.T, d.v] : d.c.map((c) => c.T);
+      for (const term of terms) {
+        if (term) for (const k of mentionedRefs(source.bend.term_lower(term))) reachable.add(k);
+      }
+    }
     if (laws || rejectUnsafe) {
       for (const [key, d] of Object.entries(source.book.tlds)) {
         if (d.$ !== "Def" || key in engine.base.tlds) continue;
@@ -826,10 +876,10 @@ export async function roundtrip(
           report.unread.push({ name: `law ${source.name(key)}`, reason: "law declared outside LAWS.bend is not verified" });
         }
       }
-      if (report.unread.length) {
-        writeFileSync(back, [...source.imports, "", ...report.unread.map((p) => `# Unread: ${p.name}: ${p.reason}`)].join("\n") + "\n");
-        return report;
-      }
+    }
+    if (report.unread.length) {
+      writeFileSync(back, [...source.imports, "", ...report.unread.map((p) => `# Unread: ${p.name}: ${p.reason}`)].join("\n") + "\n");
+      return report;
     }
     const c = new Catalog(source, spec, rows);
     const used = new Set<string>();

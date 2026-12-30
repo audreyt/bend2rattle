@@ -8,7 +8,7 @@
 import type { IrAdt, IrDef, IrModule, IrType } from "./ir.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 
-const OPERATIONS = "new|size|swap|set|get|get_unchecked|clone";
+const OPERATIONS = "new|size|swap|set|get|clone";
 /** Base's functions with a path of their own on the flat form, at one type. Array.atomic.* is made of get and set. */
 const DIRECT = new RegExp(`^Array\\.(${OPERATIONS})\\.[^.]+$`);
 /** A name that a program can give to a definition of its own, which could then be taken for one of Base. */
@@ -188,7 +188,7 @@ ${[...steps, answer].map((line) => `            ${line}`).join("\n")}
       case "set":
         if (!takes(array, { kind: "U32" }, item) || !same(def.returnType, array)) return body;
         return path([at, `b2r_items[b2r_at] = ${v};`], flat);
-      case "get": case "get_unchecked":
+      case "get":
         return takes(array, { kind: "U32" }) ? path([at, "let b2r_old = b2r_items[b2r_at].clone();"], pair(item)?.(flat, "b2r_old")) : body;
       case "clone":
         return takes(array) ? path([], pair(array)?.(`${name}::Flat(b2r_items.clone())`, flat)) : body;

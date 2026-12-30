@@ -29,7 +29,7 @@ export function shareArrays(ir: IrModule, types: StructuralTypes, sources: Sourc
   const store = new Store(types, [...layout.trees.values()]);
   const boundary = new Boundary(layout, store);
   const workers = new Map<string, Worker>();
-  const onTrees = (d: IrDef) => /^Array\.(new|size|set|swap|get|get_unchecked|clone|atomic)(\.|$)/.test(origin(d));
+  const onTrees = (d: IrDef) => /^Array\.(new|size|set|swap|get|clone|atomic)(\.|$)/.test(origin(d));
   const used = new Set(ir.defs.filter((d) => !onTrees(d)).flatMap((d) => [...d.calls]));
   for (const d of ir.defs) {
     const source = origin(d);
@@ -37,7 +37,7 @@ export function shareArrays(ir: IrModule, types: StructuralTypes, sources: Sourc
     if (raw) {
       store.defs.push(layout.base(d));
       if (!used.has(d.shortName)) continue;
-      if (!/^Array\.(new|size|set|set\.fin|swap|get|get_unchecked|clone|atomic\.\w+)$/.test(source)) {
+      if (!/^Array\.(new|size|set|set\.fin|swap|get|clone|atomic\.\w+)$/.test(source)) {
         throw new Bend2RattleUnsupportedError(source, "an inner tree helper cannot be called on shared handles");
       }
     }

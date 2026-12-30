@@ -16,6 +16,8 @@ import { bendURL } from "../checker/bend-paths.ts";
 import { bits32 } from "./words.ts";
 import { LITERAL_PART } from "./string-literals.ts";
 import { runtimeName } from "./names.ts";
+import { Bend2RattleUnsupportedError } from "./unsupported.ts";
+import { checkBaseUnsafe, isNatTableAllowed, NAT_TABLE_MAX, refuseBaseUnsafeReason, type CheckContext } from "./policy/base_unsafe_policy.ts";
 
 export interface CompilerLock {
   version: string;
@@ -211,6 +213,40 @@ export async function importBend(compilerDir: string, structural = false): Promi
         if (T) notes.set(value, () => plain(bend.term_lower(T, scope), scope, origin) as LTerm);
         return value;
       }, plain(rest, scope, origin) as LTerm);
+    }
+    const matHead = isNoted(t) ? t.x : t;
+    if (matHead.$ === "Mat" && (matHead.k === "Succ" || matHead.k === "Zero")) {
+      const chain: { k: string; side: "h" | "m"; other: LTerm; T: LTerm | undefined }[] = [];
+      let cur: LTerm = t;
+      let succDepth = 0;
+      for (;;) {
+        const T = isNoted(cur) ? cur.T : undefined;
+        const m: LTerm = isNoted(cur) ? cur.x : cur;
+        if (m.$ !== "Mat" || (m.k !== "Succ" && m.k !== "Zero")) break;
+        if (m.k === "Succ") {
+          succDepth++;
+          if (origin.rename("Succ") === "Succ" && !isNatTableAllowed(succDepth + 1)) {
+            throw new Bend2RattleUnsupportedError("Nat match", `natural table too deep (limit ${NAT_TABLE_MAX})`);
+          }
+          chain.push({ k: m.k, side: "h", other: m.m, T });
+          cur = m.h;
+        } else {
+          const nextM = isNoted(m.m) ? m.m.x : m.m;
+          if (nextM.$ !== "Mat" || (nextM.k !== "Succ" && nextM.k !== "Zero")) break;
+          chain.push({ k: m.k, side: "m", other: m.h, T });
+          cur = m.m;
+        }
+      }
+      if (chain.length > 0) {
+        return chain.reduceRight((inner, { k, side, other, T }) => {
+          const otherPlain = plain(other, scope, origin) as LTerm;
+          const value: LTerm = side === "h"
+            ? { $: "Mat", k: origin.rename(k), h: inner, m: otherPlain }
+            : { $: "Mat", k: origin.rename(k), h: otherPlain, m: inner };
+          if (T) notes.set(value, () => plain(bend.term_lower(T, scope), scope, origin) as LTerm);
+          return value;
+        }, plain(cur, scope, origin) as LTerm);
+      }
     }
     if (isNoted(t)) {
       const value = plain(t.x, scope, origin) as LTerm;
@@ -678,6 +714,33 @@ export async function loadVerifiedBendBundle(opts: LoadOptions): Promise<LoadedB
         throw new Error(
           `Disallowed law declaration(s) outside --laws: ${outsideLaws.join(", ")}. Move law declarations into --laws FILE.bend so they are verified.`,
         );
+      }
+    }
+    const baseCtx: CheckContext = opts.rejectUnsafe || opts.lawsPath
+      ? { $: "VerifiedOrLaws" }
+      : opts.structural
+        ? { $: "StructuralNoLaws" }
+        : { $: "NonStructural" };
+    const usedDefs = new Set<string>();
+    for (const [name, tld] of Object.entries(book.tlds)) {
+      if (baseNames.has(name)) continue;
+      const terms = tld.$ === "Def" ? [tld.T, tld.v] : tld.c.map((c) => c.T);
+      for (const term of terms) {
+        if (term) for (const k of mentioned(bend.term_lower(term))) usedDefs.add(k);
+      }
+    }
+    for (const name of usedDefs) {
+      const tld = book.tlds[name];
+      if (!tld) continue;
+      if (baseNames.has(name) && tld.$ === "Def" && tld.u) {
+        const decision = checkBaseUnsafe(name, true, baseCtx);
+        const refusal = refuseBaseUnsafeReason(name, decision, Boolean(opts.lawsPath));
+        if (refusal) throw new Bend2RattleUnsupportedError(refusal.subject, refusal.reason);
+        continue;
+      }
+      const terms = tld.$ === "Def" ? [tld.T, tld.v] : tld.c.map((c) => c.T);
+      for (const term of terms) {
+        if (term) for (const k of mentioned(bend.term_lower(term))) usedDefs.add(k);
       }
     }
     const relied = new Set(Object.keys(book.tlds).filter((name) => !baseNames.has(name) && moduleOf(name) === lawsNamespace && isLaw(book.tlds[name]!)));

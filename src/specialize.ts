@@ -5,6 +5,7 @@ import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
 import { literalCases } from "./literal-patterns.ts";
+import { isNatTableAllowed, NAT_TABLE_MAX } from "./policy/base_unsafe_policy.ts";
 import { spelling } from "./names.ts";
 import { NAN_BITS } from "./f32.ts";
 import { components } from "./graph.ts";
@@ -441,6 +442,12 @@ class Specializer {
             const branch = (body: LTerm) => this.reduce(sub(body, inner), args.slice(1), depth + 1);
             const bindings = input === value ? [] : [{ i: index, k: label, v: input }];
             let subject: LTerm = value;
+            if (term.k === "Succ" || term.k === "Zero") {
+              const maxRow = cases.rows.reduce((m, r) => (typeof r.value === "number" && r.value > m ? r.value : m), -1);
+              if (maxRow >= 0 && !isNatTableAllowed(maxRow + 1)) {
+                throw new Bend2RattleUnsupportedError(this.header, `natural table too deep (limit ${NAT_TABLE_MAX})`);
+              }
+            }
             if (term.k === "F32") {
               for (const { value: bits } of cases.rows) {
                 if (typeof bits !== "number" || (bits & 0x7fffffff) <= 0x7f800000 || bits === NAN_BITS) continue;
@@ -881,7 +888,7 @@ class Specializer {
             const adt = this.bundle.book.tlds[node.k];
             if (adt?.$ === "ADT" && adt.c.length === 0) return true;
           }
-          if (node.$ === "Ref" && ["Empty", "Empty.absurd", "Array.fork", "Array.join"].includes(node.k)) return true;
+          if (node.$ === "Ref" && ["Empty", "Empty.absurd", "Array.fork", "Array.join", "Array.get_unchecked"].includes(node.k)) return true;
         }
       }
       return Object.values(node).some((x) => unsupported(x));

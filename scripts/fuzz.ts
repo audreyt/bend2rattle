@@ -345,7 +345,7 @@ def ${entry}(t: ${T}) -> ${T}:
   U32.xor(U32.add(o1, o2), U32.add(r1, U32.add(r2, sz)))
 def af_read_p_${id}(p: Array<U32> & Array<U32>, +j: U32, +o1: U32, +o2: U32, +r1: U32) -> U32:
   (a4a, a4b) = p
-  af_read2_${id}(Array.get_unchecked(U32, a4a, j), Array.size(U32, a4b), o1, o2, r1)
+  af_read2_${id}(Array.get(U32, a4a, j), Array.size(U32, a4b), o1, o2, r1)
 def af_read_${id}(r: Array<U32> & U32, +j: U32, +o1: U32, +o2: U32) -> U32:
   (a4, +r1) = r
   af_read_p_${id}(Array.fork(U32, a4), j, o1, o2, r1)

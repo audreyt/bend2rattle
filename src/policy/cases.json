@@ -1,0 +1,6 @@
+[
+  { "fn": "nat_table_allowed", "args": [0], "expected": true },
+  { "fn": "nat_table_allowed", "args": [1024], "expected": true },
+  { "fn": "nat_table_allowed", "args": [1025], "expected": false },
+  { "fn": "nat_table_allowed", "args": [4000], "expected": false }
+]

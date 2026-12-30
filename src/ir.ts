@@ -13,6 +13,7 @@ import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit, LiteralPool } from "./string-literals.ts";
 import { claimTypeParam, collectNames, freeVariables, isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, substitute, telescope, typeVar, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
+import { checkBaseUnsafe, refuseBaseUnsafeReason, type CheckContext } from "./policy/base_unsafe_policy.ts";
 export { Bend2RattleUnsupportedError };
 
 export const MAX_SAFE_NAT = 9007199254740991n;
@@ -3350,6 +3351,19 @@ function lowerModule(
       ir.usesListLastStr ? "List.last" : "List.contains",
       "String list helpers cannot be combined with owned String or List operations in default mode; pass --structural",
     );
+  }
+  const baseCtx: CheckContext = ir.laws.length > 0
+    ? { $: "VerifiedOrLaws" }
+    : structural
+      ? { $: "StructuralNoLaws" }
+      : { $: "NonStructural" };
+  for (const d of ir.defs) {
+    const origin = prepared.source(d.fullName);
+    const baseTld = bundle.baseNames.has(origin) ? bundle.book.tlds[origin] : undefined;
+    if (baseTld?.$ === "Def" && baseTld.u) {
+      const refusal = refuseBaseUnsafeReason(origin, checkBaseUnsafe(origin, true, baseCtx), ir.laws.length > 0);
+      if (refusal) throw new Bend2RattleUnsupportedError(refusal.subject, refusal.reason);
+    }
   }
   if (ir.trees && !structural) checkTreeRecursion(ir, ir.trees);
   if (structural) hoistGuardedOperands(ir, structural);

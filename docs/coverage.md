@@ -14,7 +14,7 @@ runtime content: Bend checks it and the translator erases it.
 For shared arrays the tests run the left lane first. Bend can give this
 answer, but a race on one cell can give another when the lanes run together.
 
-**638 of 639 tested or proof only, 638 accepted, 0 refused.**
+**637 of 639 tested or proof only, 637 accepted, 1 refused.**
 
 | Group | Tested | Accepted |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ answer, but a race on one cell can give another when the lanes run together.
 | [F32](#f32) | 52 | 52 of 52 |
 | [Char](#char) | 14 | 14 of 14 |
 | [String](#string) | 46 | 46 of 46 |
-| [Array](#array) | 52 | 52 of 52 |
+| [Array](#array) | 51 | 51 of 52 |
 | [Map](#map) | 53 | 53 of 53 |
 | [Set](#set) | 9 | 9 of 9 |
 | [Image](#image) | 4 | 4 of 4 |
@@ -734,7 +734,7 @@ answer, but a race on one cell can give another when the lanes run together.
 | Array.get.go | tested on 48 inputs, in Bend's checker |
 | Array.get.at | tested on 48 inputs, in Bend's checker |
 | Array.get | tested on 40 inputs |
-| Array.get_unchecked | tested on 4 inputs |
+| Array.get_unchecked | **refused**: Array.get_unchecked: Base @unsafe 'Array.get_unchecked' skips the array bounds wrap mask in native Bend and cannot be proved or compiled as wrapping Array.get; use Array.get instead |
 | Array.to_list.go | tested on 28 inputs |
 | Array.to_list | tested on 4 inputs |
 | Array.write.go | tested on 48 inputs |

@@ -34,7 +34,7 @@ const functions = (kernel: string, wanted: (text: string) => boolean): string[] 
 const EVERY_OPERATION =
   "def first(r: Array<U32> & U32) -> Array<U32>:\n  (a, x) = r\n  a\n" +
   "def all(a: Array<U32>, +i: U32, +v: U32) -> Array<U32> & Array<U32>:\n" +
-  "  Array.clone(U32, Array.set(U32, first(Array.swap(U32, first(Array.get_unchecked(U32, first(Array.get(U32, first(Array.size(U32, a)), i)), i)), i, v)), i, v))\n" +
+  "  Array.clone(U32, Array.set(U32, first(Array.swap(U32, first(Array.get(U32, first(Array.size(U32, a)), i)), i, v)), i, v))\n" +
   "def fresh(+d: Nat) -> Array<U32>:\n  Array.new(U32, d, 0)\n" +
   "def halves(a: Array<U32>) -> U32:\n  match a:\n    case ALeaf{x}:\n      x\n    case ANode{l, r}:\n      halves(l)\n" +
   "def beside(a: Array<U32>) -> Array<U32>:\n  ANode{ALeaf{1}, a}";
@@ -60,8 +60,14 @@ test("opens an array before each match on it, and builds one with leaf and node"
 test("gives the functions of Base a path on the block, and their helpers none", async () => {
   const { wasm } = await kernels(EVERY_OPERATION);
   expect(functions(wasm, (text) => /b2r_(items|length)/.test(text))).toEqual([
-    "array_clone_u32", "array_get_u32", "array_get_unchecked_u32", "array_new_u32", "array_set_u32", "array_size_u32", "array_swap_u32",
+    "array_clone_u32", "array_get_u32", "array_new_u32", "array_set_u32", "array_size_u32", "array_swap_u32",
   ]);
+});
+
+test("refuses Array.get_unchecked on the WebAssembly array path while keeping Array.get", async () => {
+  await expect(kernels(
+    "def bad(a: Array<U32>, +i: U32) -> Array<U32> & U32:\n  Array.get_unchecked(U32, a, i)",
+  )).rejects.toThrow(/Array\.get_unchecked/);
 });
 
 test("leaves all to the tree code if the program has a name like one of Base", async () => {

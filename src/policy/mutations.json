@@ -1,0 +1,35 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "allow_get_unchecked",
+      "find": "case ArrayGetUnchecked{} _:\n      RefuseUnchecked{}\n    case ArrayFork{} StructuralNoLaws{}:",
+      "replace": "case ArrayGetUnchecked{} _:\n      Allow{}\n    case ArrayFork{} StructuralNoLaws{}:",
+      "expect": { "law": "array_get_unchecked_always_refused" }
+    },
+    {
+      "name": "allow_readback_get_unchecked",
+      "find": "case ArrayGetUnchecked{} _:\n      RefuseUnchecked{}\n    case ArrayFork{} True{}:",
+      "replace": "case ArrayGetUnchecked{} _:\n      Allow{}\n    case ArrayFork{} True{}:",
+      "expect": { "law": "readback_refuses_get_unchecked" }
+    },
+    {
+      "name": "relax_nat_table",
+      "find": "def NAT_TABLE_MAX() -> Nat:\n  1024n",
+      "replace": "def NAT_TABLE_MAX() -> Nat:\n  4096n",
+      "expect": { "law": "nat_table_1025_refused" }
+    },
+    {
+      "name": "refuse_safe_get",
+      "find": "case ArrayGet{} _:\n      Allow{}\n    case ArrayGetUnchecked{} _:\n      RefuseUnchecked{}\n    case ArrayFork{} StructuralNoLaws{}:",
+      "replace": "case ArrayGet{} _:\n      RefuseUnsafe{}\n    case ArrayGetUnchecked{} _:\n      RefuseUnchecked{}\n    case ArrayFork{} StructuralNoLaws{}:",
+      "expect": { "law": "array_get_always_allowed" }
+    },
+    {
+      "name": "allow_fork_nonstructural",
+      "find": "case ArrayFork{} NonStructural{}:\n      RefuseUnsafe{}",
+      "replace": "case ArrayFork{} NonStructural{}:\n      Allow{}",
+      "expect": { "law": "fork_refused_non_structural" }
+    }
+  ]
+}
