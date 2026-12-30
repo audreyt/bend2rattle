@@ -22,6 +22,8 @@ if grep -E '(^|/)AGENTS\.md$|\.test\.ts$|(^|/)\.senpi/' "$work/contents"; then
   exit 1
 fi
 
+# rustup keeps its default toolchain under HOME, so say where it is before HOME changes.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$work/home" XDG_CACHE_HOME="$work/home/cache"
 example=$work/source/examples/transfer
 args=(--structural --read-back --laws-module --crate-name transfer
