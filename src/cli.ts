@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
+// not Bend: b2r command dispatch and output staging.
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
+import { pythonModule, pythonPath } from "./python.ts";
 import { extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
@@ -22,7 +24,7 @@ const usage = `usage: b2r setup [--antt]
        b2r demo
        b2r batch PLAN.json [--workers N|all]
        b2r verify FILE.bend --proof antt [--require-core] [--clients DIR] [--mutations DIR]
-                  [--laws FILE.bend] [--compare native,wasm,rust] [--compare-harness FILE.bend]
+                  [--laws FILE.bend] [--compare native,wasm,rust[,python]] [--compare-harness FILE.bend]
                   [--cases FILE.json] [--receipt NEW.json]
        b2r receipt --kernel FILE.bend --out DIR [--json] [--require-core] [source options]
        b2r prove DIR [options]
@@ -43,7 +45,7 @@ verify checks a fresh private translation, then proves the laws and any named cl
   Defaults: LAWS.bend and cases.json beside the kernel. Run b2r verify --help for details.
 
 receipt compares an existing structural read-back crate with a fresh translation; it writes nothing.
-  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, and --wasm as used.
+  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, --wasm and --python as used.
   --json                  print one receipt only after all expected text files match byte for byte
   --require-core          refuse any reader function or law; not an AnTT, Rattle or Wasm proof
 
@@ -83,6 +85,7 @@ Translation options:
   --proof FILE.bend       check the proofs of the laws first
   --allow-unproved-laws   accept laws without a proof; Rattle has to find one
   --crate-name NAME       lower case, digits and _ (defaults to the --kernel filename)
+  --python                also write python/kernel.py for Python 3.9+ (requires --structural)
   --wasm                  also write a WebAssembly module for JavaScript; needs rustc
   --check                 write nothing; compare DIR with what would be written
   --version, -h, --help
@@ -102,6 +105,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     wireSource,
     lawsSource: args.lawsModule && args.laws ? readFileSync(resolve(args.laws), "utf8") : undefined,
   });
+  if (args.python) emitted.files.push({ relPath: pythonPath, content: pythonModule(ir) });
   let validation: string | undefined;
   if (args.validateScalars) {
     const digest = bundle.inputHashes[basename(args.kernel)];
@@ -159,6 +163,7 @@ async function translate(args: CliArgs) {
   if (args.readBack && !args.structural) {
     throw new TypeError("--read-back requires --structural. Add --structural to your command.");
   }
+  if (args.python && !args.structural) throw new TypeError("--python requires --structural.");
   if (args.wasm && !args.structural) {
     throw new TypeError("--wasm requires --structural. Add --structural to your command.");
   }
@@ -229,7 +234,7 @@ async function translate(args: CliArgs) {
     ({ kept } = commitOutputFiles(outDir, files, inputs));
   }
 
-  const lines = [...(emitted.validation ? [emitted.validation] : []), ...(back?.lines ?? [])];
+  const lines = [...(args.python ? [`PYTHON ${pythonPath}`] : []), ...(emitted.validation ? [emitted.validation] : []), ...(back?.lines ?? [])];
   const source = { inputHashes: bundle.inputHashes, proofVerified: bundle.proofVerified, lawsProved: bundle.lawsProved };
   const summary = { fileCount: files.length, wasm, kept, ...emitted.counts };
   return { summary, comparedFiles, readBack: back?.report, lines, source };

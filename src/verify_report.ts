@@ -1,3 +1,4 @@
+// not Bend: b2r wire types for execution evidence.
 /** Wire contract for `b2r verify`, independent of the checkers' internal result types. */
 export interface AssuranceV1 {
   readonly format: "b2r-assurance-v1";
@@ -143,12 +144,14 @@ export interface AssuranceCaseValues {
   readonly native: AssuranceScalar;
   readonly rust: AssuranceScalar;
   readonly wasm: AssuranceScalar;
+  readonly python?: AssuranceScalar;
 }
 
 export interface AssuranceCase extends AssuranceCaseValues {
   readonly nativeBackend: string;
   readonly rustBackend: string;
   readonly wasmBackend: string;
+  readonly pythonBackend?: string;
 }
 
 export interface AssuranceMutation {

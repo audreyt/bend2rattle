@@ -67,9 +67,9 @@ directory you can also write `bun ../../src/cli.ts` in place of `b2r`.
 | Question | How `b2r` answers | What it leaves open |
 | --- | --- | --- |
 | Does the translation match my source? | Bend proves that the generated definitions and laws say the same as yours. This is called read-back. | Whether your law is true. A false law can be translated faithfully. |
-| Is the law true for every input? | AnTT proves it about the translated definitions. | The compiled Rust, WebAssembly and native programs. |
+| Is the law true for every input? | AnTT proves it about the translated definitions. | The Rust, WebAssembly, native and Python programs. |
 | Would we notice if the rule changed? | `--mutations` edits a copy of the rule. AnTT has to refute the law you named, or reject the proof you named while a test case changes its answer. | Changes that you did not list. |
-| Do the programs return the same answers? | `--compare` runs native Bend, Rust and WebAssembly on your cases. | Every other input. Agreement on cases is not a proof. |
+| Do the programs return the same answers? | `--compare` runs native Bend, Rust, WebAssembly and optionally Python on your cases. | Every other input. Agreement on cases is not a proof. |
 | Does the machine code follow the definitions? | [Rattle](https://github.com/anthropics/rattle), a language whose proofs reach the compiled program, proves it on x86-64 Linux as a [separate step](docs/BOOTSTRAP.md#rattle-verification). | WebAssembly and GPU code, which no proof covers. |
 
 `b2r verify` always does the first two. It does the next two when you pass
@@ -80,6 +80,14 @@ programs were not proved equivalent.
 to confirm every function and law, or the command fails. Without the flag, a
 larger checker written in TypeScript may handle some of them, so you trust
 more code. The receipt says which one did.
+
+## Python 3.9+
+
+`b2r --structural --python --kernel kernel.bend --out out` writes an
+importable `out/python/kernel.py` for supported kernels. The module only
+needs Python's standard library. Use `--compare native,wasm,rust,python`
+to test it alongside the three original targets. See [Python types, limits
+and examples](docs/python.md).
 
 ## Your own rule
 

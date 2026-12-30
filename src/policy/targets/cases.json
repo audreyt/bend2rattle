@@ -1,0 +1,7 @@
+[
+  {"fn":"targets", "args":[true,true,true,false,3], "expected":3},
+  {"fn":"targets", "args":[true,true,true,true,4], "expected":4},
+  {"fn":"targets", "args":[true,true,false,true,3], "expected":0},
+  {"fn":"targets", "args":[true,true,true,true,5], "expected":0},
+  {"fn":"targets", "args":[true,true,true,false,4], "expected":0}
+]

@@ -1,0 +1,10 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {"name":"drop_legacy", "find":"3n), 3n, 0n", "replace":"3n), 0n, 0n", "expect":{"law":"keep_three"}},
+    {"name":"old_three_only", "find":"4n), 4n, 0n", "replace":"4n), 0n, 0n", "expect":{"law":"add_python"}},
+    {"name":"replace_rust", "find":"case _ _ _ _:\n      0n", "replace":"case _ _ _ _:\n      3n", "expect":{"law":"no_replacement"}},
+    {"name":"duplicate_python", "find":"4n), 4n, 0n", "replace":"4n), 4n, 4n", "expect":{"law":"no_duplicate"}},
+    {"name":"alias_python", "find":"3n), 3n, 0n", "replace":"3n), 3n, 4n", "expect":{"law":"no_unknown"}}
+  ]
+}

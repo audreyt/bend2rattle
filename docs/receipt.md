@@ -24,7 +24,7 @@ b2r receipt --json --require-core "${inputs[@]}"
 
 Use the original source and imports, not copies from the crate. Repeat
 `--crate-name`, `--wire`, `--laws`, `--laws-module`, `--proof` or
-`--allow-unproved-laws`, and `--wasm` as used for generation. Choose at most
+`--allow-unproved-laws`, `--wasm` and `--python` as used for generation. Choose at most
 one of `--proof` and `--allow-unproved-laws`. The receipt implies
 `--structural --read-back --check`; there is no receipt option to turn off
 comparison or to substitute a compiler lock. In a checkout, `bun src/cli.ts

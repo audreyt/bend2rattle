@@ -1,3 +1,5 @@
+// not Bend: CLI tokenization and bridge to the Bend target policy.
+import policy from "./policy/targets/targets.mjs";
 import { existsSync, lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { defaultCrateName } from "./receipt_args.ts";
@@ -10,7 +12,7 @@ export const verifyUsage = `usage: b2r verify FILE.bend --proof antt [options]
   --require-core             reject any fallback during Bend read-back
   --clients DIR              check clients.json and the named external AnTT declarations
   --mutations DIR            check the expected rejections in mutations.json
-  --compare native,wasm,rust compare actual outputs on the supplied cases
+  --compare native,wasm,rust[,python] compare actual outputs (Python 3.9+: B2R_PYTHON or python3)
   --compare-harness FILE.bend run scalar probes importing the verified kernel
   --cases FILE.json          default with --compare: cases.json alongside FILE.bend
   --receipt NEW.json         save the successful report in a new file (default: stdout)
@@ -44,8 +46,11 @@ export function parseVerify(argv: readonly string[]) {
   }
   if (options.get("--proof") !== "antt") usageFailure("missing-proof", "verify requires --proof antt.");
   const compare = options.get("--compare");
-  if (compare && compare.split(",").sort().join() !== "native,rust,wasm") {
-    usageFailure("invalid-targets", "Specify all three targets once: --compare native,wasm,rust.");
+  const tokens = compare?.split(",") ?? [];
+  const targets = policy.targets(tokens.includes("native"), tokens.includes("wasm"),
+    tokens.includes("rust"), tokens.includes("python"), tokens.length);
+  if (compare && !targets) {
+    usageFailure("invalid-targets", "Specify native,wasm,rust once each, optionally adding python once.");
   }
   if (!compare && options.has("--cases")) usageFailure("cases-without-comparison", "--cases requires --compare.");
   const harness = options.get("--compare-harness");
@@ -63,7 +68,7 @@ export function parseVerify(argv: readonly string[]) {
     usageFailure("invalid-crate-name", `Invalid --crate-name '${crateName}': expected lowercase ASCII letters, digits and '_', starting with a letter.`);
   }
   return {
-    kernel, laws, receipt, clients, harness, requireCore: options.has("--require-core"),
+    kernel, laws, receipt, clients, harness, python: targets === 4, requireCore: options.has("--require-core"),
     reuse: options.get("--reuse"), release: options.has("--release"),
     crateName,
     mutations: options.get("--mutations"),

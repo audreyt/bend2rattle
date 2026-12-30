@@ -1,3 +1,5 @@
+// not Bend: b2r comparison drivers execute fresh target artifacts and collect typed answers.
+import { pythonCommand, pythonPath } from "./python.ts";
 import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
@@ -20,6 +22,7 @@ type CompareOptions = {
   readonly kernel: string;
   readonly crate: string;
   readonly casesFile: string;
+  readonly python?: boolean;
   readonly probe?: { readonly bundle: LoadedBendBundle; readonly directory: string };
 };
 
@@ -105,6 +108,7 @@ class TargetError extends Error {
 }
 
 type ComparisonResult = Case & Signature & {
+  readonly python?: ComparisonValue;
   readonly native: ComparisonValue; readonly rust: ComparisonValue; readonly wasm: ComparisonValue;
 };
 
@@ -253,6 +257,31 @@ async function runWasm(dir: string, crate: string, calls: Calls) {
   return run(dir, "Wasm", [process.execPath, "run.mjs", entry]);
 }
 
+// -I -S isolates the interpreter from the user site and environment. -B
+// keeps the verified file inventory unchanged. Do not send expected values.
+const PYTHON_DRIVER = `# not Bend: Python ABI bridge to the generated module.
+import json, runpy, sys
+if sys.version_info < (3, 9):
+    raise RuntimeError('Python 3.9+ required')
+functions = runpy.run_path(sys.argv[1])['FUNCTIONS']
+print(sys.implementation.name, '.'.join(map(str, sys.version_info[:3])))
+with open('python-calls.json', encoding='utf-8') as inputs:
+    for name, args in json.load(inputs):
+        print(json.dumps(functions[name](*args), allow_nan=False))
+`;
+
+async function runPython(dir: string, crate: string, calls: Calls) {
+  const exe = Bun.which(pythonCommand());
+  if (!exe) throw new TargetError("Python", "Set B2R_PYTHON to a Python 3.9+ interpreter.");
+  const rows = calls.map(({ bend, args }) => [bend, args.map(arg => arg.value)]);
+  writeFileSync(join(dir, "python-calls.json"), JSON.stringify(rows));
+  const text = await run(dir, "Python", [exe, "-I", "-S", "-B", "-c", PYTHON_DRIVER, join(crate, pythonPath)]);
+  const end = text.indexOf("\n");
+  const version = text.slice(0, end).trim();
+  if (end < 0 || !/^\w+ \d+\.\d+\.\d+$/.test(version)) throw new TargetError("Python", "Missing interpreter version.");
+  return { version, answer: answers("Python", text.slice(end + 1), calls.length) };
+}
+
 function answers(target: string, output: string, count: number) {
   const lines = output.split(/\r?\n/);
   if (lines.at(-1) === "") lines.pop();
@@ -265,7 +294,7 @@ function answers(target: string, output: string, count: number) {
 }
 
 /** Run a fresh structural read-back crate on these cases only. This is not a binary proof. */
-export async function compareTargets({ kernel, crate, casesFile, probe }: CompareOptions) {
+export async function compareTargets({ kernel, crate, casesFile, probe, python }: CompareOptions) {
   const cases = readCases(casesFile);
   using work = mkdtempDisposableSync(join(tmpdir(), "b2r-compare-"));
   const bundle = probe?.bundle ?? await loadKernel(work.path, kernel);
@@ -278,19 +307,24 @@ export async function compareTargets({ kernel, crate, casesFile, probe }: Compar
     async () => answers("Wasm", await runWasm(work.path, crate, calls), cases.length),
   ], run => run());
   if (!native || !rust || !wasm) throw new TypeError("Incomplete comparison.");
+  const py = python ? await runPython(work.path, crate, calls) : undefined;
   return bound.map(({ row, call: { argTypes, resultType }, answer }, i) => {
     const nativeValue = native(i, resultType);
     const rustValue = rust(i, resultType);
     const wasmValue = wasm(i, resultType);
+    const pythonValue = py?.answer(i, resultType);
     const result = {
+      ...(pythonValue ? { python: valueJson(pythonValue) } : {}),
       ...row, argTypes, resultType,
       native: valueJson(nativeValue), rust: valueJson(rustValue), wasm: valueJson(wasmValue),
     };
-    if (![nativeValue, rustValue, wasmValue].every(value => sameScalar(value, answer))) {
+    if (![nativeValue, rustValue, wasmValue].every(value => sameScalar(value, answer)) ||
+        (pythonValue && !sameScalar(pythonValue, answer))) {
       throw new ComparisonMismatch(i + 1, result);
     }
     return {
       ...result,
+      ...(py ? { pythonBackend: py.version } : {}),
       nativeBackend: "bend-c", rustBackend: "rustc-projection", wasmBackend: "wasm/index.wasm",
     } as const;
   });

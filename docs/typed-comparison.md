@@ -1,4 +1,4 @@
-# Typed three-backend comparison
+# Typed backend comparison
 
 `compareTargets({ kernel, crate, casesFile })` in `src/verify_compare.ts`
 runs a finite set of cases against three executables. `crate` is the fresh
@@ -6,6 +6,10 @@ structural read-back output for `kernel`, emitted with `--wasm`; do not pass an
 untrusted prebuilt crate. The comparator uses the pinned Bend compiler's C
 backend, compiles the crate's `src/kernel.rt` projection with `rustc`, and
 calls the emitted `wasm/index.wasm` through its JavaScript host.
+
+Pass `python: true` with a crate also emitted using `--python` to add the
+[Python 3.9 target](python.md). It adds `python` and `pythonBackend` to each
+row. This combination accepts `Bool`, `Nat` and `U32` comparisons, not `F32`.
 
 ## Cases
 

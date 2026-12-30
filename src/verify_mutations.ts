@@ -1,3 +1,4 @@
+// not Bend: route mutation witnesses through requested execution backends.
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { checkGraph, snapshot } from "./verify_graph.ts";
@@ -27,6 +28,7 @@ interface Trial {
   readonly clients?: ReturnType<typeof loadClients>;
   readonly comparison: Awaited<ReturnType<typeof compareTargets>> | null;
   readonly harness?: Harness;
+  readonly python?: boolean;
   readonly emit: (source: Sources, out: string, wasm: boolean) => Promise<{
     readonly bendInputs: Snapshot["bendInputs"];
     readonly check: () => Promise<Receipt>;
@@ -134,7 +136,7 @@ async function replay(edit: Edit, trial: Trial, copy: { readonly kernel: string;
   writeFileSync(casesFile, JSON.stringify([{ fn: original.fn, args: original.args, expected: edit.target.changed }]));
   const { compareTargets } = await import("./verify_compare.ts");
   const probe = await trial.harness?.run(join(dirname(copy.crate), "probe"), casesFile, copy.text);
-  const [changed] = probe?.results ?? await compareTargets({ kernel: copy.kernel, crate: copy.crate, casesFile });
+  const [changed] = probe?.results ?? await compareTargets({ kernel: copy.kernel, crate: copy.crate, casesFile, python: trial.python });
   if (!changed) throw new TypeError(`Missing witness for ${edit.name}.`);
   if (changed.resultType !== original.resultType || changed.argTypes.join() !== original.argTypes.join()) {
     throw new TypeError(`Mutation ${edit.name}: a witness cannot change the function signature.`);

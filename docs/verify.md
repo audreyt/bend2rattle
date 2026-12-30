@@ -15,7 +15,7 @@ budgeting 2.5 GiB per checker and never returning less than one slot.
 An explicit number overrides the memory estimate, up to available CPUs.
 Do not give every nested process a full machine budget. A mutant can run
 at the same time as another; results and the first diagnostic stay in input
-order. All three comparison targets still have to answer. `--checker legacy`
+order. All requested comparison targets must answer. `--checker legacy`
 disables book partitioning; combine it with `--workers 1` for the serial route.
 
 `--reuse DIR` is opt-in. Use a **trusted, private, owner-only directory**
@@ -56,6 +56,9 @@ bun ../../src/cli.ts verify finance.bend \
   --compare native,wasm,rust --receipt assurance.json
 ```
 
+To include [Python 3.9+](python.md) use `--compare native,wasm,rust,python`.
+This is optional; three-target comparisons need no Python interpreter.
+
 `LAWS.bend` and `cases.json` default to siblings of the kernel. Override
 them with `--laws FILE` and `--cases FILE`. Other paths are relative to
 the working directory. `--proof antt` selects the prover for this command;
@@ -88,7 +91,7 @@ The `b2r-assurance-v1` report answers separate questions:
 | Did Bend prove the laws? | `sourceProof` distinguishes proofs in the source from allowed unproved law headers. The example supplies headers. Read-back alone would also accept a faithfully translated false statement. |
 | Did AnTT prove them? | `coverage` has one row per source law. `antt` records the source comparison, law and client outcomes, and trust in native operations. Checks use `--no-cache`; axioms and holes are not accepted. |
 | What happened when the rule changed? | `mutations.results` identifies the changed kernel and spec, the exact target, any refutations, and any separate proof rejection and concrete witness. |
-| What did the programs return? | `comparison.results` gives each input, expected answer and three observed answers. `wasm` records the tested binary digest and the export boundary. |
+| What did the programs return? | `comparison.results` gives each input, expected answer and all observed answers. `wasm` records the tested binary digest and the export boundary. |
 
 The proof concerns the **generated mathematical definitions**. For the
 library, the [client theorem](../examples/reserve/proofs/Reserve.antt)
@@ -228,7 +231,7 @@ pass read-back under the same policy and have an accepted specification.
   revisions to distinguish wrong counts from lost updates.
 * A [different test](../examples/reserve/mutants/mutations.json) asks
   for `rejection: "TypeMismatch"` on a named client. It also requires a
-  one-based `case` and an explicitly different `changed` answer. The three
+  one-based `case` and an explicitly different `changed` answer. All requested
   targets must reproduce that answer for the same inputs. Here case 13
   returns 80 originally and 79 after removing the second month's reserve.
   The rejection is **not** reported as an AnTT refutation.
@@ -240,7 +243,7 @@ declarations may lose their proofs when the targeted rule changes.
 only actual refutations appear in `refuted`. A blocked binding must point
 to the exact rejected client declaration. Unexplained failures still stop
 the trial. For a `TypeMismatch` witness the unchanged harness, if supplied,
-is rebuilt against the changed kernel and runs the same case on all three
+is rebuilt against the changed kernel and runs the same case on all requested
 backends. A different answer on just one backend fails the check.
 
 ## Use the same rule in a browser

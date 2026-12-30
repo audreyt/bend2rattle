@@ -1,3 +1,4 @@
+// not Bend: pass requested execution backends to the staged comparison harness.
 import { join, resolve } from "node:path";
 import { defaultLock, loadVerifiedBendBundle, sha256Hex } from "./loader.ts";
 import type { Receipt } from "./receipt.ts";
@@ -13,7 +14,7 @@ type Emit = (kernel: string, out: string) => Promise<{
 
 // Use the same immutable harness bytes for the original and every mutant.
 // Its private crate is execution evidence, never the crate sent to AnTT.
-export function comparisonHarness(path: string, input: GraphInput, emit: Emit) {
+export function comparisonHarness(path: string, input: GraphInput, emit: Emit, python = false) {
   const graph = snapshot(input);
   const source = captureFile(path, "bend-source");
   const probe = { path: resolve(path), bytes: source.bytes };
@@ -30,7 +31,7 @@ export function comparisonHarness(path: string, input: GraphInput, emit: Emit) {
     const crate = join(directory, "crate");
     const fresh = await emit(kernel, crate);
     checkGraph(bundle.inputHashes, fresh.bendInputs);
-    const results = await compareTargets({ kernel, crate, casesFile, probe: { bundle, directory } });
+    const results = await compareTargets({ kernel, crate, casesFile, python, probe: { bundle, directory } });
     const { files, wasm } = await fresh.check();
     if (wasm.binary === "not-requested" || !fresh.wasmSha256) throw new TypeError("Missing comparison harness binary.");
     assertUnchanged();

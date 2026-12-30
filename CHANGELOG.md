@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* `--structural --python` emits a standalone Python 3.9+ module for scalar
+  and text kernels. `--compare native,wasm,rust,python` includes it in
+  execution evidence. Existing three-target comparisons are unchanged.
+
 ## 0.7.0 (2026-12-30)
 
 Eleven batches extend the Bend core read-back checker (`--read-back`,

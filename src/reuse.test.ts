@@ -1,3 +1,4 @@
+// not Bend: exercise b2r verification cache identities and the CLI.
 import { expect, test } from "bun:test";
 import { appendFileSync, cpSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +26,9 @@ test.if(hasAnTT)("every proof input and semantic option participates in the cach
     appendFileSync(path(file), "\n");
     expect(await fingerprint(options), file).not.toBe(first);
     writeFileSync(path(file), bytes);
+  }
+  if (Bun.which(process.env.B2R_PYTHON ?? "python3")) {
+    expect(await fingerprint({ ...options, python: true })).not.toBe(first);
   }
   expect(await fingerprint({ ...options, requireCore: true })).not.toBe(first);
   expect(await fingerprint({ ...options, crateName: "other" })).not.toBe(first);

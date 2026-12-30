@@ -46,7 +46,7 @@
     "verify:local": "bash scripts/verify.sh --rust",
     "verify:lean": "bash scripts/lean-acceptance.sh && bash examples/lean-lifetime/check.sh",
     "bench:abi": "bun scripts/bench-abi.ts",
-    "verify:wasm": "bun test ./scripts/wasm.test.ts ./scripts/receipt_wasm.test.ts ./scripts/verify_assurance.test.ts ./src/verify_compare.test.ts ./src/verify_mutations.test.ts ./src/policy/base_unsafe.test.ts ./scripts/wasm_scalar.test.ts ./scripts/wasm_batch.test.ts && bun scripts/bench-abi.ts --rows 64 --warmups 1 --samples 1 && bun scripts/differential.ts --wasm",
+    "verify:wasm": "bun test ./scripts/wasm.test.ts ./scripts/receipt_wasm.test.ts ./scripts/verify_assurance.test.ts ./src/verify_compare.test.ts ./src/python.test.ts ./src/verify_mutations.test.ts ./src/policy/base_unsafe.test.ts ./scripts/wasm_scalar.test.ts ./scripts/wasm_batch.test.ts && bun scripts/bench-abi.ts --rows 64 --warmups 1 --samples 1 && bun scripts/differential.ts --wasm",
     "verify:gpu": "bun test ./scripts/gpu-host.test.ts ./scripts/gpu.test.ts --timeout 60000 && bun scripts/differential.ts --gpu",
     "verify": "bash scripts/verify.sh"
   },

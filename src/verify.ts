@@ -1,3 +1,4 @@
+// not Bend: b2r verification orchestration around the proof engines.
 import { mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -78,7 +79,10 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   const dir = join(work, "original");
   const bendLock = captureFile(defaultLock, "compiler-locks");
   const anttLock = captureFile(ANTT_LOCK_PATH, "compiler-locks");
-  const args = settings({ kernel, laws, requireCore, crateName }, dir, Boolean(casesFile && !options.harness));
+  const execution = (inputs: Inputs, out: string, wasm: boolean) => ({
+    ...settings(inputs, out, wasm), python: wasm && options.python,
+  });
+  const args = execution({ kernel, laws, requireCore, crateName }, dir, Boolean(casesFile && !options.harness));
   const original = await verifyStage("translation", () => emit(translate, args));
   const clientDir = options.clients;
   const staged = clientDir
@@ -97,17 +101,17 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
   const harness = harnessPath
     ? await verifyStage("comparison", () => comparisonHarness(harnessPath, input,
         (entry, out) => emit(translate, {
-          ...settings({ kernel: entry, laws: undefined, requireCore, crateName }, out, true),
+          ...execution({ kernel: entry, laws: undefined, requireCore, crateName }, out, true),
           // The same harness may be replayed by several mutant witnesses.
           isolateReadBack: Boolean(options.mutations) && capacity() > 1,
-        })))
+        }), options.python))
     : undefined;
   const comparison = casesFile
     ? await verifyStage("comparison", async () => {
         const cases = captureFile(casesFile, "comparison-cases");
         const { compareTargets } = await import("./verify_compare.ts");
         const probes = await harness?.run(join(work, "probe"), casesFile);
-        const results = probes?.results ?? await compareTargets({ kernel, crate: dir, casesFile });
+        const results = probes?.results ?? await compareTargets({ kernel, crate: dir, casesFile, python: options.python });
         cases.assertUnchanged();
         return { receipt: { casesSha256: cases.sha256, results, harness: probes?.evidence },
           wasm: probes?.wasm, assertUnchanged: cases.assertUnchanged };
@@ -122,9 +126,9 @@ async function verify(options: VerifyOptions, translate: Translate, work: string
         const { runMutations } = await import("./verify_mutations.ts");
         const receipt = await runMutations({
           directory: mutationDir, work, proof, clients, comparison: comparison?.receipt.results ?? null,
-          input, harness,
+          input, harness, python: options.python,
           emit: (copy, out, wasm) => emit(translate, {
-            ...settings({ ...copy, requireCore, crateName }, out, wasm), isolateReadBack: capacity() > 1,
+            ...execution({ ...copy, requireCore, crateName }, out, wasm), isolateReadBack: capacity() > 1,
           }),
         });
         plan.assertUnchanged();

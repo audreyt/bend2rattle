@@ -1,3 +1,4 @@
+// not Bend: b2r CLI option plumbing for translation and receipts.
 import { basename } from "node:path";
 import { defaultLock } from "./loader.ts";
 
@@ -24,9 +25,10 @@ export interface CliArgs {
   readonly requireCore?: boolean;
   readonly verifySource?: boolean;
   readonly wasm?: boolean;
+  readonly python?: boolean;
 }
 
-const sourceFlags = ["--allow-unproved-laws", "--laws-module", "--require-core", "--wasm"];
+const sourceFlags = ["--allow-unproved-laws", "--laws-module", "--require-core", "--wasm", "--python"];
 const sourcePaths = ["--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire"];
 const receiptFlags = new Set([...sourceFlags, "--json"]);
 const receiptPaths = new Set(sourcePaths);
@@ -96,6 +98,7 @@ export function parseArgs(argv: string[], command: "translate" | "receipt"): Cli
     structural: receipt || flags.has("--structural"),
     readBack: receipt || flags.has("--read-back"),
     requireCore: flags.has("--require-core"),
+    python: flags.has("--python"),
     wasm: flags.has("--wasm"),
     json: flags.has("--json"),
   };

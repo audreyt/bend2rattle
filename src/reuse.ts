@@ -1,3 +1,5 @@
+// not Bend: fingerprint comparison executables for the existing b2r evidence cache.
+import { pythonCommand } from "./python.ts";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { ANTT_LOCK_PATH, resolveAnTT } from "./antt_lock.ts";
@@ -47,6 +49,7 @@ export async function fingerprint(options: VerifyOptions) {
     plan: mutations && digest(join(mutations, "mutations.json")),
     probe: harness && digest(harness),
     cases: casesFile && digest(casesFile),
+    python: options.python ? executable(pythonCommand()) : undefined,
     tools: casesFile && [executable(process.env.RUSTC ?? "rustc"), executable(process.env.CC ?? "cc")],
     bun: digest(process.execPath), platform: [process.platform, process.arch],
     b2r: [tree(join(root, "src")), tree(join(root, "checker")), digest(join(root, "package.json"))],

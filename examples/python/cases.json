@@ -1,0 +1,4 @@
+[
+  {"fn":"exact", "args":[], "expected":true},
+  {"fn":"distinct", "args":[], "expected":false}
+]
