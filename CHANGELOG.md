@@ -2,6 +2,11 @@
 
 ## 0.8.0 (2026-12-31)
 
+* [CPU pools](docs/cpu.md): generate Python column batches and lazy process
+  pools, add `createAutoPool` to the optional Wasm worker entry, and dispatch
+  eligible parallel bindings through `pool.call` on both targets. The existing
+  synchronous entry points still run locally.
+
 * `--structural --python` writes a self-contained Python 3.9+ module. In
   addition to the scalar and text kernels, it handles structural data,
   recursion, shared arrays and F32. `--compare native,wasm,rust,python`

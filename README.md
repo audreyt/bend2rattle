@@ -126,6 +126,10 @@ needs Python's standard library. Use `--compare native,wasm,rust,python`
 to test it alongside the three original targets. See [Python types, limits
 and examples](docs/python.md).
 
+For many independent rows, use `create_pool()` in Python or `createAutoPool()`
+in JavaScript/Wasm. Both also split selected single calls at an explicit Bend
+parallel binding. See [the CPU pool examples](docs/cpu.md).
+
 ## Your own rule
 
 Put the program in `kernel.bend`. A `+` lets a value be used more than once.

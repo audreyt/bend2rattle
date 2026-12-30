@@ -13,7 +13,7 @@ b2r receipt --python --require-core --kernel examples/reserve/finance.bend --out
 ```
 
 The answer is `80`. Copy `python/kernel.py` alone to the application. It uses
-Python's standard library, not Bun, Rust, a native extension or a subprocess.
+Python's standard library. Only the optional [CPU pool](cpu.md) starts child processes.
 Python isn't needed for generation. The file is generated from structural
 IR, never from examples or expected answers. Use positional arguments.
 `FUNCTIONS` maps runtime names to callables, including dotted names and
@@ -79,7 +79,9 @@ calls that have to wait for another result. More than `2**20` waiting calls
 raise `RecursionError`. It does not change Python's recursion limit. Long
 computations can still take a long time or run out of memory.
 
-The target is sequential CPU execution. It does not provide a GPU, a Wasm
+The default calls are sequential. Eligible scalar kernels also expose
+`BATCH`, `create_pool` and `FORKS` for [multicore CPU execution](cpu.md).
+The module does not provide a GPU, a Wasm
 instance, or a Python implementation of an IO wire. IO programs, host handles
 and modules with no callable definition fail before files are staged.
 Specialized callbacks and dependent values can be used inside a kernel.

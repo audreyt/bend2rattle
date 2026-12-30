@@ -16,7 +16,7 @@ import { defaultCrateName, parseArgs, type CliArgs } from "./receipt_args.ts";
 import { requireReadBack } from "./receipt_readback.ts";
 import { setup } from "./setup.ts";
 import { validateScalars } from "./validate.ts";
-import { compileWasm, wasmModule } from "./wasm.ts";
+import { compileWasm, cpuEntries, wasmModule } from "./wasm.ts";
 import anttLock from "../antt.lock.json" with { type: "json" };
 import manifest from "../package.json" with { type: "json" };
 
@@ -105,7 +105,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     wireSource,
     lawsSource: args.lawsModule && args.laws ? readFileSync(resolve(args.laws), "utf8") : undefined,
   });
-  if (args.python) emitted.files.push({ relPath: pythonPath, content: pythonModule(ir) });
+  if (args.python) emitted.files.push({ relPath: pythonPath, content: pythonModule(ir, cpuEntries(bundle, ir)) });
   let validation: string | undefined;
   if (args.validateScalars) {
     const digest = bundle.inputHashes[basename(args.kernel)];

@@ -21,7 +21,7 @@ lists.sort(list([3, 1, 2])); // {$: "Con", head: 1, tail: {$: "Con", head: 2, ..
 | `index.wasm` | The compiled module. It imports nothing, unless your program has a `!` |
 | `host.js` | Checks JavaScript arguments and calls scalar exports or the word codec |
 | `batch.js` | Packs typed columns for a single dispatch when batch exports are available |
-| `pool.js`, `pool.d.ts`, `worker.js` | Optional module workers for independent slices of a batch |
+| `pool.js`, `pool.d.ts`, `worker.js`, `cpu-policy.js`, `fork.js` | Optional module workers for batches and eligible parallel bindings |
 | `kernel.rs`, `lib.rs` | The Rust that `index.wasm` is made of |
 | `gpu.js`, `gpu-host.js`, `kernels.js` | Only if your program has a `!`: [what runs on a GPU](#on-a-gpu) |
 
@@ -95,6 +95,11 @@ Workers are lazy and persistent. Chunks are copied before transfer, so callers
 keep their arrays. Inputs must be independent. Prefer `batch` directly when
 copying and dispatch cost more than computation. The pool does not split a
 single recursive dependency chain.
+
+Use `createAutoPool()` to choose the number of workers per batch. Both
+pools also expose `await pool.call.name(...args)` for individual scalar
+calls. Only functions listed in `forks` can split one call. See the
+[CPU pool guide](cpu.md) for examples, thresholds and fallback behavior.
 
 ## Scalar calls and batches
 

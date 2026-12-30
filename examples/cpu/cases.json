@@ -1,0 +1,8 @@
+[
+  {"fn":"work", "args":[0,4294967295], "expected":4294967295},
+  {"fn":"work", "args":[1,1], "expected":2246822507},
+  {"fn":"both", "args":[0,7,3], "expected":18},
+  {"fn":"both", "args":[0,3,7], "expected":2},
+  {"fn":"both", "args":[1,7,3], "expected":1788099462},
+  {"fn":"both", "args":[1,0,1], "expected":2048144789}
+]

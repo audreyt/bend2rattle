@@ -22,7 +22,7 @@ import { extractIrModule, qualifyPrefix, type IrAdt, type IrDef, type IrModule, 
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { childField } from "../src/recursive.ts";
 import { unapply } from "../src/structural.ts";
-import { buildWasm, hostCall, isProof, runtimeTag as tag, wasmModule, type WasmModule } from "../src/wasm.ts";
+import { buildWasm, cpuEntries, hostCall, isProof, runtimeTag as tag, wasmModule, type WasmModule } from "../src/wasm.ts";
 import { flatArrays, type FlatArrays } from "../src/wasm_arrays.ts";
 import { withBrowser } from "./gpu-browser.ts";
 import { allProbes, compilerDir, lock, programProbes, writeProbe, type Probe } from "./coverage-probes.ts";
@@ -634,6 +634,7 @@ export async function differential(only: readonly string[] = [], given?: readonl
       const oracle = path ? join(dirname(path), `b2r_${basename(path)}`) : join(dir, id, "oracle.bend");
       const writeOracle = (more = "") => (path ? writeFileSync(oracle, `${source}\n${more}`) : writeProbe(oracle, item, more));
       let ir: IrModule;
+      let publicRows: ReturnType<typeof cpuEntries> = [];
       let kernel: string;
       let arity = 0;
       let proofs: boolean[] = [];
@@ -646,6 +647,7 @@ export async function differential(only: readonly string[] = [], given?: readonl
       try {
         const bundle = await loadVerifiedBendBundle({ compilerLockPath: lock, kernelPath, structural: true });
         ir = extractIrModule(bundle, { structural: true });
+        if (mode === "python") publicRows = cpuEntries(bundle, ir);
         const source = bundle.book.tlds[`${qualifyPrefix(bundle.kernelNamespace)}${entry}`];
         if (source?.$ !== "Def") throw new TypeError(`${entry} is not a definition`);
         const call = hostCall(bundle, source);
@@ -762,7 +764,7 @@ ${calls.join("\n")}
         writeFileSync(join(dir, id, "driver.py"), pythonDriver(ir, probe, rows.map((row) => row.map((v) => v.py))));
         let missing: string | undefined;
         try {
-          const module = emitPython(ir);
+          const module = emitPython(ir, publicRows);
           mkdirSync(join(dir, id, dirname(pythonPath)));
           writeFileSync(join(dir, id, pythonPath), module);
         } catch (error) {

@@ -1,3 +1,4 @@
+// not Bend: Wasm host validation and wire encoding for JavaScript callers.
 // The edge between JavaScript and the WebAssembly module next to this file.
 // Written by bend2rattle; do not edit.
 //
@@ -33,7 +34,7 @@ function wrong(wanted, value) {
   return new TypeError(`expected ${wanted}, got ${got.slice(0, 80)}`);
 }
 
-function scalarInput(type, value) {
+export function scalarInput(type, value) {
   switch (type) {
     case "Bool":
       if (typeof value !== "boolean") throw wrong("a boolean", value);

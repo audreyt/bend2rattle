@@ -1,0 +1,18 @@
+{"format":"b2r-mutations-v1", "mutations":[
+  {"name":"spawn_empty", "find":"case 0n:\n      0n", "replace":"case 0n:\n      1n", "expect":{"law":"empty"}},
+  {"name":"drop_small", "find":"Nat.max(1n, Nat.div(", "replace":"Nat.max(0n, Nat.div(", "expect":{"law":"below_grain"}},
+  {"name":"split_early", "find":"Nat.div(1n+p, grain)", "replace":"Nat.div(1n+1n+p, grain)", "expect":{"law":"wait_for_two"}},
+  {"name":"all_serial", "find":"Nat.max(1n, Nat.div(1n+p, grain))", "replace":"1n", "expect":{"law":"split_at_two"}},
+  {"name":"over_budget", "find":"Nat.min(capacity,", "replace":"Nat.min(1n+capacity,", "expect":{"law":"respect_limit"}},
+  {"name":"idle_lanes", "find":"Nat.max(1n, Nat.div(1n+p, grain))", "replace":"8n", "expect":{"law":"no_idle_lane"}},
+  {"name":"shift_first", "find":"Nat.mul(rows, i)", "replace":"Nat.mul(rows, 1n+i)", "expect":{"law":"left_edge"}},
+  {"name":"round_first", "find":"Nat.div(Nat.mul(rows, i), count)", "replace":"Nat.mul(Nat.div(rows, count), i)", "expect":{"law":"uneven_cut"}},
+  {"name":"lose_last", "find":"Nat.mul(rows, i)", "replace":"Nat.mul(Nat.sub(rows, 1n), i)", "expect":{"law":"right_edge"}},
+  {"name":"ignore_quota", "find":"Nat.min(visible, share)", "replace":"visible", "expect":{"law":"quota_caps_host"}},
+  {"name":"ignore_host", "find":"Nat.min(available, limit)", "replace":"limit", "expect":{"law":"host_caps_quota"}},
+  {"name":"ignore_limit", "find":"Nat.min(available, limit)", "replace":"available", "expect":{"law":"caller_cap"}},
+  {"name":"excess_auto", "find":"Nat.min(8n,", "replace":"Nat.min(9n,", "expect":{"law":"default_cap"}},
+  {"name":"no_lane", "find":"Nat.max(1n, Nat.min", "replace":"Nat.max(0n, Nat.min", "expect":{"law":"fractional_cpu"}},
+  {"name":"tiny_auto", "find":"1024n", "replace":"1n", "expect":{"law":"auto_threshold"}},
+  {"name":"lazy_explicit", "find":"case False{}:\n      1n", "replace":"case False{}:\n      2n", "expect":{"law":"explicit_threshold"}}
+]}

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# not Bend: drive the package manager and check the installed CLI artifacts.
 # Pack the commit that is checked out, and try the package in an empty directory.
 # With the Bun of package.json, a commit gives the same bytes on macOS and Linux.
 set -euo pipefail
@@ -40,6 +41,17 @@ bun run bend2rattle "${args[@]}" --out compatibility
 bun "$work/source/src/cli.ts" "${args[@]}" --out checkout
 diff -r checkout installed
 diff -r installed compatibility
+
+# The release runners do not need a Rust toolchain. CI also builds the
+# Wasm binary; check its installed runtime assets on every platform.
+cpu=(--structural --kernel "$work/source/examples/cpu/kernel.bend" --python --out cpu)
+if [[ ${B2R_PACKAGE_WASM:-0} == 1 ]]; then cpu+=(--wasm); fi
+bun run b2r "${cpu[@]}"
+bun run bend2rattle "${cpu[@]}" --check
+test -s cpu/python/kernel.py
+for asset in policy/cpu/policy.{mjs,py} wasm-{pool,fork,worker,batch}.js; do
+  cmp "$work/source/src/$asset" "node_modules/bend2rattle/src/$asset"
+done
 
 cp "$work/packed/$package" "$out/"
 cd "$out"

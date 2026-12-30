@@ -1,0 +1,22 @@
+[
+  {"fn":"lanes", "args":[0,4,1], "expected":0},
+  {"fn":"lanes", "args":[2,4,3], "expected":1},
+  {"fn":"lanes", "args":[5,4,3], "expected":1},
+  {"fn":"lanes", "args":[6,4,3], "expected":2},
+  {"fn":"lanes", "args":[9,2,1], "expected":2},
+  {"fn":"lanes", "args":[3,8,1], "expected":3},
+  {"fn":"lanes", "args":[2047,8,1024], "expected":1},
+  {"fn":"lanes", "args":[2048,8,1024], "expected":2},
+  {"fn":"cut", "args":[11,3,0], "expected":0},
+  {"fn":"cut", "args":[11,3,1], "expected":3},
+  {"fn":"cut", "args":[11,3,2], "expected":7},
+  {"fn":"cut", "args":[11,3,3], "expected":11},
+  {"fn":"cut", "args":[1099511627775,256,256], "expected":1099511627775},
+  {"fn":"auto_workers", "args":[12,256,200000,100000], "expected":2},
+  {"fn":"auto_workers", "args":[2,256,800000,100000], "expected":2},
+  {"fn":"auto_workers", "args":[8,3,256,1], "expected":3},
+  {"fn":"auto_workers", "args":[128,256,256,1], "expected":8},
+  {"fn":"auto_workers", "args":[8,256,50000,100000], "expected":1},
+  {"fn":"default_grain", "args":[true], "expected":1024},
+  {"fn":"default_grain", "args":[false], "expected":1}
+]

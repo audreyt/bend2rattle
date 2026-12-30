@@ -1,0 +1,5 @@
+{"format":"b2r-mutations-v1", "mutations":[
+  {"name":"lose_seed", "find":"case 0n:\n      x", "replace":"case 0n:\n      0", "expect":{"law":"no_steps"}},
+  {"name":"reverse", "find":"combine(a, b)", "replace":"combine(b, a)", "expect":{"law":"left_first"}},
+  {"name":"run_twice", "find":"a b = work(n, x) work(n, y)", "replace":"a b = work(U32.add(n, n), x) work(n, y)", "expect":{"law":"parallel_result"}}
+]}

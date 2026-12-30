@@ -1,3 +1,4 @@
+// not Bend: b2r's Wasm printer and the file layout of the generated JavaScript host.
 // Write a WebAssembly module and its JavaScript interface next to the crate. The
 // Rust in it is the kernel without its contracts: rustc compiles it, not Rattle.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +17,8 @@ import { flatArrays } from "./wasm_arrays.ts";
 import { bangRust, type BangTarget } from "./wasm_bang.ts";
 import { isLink, wireRust } from "./wasm_codec.ts";
 import { scalarRust } from "./wasm_scalar.ts";
-import { batchAbi } from "./wasm_batch.ts";
+import { batchAbi, batchRows } from "./wasm_batch.ts";
+import { cpuForks } from "./cpu_fork.ts";
 import { stateAbi } from "./wasm_state.ts";
 
 /** How Bend's runtime marks a constructor: without the name of its module. */
@@ -121,6 +123,12 @@ function select(bundle: LoadedBendBundle, ir: IrModule) {
   return { found, leftOut };
 }
 
+/** Reuse the source ABI for Python pools. The IR alone has lost proof positions,
+ * curried arities and the distinction between public names and private helpers. */
+export function cpuEntries(bundle: LoadedBendBundle, ir: IrModule) {
+  return batchRows(select(bundle, ir).found, ir);
+}
+
 const view = (adt: IrAdt) => isProof(adt) ? "proof" : adt.fullName === "String" ? "text" : adt.fullName === "Array" ? "array" : undefined;
 
 /** The type in index.d.ts. */
@@ -190,6 +198,7 @@ export function wasmModule(bundle: LoadedBendBundle, ir: IrModule, _kernel?: str
   const targets = marked(ir);
   const bangs = targets.length > 0;
   const batch = batchAbi(found, ir, bangs);
+  const plans = batch.enabled ? cpuForks(ir, batch.names) : [];
   const states = stateAbi(bangs ? [] : found, ir);
   // Leave modules with GPU callbacks, and calls with proof fillers, on the word ABI.
   const scalar = found.map(({ def, params }, call) =>
@@ -233,13 +242,29 @@ export const gpu = onGpu();
       ...(batch.enabled ? [
         { relPath: "wasm/batch.js", content: copy("wasm-batch.js") },
         { relPath: "wasm/worker.js", content: copy("wasm-worker.js") },
-        { relPath: "wasm/pool.js", content: `const signatures = ${batch.metadata};\n${copy("wasm-pool.js")}` },
-        { relPath: "wasm/pool.d.ts", content: `import type { batch } from "./index.js";
+        { relPath: "wasm/cpu-policy.js", content: copy("policy/cpu/policy.mjs") },
+        { relPath: "wasm/fork.js", content: copy("wasm-fork.js") },
+        { relPath: "wasm/pool.js", content: `const signatures = ${batch.metadata};\nconst plans = ${JSON.stringify(plans)};\n${copy("wasm-pool.js")}` },
+        { relPath: "wasm/pool.d.ts", content: `import type { default as kernel, batch } from "./index.js";
 type Columns = typeof batch;
-export declare function createPool(size: number): {
+type Scalars = typeof kernel;
+export declare const forks: readonly (keyof Columns)[];
+interface Pool {
+  /** Entries in forks may split at a parallel let. All other calls run locally. */
+  readonly call: { readonly [K in keyof Columns]: (...args: Parameters<Scalars[K]>) => Promise<ReturnType<Scalars[K]>> };
   readonly batch: { readonly [K in keyof Columns]: (...args: Parameters<Columns[K]>) => Promise<ReturnType<Columns[K]>> };
   close(): void;
-};
+}
+/** Use exactly \`size\` workers, or one for each row if there are fewer rows. */
+export declare function createPool(size: number): Pool;
+export interface AutoPoolOptions {
+  /** At most this many workers, from 1 to 256, also capped by the host and by 8. */
+  readonly maxWorkers?: number;
+  /** How many rows make a worker worth it. The default is 1024. */
+  readonly minRows?: number;
+}
+/** Use as many workers as the rows and the cores are worth. Small batches, and hosts without workers, run on this thread. */
+export declare function createAutoPool(options?: AutoPoolOptions): Pool;
 ` },
       ] : []),
       { relPath: "wasm/index.js", content: js },

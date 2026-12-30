@@ -1,3 +1,4 @@
+// not Bend: b2r selects scalar ABI signatures and emits Rust for Wasm.
 // The column ABI for uncurried scalar Wasm exports. The Rust loop calls the
 // same kernel as the word codec, but does not encode or allocate per row.
 import { MAX_SAFE_NAT, type IrDef, type IrModule, type IrType } from "./ir.ts";
@@ -117,21 +118,28 @@ ${rows.map(rowRust).join("")}}
 `;
 }
 
-/** Generate neither a batch handler nor a signature when the scalar call is not first-order. */
-export function batchAbi(functions: readonly Candidate[], ir: IrModule, bangs: boolean) {
+/** Shared CPU eligibility. Use each host's actual visible parameter slots. */
+export function batchRows(functions: readonly Candidate[], ir: IrModule) {
+  const bangs = ir.defs.some((def) => mentions(def.body, (e) => e.kind === "Call" && e.bang === true));
   const marked = bangs || ir.lostMarks?.length || ir.shared?.lostMarks?.length ||
     ir.shared?.defs.some((def) => mentions(def.body, (e) => e.kind === "Call" && e.bang === true));
-  const rows = marked ? [] : functions.flatMap<BatchRow>(({ name, def, params, arity }, call) => {
+  return marked ? [] : functions.flatMap<BatchRow>(({ name, def, params, arity }, call) => {
     if (!arity || arity !== params.length || params.length !== def.params.length) return [];
     const answer = scalar(def.returnType);
     const kinds = params.map(scalar);
     if (!answer || !kinds.every((kind) => kind !== undefined)) return [];
     return [{ name, call, rustName: def.rustName, params: kinds, answer }];
   });
+}
+
+/** Generate neither a batch handler nor a signature when the scalar call is not first-order. */
+export function batchAbi(functions: readonly Candidate[], ir: IrModule, bangs: boolean) {
+  const rows = bangs ? [] : batchRows(functions, ir);
   const signatures = rows.map(({ name, params, answer }) =>
     `  readonly ${JSON.stringify(name)}: (${params.map((p, i) => `a${i}: globalThis.${columns[p].array}`).join(", ")}) => globalThis.${columns[answer].array};\n`);
   return {
     enabled: rows.length > 0,
+    names: rows.map(({ name }) => name),
     rust: batchRust(rows),
     metadata: JSON.stringify(rows.map(({ name, call, params, answer }) => ({ name, call, params, answer }))),
     declaration: `/** Apply a scalar kernel to equal-length columns. Bool columns contain 0 or 1. */\nexport declare const batch: {\n${signatures.join("")}};\n`,

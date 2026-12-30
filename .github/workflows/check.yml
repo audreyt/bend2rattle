@@ -44,8 +44,8 @@ jobs:
       - run: bun run check
       # This test records the commit that it measures, so it needs a clean checkout.
       - run: bun test --timeout 60000 ./scripts/bendhub-package.test.ts
-      - run: bash scripts/package.sh out/package
       - run: rustup target add wasm32-unknown-unknown
+      - run: B2R_PACKAGE_WASM=1 bash scripts/package.sh out/package
       - run: bun run verify:local
       - run: bun run verify:lean
       - name: Check generated sources and build the downstream Mathlib theorem
@@ -60,6 +60,7 @@ jobs:
           lake build
       - run: bun run verify:wasm
       - run: bun run verify:python
+      - run: bun run verify:cpu
       # Ubuntu lets Google Chrome have its sandbox, but not the build that the runner calls chromium.
       - run: bun run verify:gpu
         env:
