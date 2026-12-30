@@ -345,15 +345,21 @@ other 419 entry points had no Python module.
 WebGPU, which ran on x86-64 Linux. We did not test phones, Windows 11 or a
 real GPU for this release.
 
-* `verify:local` passed with 611 source and example tests, 652 checker tests
+* `verify:local` passed with 729 source and example tests, 652 checker tests
   and 34 tests of `scripts/`. The AnTT evaluation agreed on 21,988 answers
   from 795 libraries and refused 28 of 28 changed specifications.
-* `verify:wasm` passed 107 tests and compared 25,466 answers from 794 probes.
+* `verify:wasm` passed 146 tests and compared 25,466 answers from 794 probes.
   `verify:python` compared 606 of 606 callable functions on CPython 3.9.25.
   `verify:gpu` passed 67 tests and compared 210 answers in sandboxed Chromium
   on SwiftShader. None of them found a difference.
 * `verify:lean` passed all 36 required cases with Lean 4.37.1. Of 12
   exploratory cases, 8 are supported and 4 are refused.
+* `verify:cpu` proved the 16 laws of the policy that splits work over cores and
+  the 3 laws of its example, all read back in the core. All 19 changed rules
+  were refuted. The 26 test cases agree in native Bend, WebAssembly, Rust and
+  Python. This does not prove the pools or a speedup.
+* The rule for files under `--out` has 9 proved laws. All 9 wrong rules were
+  refuted, and its 88 answers agree in native Bend, WebAssembly and Rust.
 * Rattle: of the 794 generated libraries, 778 have the same proof inputs as in
   0.4.0. It proved the other 16, six changed and ten new, and the check-in
   example with its 31 laws. It refused a copy of that example with a false law.
