@@ -77,13 +77,16 @@ export class LawImports {
     return true;
   }
 
-  qualify(text: string): string {
+  // Rename the kernel and the imports in one pass. LAWS.bend may call another
+  // module K, and a second pass would take the renamed kernel for that module.
+  qualify(text: string, kernel?: string): string {
     return text.replace(/(?<![\w.])(\w+)\./g, (prefix, alias: string) =>
-      this.aliases.has(alias) ? `${this.aliases.get(alias)}.` : prefix);
+      this.aliases.has(alias) ? `${this.aliases.get(alias)}.` : alias === kernel ? "K." : prefix);
   }
 
-  spelling(text: string): string {
+  spelling(text: string, kernel: string): string {
     return text.replace(/(?<![\w.])(\w+)\./g, (prefix, local: string) => {
+      if (local === "K") return `${kernel}.`;
       const pair = [...this.aliases].find(([, name]) => name === local);
       return pair ? `${pair[0]}.` : prefix;
     });
@@ -116,7 +119,7 @@ export class LawImports {
       const qualifier = /^~?(\w+)\./.exec(v)?.[1];
       if (qualifier === this.catalog.source.kernelAlias && qualifier) return v.replace(`${qualifier}.`, "K.");
       if (qualifier) this.note(qualifier);
-      return this.qualify(v);
+      return this.qualify(v, this.catalog.source.kernelAlias);
     });
     const matches = (this.byKey.get(key) ?? []).flatMap(fn => {
       const realExpr = operation(fn, values);

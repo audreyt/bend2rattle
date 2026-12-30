@@ -5,7 +5,7 @@ import { instances, isTemplateHelper, templateHelper } from "./templates.ts";
 import { freshBinder, needsReduction } from "./applications.ts";
 import { decodeU32Lit } from "./string-literals.ts";
 import { literalCases } from "./literal-patterns.ts";
-import { isNatTableAllowed, NAT_TABLE_MAX } from "./policy/base_unsafe_policy.ts";
+import { isNatTableAllowed, NAT_TABLE_MAX } from "../checker/policy/base_unsafe_policy.ts";
 import { spelling } from "./names.ts";
 import { NAN_BITS } from "./f32.ts";
 import { components } from "./graph.ts";

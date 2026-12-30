@@ -52,6 +52,8 @@ bash scripts/checkin.sh "$mode"
 bun scripts/trusted-lines.ts --check
 bun scripts/coverage.ts --check
 bun test --timeout 30000 ./checker
+bun test --timeout 30000 ./scripts/bendhub.test.ts ./scripts/closureloop.test.ts \
+  ./scripts/law-limits-survey.test.ts ./scripts/proof-boundaries.test.ts ./scripts/receipt.test.ts
 bun scripts/readback.ts --sample --mutate
 bash scripts/higher.sh "$mode"
 bash scripts/recursive.sh "$mode"

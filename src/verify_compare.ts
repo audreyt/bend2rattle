@@ -4,6 +4,7 @@ import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { NAN_BITS } from "./f32.ts";
 import { defaultLock, loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
 import { ordered, slot } from "./parallel.ts";
 import { plainRust } from "./plain-rust.ts";
@@ -259,22 +260,43 @@ async function runWasm(dir: string, crate: string, calls: Calls) {
 
 // -I -S isolates the interpreter from the user site and environment. -B
 // keeps the verified file inventory unchanged. Do not send expected values.
+// The calls have the same typed form as for Wasm. A float is packed here, not by
+// the module's own helpers, and one that is not a binary32 value, or a NaN other
+// than the canonical one, is an error: packing it would hide a missing rounding.
 const PYTHON_DRIVER = `# not Bend: Python ABI bridge to the generated module.
-import json, runpy, sys
+import json, runpy, struct, sys
 if sys.version_info < (3, 9):
     raise RuntimeError('Python 3.9+ required')
 functions = runpy.run_path(sys.argv[1])['FUNCTIONS']
 print(sys.implementation.name, '.'.join(map(str, sys.version_info[:3])))
+
+def decode(arg):
+    kind, value = arg['type'], arg['value']
+    return struct.unpack('>f', struct.pack('>I', value))[0] if kind == 'F32' else value
+
+def encode(kind, value, name):
+    if type(value) is not {'Bool': bool, 'Nat': int, 'U32': int, 'F32': float}[kind]:
+        raise TypeError('Expected ' + kind + ' from ' + name + ', got ' + type(value).__name__)
+    if kind == 'Bool':
+        return 'true' if value else 'false'
+    if kind != 'F32':
+        return str(value)
+    word = struct.pack('>I', ${NAN_BITS}) if value != value else struct.pack('>f', value)
+    if struct.pack('>d', struct.unpack('>f', word)[0]) != struct.pack('>d', value):
+        raise ValueError('F32 from ' + name + ' is not a binary32 value or the canonical NaN')
+    return str(struct.unpack('>I', word)[0])
+
 with open('python-calls.json', encoding='utf-8') as inputs:
-    for name, args in json.load(inputs):
-        print(json.dumps(functions[name](*args), allow_nan=False))
+    for call in json.load(inputs):
+        name = call['bend']
+        value = functions[name](*map(decode, call['args']))
+        print(encode(call['resultType'], value, name))
 `;
 
 async function runPython(dir: string, crate: string, calls: Calls) {
   const exe = Bun.which(pythonCommand());
   if (!exe) throw new TargetError("Python", "Set B2R_PYTHON to a Python 3.9+ interpreter.");
-  const rows = calls.map(({ bend, args }) => [bend, args.map(arg => arg.value)]);
-  writeFileSync(join(dir, "python-calls.json"), JSON.stringify(rows));
+  writeFileSync(join(dir, "python-calls.json"), JSON.stringify(calls));
   const text = await run(dir, "Python", [exe, "-I", "-S", "-B", "-c", PYTHON_DRIVER, join(crate, pythonPath)]);
   const end = text.indexOf("\n");
   const version = text.slice(0, end).trim();

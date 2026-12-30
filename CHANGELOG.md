@@ -1,10 +1,44 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-31)
 
-* `--structural --python` emits a standalone Python 3.9+ module for scalar
-  and text kernels. `--compare native,wasm,rust,python` includes it in
-  execution evidence. Existing three-target comparisons are unchanged.
+* `--structural --python` writes a self-contained Python 3.9+ module. In
+  addition to the scalar and text kernels, it handles structural data,
+  recursion, shared arrays and F32. `--compare native,wasm,rust,python`
+  includes it in execution evidence. `bun run verify:python` checks the
+  CPU entry points callable through Wasm's JavaScript interface. See
+  [Python](docs/python.md) for the value types and proof boundary.
+* `--require-core` now checks the implicit U32 guard even for laws like
+  `identity(x) == x` that have no numeral in the source.
+* Call-free, non-strict let chains ending in a scalar literal no longer
+  introduce preconditions for arithmetic that Bend never evaluates.
+* The checker no longer imports anything from `src/`. The rule for `@unsafe`
+  Base definitions, which both sides use, moved to `checker/policy/`. A rule
+  proved in Bend now decides which directory may import which, and a test
+  applies it to the imports that it can find.
+* `--require-core` no longer refuses a valid law file that imports another
+  module as `K` and the kernel under a different name.
+* Read-back accepts laws that name an F32 comparison themselves, such as
+  `K.matches(a, b) == Bool.not(F32.is_lt(a, b))`. Versions 0.5.0 to 0.7.0
+  refused them. The TypeScript reader checks these laws, so `--require-core`
+  still refuses them and now says why.
+* With three or more workers, read-back stops all parallel lanes when one of
+  them fails. In 0.6.0 and 0.7.0 the others went on to parts of a failed
+  candidate that a serial check never reaches. The `text` kernel of Pocket
+  Polis then took more than 14 GB. It now reads back in 16 s on four cores.
+  Read-back with several workers can take up to about 12 percent longer.
+* The generated proofs find laws again that 0.2.0 proved and 0.3.0 to 0.7.0
+  did not. For Pocket Polis that is 31 laws in four kernels. They ended as
+  `not found`. This could not prove a false law, as AnTT checks each proof.
+
+**Limits.**
+
+* Laws that say two F32 comparisons agree, such as
+  `F32.is_lt(a, b) == F32.is_gt(b, a)`, are still refused by read-back.
+* `b2r prove` cannot load a crate that uses the bits of an `F32`. Rattle can.
+* We did not test 0.8.0 on phones, on Windows 11 or on a real GPU. Only Rattle
+  proves machine code, and it ran on a part of the generated libraries: see
+  the [test record](docs/verification.md#results-by-version).
 
 ## 0.7.0 (2026-12-30)
 

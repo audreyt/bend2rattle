@@ -67,10 +67,10 @@ test("only add Python to the three original verification targets", () => {
   }
 });
 
-test("Python requires structural lowering; no partial output for unsupported types", () => {
+test("Python requires structural lowering; no partial output for IO programs", () => {
   using work = mkdtempDisposableSync(join(tmpdir(), "b2r-python-"));
-  const { args, result, crate } = emit(work.path, `${program}\ndef keep(x: F32) -> F32:\n  x\n`);
-  expect(result.stderr.toString()).toMatch(/Bend2Rattle unsupported.*Python.*F32/);
+  const { args, result, crate } = emit(work.path, `${program}\ndef notify(x: String) -> IO(Unit):\n  IO.print(x)\n`);
+  expect(result.stderr.toString()).toMatch(/Bend2Rattle unsupported.*Python.*IO/);
   expect(result.success || existsSync(crate)).toBe(false);
   expect(run([process.execPath, cli, ...args]).stderr.toString()).toContain("--python requires --structural");
 });
@@ -136,7 +136,7 @@ test.if(Boolean(python) && hasWasm)("compare runs the actual Python file; corrup
   await expect(compare()).rejects.toThrow(/Case 1 mismatch: .*"python":false/);
 }, 90_000);
 
-test.if(Boolean(python) && hasWasm && Boolean(resolveAnTT()))("Unicode probes bind the tested Python bytes to the harness", () => {
+test.if(Boolean(python) && hasWasm && Boolean(resolveAnTT()))("Unicode and list probes bind the tested Python bytes to the harness", () => {
   const example = join(import.meta.dir, "../examples/python");
   const child = run([process.execPath, cli, "verify", join(example, "kernel.bend"), "--proof", "antt",
     "--require-core", "--compare", "native,wasm,rust,python", "--compare-harness", join(example, "probe.bend"), "--release"]);
@@ -144,7 +144,7 @@ test.if(Boolean(python) && hasWasm && Boolean(resolveAnTT()))("Unicode probes bi
   const receipt = JSON.parse(child.stdout.toString());
   expect(receipt.comparison.harness.files[pythonPath]).toMatch(/^[0-9a-f]{64}$/);
   expect(receipt.translation.files[pythonPath]).toBeUndefined();
-  expect(receipt.comparison.results).toMatchObject([{ python: true }, { python: false }]);
+  expect(receipt.comparison.results.map((r: { python: unknown }) => r.python)).toEqual([true, false, 0, 2 ** 48 - 1, 7, 0xd800, 0xffffffff, 9]);
   expect(receipt.binaryEquivalence).toBe("not-proved");
 }, 45_000);
 
@@ -164,6 +164,92 @@ import runpy, sys
 k = runpy.run_path(sys.argv[1])
 assert k['renamed'](3, 5, 99, 2) is True
 assert k['renamed'](4, 5, 99, 2) is False
+`, path]);
+  expect(probe.exitCode, probe.stderr.toString()).toBe(0);
+}, 30_000);
+
+test.if(Boolean(python) && hasWasm)("nested data and shared writes agree with the public JS/Wasm API", async () => {
+  using work = mkdtempDisposableSync(join(tmpdir(), "b2r-python-"));
+  const { result, path, crate } = emit(work.path, `import Base
+
+type Parcel is Type:
+  Pack{label: String, items: Array<U32>, weight: F32, trace: List<&2, Nat>}
+
+def update(pair: Array<U32> & Array<U32>, v: U32) -> Array<U32>:
+  (x, y) = pair
+  Array.join(U32, x, Array.set(U32, y, 0, v))
+
+def revise(p: Parcel, v: U32) -> Parcel:
+  match p:
+    case Pack{s, a, w, xs}:
+      Pack{s, update(Array.fork(U32, a), v), w, 0n <> xs}
+`, "--wasm");
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  const input = { $: "Pack", label: "🇹🇼🐍", items: [6, 7], weight: 1.1, trace: { $: "Nil" } };
+  const wasm = (await import(join(crate, "wasm/index.js"))).default;
+  const answer = wasm.revise(input, 42);
+  expect(answer).toEqual({ ...input, items: [42, 7], weight: Math.fround(1.1), trace: { $: "Con", head: 0, tail: input.trace } });
+  expect(input.items).toEqual([6, 7]);
+  const child = run([python!, "-I", "-S", "-B", "-c", `# not Bend: check the public Python ABI against the same Wasm call.
+import json, runpy, sys
+revise = runpy.run_path(sys.argv[1])['FUNCTIONS']['revise']
+p = json.loads(sys.argv[2])
+print(json.dumps(revise(p, 42), allow_nan=False))
+assert p == json.loads(sys.argv[2])
+for invalid in ([], [1, 2, 3], [True, 7], [1, -1]):
+    try:
+        revise(dict(p, items=invalid), 42)
+    except (TypeError, ValueError, OverflowError):
+        continue
+    raise AssertionError(invalid)
+`, path, JSON.stringify(input)]);
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toEqual(answer);
+}, 45_000);
+
+test.if(Boolean(python))("Char preserves all bits inside Bend; only the output ABI replaces non-scalars", () => {
+  using work = mkdtempDisposableSync(join(tmpdir(), "b2r-python-"));
+  const { result, path } = emit(work.path, `import Base
+
+def decode(code: U32) -> Char:
+  Char.from_u32(code)
+
+def string(code: U32) -> String:
+  SCon{decode(code), SNil{}}
+
+def raw(code: U32) -> U32:
+  Char.to_u32(decode(code))
+
+def first(s: String) -> U32:
+  match s:
+    case SNil{}:
+      0
+    case SCon{c, _}:
+      Char.to_u32(c)
+
+def through_text(code: U32) -> U32:
+  first(string(code))
+
+def accept(c: Char) -> Char:
+  c
+`);
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  const probe = run([python!, "-I", "-S", "-B", "-c", `# not Bend: assert the host boundary separately from inside the module.
+import runpy, sys
+k = runpy.run_path(sys.argv[1])['FUNCTIONS']
+for x in (0, 0xd7ff, 0xd800, 0xdc00, 0xdfff, 0xe000, 0xfffd, 0x10ffff, 0x110000, 0xffffffff):
+    assert k['raw'](x) == k['through_text'](x) == x
+    scalar = x <= 0x10ffff and not 0xd800 <= x <= 0xdfff
+    public = x if scalar else 0xfffd
+    assert k['decode'](x) == public and k['string'](x) == chr(public)
+    if scalar:
+        assert k['accept'](x) == x
+    else:
+        try:
+            k['accept'](x)
+        except ValueError:
+            continue
+        raise AssertionError(x)
 `, path]);
   expect(probe.exitCode, probe.stderr.toString()).toBe(0);
 }, 30_000);

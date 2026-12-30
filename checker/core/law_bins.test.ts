@@ -96,3 +96,14 @@ def chosen(a, b, h):
   await refuse("leb b 4294967295", "ltb b 4294967295", /Location:\s+(from|to)_rattle_chosen\b/);
   await refuse("choose a b a", "choose a b b", /Location:\s+(from|to)_rattle_chosen\b/);
 }, 30_000);
+
+test("binary law readback: even a literal-free U32 identity keeps its exact guard", async () => {
+  const { refuse } = await translate(keep, `law unchanged:
+  for +x: U32
+  {K.keep(x) == x : U32}
+def unchanged(x): {==}`, "unchanged");
+  for (const cap of ["4294967294", "4294967296"]) {
+    await refuse("leb x 4294967295", `leb x ${cap}`, /Location:\s+from_rattle_unchanged\b/);
+  }
+  await refuse("keep x ≡ x", "keep x ≡ 0", /Location:\s+(from|to)_rattle_unchanged\b/);
+}, 30_000);

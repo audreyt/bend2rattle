@@ -5,7 +5,7 @@
  *   bun scripts/trusted-lines.ts --check   fail if a document states another number
  *   bun scripts/trusted-lines.ts --write   put the numbers into the documents
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
 const REPO = resolve(import.meta.dir, "..");
@@ -33,6 +33,8 @@ function withImports(roots: string[]): string[] {
 
 const bend = withImports(BEND);
 const typescript = withImports(TYPESCRIPT);
+/** The Lean audit and the Windows path helper have no part in read-back. */
+const flat = readdirSync(join(REPO, "checker")).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && f !== "lean_audit.ts" && f !== "bend-paths.ts").map((f) => `checker/${f}`);
 const inCore = (name: string) => lines(`checker/core/${name}`);
 
 /** Each number that a document states: where it is, and what it has to be. The last group is the number. */
@@ -44,6 +46,8 @@ const documents: Record<string, Rule[]> = {
     [/\*\*Spec core subtotal\*\* \| \*\*([\d,]+)\*\*/g, () => sum(SPECS)],
     [/\*\*Total trusted Bend core\*\* \| \*\*([\d,]+)\*\*/g, () => sum(bend)],
     [/trust the ([\d,]+)-line Bend core/g, () => sum(bend)],
+    [/the ([\d,]+) non-test files\s+in `checker/g, () => flat.length],
+    [/in `checker\/\*\.ts` have ([\d,]+) lines in all/g, () => sum(flat)],
     [/that is ([\d,]+) files with [\d,]+ lines/g, () => typescript.length],
     [/that is [\d,]+ files with ([\d,]+) lines/g, () => sum(typescript)],
     [/\(([\d,]+) lines with their imports\)/g, () => sum(typescript)],

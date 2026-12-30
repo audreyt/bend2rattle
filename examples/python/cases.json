@@ -1,4 +1,10 @@
 [
   {"fn":"exact", "args":[], "expected":true},
-  {"fn":"distinct", "args":[], "expected":false}
+  {"fn":"distinct", "args":[], "expected":false},
+  {"fn":"lookup", "args":[true,0,7], "expected":0},
+  {"fn":"lookup", "args":[true,281474976710655,0], "expected":281474976710655},
+  {"fn":"lookup", "args":[false,9,7], "expected":7},
+  {"fn":"code_roundtrip", "args":[55296], "expected":55296},
+  {"fn":"code_roundtrip", "args":[4294967295], "expected":4294967295},
+  {"fn":"dead_chain", "args":[16777216], "expected":9}
 ]

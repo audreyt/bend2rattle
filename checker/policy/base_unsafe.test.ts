@@ -4,14 +4,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { verifyPolicyProof } from "../../scripts/build-policy.ts";
-import { compiler } from "../../checker/book.ts";
-import { roundtrip } from "../../checker/roundtrip.ts";
-import { resolveAnTT } from "../antt_lock.ts";
-import { emitRattleCrate } from "../emit_rattle.ts";
-import { extractIrModule } from "../ir.ts";
-import { loadVerifiedBendBundle } from "../loader.ts";
-import { wasmModule } from "../wasm.ts";
-import type { AssuranceV1 } from "../verify_report.ts";
+import { compiler } from "../book.ts";
+import { roundtrip } from "../roundtrip.ts";
+import { resolveAnTT } from "../../src/antt_lock.ts";
+import { emitRattleCrate } from "../../src/emit_rattle.ts";
+import { extractIrModule } from "../../src/ir.ts";
+import { loadVerifiedBendBundle } from "../../src/loader.ts";
+import { wasmModule } from "../../src/wasm.ts";
+import type { AssuranceV1 } from "../../src/verify_report.ts";
 import { checkBaseUnsafe, checkReadbackBaseUnsafe, isNatTableAllowed } from "./base_unsafe_policy.ts";
 
 const root = resolve(import.meta.dir, "../..");
@@ -100,7 +100,7 @@ test("Bend policy proof checks with zero holes/unsafe and rejects mutated laws",
   expect(result.files).toBe(4);
   expect(result.defs).toBeGreaterThanOrEqual(30);
 
-  const src = readFileSync(join(root, "src/policy/base_unsafe.bend"), "utf8");
+  const src = readFileSync(join(root, "checker/policy/base_unsafe.bend"), "utf8");
   const allowUnchecked = src.replace(
     "case ArrayGetUnchecked{} _:\n      RefuseUnchecked{}\n    case ArrayFork{} StructuralNoLaws{}:",
     "case ArrayGetUnchecked{} _:\n      Allow{}\n    case ArrayFork{} StructuralNoLaws{}:",

@@ -398,6 +398,8 @@ export interface CrateSurveyRow {
   readonly laws: number;
   readonly needLimit: number;
   readonly limitHelpers: number;
+  /** Lemmas and definitions in proofs/Lib.antt that serve the laws. AnTT counts them as accepted too. */
+  readonly helperLemmas: number;
   readonly anttAccepted: number;
   readonly anttRejected: number;
   readonly anttMedianMs: number;
@@ -466,11 +468,12 @@ async function measureCrate(
     }
     const needLimit = ir.laws.filter((l) => l.limits?.length).length;
     const limitHelpers = ir.limitDefs?.length ?? 0;
+    const proofsContent = emitted.files.find((f) => f.relPath === "proofs/Lib.antt")!.content;
+    const helperLemmas = proofsContent.match(/^(?:abbrev )?(?:b2r_|law-(?:in|word)_range-)\S+ : /gm)?.length ?? 0;
     if (!resolved || !depsBase || ir.laws.length === 0) {
-      return { id, laws: ir.laws.length, needLimit, limitHelpers, anttAccepted: 0, anttRejected: 0, anttMedianMs: 0 };
+      return { id, laws: ir.laws.length, needLimit, limitHelpers, helperLemmas, anttAccepted: 0, anttRejected: 0, anttMedianMs: 0 };
     }
     const specContent = emitted.files.find((f) => f.relPath === "specs/Lib.antt")!.content;
-    const proofsContent = emitted.files.find((f) => f.relPath === "proofs/Lib.antt")!.content;
     const times: number[] = [];
     let accepted = 0;
     let rejected = 0;
@@ -495,6 +498,7 @@ async function measureCrate(
       laws: ir.laws.length,
       needLimit,
       limitHelpers,
+      helperLemmas,
       anttAccepted: accepted,
       anttRejected: rejected,
       anttMedianMs: median(times),
@@ -505,6 +509,7 @@ async function measureCrate(
       laws: 0,
       needLimit: 0,
       limitHelpers: 0,
+      helperLemmas: 0,
       anttAccepted: 0,
       anttRejected: 0,
       anttMedianMs: 0,
@@ -675,7 +680,7 @@ function printRows(title: string, rows: readonly CrateSurveyRow[]): void {
     totAcc += r.anttAccepted;
     totRej += r.anttRejected;
     totMs += r.anttMedianMs;
-    const status = r.error ? `ERROR: ${r.error}` : `laws=${r.laws} need_limit=${r.needLimit} helpers=${r.limitHelpers} antt=${r.anttAccepted}/${r.laws} (rej=${r.anttRejected}) median=${r.anttMedianMs}ms`;
+    const status = r.error ? `ERROR: ${r.error}` : `laws=${r.laws} need_limit=${r.needLimit} helpers=${r.limitHelpers} antt=${r.anttAccepted}/${r.laws + r.helperLemmas} (rej=${r.anttRejected}) median=${r.anttMedianMs}ms`;
     console.log(`  ${r.id.padEnd(14)} ${status}`);
   }
   console.log(`  ${"TOTAL".padEnd(14)} laws=${totLaws} need_limit=${totLim} antt=${totAcc}/${totLaws} (rej=${totRej}) sum_median=${Math.round(totMs * 10) / 10}ms`);

@@ -247,8 +247,9 @@ function templates(book: Book) {
 
 /** The pinned book_valid hides definitions in its order before checking
  * them. Explicitly hide the suffix too, so forward refs never see bodies
- * early. A skipped range is a premise checked by its owner before join. */
-function check(engine: Engine, input: Book, ranges: Range[], lane: number): Book | undefined {
+ * early. A skipped range is a premise checked by its owner before join.
+ * Without a lane this checks only what every lane checks. */
+async function check(engine: Engine, input: Book, ranges: Range[], lane?: number, signal?: AbortSignal): Promise<Book | undefined> {
   const book: Book = { ...input, tlds: { ...input.tlds }, order: [],
     tmps: Object.fromEntries(Object.entries(input.tmps).map(([k, v]) => [k, new Map(v)])) };
   for (const key of input.order) {
@@ -263,6 +264,9 @@ function check(engine: Engine, input: Book, ranges: Range[], lane: number): Book
       book.tlds[key] = { ...decl };
     }
     if (owner !== "all" && owner !== lane) continue;
+    // Let the news of another lane's failure arrive.
+    if (signal) await Bun.sleep(0);
+    if (signal?.aborted) return;
     const before = owner === "all" ? undefined : templates(book);
     validateBookOpaque(engine.bend, book, Math.max(start, engine.base.order.length), engine.base.tlds);
     if (book.hols || (before !== undefined && before !== templates(book))) return;
@@ -278,21 +282,26 @@ export async function checkSegments(engine: Engine, book: Book, path: string, lo
   const ranges = plan(book, path, count);
   if ((ranges[0]?.end ?? 0) < engine.base.order.length || ranges.length < count + 1) return false;
   const id = stamp(loaded, book, ranges);
-  let checked: Book | undefined;
+  // A serial check stops at the first error. Another lane does not see that error, and what comes
+  // after it can take unbounded time and memory. So the first failure stops them all, and the
+  // serial check then says what is wrong. Each lane is a process, because a check cannot be interrupted.
+  const failed = new AbortController();
+  const signal = engine.signal ? AbortSignal.any([engine.signal, failed.signal]) : failed.signal;
   const jobs = Array.from({ length: count }, async (_, lane) => {
-    if (lane === count - 1) {
-      checked = check(engine, book, ranges, lane);
-      return checked && sha256(templates(checked));
-    }
-    await using p = Bun.spawn([process.execPath, join(import.meta.dir, "segments.ts"),
-      resolve(path), String(count), String(lane)], {
-      env: { ...process.env, B2R_WORKERS: "1" }, signal: engine.signal, stdin: "ignore", stdout: "pipe", stderr: "pipe",
-    });
-    const [code, result] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    const prefix = `${lane}:${id}:`;
-    if (!code && !p.signalCode && result.startsWith(prefix)) return result.slice(prefix.length).trim();
+    try {
+      await using p = Bun.spawn([process.execPath, join(import.meta.dir, "segments.ts"),
+        resolve(path), String(count), String(lane)], {
+        env: { ...process.env, B2R_WORKERS: "1" }, signal, killSignal: "SIGKILL", stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      const [code, result] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+      const prefix = `${lane}:${id}:`;
+      if (!code && !p.signalCode && result.startsWith(prefix)) return result.slice(prefix.length).trim();
+    } catch { /* A lane that did not start or was stopped has checked nothing. */ }
+    failed.abort();
     return undefined;
   });
+  const checked = await check(engine, book, ranges, undefined, signal).catch(() => undefined);
+  if (!checked) failed.abort();
   const results = await Promise.allSettled(jobs);
   engine.signal?.throwIfAborted();
   const expected = checked && sha256(templates(checked));
@@ -317,7 +326,7 @@ if (import.meta.main) {
   const book = { ...base, tlds: { ...base.tlds }, order: [...base.order], ctrs: { ...base.ctrs } };
   await bend.book_load(book, path, "", loaded);
   const ranges = plan(book, path, count);
-  const checked = check(engine, book, ranges, lane);
+  const checked = await check(engine, book, ranges, lane);
   if (!checked) process.exitCode = 1;
   else console.log(`${lane}:${stamp(loaded, book, ranges)}:${sha256(templates(checked))}`);
 }

@@ -1,3 +1,7 @@
 {"format":"b2r-mutations-v1", "mutations":[
-  {"name":"lost_space", "find":"臺灣 ", "replace":"臺灣", "expect":{"law":"keep_unicode"}}
+  {"name":"lost_space", "find":"臺灣 ", "replace":"臺灣", "expect":{"law":"keep_unicode"}},
+  {"name":"ignore_value", "find":"case Value{n} <> _:\n      n", "replace":"case Value{n} <> _:\n      fallback", "expect":{"law":"keep_first"}},
+  {"name":"stop_early", "find":"first(rest, fallback)", "replace":"fallback", "expect":{"law":"skip_missing"}},
+  {"name":"replace_too_soon", "find":"Char.from_u32(code)", "replace":"Char.from_u32(65533)", "expect":{"law":"preserve_code_inside_text"}},
+  {"name":"return_unused", "find":"  9n", "replace":"  next", "expect":{"law":"ignore_unused_chain"}}
 ]}

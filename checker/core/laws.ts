@@ -924,6 +924,7 @@ function collectBendUses(trees: readonly BendLaw[], catalog: Catalog) {
     if (t.tag === "BCall") {
       const constant = t.args.tag === "BTNil" && t.inst.tag === "Templates" && !t.inst.ts.length && constants.resolve(t.name);
       if (!constant && !imported.resolve(t)) checkQual(t.name);
+      if (t.name.startsWith("F32.")) fallback(`F32 operation ${t.name} in a law`);
       if (t.name === "Nat.is_gt") usesGt = true;
       switch (t.inst.tag) {
         case "ErasedRefl": natLiteral = true; break;
@@ -1140,8 +1141,10 @@ function scheduleLaw(bend: BendLaw, text: string, rt: RtLaw, kernel: string): Pi
       default: return false;
     }
   };
+  // Even without a literal or comparison, U32 binders introduce a 2^32 - 1
+  // guard. It belongs to eval_lim, not the ordinary Nat literal table.
   if ((word || head) && goal && [...premises, goal].every(p => p.tag === "BPEq" && term(p.l) && term(p.r)) &&
-      (words.length || comparison || cons)) {
+      (words.length || comparison || cons || (word && values.includes("U32")))) {
     // The first range premises are interpreted by eval_lim. Only schedule
     // ordinary claim tokens here, including words found solely in a mutant.
     const visit = (t: Tree, guard: boolean): void => {
@@ -1203,9 +1206,8 @@ function buildLawsCoreSource(
     : ANTT_PRIMS;
   const kernelPrefix = `${kernelAlias}.`;
   const stripKernel = (s: string) => (s.startsWith(kernelPrefix) ? s.slice(kernelPrefix.length) : s);
-  const toKernelRe = new RegExp(`(?<![\\w.])${kernelAlias}\\.`, "g");
-  const toK = (s: string) => imported.qualify(kernelAlias === "K" ? s : s.replace(toKernelRe, "K."));
-  const fromK = (s: string) => imported.spelling(kernelAlias === "K" ? s : s.replace(/(?<![\w.])K\./g, kernelPrefix));
+  const toK = (s: string) => imported.qualify(s, kernelAlias);
+  const fromK = (s: string) => imported.spelling(s, kernelAlias);
 
   // Find every AnTT name and type referenced across the laws to check.
   const usedRtRefs = new Set<string>();

@@ -406,14 +406,14 @@ law identity:
     const honest = await roundtrip(engine, crate.kernel, crate.dir, { laws: crate.laws });
     expect(honest.unread).toEqual([]);
     expect(honest.outside).toEqual([]);
-    expect(honest.lawsCheckedBy).toEqual({ identity: "reader" });
-    expect(readFileSync(join(crate.dir, "roundtrip/Back.bend"), "utf8")).toContain("LL.lim_u32_le_max(a)");
+    expect(honest.lawsCheckedBy).toEqual({ identity: "core" });
+    expect(readFileSync(join(crate.dir, "roundtrip/LawsCore.bend"), "utf8")).toContain("x0 => on_word(x0,");
 
     const changed = cloneAndMutate(crate, "identity_short", "src/laws.rt",
       "leb a 4294967295 ≡ true →", "leb a 4294967294 ≡ true →");
     const refused = await roundtrip(engine, changed.kernel, changed.dir, { laws: changed.laws });
     expect(refused.laws).toBe(0);
-    expect(refused.unread.find((p) => p.name === "law identity")?.reason).toContain("law_identity_1");
+    expect(refused.unread.find((p) => p.name === "law identity")?.reason).toMatch(/Location:\s+from_rattle_identity\b/);
   }, 15_000);
 
   test("nested records keep the U32, Char and Word field domains", async () => {

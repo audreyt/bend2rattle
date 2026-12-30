@@ -1,101 +1,63 @@
-# PROJECT KNOWLEDGE BASE
+# bend2rattle
 
-**Generated:** 2026-12-26T01:02:13.078Z
-**Commit:** 199e24e
-**Branch:** main
+`b2r` translates Bend 2 programs and laws to Rattle, Rust, WebAssembly and Python, and says for each result what is proved, what is only tested and what is open. It is written in Bend and TypeScript and runs on Bun. `README.md` has the user's view, `docs/verify.md` the main command.
 
-## OVERVIEW
-bend2rattle 0.3.0 (CC0-1.0, Audrey Tang): translator from Bend programs to Rattle plus an independent Bend-side certificate and roundtrip verifier. ESM, Bun >=1.4.4 (`packageManager: bun@1.4.4`), devDependency `@types/bun` only; `b2r` and its compatibility alias `bend2rattle` both invoke `src/cli.ts`.
+## Two halves
 
-## STRUCTURE
-```
-bend2rattle/
-├── src/            # Bend -> Rattle translator pipeline; CLI in src/cli.ts
-├── checker/        # Independent Bend-side certificate + roundtrip verifier
-│   └── core/       # Spec/effects/laws core checkers + Bend lemma sources
-├── scripts/        # Verification harnesses, generators, Chrome/fuzz tools (not published)
-├── examples/       # Shared-shape + negative fixtures; press/ = reference press kernel (not published)
-├── boot/           # Self-hosting backend; boot/source/ = self-hosting source compiler
-├── docs/           # Prose + generated coverage/official pages
-├── scripts/packages/   # Fixture package
-└── .github/workflows/  # check.yml (CI) + release.yml (manual dispatch)
-```
+- `src/` translates. `checker/` reads the generated definitions, contracts and laws back and has Bend prove that they say the same as the source. Its worth is that it does not share the translator's mistakes: **do not make `checker/` depend on `src/`**, and do not repair a refusal by copying the translator's reasoning into the checker.
+- The way back is allowed: `src/` calls `checker/` for read-back.
+- `checker/core/` holds the small Bend core. `--require-core` accepts only what that core confirms; without it the larger TypeScript reader may answer.
 
-## WHERE TO LOOK
-| Task | Location | Notes |
-|------|----------|-------|
-| CLI flags, modes, `setup` | `src/cli.ts` | `runBend2Rattle`; `bun src/cli.ts setup` |
-| Native Lean | `src/lean_cli.ts`, `src/lean.ts`, `src/lean_check.ts`, `checker/lean_audit.ts` | See `docs/lean.md`. The audit is a finite cross-check, not proof of equivalence. |
-| Bend -> IR extraction | `src/ir.ts` | `extractIrModule` |
-| Verified compiler loading | `src/loader.ts` | `loadVerifiedBendBundle`, `verifyCompilerTree`, `defaultLock` |
-| Rattle / wasm emission | `src/emit_rattle.ts`, `src/wasm.ts` | `emitRattleCrate`, `emitWasmKernel`, `wasmModule`, `compileWasm` |
-| Mode backends | `src/structural.ts`, `src/closures.ts`, `src/dependent.ts`, `src/recursive.ts` | `StructuralTypes`, `emitClosures`, `emitDependent` |
-| Specialization / naming / unsupported | `src/specialize.ts`, `src/names.ts`, `src/unsupported.ts` | `prepareDefinitions`, `Bend2RattleUnsupportedError` |
-| Certificates, roundtrip, source certs | `checker/check.ts`, `checker/roundtrip.ts`, `checker/source.ts` | `checkCertificate`, `roundtrip`/`summary`, `reject`/`inventory` |
-| Core spec/effects/laws checking | `checker/core/` | `checkSpecCore`, `checkEffectsCore`, `checkLawsCore` |
-| End-to-end verification harness | `scripts/verify.sh` | `--rust` (no RATTLE_ROOT) vs default `--rattle` |
-| Example proofs | `examples/press/build.ts` | `--write` / `--check` |
-| Bootstrap fixed point | `scripts/bootstrap.sh`, `scripts/source-bootstrap.sh` | defaults to `--rust` |
+`src/`, `checker/`, `checker/core/`, `scripts/` and `examples/` have their own `AGENTS.md`. Read the one you work in. `boot/` holds a backend and a small source compiler in Bend that rebuild themselves; `bun run bootstrap` checks the fixed point, see `docs/BOOTSTRAP.md`.
 
-## CODE MAP
-Refs are unmeasured: no LSP/ast-grep in this run.
+## What a green result means
 
-| Symbol | Type | Location | Refs | Role |
-|--------|------|----------|------|------|
-| `extractIrModule` | export | `src/ir.ts` | unmeasured | Bend -> IR extraction |
-| `loadVerifiedBendBundle`, `verifyCompilerTree`, `defaultLock` | exports | `src/loader.ts` | unmeasured | Lock-verified compiler loading |
-| `emitRattleCrate`, `emitWasmKernel` | exports | `src/emit_rattle.ts` | unmeasured | Rattle and wasm kernel emission |
-| `Names`, `StructuralNames` | exports | `src/names.ts` | unmeasured | Naming |
-| `Bend2RattleUnsupportedError` | export | `src/unsupported.ts` | unmeasured | Unsupported-input error |
-| `StructuralTypes` | export | `src/structural.ts` | unmeasured | `--structural` types |
-| `reject`, `inventory` | exports | `checker/source.ts` | unmeasured | Shared across the checker |
-| `compiler`, `Source` | exports | `checker/book.ts` | unmeasured | Pin-verified compiler for the checker |
-| `parseExpr`, `parseLaw` | exports | `checker/antt.ts` | unmeasured | Expression and law parsing |
-| `checkCertificate` | export | `checker/check.ts` | unmeasured | Certificate check |
-| `roundtrip` | export | `checker/roundtrip.ts` | unmeasured | Roundtrip verification |
-| `checkSpecCore`, `checkEffectsCore`, `checkLawsCore` | exports | `checker/core/` | unmeasured | Core spec/effects/laws checkers |
+Never report one of these as another:
 
-## CONVENTIONS
-- `src/` never statically imports `checker/`; only `src/cli.ts` dynamic-imports `checker/` for `--read-back`. `checker/` never imports `src/` except dynamic fixture imports in `checker/roundtrip.test.ts`. Only `checker/roundtrip.ts` imports `checker/core/*`.
-- Scripts import `../src/`; only `scripts/readback.ts` and `scripts/readback-mutation.ts` import `../checker/`.
-- Published surface (`package.json` `files`): `src`, `checker`, `bend-compiler.lock.json`, `antt.lock.json`, `CHANGELOG.md`, `NOTICE` (tests and `AGENTS.md` excluded). `examples`, `scripts`, `docs` are not published.
-- `bun run test` = `build:example` + `bun test ./src ./examples/press`; `./checker` tests are a separate `bun test ./checker`. `scripts/` tests (wasm, gpu, gpu-host) run only via `verify:wasm` / `verify:gpu`.
-- CI `.github/workflows/check.yml` (Ubuntu 24.04, 60 min timeout): install, setup, setup:antt, pinned Lean 4.37.1, check, `package.sh out/package`, verify:local, verify:lean, wasm target, verify:wasm, verify:gpu (`CHROME: google-chrome`). `release.yml` is `workflow_dispatch`, main-only: packs on three runners (ubuntu-24.04, ubuntu-24.04-arm, macos-15), then drafts the GitHub release and stages the npm package; both wait for manual approval.
+| Check | Says | Does not say |
+| --- | --- | --- |
+| Read-back | The AnTT definitions, contracts and law statements in the crate mean the same as the source | That a law is true, or that the function bodies in `src/kernel.rt`, Wasm or Python follow those definitions |
+| AnTT (`--proof antt`) | The law holds for the translated definitions | Anything about a compiled program |
+| `--mutations` | The listed changes are noticed | That other changes would be |
+| `--compare` | The programs agree on the listed cases | That they are equivalent |
+| Rattle (`RATTLE_ROOT`, x86-64 Linux) | The machine code follows the definitions | Anything about Wasm, WebGPU or Python |
 
-## ANTI-PATTERNS (THIS PROJECT)
-- Never "fix" intentional negative fixtures (closures, dependent, recursive, prefix).
-- Never hand-edit generated docs or `press_kernel.generated.mjs`; regenerate (`coverage.ts --write`, `official.ts --write`, `press/build.ts --write`).
-- Never bypass the lock-verified loader (`src/loader.ts`) when loading the Bend compiler.
-- Never derive trusted certificate hashes from candidate outputs.
+`verify:local`, `--rust` and CI do not run Rattle. An accepted law header without a proof (`--allow-unproved-laws`) is not evidence. A skipped, timed out, `outside` or `unread` item is never a pass.
 
-## UNIQUE STYLES
-- CLI modes are mutually exclusive: pass at most one of `--recursive` / `--closures` / `--dependent` / `--structural`; none selects the default mode. `--structural` is the main path; `--closures` and `--dependent` reject law flags; `--read-back` and `--wasm` require `--structural`; `--laws` works in default, `--recursive`, and `--structural` modes. Other flags: `--validate-scalars`, `--proof`, `--allow-unproved-laws`, `--laws-module`, `--wire`, `--check`.
-- Proof boundary: Rattle proves x86-64 code only; wasm/WGSL kernels carry no proof; IO host, toolchains, and the trusted base stay trusted; `--allow-unproved-laws` only admits law headers that have no proof; it is not evidence and not a Bend proof.
+## Rules
 
-## COMMANDS
+- Load the Bend compiler only through `src/loader.ts` or the checker's own pinned loaders, never through the `bend` launcher, which updates itself.
+- Refuse what is not supported, with a reason. Do not guess, and do not weaken a law, a guard, a bound or a check to get a pass.
+- Many fixtures are wrong on purpose. Before you "fix" one, find the driver that expects its rejection.
+- Never take a trusted hash or an expected answer from the output under test.
+- Generated files are regenerated, not edited: `docs/coverage.md`, `docs/official.md`, `src/guards/preconditions.mjs`, every `.mjs` that `scripts/build-policy.ts` writes, and `examples/press/press_kernel.generated.mjs`.
+- `docs/assurance-v1.md` is a contract with other programs. Adding a field is fine; changing the meaning of one needs a new format name.
+- Numbers in `README.md` and `docs/` name the version that measured them. Measure again or leave the old version beside the number.
+- New decisions go into Bend with laws. A TypeScript file around them starts with `// not Bend: <reason>`.
+
+## Commands
+
 ```bash
-bun install --frozen-lockfile
-bun run setup
-bun run setup:antt                 # separate, optional; not part of setup
-bun run test                       # build:example && bun test ./src ./examples/press
-bun test ./checker                 # separate from bun run test
-bun run check                      # bun check --no-script
-bun run verify:local               # bash scripts/verify.sh --rust (no RATTLE_ROOT)
-bun run verify:lean                # Lean + Lake 4.37.1; includes negative controls
-RATTLE_ROOT=/abs/rattle bash scripts/verify.sh   # verify: needs build/rattle
-bun examples/press/build.ts --check            # or bun run prove:example; --write regenerates
-bash scripts/transfer.sh --rust    # transfer example; prepares its own output
-bash scripts/certificates.sh       # certificate checks; no args
-bun run verify:wasm                # rustc + wasm32-unknown-unknown; scripts/wasm.test.ts + differential
-bun run verify:gpu                 # headless Chrome (SwiftShader default; $CHROME, $CHROME_FLAGS)
-bun run bootstrap                  # scripts/bootstrap.sh --rust + source-bootstrap.sh
-bun scripts/coverage.ts --check    # --write -> docs/coverage.md
-bun scripts/official.ts --write    # docs/official.md
-bun scripts/trusted-lines.ts --check
+bun install --frozen-lockfile && bun run setup   # pinned Bend compiler
+bun run setup:antt                               # AnTT, for laws; about eight minutes once
+
+# the main path, end to end
+bun src/cli.ts verify examples/reserve/finance.bend --proof antt --require-core \
+  --clients examples/reserve/proofs --mutations examples/reserve/mutants \
+  --compare native,wasm,rust
+
+bun run check            # types
+bun run test             # src/ and the press example; NOT checker/ or scripts/
+bun test ./checker       # the checker
+bun run verify:local     # both test suites, the drivers, bootstrap and generated files; long; NOT bun run check
+bun run verify:wasm      # needs the wasm32-unknown-unknown target
+bun run verify:python    # needs the same target and Python 3.9 or later
+bun run verify:gpu       # needs Chrome
+bun run verify:lean      # needs Lean 4.37.1
 ```
 
-## NOTES
-- Example drivers, `bootstrap.sh`, and `source-bootstrap.sh` default to `--rust`. `prove.sh` takes package/target; `package.sh OUT` packs `git archive HEAD` + SHA256SUMS; `trusted-lines.ts --check` asserts docs counts against checker core `.bend` files and `checkLawAgainstBook`.
-- `boot/` is a self-hosting fixed point: `bootstrap.sh` runs the tape fixed point (`seed.ts`, `challenge.ts`, `rust-view.ts`, `prove.sh`) and `source-bootstrap.sh` cross-checks `boot/source/compiler.bend` against `boot/backend.bend`.
-- Harness scope: `checkin.sh` 31 laws + 8 mutants; `recursive.sh` 656 trees + 5 rejections; press compare 60,438 rows.
-- Subdirectory AGENTS.md files cover `src/`, `checker/`, `checker/core/`, `scripts/`, `examples/` (which also covers `examples/press/`); `docs/`, `boot/`, `.github/workflows/`, `scripts/packages/` are covered only here.
+`bun run test` skips cases whose tools are missing (AnTT, the Wasm target), so read what was skipped.
+
+## Before a release
+
+Follow `docs/RELEASING.md`. `bash scripts/package.sh OUT` packs `HEAD`, not your working tree. `package.json` `files` decides what users get: tests, `AGENTS.md`, `docs/`, `examples/` and `scripts/` are left out, so nothing in `src/` or `checker/` may need them at run time.

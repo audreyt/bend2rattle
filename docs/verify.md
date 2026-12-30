@@ -102,7 +102,8 @@ checks behavior outside that premise.
 
 Execution uses the pinned Bend compiler's C backend, a `rustc` build of
 the Rust projection of `src/kernel.rt`, and the generated Wasm via its
-JavaScript interface. Rust and Wasm share translation machinery. Finite
+JavaScript interface. The optional Python target imports the fresh standalone
+module in an isolated interpreter. Rust and Wasm share translation machinery. Finite
 agreement is **not** a proof of binary equivalence. `rattle` is `not-run`
 and `binaryEquivalence` is `not-proved`. No browser or GPU is tested by this
 command. Treat the receipt as a record to reproduce, not a signed attestation.
@@ -190,7 +191,7 @@ proofs. That makes **three of three** laws, not four. `antt.theorems` and
 `clients` identify the separately checked declarations and files. Do not
 add their counts to `coverage`.
 
-For a proof that fills a gap in automatic search, try the
+For a proof by hand that uses an induction, try the
 [locked queue](../examples/locked) from the checkout root:
 
 ```sh
@@ -198,8 +199,9 @@ bun src/cli.ts verify examples/locked/kernel.bend --proof antt --require-core \
   --crate-name locked --clients examples/locked/proofs
 ```
 
-Six laws have generated proofs. The seventh says an already pending item
-stays pending through a list of edits while locked. Generalizing the
+Since 0.8.0 `b2r` proves all seven laws by itself. The proof by hand is for
+the seventh, which says an already pending item stays pending through a list
+of edits while locked. Generalizing the
 starting flag from `true` to an arbitrary Boolean asks too much: an empty
 list with `false` would break that stronger claim. That isn't a refutation
 of the original law. The [induction proof](../examples/locked/proofs/debt.antt)

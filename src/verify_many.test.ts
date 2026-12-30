@@ -19,6 +19,32 @@ const declarations = bindings.map(binding => binding.theorem);
 const changedTrace = 7;
 const timeout = 30_000;
 
+// These laws need a proof by hand, or a client would have nothing to add. The count of the edits
+// has to be general in the induction and the flag must not be: `queued` is not true for every flag.
+// b2r makes the changing arguments general all together or not at all.
+const trace = (name: string) => `def ${name}(xs: List<&2, EditStep>, queued: Bool, seen: Nat) -> Bool:
+  match xs:
+    case Nil{}:
+      queued
+    case Con{Unrelated{}, tail}:
+      ${name}(tail, pending(plan(False{}, False{}, False{}), queued), seen)
+    case Con{More{_}, tail}:
+      ${name}(tail, pending(plan(True{}, False{}, True{}), queued), 1n+seen)
+`;
+const traceLaw = (law: string, name: string) => `law ${law}:
+  for xs: List<&2, K.EditStep>
+  {K.${name}(xs, True{}, 0n) == True{} : Bool}
+`;
+const traceProof = (declaration: string, name: string) => `pub ${declaration} : (xs : specs.ListEditStep) → ((specs.${name} (xs) (true) (0)) ≡ true)
+unfolding specs.${name} specs.pending specs.plan
+${declaration} xs = go xs zero
+  where
+    go : (xs : specs.ListEditStep) (seen : ℕ) → specs.${name} xs true seen ≡ true
+    go specs.NilEditStep _ = refl
+    go (specs.ConEditStep specs.Unrelated tail) seen = go tail seen
+    go (specs.ConEditStep (specs.More _) tail) seen = go tail (seen + 1)
+`;
+
 type Variant = "unbound" | "mapped" | "weak" | "missing" | "duplicate" | "helper";
 
 function exampleParts(path: string, marker: string) {
@@ -31,17 +57,17 @@ function exampleParts(path: string, marker: string) {
 function verify(variant: Variant) {
   const dir = mkdtempSync(join(tmpdir(), "b2r-verify-many-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  const [kernel, trace] = exampleParts("kernel.bend", "def locked(");
-  const [laws, induction] = exampleParts("LAWS.bend", `law ${inductionLaw}:`);
-  const [imports, proof] = exampleParts("proofs/debt.antt", `pub ${theorem(inductionLaw)}`);
+  const [kernel] = exampleParts("kernel.bend", "def locked(");
+  const [laws] = exampleParts("LAWS.bend", `law ${inductionLaw}:`);
+  const [imports] = exampleParts("proofs/debt.antt", `pub ${theorem(inductionLaw)}`);
   const automatic = [...Array.from(laws.matchAll(/(?<=^law )\w+(?=:$)/gm), match => match[0]), ...mergeLaws];
   const merges = mergeLaws.map((law, i) =>
     `law ${law}:\n  {K.visible(K.Merge{}, ${i}n, ${i + 1}n) == ${i + 1}n : Nat}\n`);
   // Separate recursive definitions keep each obligation independent.
   writeFileSync(join(dir, "kernel.bend"), kernel +
-    bindings.map((_, i) => trace.replaceAll("locked(", `trace_${i}(`)).join("\n"));
+    bindings.map((_, i) => trace(`trace_${i}`)).join("\n"));
   writeFileSync(join(dir, "LAWS.bend"), laws + merges.join("\n") + "\n" +
-    bindings.map(({ law }, i) => induction.replace(inductionLaw, law).replace("K.locked(", `K.trace_${i}(`)).join("\n"));
+    bindings.map(({ law }, i) => traceLaw(law, `trace_${i}`)).join("\n"));
 
   const clients = join(dir, "clients");
   const receipt = join(dir, "assurance.json");
@@ -52,14 +78,13 @@ function verify(variant: Variant) {
     bindings: variant === "unbound" ? undefined : variant === "duplicate"
       ? [...bindings, ...bindings.slice(changedTrace, changedTrace + 1)] : bindings,
   }));
-  writeFileSync(join(clients, file), imports + bindings.map(({ theorem: name }, i) => {
+  writeFileSync(join(clients, file), `${imports}from Prim.Native.Nat use zero, ℕ, ◌+◌\n\n${bindings.map(({ theorem: name }, i) => {
     if (i === changedTrace && variant === "missing") return "";
     if (i === changedTrace && variant === "weak") {
       return `pub ${name} : (xs : specs.ListEditStep) → true ≡ true\n${name} xs = refl\n`;
     }
-    return proof.replaceAll(theorem(inductionLaw), i === changedTrace && variant === "helper" ? "helper_7" : name)
-      .replaceAll("specs.locked", `specs.trace_${i}`);
-  }).join("\n"));
+    return traceProof(i === changedTrace && variant === "helper" ? "helper_7" : name, `trace_${i}`);
+  }).join("\n")}`);
 
   const p = Bun.spawnSync([process.execPath, cli, "verify", "kernel.bend", "--proof", "antt",
     "--require-core", "--crate-name", "locked", "--clients", clients, "--receipt", receipt], {

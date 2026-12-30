@@ -25,6 +25,8 @@ import { Names } from "./names.ts";
 import { floatBits, floatOperation, F32_KERNEL_IMPORTS, F32_SPEC_IMPORTS, f32Literal, usesF32 } from "./f32.ts";
 import { inductionBinder, type DirectLawAttachment, type LawPlanningResult, type WitnessLawPlan } from "./laws.ts";
 import { emitBaseProofLemmas } from "./laws_base.ts";
+import { BIT_LEMMA_IMPORT, domainLemmas } from "./laws_domain.ts";
+import { failsOnSmallValues } from "./laws_sample.ts";
 import {
   selectAccumulatorGeneralization,
   selectGuardedWrapper,
@@ -34,7 +36,7 @@ import {
   selectStructFieldInduction,
   splitListEqualityLaw,
 } from "./laws_induction.ts";
-import { buildCallGraphIndex, calledDefs, predicateNames, selectOpenedDefs, someExpression, type CallGraphIndex } from "./laws_unfold.ts";
+import { buildCallGraphIndex, calledDefs, predicateNames, selectOpenedDefs, someExpression, type CallGraphIndex, type LawTerm } from "./laws_unfold.ts";
 import type { LoadedBendBundle } from "./loader.ts";
 import { childBindings, childField, sizeEquations } from "./recursive.ts";
 import { copiedArray, treeClones } from "./recursive_ownership.ts";
@@ -392,8 +394,9 @@ function emitAnttExpr(
         return `(${pattern ?? emitAnttExpr(x, ir, env, inClause, replaceTarget)})`;
       });
       const allArgs = [...typeArgs, ...valArgs];
-      if (allArgs.length === 0) return `${sp}${def.anttName}`;
-      return `(${sp}${def.anttName} ${allArgs.join(" ")})`;
+      const at = "inProofs" in def ? "" : sp; // see ProofDef
+      if (allArgs.length === 0) return `${at}${def.anttName}`;
+      return `(${at}${def.anttName} ${allArgs.join(" ")})`;
     }
     case "If": {
       if (expr.literal) {
@@ -1378,8 +1381,15 @@ function inductionRows(
 }
 
 /**
+ * `f x` says all that `f x y` says. An instance can spare grind a search, but it also brings
+ * terms that the goal need not have, and grind splits on those until it reaches its limit.
+ */
+const withoutInstances = (hints: readonly string[]) => hints.filter((h) => !hints.some((general) => h.startsWith(`${general} `)));
+
+/**
  * Emit a single AnTT lemma declaration (`name : ...`, `unfolding ...`, equations) and return
  * the emitted lines together with the reordered binder list so callers know its exact argument order.
+ * `late` names lemmas for one more attempt, made only after all others have failed.
  */
 function emitLemmaDecl(
   declName: string,
@@ -1392,6 +1402,7 @@ function emitLemmaDecl(
   baseNames: ReadonlySet<string>,
   limit: string,
   helperPrefix?: string,
+  late: readonly string[] = [],
 ): { readonly lines: readonly string[]; readonly binders: readonly IrLaw["binders"][number][] } {
   const tps = law.typeParams ?? [];
   const tpBinders = tps.map((p) => `(${p} : Type 0)`);
@@ -1408,8 +1419,13 @@ function emitLemmaDecl(
   const lockstep = selectLockstepInduction(law, activeIr, baseNames);
   const on = lockstep ? undefined : inductionBinder(law, activeIr) ?? lengthLimitSplitBinder(law, activeIr);
   const structInd = lockstep || on ? undefined : selectStructFieldInduction(law, activeIr);
-  const accGen = on ? selectAccumulatorGeneralization(law, on, ir) : undefined;
-  const stateGen = on && !accGen ? selectStateGeneralization(law, on, ir, baseNames) : undefined;
+  const eq = law.conclusion.kind === "Eq" ? law.conclusion : undefined;
+  const accFound = on && eq ? selectAccumulatorGeneralization(law, on, ir) : undefined;
+  const accGen = eq && accFound && canHoldFor(accFound.accTypes, law, ir, (names) => ({
+    hypotheses: law.hypotheses, conclusion: { ...eq, ...accFound.buildEq(names) },
+  })) ? accFound : undefined;
+  const stateFound = on && !accGen ? selectStateGeneralization(law, on, ir, baseNames) : undefined;
+  const stateGen = stateFound && canHoldFor(stateFound.paramTypes, law, ir, stateFound.buildProps) ? stateFound : undefined;
   const lead = on ?? structInd?.binder;
   const binders = lockstep
     ? [lockstep[0], lockstep[1], ...law.binders.filter((b) => b !== lockstep[0] && b !== lockstep[1])]
@@ -1427,13 +1443,15 @@ function emitLemmaDecl(
   });
   const grind = (known: readonly string[]) => `grind (${["default_tactic", ...instances, ...known].join(", ")})${limit}`;
   const extras = [...baseHints, ...above];
-  const prove = (known: readonly string[], prop: IrProp = law.conclusion): string => {
-    if (prop.kind === "And") return `(${prove(known, prop.left)}, ${prove(known, prop.right)})`;
-    if (extras.length === 0) return grind(known);
-    if (baseHints.length > 0 && above.length > 0) {
-      return `first_of (${grind([...known, ...baseHints])}, ${grind([...known, ...extras])})`;
-    }
-    return `first_of (${grind(known)}, ${grind([...known, ...extras])})`;
+  // More facts can keep grind from a proof that it finds with fewer. So each attempt comes
+  // after those that name less, and what only some laws need comes last.
+  const prove = (known: readonly string[], more: readonly string[] = [], prop: IrProp = law.conclusion): string => {
+    if (prop.kind === "And") return `(${prove(known, more, prop.left)}, ${prove(known, more, prop.right)})`;
+    const attempts = [baseHints.length > 0 && above.length > 0 ? [...known, ...baseHints] : known];
+    if (extras.length > 0) attempts.push([...known, ...extras]);
+    if (more.length > 0) attempts.push([...known, ...more, ...extras]);
+    if (late.length > 0) attempts.push([...withoutInstances([...known, ...more]), ...extras, ...late]);
+    return attempts.length === 1 ? grind(attempts[0]!) : `first_of (${attempts.map(grind).join(", ")})`;
   };
 
   const sigLine = `${declName} : ${[...tpBinders, ...binders.map((b) => `(${b.name} : ${anttType(b.type, true)})`), ...[...law.hypotheses, law.conclusion].map((p) => emitAnttProp(p, ir, env))].join(" → ")}`;
@@ -1497,9 +1515,16 @@ function emitLemmaDecl(
     const rows2 = inductionRows(b2.type, ir, nextPat);
     const hypsMentionLead = someExpression(law.hypotheses, (e) => e.kind === "Var" && (e.name === b1.name || e.name === b2.name));
     bodyLines = [];
+    // Splitting both arguments lets the functions compute, but a recursive call need not
+    // shorten both. Where one gets smaller, the law is known for it, whatever the other is.
+    // An argument in brackets is left out: b2r prove reads the lists of hints without them.
     for (const r1 of rows1) {
       for (const r2 of rows2) {
         const ih: string[] = [];
+        const oneSmaller = [
+          ...r1.smaller.map((s1) => `${name} ${s1}`),
+          ...(r1.pattern.includes("(") ? [] : r2.smaller.map((s2) => `${name} ${r1.pattern} ${s2}`)),
+        ];
         for (const s1 of r1.smaller) {
           for (const s2 of r2.smaller) {
             ih.push(`${name} ${s1} ${s2}`);
@@ -1509,7 +1534,7 @@ function emitLemmaDecl(
             }
           }
         }
-        bodyLines.push(`${[name, r1.pattern, r2.pattern, restNames, ...given].filter(Boolean).join(" ")} = ${prove(ih)}`);
+        bodyLines.push(`${[name, r1.pattern, r2.pattern, restNames, ...given].filter(Boolean).join(" ")} = ${prove(ih, oneSmaller)}`);
       }
     }
   } else if (on && accGen && law.conclusion.kind === "Eq") {
@@ -1622,6 +1647,21 @@ function emitLemmaDecl(
 }
 
 /**
+ * A generalization is a statement of its own and can be false where the law is true: a flag that
+ * is set at the start need not be. Then there is nothing to prove, so leave the law as it is.
+ */
+function canHoldFor(
+  types: readonly IrType[],
+  law: IrLaw,
+  ir: IrModule,
+  build: (names: readonly string[]) => { readonly hypotheses: readonly IrProp[]; readonly conclusion: IrProp },
+): boolean {
+  const names = new Names(law.binders.map((b) => b.name));
+  const general = types.map((type) => ({ name: names.claim("gen"), type }));
+  return !failsOnSmallValues({ binders: [...law.binders, ...general], ...build(general.map((g) => g.name)) }, ir);
+}
+
+/**
  * A proof of a law about specs/. If functions in it recurse on one or two of its
  * arguments (directly, through a wrapper, or inside a record field), take those
  * apart: the law for the smaller parts is then known. Guarded-update wrappers are
@@ -1639,6 +1679,8 @@ function lawProof(
   callGraph: CallGraphIndex,
   baseNames: ReadonlySet<string>,
   limit: string,
+  related: readonly string[],
+  inRange: (terms: LawTerm) => readonly string[],
 ): string[] {
   const slug = moduleName(law);
   const name = lemmaName(law);
@@ -1693,7 +1735,7 @@ function lawProof(
     }
 
     const guarded = selectGuardedWrapper(curLaw, ir, callGraph, baseNames);
-    if (guarded) {
+    if (guarded && !failsOnSmallValues(guarded.ugLaw, ir)) {
       const ugName = declName === name ? `b2r_law_${slug}__ug` : `${declName}_ug`;
       const ugMentioned = calledDefs([guarded.ugLaw.hypotheses, guarded.ugLaw.conclusion], ir);
       for (const def of ugMentioned) calledDefs(def.body, ir, ugMentioned);
@@ -1714,7 +1756,7 @@ function lawProof(
     }
 
     const singleArm = selectSingleArmMatchHelper(curLaw, ir, baseNames);
-    if (singleArm) {
+    if (singleArm && !failsOnSmallValues(singleArm.subLaw, ir)) {
       const genName = declName === name ? `b2r_law_${slug}__gen` : `${declName}_gen`;
       const subMentioned = calledDefs([singleArm.subLaw.hypotheses, singleArm.subLaw.conclusion], ir);
       for (const def of subMentioned) calledDefs(def.body, ir, subMentioned);
@@ -1732,7 +1774,12 @@ function lawProof(
     }
 
     const helperPrefix = declName === name ? `b2r_law_${slug}__` : `${declName}_`;
-    return emitLemmaDecl(declName, curLaw, ir, curOpened, closed, curAbove, curBaseHints, baseNames, limit, helperPrefix);
+    const mentioned = calledDefs([curLaw.hypotheses, curLaw.conclusion], ir);
+    for (const def of mentioned) calledDefs(def.body, ir, mentioned);
+    // Without recursion, opening the functions is all that there is to do.
+    const late = ![...mentioned].some((d) => d.recursive) ? []
+      : [...(declName === name ? related : []), ...(curLaw.limits?.length ? inRange([...curLaw.hypotheses, curLaw.conclusion, ...[...mentioned].map((d) => d.body)]) : [])];
+    return emitLemmaDecl(declName, curLaw, ir, curOpened, closed, curAbove, curBaseHints, baseNames, limit, helperPrefix, late);
   };
 
   const emitted = emitForLaw(name, law, opened, above, baseHints, true);
@@ -1788,10 +1835,12 @@ function emitProofsLibAntt(
     : "pub from Rattle.core.specs.Lemmas.Auto use with_elements as default_tactic");
   lines.push("");
   if (ir.structural) {
-    const bits = collectUsedPrims(ir).has("F32.bits");
+    const prims = collectUsedPrims(ir);
+    const bits = prims.has("F32.bits");
     const baseLemmas = emitBaseProofLemmas(ir, baseNames, closed);
     lines.push(`use Rattle.${crateName}.crate.needs as needs`, `use Rattle.${crateName}.specs as specs`);
     const helper = bits && floatBits(ir.support!.bits);
+    if (ir.laws.some((l) => l.limits?.length) && ["U32.and", "U32.or", "U32.xor"].some((op) => prims.has(op))) lines.push(BIT_LEMMA_IMPORT);
     if (helper) lines.push(...helper.proofImports);
     if (ir.laws.length) lines.push(...specImports(ir), "from RattleGenerated.Prelude use \u25cc\u2261\u25cc, \u25cc\u2262\u25cc, \u25cc\u228e\u25cc");
     if (baseLemmas.lines.length > 0) lines.push("from std.Path use refl");
@@ -1810,7 +1859,9 @@ function emitProofsLibAntt(
       prove(`kernel-${def.rustName}-returns-clause-def_eq`, [def], branches.get(def));
     }
     const callGraph = buildCallGraphIndex(ir, baseNames);
-    const proved: { readonly name: string; readonly about: ReadonlySet<IrDef>; readonly quantified: boolean }[] = [];
+    const domain = domainLemmas(ir);
+    const stated = new Set<string>();
+    const proved: { readonly name: string; readonly about: readonly IrDef[]; readonly quantified: boolean }[] = [];
     for (const source of ir.laws) {
       // All proof strategies, including private helpers, take the domain first.
       // Keep the original law for witness lookup and the limits for induction.
@@ -1833,9 +1884,8 @@ function emitProofsLibAntt(
       if (domainRec.length > 0) {
         for (const p of proved) {
           if (!p.quantified) continue;
-          const defs = [...p.about];
-          if (defs.every((d) => baseNames.has(d.fullName)) &&
-              defs.some((d) => d.recursive && mentioned.has(d))) {
+          if (p.about.every((d) => baseNames.has(d.fullName)) &&
+              p.about.some((d) => d.recursive && mentioned.has(d))) {
             above.add(p.name);
           }
         }
@@ -1844,7 +1894,7 @@ function emitProofsLibAntt(
         more = false;
         for (const p of proved) {
           if (!p.quantified || above.has(p.name)) continue;
-          if ([...p.about].some((d) => reached.has(d))) {
+          if (p.about.some((d) => reached.has(d))) {
             above.add(p.name);
             for (const d of p.about) {
               if (!baseNames.has(d.fullName) && d.recursive) reached.add(d);
@@ -1853,10 +1903,39 @@ function emitProofsLibAntt(
           }
         }
       }
+      // Any other law about a function that this one reaches can still be the missing step,
+      // and so can a law about a function that only such laws mention.
+      const near = new Set([...mentioned, ...proved.filter((p) => above.has(p.name)).flatMap((p) => p.about)]
+        .filter((d) => !baseNames.has(d.fullName)));
+      const related = new Set<string>();
+      for (let more = true; more;) {
+        more = false;
+        for (const p of proved) {
+          if (!p.quantified || above.has(p.name) || related.has(p.name)) continue;
+          if (!p.about.some((d) => near.has(d)) && !p.about.every((d) => mentioned.has(d))) continue;
+          related.add(p.name);
+          for (const d of p.about) if (!baseNames.has(d.fullName)) near.add(d);
+          more = true;
+        }
+      }
+      const stateOnce = (name: string, print: () => readonly string[]) => {
+        if (stated.has(name)) return;
+        stated.add(name);
+        lines.push(...print());
+      };
+      const inRange = (terms: LawTerm) => domain.forTerms(terms).map((lemma) => {
+        if ("lines" in lemma) stateOnce(lemma.name, () => lemma.lines);
+        else {
+          for (const predicate of lemma.predicates) stateOnce(predicate.name, () => predicate.lines);
+          stateOnce(lemma.name, () => emitLemmaDecl(
+            lemma.name, lemma.law, domain.scope, [lemma.def].filter((d) => closed.has(d)), closed, lemma.uses.map((u) => u.name), [], baseNames, "").lines);
+        }
+        return lemma.name;
+      });
       const placed = plan.witnesses.find((p) => p.law === source);
       const goal = placed ? `kernel-${placed.rustName}-returns-clause-${clauseName(law)}` : `laws-${moduleName(law)}-returns`;
-      lines.push(...lawProof(law, ir, goal, opened, closed, [...above], baseHints, baseLemmas, callGraph, baseNames, opened.some(wide) ? " steps 12800000" : ""));
-      proved.push({ name: lemmaName(law), about, quantified: law.binders.length > 0 });
+      lines.push(...lawProof(law, ir, goal, opened, closed, [...above], baseHints, baseLemmas, callGraph, baseNames, opened.some(wide) ? " steps 12800000" : "", [...related], inRange));
+      proved.push({ name: lemmaName(law), about: [...about], quantified: law.binders.length > 0 });
     }
   }
 

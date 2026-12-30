@@ -1253,6 +1253,8 @@ law other_bit:
 });
 
 test("a String law in the core and a U32 law in the reader must each cover the maximum", async () => {
+  // A bare U32 identity now has a word-mode core proof. Keep exercising the
+  // independent reader too: a Nat binder makes this a mixed-domain law.
   const { kernel, laws, crate, cleanup } = await translateCrate(`import Base
 def keep(s: String) -> String: s
 def identity(n: U32) -> U32: n
@@ -1265,6 +1267,7 @@ law text:
 
 law number:
   for +n: U32
+  for +m: Nat
   {K.identity(n) == n : U32}
 `);
   try {
@@ -1273,6 +1276,7 @@ law number:
     expect(honest.unread).toEqual([]);
     expect(honest.outside).toEqual([]);
     expect(honest.lawsCheckedBy).toEqual({ text: "core", number: "reader" });
+    expect(readFileSync(join(crate, "roundtrip/Back.bend"), "utf8")).toContain("LL.lim_u32_le_max(n)");
     const specPath = join(crate, "specs/Lib.antt");
     const original = readFileSync(specPath, "utf8");
     const shorter = original.replace(/^b2r_in_Text .+?4294967295/m, (s) => s.replace("4294967295", "4294967294"));

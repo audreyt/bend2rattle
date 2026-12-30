@@ -1,0 +1,53 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "gate_reaches_src",
+      "find": "case Gate{} Core{}:\n      True{}",
+      "replace": "case Gate{} Core{}:\n      True{}\n    case Gate{} Src{}:\n      True{}",
+      "expect": { "law": "gate_never_src" }
+    },
+    {
+      "name": "source_enters_the_core",
+      "find": "case Src{} Src{}:\n      True{}",
+      "replace": "case Src{} Src{}:\n      True{}\n    case Src{} Core{}:\n      True{}",
+      "expect": { "law": "core_closed_to_src" }
+    },
+    {
+      "name": "every_script_reads_the_core",
+      "find": "case Scripts{} to:\n      tool(to)",
+      "replace": "case Scripts{} _:\n      True{}",
+      "expect": { "law": "core_closed_to_scripts" }
+    },
+    {
+      "name": "admit_the_unnamed",
+      "find": "case _ Unknown{}:\n      False{}",
+      "replace": "case _ Unknown{}:\n      True{}",
+      "expect": { "law": "unknown_target_refused" }
+    },
+    {
+      "name": "forget_law_limits",
+      "find": "pick(String.eq(path, \"checker/law_limits.ts\"), Gate{},",
+      "replace": "pick(String.eq(path, \"checker/law_limits.ts\"), Checker{},",
+      "expect": { "law": "law_limits_is_a_gate" }
+    },
+    {
+      "name": "core_is_plain_checker",
+      "find": "pick(under(path, \"checker/core/\"), Core{},",
+      "replace": "pick(under(path, \"checker/core/\"), Checker{},",
+      "expect": { "law": "core_directory" }
+    },
+    {
+      "name": "refuse_everything",
+      "find": "allowed(zone(from), zone(to))",
+      "replace": "Bool.and(False{}, allowed(zone(from), zone(to)))",
+      "expect": { "law": "moved_policy_edge_allowed" }
+    },
+    {
+      "name": "bind_tests",
+      "find": "case Test{} _:\n      True{}",
+      "replace": "case Test{} to:\n      tool(to)",
+      "expect": { "law": "core_open_to_test" }
+    }
+  ]
+}

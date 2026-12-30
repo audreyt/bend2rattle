@@ -9,7 +9,9 @@ calls the emitted `wasm/index.wasm` through its JavaScript host.
 
 Pass `python: true` with a crate also emitted using `--python` to add the
 [Python 3.9 target](python.md). It adds `python` and `pythonBackend` to each
-row. This combination accepts `Bool`, `Nat` and `U32` comparisons, not `F32`.
+row. All four executors use the same case format, including `F32`. The Python
+driver requires an exact `bool`, `int` or `float` for the result type. It rejects
+a finite float that still needs rounding to binary32 and any noncanonical NaN.
 
 ## Cases
 
@@ -51,7 +53,7 @@ zero, subnormals, and signed infinities. NaN (exponent all ones with a nonzero
 fraction) is one comparison class: a NaN expectation accepts any NaN
 result, but neither infinity nor any finite value. A NaN argument, regardless
 of its sign, payload, or signaling bit, is passed as the canonical
-`0x7fc00000` to all three backends, matching the Wasm host's input policy.
+`0x7fc00000` to all requested backends, matching the Wasm host's input policy.
 This interface does not test NaN sign, payload, or signaling behavior.
 In particular, it does not make a kernel that inspects NaN payloads eligible
 for read-back.

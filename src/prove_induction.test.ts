@@ -1,3 +1,4 @@
+// not Bend: Bun integration tests of the generated AnTT proof and independent Bend read-back.
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -714,10 +715,13 @@ law add_zero_id:
       writeFileSync(laws, u32Laws);
       await runBend2Rattle({
         compilerLock: LOCK, kernel, laws, out, crateName: "u32_domain",
-        structural: true, lawsModule: true, allowUnprovedLaws: true, check: false, readBack: true,
+        structural: true, lawsModule: true, allowUnprovedLaws: true, check: false, readBack: true, requireCore: true,
       });
-      const back = readFileSync(join(out, "roundtrip/Back.bend"), "utf8");
-      expect(back.match(/LL\.lim_u32_le_max\(a\)/g)).toHaveLength(2);
+      const back = readFileSync(join(out, "roundtrip/LawsCore.bend"), "utf8");
+      // Word-mode proofs must eliminate both U32 binders, not silently fall
+      // back to the reader. Check the exact cap below and mutate each target.
+      expect(back.match(/x0 => on_word\(x0, /g)).toHaveLength(2);
+      expect(back.match(/v0 => h0 => given\(B\.u32_from_bin\(B\.nat_to_bin\(v0\)\)\)/g)).toHaveLength(2);
       const contract = join(out, "src/laws.rt");
       const statements = readFileSync(contract, "utf8");
       expect(statements.match(/leb a 4294967295 ≡ true →/g)).toHaveLength(2);
@@ -738,8 +742,8 @@ law add_zero_id:
       }
       writeFileSync(contract, statements.replace("4294967295", "4294967294"));
       const refused = await roundtrip(await compiler(), kernel, out, { laws });
-      expect(refused.lawsCheckedBy).toEqual({ add_zero_id: "reader" });
-      expect(refused.unread.find((p) => p.name === "law shrn_compose")?.reason).toContain("law_shrn_compose_1");
+      expect(refused.lawsCheckedBy).toEqual({ add_zero_id: "core" });
+      expect(refused.unread.find((p) => p.name === "law shrn_compose")?.reason).toMatch(/Location:\s+from_rattle_shrn_compose\b/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

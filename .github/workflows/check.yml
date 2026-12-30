@@ -12,7 +12,7 @@ jobs:
   bootstrap:
     name: Bend proofs, Rust projection and fixed point
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +42,10 @@ jobs:
           echo "CC=$host_clang" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/lean-4.37.1-linux/bin" >> "$GITHUB_PATH"
       - run: bun run check
+      # This test records the commit that it measures, so it needs a clean checkout.
+      - run: bun test --timeout 60000 ./scripts/bendhub-package.test.ts
       - run: bash scripts/package.sh out/package
+      - run: rustup target add wasm32-unknown-unknown
       - run: bun run verify:local
       - run: bun run verify:lean
       - name: Check generated sources and build the downstream Mathlib theorem
@@ -55,8 +58,8 @@ jobs:
           cd examples/lean-mathlib
           lake exe cache get Mathlib.Algebra.BigOperators.Group.Finset.Basic
           lake build
-      - run: rustup target add wasm32-unknown-unknown
       - run: bun run verify:wasm
+      - run: bun run verify:python
       # Ubuntu lets Google Chrome have its sandbox, but not the build that the runner calls chromium.
       - run: bun run verify:gpu
         env:

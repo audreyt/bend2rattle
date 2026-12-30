@@ -88,7 +88,7 @@ def of_bits(x: U32) -> F32:
   expect(emitted.code, emitted.err).toBe(0);
   const bad = run(cli, ...args, "--read-back", "--out", "bits");
   expect(bad.code).toBe(1);
-  expect(bad.err).toContain("--read-back wrote nothing. Bend did not confirm:\n  back_of_bits_1: Bend distinguishes NaN payloads; the target gives every NaN the same bits");
+  expect(bad.err).toContain("--read-back wrote nothing. Bend did not confirm:\n  OUTSIDE back_of_bits_1: Bend distinguishes NaN payloads; the target gives every NaN the same bits");
   expect(existsSync(join(dir, "bits"))).toBe(false);
 });
 

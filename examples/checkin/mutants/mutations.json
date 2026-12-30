@@ -1,0 +1,11 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "let the helper answer for both",
+      "find": "case ByHelper{}:\n      match person:\n        case First{}:\n          True{}\n        case Second{}:\n          False{}",
+      "replace": "case ByHelper{}:\n      match person:\n        case First{}:\n          True{}\n        case Second{}:\n          True{}",
+      "expect": {"law": "helper_cannot_answer_for_second"}
+    }
+  ]
+}

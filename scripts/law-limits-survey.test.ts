@@ -23,8 +23,8 @@ describe("law-limits-survey", () => {
       expect(u32Lim).toBe(35);
 
       if (resolveAnTT()) {
-        expect(report.examples.reduce((n, r) => n + r.anttAccepted, 0)).toBe(163);
-        expect(report.u32Suite.reduce((n, r) => n + r.anttAccepted, 0)).toBe(35);
+        const rows = [...report.examples, ...report.u32Suite];
+        expect(rows.map((r) => [r.id, r.anttAccepted, r.anttRejected])).toEqual(rows.map((r) => [r.id, r.laws + r.helperLemmas, 0]));
       }
 
       const idx: unknown = JSON.parse(readFileSync(join(out, "index.json"), "utf8"));

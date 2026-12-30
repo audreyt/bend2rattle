@@ -1,18 +1,24 @@
 #!/usr/bin/env bun
+// not Bend: a test driver, which runs Bend's own runtime and the translations of b2r.
+//
 // Run every probe that structural mode accepts, in Bend's own runtime and in
 // the translated Rust, on the same generated inputs. Compare every answer.
 //
 //   bun scripts/differential.ts [NAME...]          test all probes, or only these
 //   bun scripts/differential.ts --wasm [NAME...]   the same, as WebAssembly
 //   bun scripts/differential.ts --gpu [NAME...]    in Chrome too, with a GPU for what Bend marks with `!`
+//   bun scripts/differential.ts --python [NAME...] Python against Bend and the JS-callable Wasm exports
 //
 // With --wasm, a probe that JavaScript can call goes through the interface that
 // the option of that name writes. The others print their answers in the module.
+// With --python, those are the probes to compare. Each of the others has a line that
+// says why not. One without a Python module is a failure: see python_differential.ts.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { emitRattleCrate } from "../src/emit_rattle.ts";
-import { extractIrModule, qualifyPrefix, type IrAdt, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
+import { pythonModule, pythonPath } from "../src/python.ts";
+import { extractIrModule, qualifyPrefix, type IrAdt, type IrDef, type IrModule, type IrProgram, type IrType } from "../src/ir.ts";
 import { loadVerifiedBendBundle, type LTerm } from "../src/loader.ts";
 import { childField } from "../src/recursive.ts";
 import { unapply } from "../src/structural.ts";
@@ -21,10 +27,9 @@ import { flatArrays, type FlatArrays } from "../src/wasm_arrays.ts";
 import { withBrowser } from "./gpu-browser.ts";
 import { allProbes, compilerDir, lock, programProbes, writeProbe, type Probe } from "./coverage-probes.ts";
 import { plainRust } from "../src/plain-rust.ts";
+import { askChecker, checkHost, judge, missingFeature, pythonDriver, pythonVersion, refusal, runPython, summary, type Compared, type Exclusion } from "./python_differential.ts";
 
 const CASES = 48;
-/** Enough for every pair of samples, if a function takes at most two plain numbers. */
-const PAIRS = 256;
 /** An IO program is stopped after this many requests. */
 const STEPS = 12;
 
@@ -32,10 +37,12 @@ const STEPS = 12;
 const DEPTH = new Set(["Array.new", "array of 2^d slots", "Image.free", "Nat.pow", "parallel let of recursive calls",
   "double a closure", "double a callback"]);
 
-/** One value, written for both runtimes, and for Bend's checker if it may have to evaluate a probe with it. */
+/** One value, written for each runtime, and for Bend's checker if it may have to evaluate a probe with it. */
 interface Value {
   readonly js: string;
   readonly rust: string;
+  /** In the form of python/kernel.py, which has none for what only a host can make. */
+  readonly py?: string;
   readonly term?: string;
 }
 
@@ -44,13 +51,15 @@ const text = (s: string, adt: IrAdt): Value => {
   // The same fixture constructs an owned Box in the Rattle projection
   // and an immutable Rc when the Wasm kernel shares recursive children.
   const rust = [...s].reduceRight((t, c) => `${cons}(${c.codePointAt(0)}u32, (${t}).into())`, nil!);
-  return { js: JSON.stringify(s), rust };
+  return { js: JSON.stringify(s), rust, py: JSON.stringify(s) };
 };
 
 // As bits: both zeros, 1, 1.5, -2.5, 0.1, 2, -1, 3e9, 2^32, 1e10, the least and
 // greatest finite numbers, both infinities and the NaN.
 const F32_SAMPLES = [0, 0x80000000, 0x3f800000, 0x3fc00000, 0xc0200000, 0x3dcccccd, 0x40000000, 0xbf800000, 0x4f32d05e, 0x4f800000,
   0x501502f9, 0x60ad78ec, 1, 0x7f7fffff, 0x7f800000, 0xff800000, 0x7fc00000];
+// Enumerate even the longest pair of plain numeric inputs.
+const PAIRS = F32_SAMPLES.length ** 2;
 
 /** The n of a Word(n) in this type, if it is a literal. */
 function wordWidth(term: unknown): number | undefined {
@@ -68,20 +77,22 @@ function wordWidth(term: unknown): number | undefined {
   }
 }
 
-// Small values first, then the edges of each representation.
-function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[], width = 3): Value[] {
+// Small values first, then the edges of each representation. Two arrays of one size
+// have the same items, unless `turn` moves them on: then those of the next argument
+// and the next field differ, and an answer shows which one an item came from.
+function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly number[], width = 3, turn?: number): Value[] {
   switch (type.kind) {
-    case "Bool": return ["false", "true"].map((b) => ({ js: b, rust: b, term: b === "true" ? "True{}" : "False{}" }));
-    case "Nat": return naturals.map((n) => ({ js: `${n}`, rust: `${n}u64`, term: `${n}n` }));
-    case "U32": return [0, 1, 2, 7, 31, 48, 65, 0x7fffffff, 0x80000000, 0xffffffff].map((n) => ({ js: `${n}`, rust: `${n}u32`, term: `${n}` }));
-    case "F32": return F32_SAMPLES.map((bits) => ({ js: `f32(${bits})`, rust: `f32::from_bits(${bits}u32)` }));
-    case "Char": return ["a", "Z", "0", "9", " ", "\n", "é", "水", "🦀"].map((c) => ({ js: JSON.stringify(c), rust: `${c.codePointAt(0)}u32` }));
+    case "Bool": return ["false", "true"].map((b) => ({ js: b, rust: b, py: b === "true" ? "True" : "False", term: b === "true" ? "True{}" : "False{}" }));
+    case "Nat": return naturals.map((n) => ({ js: `${n}`, rust: `${n}u64`, py: `${n}`, term: `${n}n` }));
+    case "U32": return [0, 1, 2, 7, 31, 48, 65, 0x7fffffff, 0x80000000, 0xffffffff].map((n) => ({ js: `${n}`, rust: `${n}u32`, py: `${n}`, term: `${n}` }));
+    case "F32": return F32_SAMPLES.map((bits) => ({ js: `f32(${bits})`, rust: `f32::from_bits(${bits}u32)`, py: `f32(${bits})` }));
+    case "Char": return ["a", "Z", "0", "9", " ", "\n", "é", "水", "🦀"].map((c) => ({ js: JSON.stringify(c), rust: `${c.codePointAt(0)}u32`, py: `${c.codePointAt(0)}` }));
     case "Adt": {
       const adt = ir.adtByName.get(type.name)!;
       if (adt.handle) return [1, 2, 3].map((id) => ({ js: adt.given ? `given("${adt.shortName}", ${id})` : `{handle: "${adt.shortName}", id: ${id}}`, rust: adt.kind === "enum" ? `${adt.shortName}::${adt.ctors[0]!.shortName}(${id}u64)` : `${adt.shortName} { id: ${id}u64 }` }));
       // The value of another argument decides which of these Bend can take.
       if (adt.union || adt.empty) return [];
-      if (isProof(adt)) return [{ js: "null", rust: `${adt.shortName}::${adt.ctors[0]!.shortName}`, term: "{==}" }];
+      if (isProof(adt)) return [{ js: "null", rust: `${adt.shortName}::${adt.ctors[0]!.shortName}`, py: "None", term: "{==}" }];
       if (adt.fullName === "String") return ["", "a", "ab", "ba", "0", "12", " a b ", "水🦀", "aaa"].map((s) => text(s, adt));
       if (adt.fullName === "Word") {
         const [nil, cons] = adt.ctors.map((c) => `${adt.shortName}::${c.shortName}`);
@@ -89,33 +100,35 @@ function samples(type: IrType, ir: IrModule, depth: number, naturals: readonly n
         const patterns = [() => false, () => true, (i: number) => i === 0, (i: number) => i === width - 1, (i: number) => i % 2 === 0, (i: number) => i % 3 === 1];
         return patterns.map((bit) => Array.from({ length: width }, (_, i) => bit(i)).reduceRight<Value>((t, b) => ({
           js: `{$: "WCon", head: ${b}, tail: ${t.js}}`, rust: `${cons}(${b}, (${t.rust}).into())`,
-        }), { js: '{$: "WNil"}', rust: nil! }));
+          py: `{"$": "WCon", "head": ${b ? "True" : "False"}, "tail": ${t.py}}`,
+        }), { js: '{$: "WNil"}', rust: nil!, py: '{"$": "WNil"}' }));
       }
       if (adt.fullName === "Array") {
         const cell = adt.ctors[0]!.fields[0]!;
-        const items = samples(cell.type, ir, depth - 1, naturals, width);
+        const items = samples(cell.type, ir, depth - 1, naturals, width, turn);
         // main.rs makes an array as its kernel does: see rustMakers.
         const build = (xs: readonly Value[]): string => xs.length === 1 ? `b2r_leaf_${adt.shortName}(${xs[0]!.rust})`
           : `b2r_node_${adt.shortName}(${build(xs.slice(0, xs.length / 2))}, ${build(xs.slice(xs.length / 2))})`;
         const term = (xs: readonly Value[]): string => xs.length === 1 ? `ALeaf{${xs[0]!.term}}`
           : `ANode{${term(xs.slice(0, xs.length / 2))}, ${term(xs.slice(xs.length / 2))}}`;
         return [1, 2, 4, 8].map((size) => {
-          const xs = Array.from({ length: size }, (_, i) => items[(i * 3 + size) % items.length]!);
-          return { js: `[${xs.map((x) => x.js).join(", ")}]`, rust: build(xs), term: term(xs) };
+          const xs = Array.from({ length: size }, (_, i) => items[(i * 3 + size + (turn ?? 0)) % items.length]!);
+          return { js: `[${xs.map((x) => x.js).join(", ")}]`, rust: build(xs), py: `[${xs.map((x) => x.py).join(", ")}]`, term: term(xs) };
         });
       }
       return adt.ctors.flatMap((ctor) => {
         if (depth <= 0 && ctor.fields.some((f) => childField(adt, f, ir.trees))) return [];
-        const fields = ctor.fields.map((f) => samples(f.type, ir, depth - 1, naturals, width));
+        const fields = ctor.fields.map((f, j) => samples(f.type, ir, depth - 1, naturals, width, turn === undefined ? undefined : turn + j));
         if (fields.some((f) => f.length === 0)) return [];
         const count = Math.min(6, Math.max(1, ...fields.map((f) => f.length)));
         return Array.from({ length: count }, (_, i) => {
-          const args = fields.map((f, j) => f[(i * (j + 1) + j) % f.length]!);
+          const args = fields.map((f, j) => f[(i + j) % f.length]!);
           const js = `{${[`$: ${JSON.stringify(tag(ctor.fullName))}`, ...args.map((a, j) => `${ctor.fields[j]!.name}: ${a.js}`)].join(", ")}}`;
           const boxed = args.map((a, j) => (childField(adt, ctor.fields[j]!, ir.trees) ? `(${a.rust}).into()` : a.rust));
           const rust = adt.kind === "struct" ? `${adt.shortName} { ${boxed.map((a, j) => `${ctor.fields[j]!.rustName}: ${a}`).join(", ")} }`
             : boxed.length ? `${adt.shortName}::${ctor.shortName}(${boxed.join(", ")})` : `${adt.shortName}::${ctor.shortName}`;
-          return { js, rust, term: `${ctor.fullName}{${args.map((a) => a.term).join(", ")}}` };
+          const py = `{${[`"$": ${JSON.stringify(tag(ctor.fullName))}`, ...args.map((a, j) => `${JSON.stringify(ctor.fields[j]!.name)}: ${a.py}`)].join(", ")}}`;
+          return { js, rust, py, term: `${ctor.fullName}{${args.map((a) => a.term).join(", ")}}` };
         });
       });
     }
@@ -458,6 +471,9 @@ export interface Outcome {
   readonly ran?: readonly Ran[];
   /** The same if F32 may be rounded otherwise, and whether the answers are still equal. */
   readonly approximate?: { readonly ran: readonly Ran[]; readonly same: boolean };
+  /** With `--python`, what became of each row, and why a probe is not compared at all. */
+  readonly python?: Compared;
+  readonly excluded?: Exclusion;
   readonly problem?: string;
 }
 
@@ -549,17 +565,68 @@ async function runWasm(at: string, host: boolean): Promise<{ readonly built: boo
   return { built: true, ...await run(["bun", host ? "host.mjs" : "run.mjs"], at) };
 }
 
-/** The probes with these names, or all of them, or the programs that are given. */
-export async function differential(only: readonly string[] = [], given?: readonly Probe[], mode: "native" | "wasm" | "gpu" = "native"): Promise<Outcome[]> {
+interface PythonJob {
+  readonly ir: IrModule;
+  readonly probe: IrDef;
+  /** What the emitter does not support, if there is no module. */
+  readonly missing?: string;
+}
+
+/** Compare one Python module with what Bend's JavaScript said or, where it cannot run an `open` Array, with Bend's checker. */
+async function comparePython({ ir, probe, missing }: PythonJob, item: Probe, rows: readonly (readonly Value[])[], read: (answer: string) => string,
+  bend: { readonly ok: boolean; readonly out: string }, open: boolean, at: string, limit?: number): Promise<Outcome> {
+  const ran = missing === undefined ? await runPython(at, rows.length, limit) : { answers: [], problem: `no Python module: ${missing}` };
+  const wanted = bend.ok ? bend.out.split("\n").slice(0, -1) : [];
+  const stops = wanted.filter((line) => line.startsWith("STOPPED "));
+  // The checker needs the type of the answer in Bend's own words.
+  const type = open ? new RegExp(`^def ${probe.shortName}\\(.*\\) -> (.+):$`, "m").exec(item.source!)?.[1] : undefined;
+  const oracle = type !== undefined ? "checker" : bend.ok ? "javascript" : "none";
+  const check = (definitions: string) => {
+    writeProbe(join(at, "answers.bend"), item, `\n${definitions}`);
+    return run(["bun", join(compilerDir, "bend2/main.ts"), "answers.bend", "--check-only"], at, limit);
+  };
+  const { problem: found, ...counts } = type !== undefined
+    ? await askChecker({ ir, probe, type, rows: rows.map((row) => row.map((v) => v.term)), answers: ran.answers, read, check })
+    : judge(rows.map((row) => row.map((v) => v.py).join(", ")), wanted, ran.answers);
+  const problems = [
+    ...(oracle === "none" ? [`Bend cannot run it: ${bend.out.split("\n").find((l) => l.startsWith("error:")) ?? "timeout"}`] : []),
+    ...(ran.problem !== undefined ? [ran.problem] : []),
+  ];
+  // Without a module or an oracle, a row without an answer says nothing more. A wrong answer does.
+  if (found !== undefined && (!problems.length || counts.different > 0)) problems.push(found);
+  if (!problems.length && counts.agreed === 0) problems.push(`no input has an answer to compare: Bend stopped on ${counts.stopped} of ${rows.length}`);
+  if (!problems.length) {
+    const wasm = await runWasm(at, true);
+    const difference = wasm.ok ? checkHost(wasm.out.split("\n").slice(0, -1), ran.answers, wanted)
+      : `Wasm ${wasm.built ? "run" : "build"} failed: ${wasm.out.slice(0, 200)}`;
+    if (difference) problems.push(difference);
+  }
+  return {
+    name: item.name, cases: counts.agreed + counts.unrepresentable, stopped: counts.stopped,
+    ...(!problems.length && { host: true as const }),
+    ...(counts.stopped > 0 && { why: stops[0]!.slice("STOPPED ".length) }),
+    ...(oracle === "checker" && { checker: true as const }),
+    python: { ...counts, oracle, stops: stops.length, ...(missing !== undefined && { missing }) },
+    ...(problems.length > 0 && { problem: problems.join("; ") }),
+  };
+}
+
+/** The probes with these names, or all of them, or the programs that are given. A test can put another Python emitter in. */
+export async function differential(only: readonly string[] = [], given?: readonly Probe[], mode: "native" | "wasm" | "gpu" | "python" = "native", emitPython = pythonModule): Promise<Outcome[]> {
   const wasm = mode !== "native";
-  const probes = given ?? [...await allProbes(), ...programProbes].filter((p) => p.source !== null && (only.length === 0 || only.includes(p.name)));
+  const probes = given ?? [...await allProbes(), ...programProbes].filter((p) => (p.source !== null || mode === "python") && (only.length === 0 || only.includes(p.name)));
   const dir = mkdtempSync(join(tmpdir(), "b2r-differential-"));
   try {
-    const jobs: { item: Probe; id: string; rows: Value[][]; host: boolean; read: (answer: string) => string }[] = [];
+    const jobs: { item: Probe; id: string; rows: Value[][]; host: boolean; read: (answer: string) => string; python?: PythonJob }[] = [];
     const outcomes: Outcome[] = [];
     const prepare = async (n: number, item: Probe): Promise<void> => {
       const { name, source, entry = "probe", path } = item;
       const id = `p${n}`;
+      const exclude = (excluded: Exclusion) => outcomes.push({ name, cases: 0, stopped: 0, excluded });
+      if (mode === "python" && source === null) {
+        exclude({ kind: "proof only", reason: "it has no program to run" });
+        return;
+      }
       mkdirSync(join(dir, id));
       const kernelPath = path ?? join(dir, id, "probe.bend");
       if (!path) writeProbe(kernelPath, item);
@@ -592,6 +659,12 @@ export async function differential(only: readonly string[] = [], given?: readonl
         kernel = emitRattleCrate(bundle, ir, { crateName: "probe" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
         if (wasm) [module, flat] = [wasmModule(bundle, ir, kernel), flatArrays(bundle, ir)];
       } catch (error) {
+        const reason = mode === "python" && !given && !programProbes.some((p) => p.name === name) ? refusal(error) : undefined;
+        if (reason !== undefined) {
+          exclude({ kind: "refused before both backends", reason });
+          return;
+        }
+        if (mode === "python") throw error;
         // coverage.ts reports what the inventory refuses. The longer programs must all pass.
         if (given || programProbes.some((p) => p.name === name)) {
           outcomes.push({ name, cases: 0, stopped: 0, problem: `refused: ${error instanceof Error ? error.message : String(error)}` });
@@ -603,19 +676,25 @@ export async function differential(only: readonly string[] = [], given?: readonl
         outcomes.push({ name, cases: 0, stopped: 0, problem: "nothing to run" });
         return;
       }
+      if (mode === "python" && !module?.exported.includes(entry)) {
+        const reason = module?.leftOut.find((f) => f.name === entry)?.reason;
+        if (reason === undefined) throw new Error("it is not exported, and the module does not say why");
+        exclude({ kind: "not callable from JavaScript", reason });
+        return;
+      }
       // Even the small depth samples include Ackermann(4, 1).
       const naturals = name === "Ackermann" ? [0, 1, 2, 3] : DEPTH.has(name) ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 5, 31, 32, 40];
       const inputs = probe.params.map((p, n) => {
-        const values = samples(p.type, ir, 3, naturals, widths[n]);
+        const values = samples(p.type, ir, 3, naturals, widths[n], mode === "python" ? n : undefined);
         // Exercise the literal hits as well as the usual boundary values.
         if (name === "segmented natural table") return samples(p.type, ir, 3, Array.from({ length: 132 }, (_, i) => i));
         if (name === "large natural literals" || name === "literal predecessor") {
           values.push(...samples(p.type, ir, 3, [64, 65, 66, 299, 300, 301]));
         }
         if (name === "hundred word literals") {
-          for (let i = 1; i <= 101; i++) if (!values.some((v) => v.js === String(i))) values.push({ js: String(i), rust: `${i}u32` });
+          for (let i = 1; i <= 101; i++) if (!values.some((v) => v.js === String(i))) values.push({ js: String(i), rust: `${i}u32`, py: String(i) });
         }
-        if (name === "character literals") values.push({ js: '"A"', rust: "65u32" });
+        if (name === "character literals") values.push({ js: '"A"', rust: "65u32", py: "65" });
         if (name === "text with a common prefix" && p.type.kind === "Adt") {
           const adt = ir.adtByName.get(p.type.name)!;
           for (const s of ["hi", "ho", "h", "hit"]) values.push(text(s, adt));
@@ -672,11 +751,25 @@ function run(call) {
 ${calls.join("\n")}
 `;
       writeFileSync(join(dir, id, "oracle.mjs"), script(oracle));
-      const host = mode === "wasm" && module?.exported.includes(entry) === true;
+      const read = (answer: string) => asTerm(answer, probe.returnType, ir);
+      const host = (mode === "wasm" || mode === "python") && module?.exported.includes(entry) === true;
       if (module && host) {
         mkdirSync(join(dir, id, "wasm"));
         for (const { relPath, content } of module.files) writeFileSync(join(dir, id, relPath), content);
         writeFileSync(join(dir, id, "host.mjs"), script("./wasm/index.js"));
+      }
+      if (mode === "python") {
+        writeFileSync(join(dir, id, "driver.py"), pythonDriver(ir, probe, rows.map((row) => row.map((v) => v.py))));
+        let missing: string | undefined;
+        try {
+          const module = emitPython(ir);
+          mkdirSync(join(dir, id, dirname(pythonPath)));
+          writeFileSync(join(dir, id, pythonPath), module);
+        } catch (error) {
+          missing = missingFeature(error);
+        }
+        jobs.push({ item, id, rows, host: false, read, python: { ir, probe, ...(missing !== undefined && { missing }) } });
+        return;
       }
       const show = step ? (x: string) => `drive_${step.shortName}(${x})` : returned ? (x: string) => `show_${returned.shortName}(&${x})` : probe.returnType.kind === "F32" ? (x: string) => `show_f32(&${x})` : probe.returnType.kind === "Char" ? (x: string) => `show_char(${x})` : (x: string) => `(${x}).to_string()`;
       const uses = ir.adts.length ? "use kernel::*;\n" : "";
@@ -696,7 +789,7 @@ ${calls.join("\n")}
         rows.map((row) => `    println!("{}", ${show(`kernel::${probe.rustName}(${row.map((v) => v.rust).join(", ")})`)});`).join("\n") + `\n}\n${root ? "}\n" : ""}`);
       // The module's own kernel, which differs from the Rattle one where an Array is flat.
       writeFileSync(join(dir, id, "kernel.rs"), module?.files.find((f) => f.relPath === "wasm/kernel.rs")?.content ?? plainRust(kernel));
-      jobs.push({ item, id, rows, host, read: (answer) => asTerm(answer, probe.returnType, ir) });
+      jobs.push({ item, id, rows, host, read });
     };
     for (const [n, item] of probes.entries()) {
       await prepare(n, item).catch((error) => outcomes.push({ name: item.name, cases: 0, stopped: 0, problem: `cannot compare: ${error}` }));
@@ -707,12 +800,16 @@ ${calls.join("\n")}
     const queue = [...jobs];
     const work = (page?: Page) => Promise.all(Array.from({ length: Math.max(2, cpus().length - 2) }, async () => {
       for (let job = queue.shift(); job; job = queue.shift()) {
-        const { item, id, rows, host, read } = job;
+        const { item, id, rows, host, read, python } = job;
         const { name } = item;
         const cases = rows.length;
         const at = join(dir, id);
         const bend = await run(["bun", "--preload", join(compilerDir, "bend2/main.ts"), "oracle.mjs"], at, limit);
         const part = !item.path && bend.out.includes("an open Array element type");
+        if (python) {
+          outcomes.push(await comparePython(python, item, rows, read, bend, part, at, limit));
+          continue;
+        }
         // These can give an array with unequal halves, which is no value in JavaScript.
         const throughHost = host && !part;
         if (!bend.ok && !part) {
@@ -770,11 +867,18 @@ ${calls.join("\n")}
 
 if (import.meta.main) {
   const names = process.argv.slice(2);
-  const mode = names[0] === "--wasm" ? "wasm" : names[0] === "--gpu" ? "gpu" : "native";
+  const mode = names[0] === "--wasm" ? "wasm" : names[0] === "--gpu" ? "gpu" : names[0] === "--python" ? "python" : "native";
+  const version = mode === "python" ? pythonVersion() : "";
   const outcomes = await differential(mode === "native" ? names : names.slice(1), undefined, mode);
   const bad = outcomes.filter((o) => o.problem);
   for (const { name, stopped, why } of outcomes) if (why) console.log(`STOPPED ${name}: ${stopped} inputs, ${why}`);
-  for (const { name, problem } of bad) console.log(`DIFFERENT ${name}: ${problem}`);
-  console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}${mode === "wasm" ? ` through_javascript=${outcomes.filter((o) => o.host).length}` : mode === "gpu" ? ` on_the_gpu=${outcomes.filter((o) => o.ran?.some((r) => r.where === "gpu")).length}` : ""}`);
-  if (bad.length > 0) process.exitCode = 1;
+  if (mode === "python") {
+    const { lines, passed } = summary(outcomes, names.slice(1), version);
+    console.log(lines.join("\n"));
+    if (!passed) process.exitCode = 1;
+  } else {
+    for (const { name, problem } of bad) console.log(`DIFFERENT ${name}: ${problem}`);
+    console.log(`DIFFERENTIAL probes=${outcomes.length} answers=${outcomes.reduce((n, o) => n + o.cases, 0)} stopped=${outcomes.reduce((n, o) => n + o.stopped, 0)} different=${bad.length}${mode === "wasm" ? ` through_javascript=${outcomes.filter((o) => o.host).length}` : mode === "gpu" ? ` on_the_gpu=${outcomes.filter((o) => o.ran?.some((r) => r.where === "gpu")).length}` : ""}`);
+    if (bad.length > 0) process.exitCode = 1;
+  }
 }

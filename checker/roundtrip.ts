@@ -25,7 +25,7 @@ import { infer } from "./primitives.ts";
 import { reject } from "./source.ts";
 import { checkerCommand, deepen } from "./stack.ts";
 import { args, arrow, io, label, split } from "./types.ts";
-import { checkReadbackBaseUnsafe, refuseBaseUnsafeReason } from "../src/policy/base_unsafe_policy.ts";
+import { checkReadbackBaseUnsafe, refuseBaseUnsafeReason } from "./policy/base_unsafe_policy.ts";
 
 export type CheckedBy = "core" | "reader";
 export type Report = {

@@ -1,47 +1,35 @@
 # src/
 
-## OVERVIEW
+The translator, the command line and the evidence reports. The path of a program: `loader.ts` (pinned compiler, input hashes) → `specialize.ts` → `ir.ts` → an emitter (`emit_rattle.ts`, `wasm.ts`, `gpu.ts`, `python.ts`, `lean.ts`) → `out.ts`. `--closures` and `--dependent` are older modes that go around `ir.ts`.
 
-Bend -> Rattle translator pipeline. Selected at score 12 (files 3, code 2, symbols 2, exports 2, centrality 3) as a distinct domain: 70 files, ~20k LOC, and the repo's most imported module (`ir.ts`).
+`b2r verify` starts in `verify.ts`; the `verify_*` files each hold one kind of evidence, and `verify_report*.ts` the receipt.
 
-## WHERE TO LOOK
+## Rules
 
-| Task | Location | Notes |
-| --- | --- | --- |
-| CLI and mode dispatch | `cli.ts` (`runBend2Rattle`) | Parses flags, enforces mode combinations, writes output; `--read-back` dynamically imports `checker/`. |
-| Compiler lock and Bend loader | `loader.ts` (`loadVerifiedBendBundle`, `verifyCompilerTree`, `defaultLock`) | Only path to the pinned Bend compiler; also loads `runtime.bend` as the Base runtime. |
-| Bend AST -> IR | `ir.ts` (`extractIrModule`) | Widest import hub; `{ recursive, structural }` options pick lowering; IR types live here. |
-| Lowering helpers | `specialize.ts` (`prepareDefinitions`), `structural.ts` (`StructuralTypes`), `names.ts`, `preconditions.ts`, `validate.ts` | Higher-order specialization, structural types, Rattle reserved names, scalar validation. |
-| Rattle crate emission | `emit_rattle.ts` (`emitRattleCrate`, `emitWasmKernel`) | Entry near the bottom; emits `src/kernel.rt`, `specs/Lib.antt`, and the manifest. |
-| Alternative modes | `closures.ts` (`emitClosures`), `dependent.ts` (`emitDependent`), `recursive.ts`, `recursive_ownership.ts` | `--closures`/`--dependent` bypass `ir.ts` extraction and reject law flags; recursive lowering flows through `ir.ts`. |
-| Wasm and GPU output | `wasm.ts` (`wasmModule`, `compileWasm`), `gpu*.ts`, `wasm_*.ts`, `plain-rust.ts` | `wasm-host.js` is always copied into generated `wasm/`; `wasm-gpu.js` and `gpu-host.js` only when the kernel has a `!` call. |
-| Output and setup | `out.ts` (`commitOutputFiles`, `withGeneratedFiles`), `setup.ts` (`setup`) | Staged writes, manifest tracking, keeps user-modified stale files; setup installs the locked compiler. |
-| Rejections | `unsupported.ts` (`Bend2RattleUnsupportedError`) | Canonical error; scripts match its `[Bend2Rattle unsupported]` message prefix. |
+- Everything in the translator that reads Bend goes through `loadVerifiedBendBundle`. It checks the compiler's bytes against the lock before it runs them.
+- `bend-compiler.lock.json` does not change alone. `checker/AGENTS.md` lists what changes with it.
+- Input that is not supported throws `Bend2RattleUnsupportedError`. Scripts and tests match its prefix `[Bend2Rattle unsupported]`.
+- A change of the IR reaches every emitter and the guard codec (`guards/codec.ts`, `mentions.ts`, `preconditions.ts`, perhaps `guards/preconditions.bend`). `bun run check` finds only exhaustive switches: it reports nothing in the Wasm, GPU, Python and Lean emitters. Search those for the name of a neighbouring constructor, and check that each supports or refuses the new one.
+- The hints in `proofs/Lib.antt` (`laws_*.ts`) cannot make a false law true: AnTT checks each proof. But they can lose a proof, and in Rattle one lemma without a proof fails the whole crate. After a change there compare the set of proved laws before and after, with `bun scripts/antt-prove-survey.ts` and on programs that are not in this repository.
+- An emitter must not change an answer to make a target easier. `Nat` bounds, `U32` wrapping, NaN and evaluation order have to match Bend; `docs/structural.md` lists where targets may differ.
+- `verify.ts` takes nothing from a crate that the user supplies: no proofs, expected files or checksums. It emits afresh, and checks the inputs again at the end.
+- `reuse.ts` decides when old evidence may stand in for a run. A new input that can change a result (a tool, a flag, a file) belongs in its fingerprint, or a stale receipt passes. `--release` bypasses the cache.
+- `out.ts` owns the output directory: staged writes, the manifest, and files that the user changed, which it keeps. Do not write there directly.
+- `wasm-*.js` and `gpu-host.js` are copied into the user's crate and run in a browser. They cannot import from `src/`.
+- `runtime.bend` and `guards/preconditions.bend` are Bend sources of truth. After a change to the second run `bun scripts/build-guards.ts --write`, then `bun scripts/guards-verify.ts`.
+- `src/` may import `checker/`, but not `checker/core/`, `scripts/` or `examples/`, and not a test. The last three are not in the package. Tests are free. `checker/import_boundary.test.ts` checks this.
 
-## CONVENTIONS
+Big files keep their entry point near the bottom; search for the exported name instead of reading from the top.
 
-- At most one of `--recursive`, `--closures`, `--dependent`, `--structural`; with none, the default mode covers only a small subset. `--read-back` and `--wasm` require `--structural`.
-- `antt-lock.test.ts` imports `../scripts/antt-lock.ts`, the only `src/` -> `scripts/` edge.
-- `src/` has no static `checker/` imports; `cli.ts` dynamically imports `checker/` for `--read-back`. No checker module imports `src/`, except dynamic fixture imports in `checker/roundtrip.test.ts`.
-- Entry functions sit at the bottom of multi-thousand-line files (`emitRattleCrate`, `prepareDefinitions`); read large files in slices.
-- `wasm-host.js`, `wasm-gpu.js`, and `gpu-host.js` are plain JS copied into generated crates, not imported TS; `runtime.bend` is the Bend definition of Base runtime functions.
-- IR shape changes ripple through `ir.ts` importers (`emit_rattle.ts`, `wasm*.ts`, `gpu*.ts`, `cell*.ts`, `dependent*.ts`, `laws.ts`); check them first. `specialize.ts` runs before IR extraction and does not import it.
-
-## ANTI-PATTERNS
-
-- Never bypass `loader.ts` with the self-updating `bend` launcher; all compiler access goes through the lock-verified cache.
-- Never replace `Bend2RattleUnsupportedError` with a generic error; unsupported input must reject with the canonical message.
-- Do not hand-edit emitted crates or the manifest; `out.ts` owns staging, rollback, and `KEPT` handling for modified stale files.
-- Do not pass `--laws`/`--proof` to `--closures` or `--dependent`; translate laws in the default, `--recursive`, or `--structural` mode.
-- Do not change `bend-compiler.lock.json` alone: the cache directory is named by its SHA-256, which `checker/pins.ts` repeats as `cacheKey`.
-
-## COMMANDS
+## Check
 
 ```bash
-bun run test                     # build press example, then bun test ./src ./examples/press
-bun test ./src                   # 10 colocated test files
-bun src/cli.ts setup             # install and verify the locked Bend compiler
-bun src/cli.ts --structural --read-back --kernel examples/transfer/kernel.bend --laws examples/transfer/LAWS.bend --proof examples/transfer/PROOF.bend --out out/transfer
-# needs rustc with the wasm32-unknown-unknown target
-bun src/cli.ts --structural --wasm --kernel examples/lists/kernel.bend --crate-name lists --out out/lists
+bun run check                                 # types; bun test does not check them
+bun test ./src
+bun src/cli.ts --structural --read-back --require-core --laws-module --kernel examples/transfer/kernel.bend \
+  --laws examples/transfer/LAWS.bend --proof examples/transfer/PROOF.bend --out out/transfer
+bun scripts/readback.ts --sample --mutate     # the checker can still read the output
+bun scripts/coverage.ts --check               # which forms of Bend still translate
 ```
+
+A change to an emitter also needs its own run: `bun run verify:wasm`, `bun run verify:gpu`, `bun run verify:lean` or `bun run verify:python`. Read-back does not look at function bodies, so it cannot replace that run.

@@ -1,43 +1,43 @@
 # checker/core/
 
-## OVERVIEW
+TypeScript here writes proof files, and Bend checks them against the original module. The trusted `.bend` files say what a proof file has to show. `docs/roundtrip.md` lists what is trusted. `laws.ts` here is the law core; `../laws.ts` belongs to the reader.
 
-Bend-side core checkers and the Bend lemma sources they assemble. Selected at score 9 (files 3, code 2, symbols 2, exports 2) as a distinct proof domain: 26 files, ~28.5k LOC, including the repo's largest files.
+## What Bend does not catch
 
-## WHERE TO LOOK
+A wrong proof does no harm, because Bend refuses it. A wrong statement or table entry can.
 
-| Task | Location | Notes |
-| --- | --- | --- |
-| Spec verification | `spec.ts` (`checkSpecCore`), `spec_common.ts` (`parseSpecFile`, `renderSpecFile`, `emitWholeFileProofs`) | `spec_common.ts` is the shared AST/parse/render module imported by the cores and tests. |
-| Effect verification | `effects_core.ts` (`checkEffectsCore`) | Largest file; assembles syntax/meaning/guards/ranges proof text from sibling `.bend` files. |
-| Law verification | `laws.ts` (`checkLawsCore`, `checkLawAgainstBook`), `laws_core.bend` | Compares law types against the original module; `checkLawAgainstBook` is line-counted by `scripts/trusted-lines.ts`. |
-| Float and range guards | `f32.ts` (`F32Spec`, `F32_LEMMAS`), `f32.bend`; `ranges.ts` (`rangeProofs`), `ranges.bend`; `guard_proofs.ts` (`Guards`), `guards.bend` | Small proof generators backed by Bend lemmas. |
-| Shared lemma sources | `syntax.bend`, `meaning.bend`, `bin.bend`, `bin_lemmas.bend`, `word_lemmas.bend`, `u32_lemmas.bend` | Read in slices; `bin_lemmas.bend` and `word_lemmas.bend` are large proof libraries. |
-| Decoded arguments | `decoded.ts` (`decodedArguments`) | Leaf helper with no imports. |
-| Tests | `bin.test.ts`, `effects_core.test.ts`, `f32.test.ts`, `guards.test.ts`, `laws.test.ts`, `ranges.test.ts`, `shapes.test.ts`, `spec.test.ts` | Run with `bun test ./checker`; `bun run test` does not cover them. |
+- `tableRanges` exists twice, in `spec.ts` and in `effects_core.ts`. Bend does not check two of its answers: the kind of number that a continuation or closure keeps, and the width of a `Word`. Review such changes by hand.
+- A row in `f32.bend` is an assumption, since Base only declares the `F32` operations.
+- An operation of `bin.bend` that a trusted file or a crate table uses needs a law in `bin_spec.bend`. `bin_spec.test.ts` looks for missing laws in the trusted files and in the table of one sample crate.
 
-## CONVENTIONS
+## Fallback or error
 
-- From outside, only `checker/roundtrip.ts` imports this directory; core modules import shared checker modules (`../book.ts`, `../antt.ts`, `../catalog.ts`, `../clauses.ts`, `../contracts.ts`, `../pins.ts`, `../reader.ts`, `../source.ts`, `../tables.ts`, `../types.ts`) and never `src/`.
-- Core tests all import `../book.ts`; several also import `../roundtrip.ts` to drive the roundtrip harness.
-- Large-file layout: read slices, and keep `checkSpecCore`, `checkEffectsCore`, `checkLawsCore` at the bottom of their files.
-- Proof scaffolding is assembled from `.bend` files by path via `join(CORE_DIR, ...)` and copied lemmas; moving or renaming lemma files breaks the checkers and tests.
-- Shared spec parsing/rendering belongs in `spec_common.ts`; other cores and `f32`/`ranges`/`guard_proofs` import it.
-- Keep `bun scripts/trusted-lines.ts --check` passing. In this directory it counts `syntax`, `meaning`, `bin`, `ranges`, `guards`, `f32`, and `laws_core` `.bend`, plus `checkLawAgainstBook` in `laws.ts`; the `*_lemmas.bend` libraries are not counted. Use `--write` after an intended length change.
+- Decide that a shape is unsupported before Bend sees the proof: throw `FallbackReason`, or call `fallback()` in `laws.ts`. The reader then takes over, and the reason is printed.
+- If Bend refuses a proof, report it in `errors`. Never turn that into a fallback: Bend cannot tell a weak proof from a wrong specification.
+- The exception is `TOO_LARGE`, when Bend ran out of stack: `spec.ts` and `effects_core.ts` may fall back then. Delete the candidate proof file there, because `--read-back` exports every file in that directory.
 
-## ANTI-PATTERNS
+## Files that change together
 
-- Do not edit lemma `.bend` files without running `bun test ./checker` and `bun scripts/trusted-lines.ts --check`.
-- Do not bypass `spec_common.ts` with hand-built spec text or a second renderer.
-- Do not add `@unsafe` or unfinished proofs to `laws_core.bend`; `laws.test.ts` checks it standalone with zero holes and zero `@unsafe`.
-- Do not reorder the `syntax.bend` / `meaning.bend` proof assembly; meaning proofs depend on syntax definitions.
-- Do not duplicate lemmas between `.bend` files; `u32_lemmas.bend` and `word_lemmas.bend` import `bin_lemmas.bend`.
+- `laws.ts` writes the theorems, and `checkLawsProof` in `../crate.ts` requires their exact names and statements. `laws.ts` also finds the failing law by theorem name in Bend's error text.
+- Some headings in `.bend` files are code. `laws.ts` splits at `# --- What src/laws.rt says ---` and `# --- An item and the specification ---`, and `ranges.ts` at `# --- Widths` and `# --- F32 ---`. Tests cut at some of them too.
+- `spec.ts` and `effects_core.ts` assemble a proof file in this order: `syntax.bend`, the crate table, `meaning.bend`, then the lemmas and theorems. `meaning.bend` uses types from the table such as `Val`, so it does not load alone.
+- Lemma files are copied by name next to each proof file, and Bend refuses symlinks. If you rename one or add an import to one, update `spec.ts`, `effects_core.ts`, `laws.ts` and `../law_limits.ts`.
+- `spec_common.ts` has the only parser and renderer for the `SpecFile` tree that Bend checks. `../roundtrip.ts` and `../law_limits.ts` import it as well. `parseSpecs` in `../antt.ts` is a second parser of `specs/Lib.antt`, so a change in the format needs both.
 
-## COMMANDS
+## Rules
+
+- No `@unsafe`, holes or axioms in the `.bend` files. `Source.checkFile` in `../book.ts` refuses them in proof files.
+- `roundtrip.ts` tries `spec.ts` first, then `effects_core.ts` for what it declines. A shape can therefore be proved by either one; look at both before you add a generator.
+- For each new shape, test an honest program and a changed specification, as `shapes.test.ts` does. Assert `checkedBy` or `core=`. A test that looks only at `confirmed` also passes when the reader did the work.
+- `bun scripts/trusted-lines.ts --check` fails after a length change in a trusted `.bend` file, and in each lemma or generator file that `docs/roundtrip.md` names with a line count.
+
+`spec.ts`, `effects_core.ts`, `laws.ts` and `spec_common.ts` are shared generators: one test file is not enough after a change there.
+
+## Commands
 
 ```bash
-bun test ./checker
-bun test ./checker/core/effects_core.test.ts
+bun test --timeout 30000 ./checker/core/laws.test.ts   # one file, while you work
+bun test --timeout 30000 ./checker                     # all, after a change to a .bend file or a shared generator
+bun scripts/readback.ts --sample --mutate              # honest programs pass, changed ones do not
 bun scripts/trusted-lines.ts --check
-bun scripts/trusted-lines.ts --write
 ```

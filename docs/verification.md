@@ -325,6 +325,54 @@ no WebGPU adapter pass `--disable-gpu`, which disables WebGPU on both macOS and 
 Each result names the version that measured it. Later versions did not
 repeat every run.
 
+### Python, structural CPU interface
+
+`bun run verify:python` adds a CPU comparison. This is not a count of GPU
+kernels, all source functions, or proofs. The 806 inventory entries include
+10 proof-only entries, two rejected before emission and 188 with no callable
+JavaScript export. For each remaining entry the driver must load the actual
+Python file and call the same function through Wasm's JavaScript host. A missing entry fails the check.
+
+On Linux arm64 with CPython 3.9.25, 606 of 606 passed. Bend's JavaScript
+provided answers for 597; Bend's checker decided the remaining nine involving
+open array element types. Of the 21,765 rows, 21,699 had matching values and
+66 were refused: the checker confirmed that the halves of an array had
+different lengths. No row went unchecked. The earlier 21,237-row baseline at 9fd0ebf loaded 187
+modules: 184 passed, three differed on 24 character conversions, and the
+other 419 entry points had no Python module.
+
+**0.8.0 (2026-12-31).** The checks ran on Linux arm64, except for Rattle and
+WebGPU, which ran on x86-64 Linux. We did not test phones, Windows 11 or a
+real GPU for this release.
+
+* `verify:local` passed with 611 source and example tests, 652 checker tests
+  and 34 tests of `scripts/`. The AnTT evaluation agreed on 21,988 answers
+  from 795 libraries and refused 28 of 28 changed specifications.
+* `verify:wasm` passed 107 tests and compared 25,466 answers from 794 probes.
+  `verify:python` compared 606 of 606 callable functions on CPython 3.9.25.
+  `verify:gpu` passed 67 tests and compared 210 answers in sandboxed Chromium
+  on SwiftShader. None of them found a difference.
+* `verify:lean` passed all 36 required cases with Lean 4.37.1. Of 12
+  exploratory cases, 8 are supported and 4 are refused.
+* Rattle: of the 794 generated libraries, 778 have the same proof inputs as in
+  0.4.0. It proved the other 16, six changed and ten new, and the check-in
+  example with its 31 laws. It refused a copy of that example with a false law.
+* The 15 kernels of [Pocket Polis](https://github.com/audreyt/pocket-polis)
+  read back in full with 585 laws, 486 in the core and 99 in the reader.
+  Version 0.7.0 does not read back two of them, `chance` and `text`.
+  Rattle proved 14 of the 15 crates. `recount` has laws that need a proof by
+  hand, as they did with 0.2.0.
+* The full read-back survey ran for 0.7.0 and 0.8.0 side by side on one
+  x86-64 Linux machine, each with two cores, eight programs at a time and a
+  90 s limit. Version 0.7.0 (at c1f37e4) confirmed 756 of 796 and 0.8.0
+  confirmed 755. The one difference, `Set.from_list.go`, ran out of time. In
+  three alternating runs alone it passed in 11 to 13 s with both versions.
+  All five programs that ran out of time with 0.8.0 pass alone, in the core.
+  The survey still exits 1: 31 programs are outside its scope, 3 are too large
+  for Bend to compare and 2 are refused before translation.
+* The 14 `b2r verify` receipts of 0.7.0 were made again. They prove the same
+  175 laws and confirm the same 314 equations, all in the core.
+
 **0.7.0 (2026-12-29).** Release verification ran on Linux arm64 (Bun 1.4.4,
 Rust 1.93.1 with `wasm32-unknown-unknown`, Lean 4.37.1, Clang 23.1.5,
 sandboxed Chromium on SwiftShader) alongside the paired x86-64 Linux full

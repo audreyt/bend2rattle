@@ -1,4 +1,4 @@
-// not Bend: TypeScript declaration for the Bend-generated src/policy/base_unsafe.mjs policy module.
+// not Bend: TypeScript declaration for the Bend-generated checker/policy/base_unsafe.mjs policy module.
 type Tag<T extends string> = { readonly $: T };
 
 export type BaseUnsafeKind =

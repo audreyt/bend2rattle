@@ -1,7 +1,7 @@
 import Base
 import ./base_unsafe.bend as P
 
-# Independent laws for src/policy/base_unsafe.bend.
+# Independent laws for checker/policy/base_unsafe.bend.
 #
 # Refuses the old behavior that admitted Base @unsafe Array.get_unchecked as
 # wrapping Array.get, forbids Array.fork/Array.join outside structural shared

@@ -28,18 +28,68 @@ not become runtime definitions.
 * `Nat` uses the native Bend range `[0, 2**48)`, checks intermediate
   addition and multiplication, and saturates subtraction at zero. Only use
   division and remainder with nonzero divisors for `Nat`.
+  Wasm's JavaScript host can handle larger safe integers. Only compare the
+  targets within their common range. An unused let does not run; if a let
+  is used in one branch, it runs before the choice.
 * `U32` arithmetic wraps at 32 bits; shifts by 32 or more return zero.
   Word division by zero returns zero; word remainder by zero returns the dividend.
-* `Char` is an integer Unicode scalar. `String` is a Python `str` without
-  surrogate code points. Structural `SNil` and `SCon` keep their Bend
-  semantics, including character-by-character recursion.
-* Local bindings, ordinary calls, strict selection, conditional branches,
-  Boolean and successor matches are supported. Calls use Python's stack;
-  deep recursion (including long strings) can hit its recursion limit.
-  Evaluation is sequential; parallel scheduling is not reproduced.
-* Unsupported runtime definitions refuse the **whole** Python output before
-  staging files. These include `F32`, arbitrary ADTs, lists, shared cells
-  and IO. The command does not interpret a supplied host wire as Python.
+* `F32` takes an exact Python `float` (not an `int`). The module rounds
+  inputs and operation results to binary32, preserves the sign of zero and
+  canonicalizes NaN to `0x7fc00000`. Elementary functions use the platform
+  math library; a last bit can differ across systems.
+* `Char` inputs are integer Unicode scalars. `String` inputs are Python
+  `str` values without surrogate code points. Inside a Bend function,
+  `Char.from_u32(x)` retains every bit, even inside a string. A non-scalar
+  becomes `0xfffd` (U+FFFD) only when returned as `Char` or part of a
+  `String`, matching the output of the Wasm host.
+* For a record, sum, tuple, list or tree use a `dict` with `'$'` set to the
+  constructor tag and one key for each field. The tags and field names match
+  the [Wasm JavaScript API](wasm.md); a `Char` **field** is still an integer
+  in Python. Arguments erased by the compiler take no slot. A proof that
+  still occurs as data is `None`.
+* An `Array` is a Python `list` of 1, 2, 4, 8, … elements. This is distinct
+  from a Bend `List`, whose constructors are `Nil` and `Con`. Shared writes
+  through `Array.fork` are visible inside the call. Inputs are not modified;
+  mutable results are fresh copies. A tree with unequal array halves cannot
+  be returned as a flat list. An array result must have fewer than `2**32`
+  elements.
+
+For example, from the checkout:
+
+```sh
+b2r --structural --python --kernel examples/python/kernel.bend --out out/entries
+cd out/entries/python
+python3 -B - <<'PY'
+# not Bend: call the exported function from a Python application.
+from kernel import first, through_text
+xs = {'$': 'Con', 'head': {'$': 'Missing'}, 'tail':
+      {'$': 'Con', 'head': {'$': 'Value', 'number': 7}, 'tail': {'$': 'Nil'}}}
+assert first(xs, 99) == 7
+assert first({'$': 'Nil'}, 99) == 99
+assert through_text(0xd800) == 0xd800
+PY
+cd ../../..
+```
+
+The module rejects cycles, unknown tags, missing or extra fields, incorrect
+scalar types and out-of-range inputs. For a shared input subtree, budget
+space for each copy in the result. The converter walks the data iteratively.
+The emitter uses loops for tail calls and an explicit stack for recursive
+calls that have to wait for another result. More than `2**20` waiting calls
+raise `RecursionError`. It does not change Python's recursion limit. Long
+computations can still take a long time or run out of memory.
+
+The target is sequential CPU execution. It does not provide a GPU, a Wasm
+instance, or a Python implementation of an IO wire. IO programs, host handles
+and modules with no callable definition fail before files are staged.
+Specialized callbacks and dependent values can be used inside a kernel.
+Calling an external function argument lowers to an IO request: this rejects
+**the entire module**, even if another entry is pure. This differs from
+storing a function as data without invoking it.
+Functions that still require a function, a dependent type or a private cell
+store at the boundary are not callable from Python. When this happens,
+`UNAVAILABLE` maps their names to the reasons. Check `FUNCTIONS` to see
+what the module exports.
 
 ## How to test it
 
@@ -61,8 +111,11 @@ The three original executors remain mandatory for comparison. Adding
 `python3`) using `-I -S -B`. The driver receives arguments, never the expected
 answers. A missing interpreter, one older than 3.9, an error, an omitted row
 or an answer of the wrong type or value fails verification. The comparison
-wire supports `Nat`, `Bool` and `U32` here. The second example checks Unicode
-via two Boolean probes; a harness cannot make unsupported IR translatable.
+wire accepts `Nat`, `Bool`, `U32` and [F32 bit objects](typed-comparison.md).
+For other types, use a scalar harness. The second example tests Unicode and
+a list of tagged values, including a missing entry, zero and the largest
+native `Nat`, raw character codes inside strings and a dead let chain
+whose product would overflow. A harness cannot make unsupported IR translatable.
 
 Look for `python` and `pythonBackend` on each result and `python/kernel.py`
 in `translation.files` or `comparison.harness.files`. Replayed mutation
@@ -71,3 +124,28 @@ executable when requested. `--check` and `receipt --python` compare the
 module byte for byte but do not execute it. Bend read-back and AnTT concern
 the checked definitions, **not** this printer, the Python runtime or binary
 equivalence. Keep `binaryEquivalence: "not-proved"` distinct from the case results.
+
+## Differential tests
+
+From a checkout, `bun run verify:python` runs the negative controls and the
+full differential inventory. To test just two entries:
+
+```sh
+bun scripts/differential.ts --python Char.from_u32 Array.swap.lo
+```
+
+The inventory uses the same structural inputs and JavaScript export check
+as the Wasm tests. It calls both the emitted Python module and the compiled
+Wasm module through JavaScript. It also compares against Bend's own JavaScript
+output. Where Bend cannot compile an open array, the Bend checker checks
+concrete equalities for the returned values. For a rejected result it must
+confirm that the tree has unequal halves and cannot be flattened. Missing
+modules, wrong values, timeouts, unchecked cases and unknown probe names
+fail the command. Exclusions and checked refusals have separate counts.
+
+See the [test record](verification.md#python-structural-cpu-interface) for
+counts and exclusions. The six laws in `examples/python` concern the Bend
+definitions; the comparison also exercises the generated artifacts. For
+example, `ignore_unused_chain` states a constant result for every input. The
+probe passes `2**24` so evaluating its unused square would overflow and fail.
+This is not a proof of equivalence for Python or Wasm binaries.

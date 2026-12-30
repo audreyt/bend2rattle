@@ -17,7 +17,7 @@ import { bits32 } from "./words.ts";
 import { LITERAL_PART } from "./string-literals.ts";
 import { runtimeName } from "./names.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
-import { checkBaseUnsafe, isNatTableAllowed, NAT_TABLE_MAX, refuseBaseUnsafeReason, type CheckContext } from "./policy/base_unsafe_policy.ts";
+import { checkBaseUnsafe, isNatTableAllowed, NAT_TABLE_MAX, refuseBaseUnsafeReason, type CheckContext } from "../checker/policy/base_unsafe_policy.ts";
 
 export interface CompilerLock {
   version: string;

@@ -87,3 +87,49 @@ law gt_zero_refl:
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+// From Pocket Polis, core/chance. The core has no meaning for an F32 operation that the law names itself.
+test("a law that names an F32 operation goes to the reader, which still refuses a changed statement", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-laws-f32-direct-"));
+  try {
+    const kernel = join(dir, "kernel.bend");
+    const laws = join(dir, "LAWS.bend");
+    const crate = join(dir, "crate");
+    writeFileSync(kernel, "import Base\n\ndef matches(dealt: F32, real: F32) -> Bool:\n  Bool.not(F32.is_lt(dealt, real))\n");
+    writeFileSync(laws, `import Base
+import ./kernel.bend as K
+
+law a_tie_counts:
+  for +dealt: F32
+  for +real: F32
+  {K.matches(dealt, real) == Bool.not(F32.is_lt(dealt, real)) : Bool}
+
+law natural:
+  for +n: Nat
+  {n == n : Nat}
+`);
+    const emit = (out: string, ...flags: string[]) => Bun.spawnSync([
+      process.execPath, resolve(import.meta.dir, "../../src/cli.ts"),
+      "--structural", "--laws-module", "--allow-unproved-laws", "--read-back", ...flags,
+      "--crate-name", "float_direct", "--kernel", kernel, "--laws", laws, "--out", out,
+    ], { env: process.env, stdout: "pipe", stderr: "pipe" });
+
+    const honest = emit(crate);
+    expect(honest.exitCode, honest.stderr.toString()).toBe(0);
+    expect(honest.stdout.toString()).toContain("CHECKED laws: core=1 reader=1");
+
+    const strict = emit(join(dir, "strict"), "--require-core");
+    expect(strict.exitCode).toBe(1);
+    expect(strict.stderr.toString()).toContain("law a_tie_counts: F32 operation F32.is_lt in a law");
+
+    const rt = join(crate, "src/laws.rt");
+    const original = readFileSync(rt, "utf8");
+    const changed = original.replace("b2r_compare.lt dealt real", "b2r_compare.lt real dealt");
+    expect(changed).not.toBe(original);
+    writeFileSync(rt, changed);
+    const report = await roundtrip(await compiler(), kernel, crate, { laws });
+    expect(report.unread.map((p) => p.name)).toEqual(["law a_tie_counts"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

@@ -13,7 +13,7 @@ import { dependencyOrder, templateArguments } from "./templates.ts";
 import { decodeStringLit, decodeU32Lit, LiteralPool } from "./string-literals.ts";
 import { claimTypeParam, collectNames, freeVariables, isStatic, mentions as usesBinder, NATIVE_OPERATIONS, StructuralTypes, substitute, telescope, typeVar, type StructuralCtor } from "./structural.ts";
 import { Bend2RattleUnsupportedError } from "./unsupported.ts";
-import { checkBaseUnsafe, refuseBaseUnsafeReason, type CheckContext } from "./policy/base_unsafe_policy.ts";
+import { checkBaseUnsafe, refuseBaseUnsafeReason, type CheckContext } from "../checker/policy/base_unsafe_policy.ts";
 export { Bend2RattleUnsupportedError };
 
 export const MAX_SAFE_NAT = 9007199254740991n;
@@ -2482,6 +2482,15 @@ function lowerModule(
       recursive: false,
     };
     if (structural && !def.typeParams?.length) {
+      // A call-free, non-strict let chain ending in a scalar literal is
+      // constant. Do not generate an overflow precondition for dead arithmetic.
+      if (calls.size === 0 && body.kind === "Let") {
+        let value: IrExpr = body;
+        while (value.kind === "Let" && !value.strict) value = value.body;
+        if (value.kind === "NatLit" || value.kind === "U32Lit" || value.kind === "BoolLit" || value.kind === "F32Lit") {
+          def.body = value;
+        }
+      }
       for (const part of proofParts(def, structural.names)) {
         defs.push(part);
         defByName.set(part.shortName, part);
