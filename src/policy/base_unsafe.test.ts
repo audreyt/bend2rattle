@@ -6,12 +6,27 @@ import { join, resolve } from "node:path";
 import { verifyPolicyProof } from "../../scripts/build-policy.ts";
 import { compiler } from "../../checker/book.ts";
 import { roundtrip } from "../../checker/roundtrip.ts";
+import { resolveAnTT } from "../antt_lock.ts";
+import { emitRattleCrate } from "../emit_rattle.ts";
+import { extractIrModule } from "../ir.ts";
+import { loadVerifiedBendBundle } from "../loader.ts";
+import { wasmModule } from "../wasm.ts";
+import type { AssuranceV1 } from "../verify_report.ts";
 import { checkBaseUnsafe, checkReadbackBaseUnsafe, isNatTableAllowed } from "./base_unsafe_policy.ts";
 
 const root = resolve(import.meta.dir, "../..");
 const cli = join(root, "src/cli.ts");
-const anttBin = join(process.env.XDG_CACHE_HOME || join(process.env.HOME || "", ".cache"), "bend2rattle", "antt", "bin", "antt");
-const hasAnTT = existsSync(anttBin);
+const compilerLockPath = join(root, "bend-compiler.lock.json");
+const hasAnTT = Boolean(resolveAnTT());
+// The normal source suite also runs before CI installs the Wasm standard library.
+const wasmLib = Bun.spawnSync([process.env.RUSTC ?? "rustc", "--print", "target-libdir", "--target=wasm32-unknown-unknown"], {
+  env: process.env,
+  stdin: "ignore",
+  stdout: "pipe",
+  stderr: "pipe",
+  timeout: 10_000,
+});
+const hasWasm = wasmLib.success && existsSync(wasmLib.stdout.toString().trim());
 
 const D01_KERNEL = `import Base
 
@@ -215,7 +230,7 @@ test("D01 defense-in-depth: direct roundtrip refuses a forged crate certifying A
   }
 }, 30_000);
 
-test("D01 positive control: safe Array.get stays accepted across structural, Wasm, Rust, read-back and verify", () => {
+test("D01 positive control: safe Array.get stays accepted across structural, Rust, read-back and verify", async () => {
   const dir = mkdtempSync(join(tmpdir(), "b2r-safe-get-"));
   try {
     const kernel = join(dir, "kernel.bend");
@@ -224,13 +239,18 @@ test("D01 positive control: safe Array.get stays accepted across structural, Was
     writeFileSync(kernel, SAFE_ARRAY_GET_KERNEL);
     writeFileSync(laws, SAFE_ARRAY_GET_LAWS);
 
-    const emitWasm = runCli(dir, ["--structural", "--read-back", "--require-core", "--wasm", "--kernel", kernel, "--crate-name", "safe_get", "--out", out]);
-    expect(emitWasm.code, emitWasm.err).toBe(0);
-    expect(emitWasm.out).toContain("WASM wasm/index.js");
+    const emit = runCli(dir, ["--structural", "--read-back", "--require-core", "--kernel", kernel, "--crate-name", "safe_get", "--out", out]);
+    expect(emit.code, emit.err).toBe(0);
 
+    const bundle = await loadVerifiedBendBundle({ compilerLockPath, kernelPath: kernel, structural: true });
+    const ir = extractIrModule(bundle, { structural: true });
+    const rattle = emitRattleCrate(bundle, ir, { crateName: "safe_get" }).files.find((f) => f.relPath === "src/kernel.rt")!.content;
+    const kernelRs = wasmModule(bundle, ir, rattle).files.find((f) => f.relPath === "wasm/kernel.rs")!.content;
+    const rustKernel = join(dir, "kernel.rs");
     const rustMain = join(dir, "main.rs");
     const rustBin = join(dir, "rust_check");
-    writeFileSync(rustMain, `#[path = ${JSON.stringify(join(out, "wasm/kernel.rs"))}]\nmod kernel;\nfn main() { println!("{}", kernel::four_wrapped()); }\n`);
+    writeFileSync(rustKernel, kernelRs);
+    writeFileSync(rustMain, `#[path = ${JSON.stringify(rustKernel)}]\nmod kernel;\nfn main() { println!("{}", kernel::four_wrapped()); }\n`);
     const rustc = Bun.spawnSync(["rustc", "--edition=2021", "-Coverflow-checks=on", rustMain, "-o", rustBin], {
       cwd: dir,
       stdin: "ignore",
@@ -242,6 +262,32 @@ test("D01 positive control: safe Array.get stays accepted across structural, Was
     const rustRun = Bun.spawnSync([rustBin], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 10_000 });
     expect(rustRun.exitCode, rustRun.stderr.toString()).toBe(0);
     expect(rustRun.stdout.toString().trim()).toBe("11");
+
+    if (hasAnTT) {
+      const vRes = runCli(dir, ["verify", kernel, "--proof", "antt", "--require-core", "--laws", laws]);
+      expect(vRes.code, vRes.err).toBe(0);
+      const parsed: AssuranceV1 = JSON.parse(vRes.out);
+      expect(parsed.status).toBe("passed");
+      expect(parsed.requireCore).toBe(true);
+      expect(parsed.antt.laws).toContainEqual(expect.objectContaining({ name: "four_wrapped_is_eleven", status: "proved" }));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test.if(hasWasm)("D01 positive control (Wasm): safe Array.get compiles to Wasm and matches across native, wasm and rust", () => {
+  const dir = mkdtempSync(join(tmpdir(), "b2r-safe-get-wasm-"));
+  try {
+    const kernel = join(dir, "kernel.bend");
+    const laws = join(dir, "LAWS.bend");
+    const out = join(dir, "out");
+    writeFileSync(kernel, SAFE_ARRAY_GET_KERNEL);
+    writeFileSync(laws, SAFE_ARRAY_GET_LAWS);
+
+    const emitWasm = runCli(dir, ["--structural", "--read-back", "--require-core", "--wasm", "--kernel", kernel, "--crate-name", "safe_get", "--out", out]);
+    expect(emitWasm.code, emitWasm.err).toBe(0);
+    expect(emitWasm.out).toContain("WASM wasm/index.js");
 
     const wasmRun = Bun.spawnSync([process.execPath, "-e", `import k from ${JSON.stringify(join(out, "wasm/index.js"))}; console.log(String(k.four_wrapped()));`], {
       cwd: dir,
@@ -258,11 +304,17 @@ test("D01 positive control: safe Array.get stays accepted across structural, Was
       writeFileSync(casesFile, JSON.stringify([{ fn: "four_wrapped", args: [], expected: 11 }]));
       const vRes = runCli(dir, ["verify", kernel, "--proof", "antt", "--require-core", "--laws", laws, "--compare", "native,wasm,rust", "--cases", casesFile]);
       expect(vRes.code, vRes.err).toBe(0);
-      const parsed = JSON.parse(vRes.out);
+      const parsed: AssuranceV1 = JSON.parse(vRes.out);
       expect(parsed.status).toBe("passed");
       expect(parsed.requireCore).toBe(true);
       expect(parsed.antt.laws).toContainEqual(expect.objectContaining({ name: "four_wrapped_is_eleven", status: "proved" }));
-      expect(parsed.comparison.status).toBe("passed");
+      expect(parsed.comparison?.results).toContainEqual(expect.objectContaining({
+        fn: "four_wrapped",
+        expected: 11,
+        native: 11,
+        rust: 11,
+        wasm: 11,
+      }));
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
