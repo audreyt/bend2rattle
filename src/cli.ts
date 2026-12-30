@@ -137,7 +137,7 @@ async function readBack(files: readonly OutputFile[], args: CliArgs, proved: boo
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
   try {
     write(files, dir);
-    const rejectUnsafe = Boolean(args.verifySource || args.requireCore || (args.readBack && args.laws));
+    const rejectUnsafe = Boolean(args.verifySource || (args.readBack && args.laws));
     const report = args.isolateReadBack
       ? await readProcess(dir, args, proved)
       : await roundtrip(await compiler(interrupted), args.kernel, dir, { laws: args.laws, proved, rejectUnsafe });
@@ -197,7 +197,7 @@ async function translate(args: CliArgs) {
     proofPath: args.proof,
     allowUnprovedLaws: args.allowUnprovedLaws,
     structural: args.structural,
-    rejectUnsafe: Boolean(args.verifySource || args.requireCore || (args.readBack && args.laws)),
+    rejectUnsafe: Boolean(args.verifySource || (args.readBack && args.laws)),
   });
   if (args.wire && !existsSync(resolve(args.wire))) {
     throw new Error(`Wire file not found: ${args.wire}. Check the path passed to --wire.`);

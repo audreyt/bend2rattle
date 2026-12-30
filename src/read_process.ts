@@ -7,7 +7,7 @@ import { slot } from "./parallel.ts";
 export function readProcess(dir: string, args: CliArgs, proved: boolean): Promise<Report> {
   return slot(async signal => {
     const script = join(import.meta.dir, "../checker/read_job.ts");
-    const rejectUnsafe = Boolean(args.verifySource || args.requireCore || (args.readBack && args.laws));
+    const rejectUnsafe = Boolean(args.verifySource || (args.readBack && args.laws));
     await using p = Bun.spawn([process.execPath, script, args.kernel, dir, args.laws ?? "", proved ? "yes" : "no", rejectUnsafe ? "yes" : "no"], {
       env: { ...process.env, B2R_WORKERS: "1" }, signal, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
