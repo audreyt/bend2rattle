@@ -236,7 +236,7 @@ Each number is from the version that last measured it. The
 
 | What we tried | Result | Measured in |
 | --- | --- | --- |
-| [639 forms and library definitions](docs/coverage.md) of Bend | None refused. 628 gave Bend's answers, 10 hold only proofs and 1 is an unfinished program | 0.7.0 |
+| [639 forms and library definitions](docs/coverage.md) of Bend | 1 refused (`Array.get_unchecked`). 627 gave Bend's answers, 10 hold only proofs and 1 is an unfinished program | 0.7.0 |
 | [1,388 runnable programs](docs/official.md) in Bend's own repository | 1,372 translated | 0.2.0 |
 | [385 packages](docs/bendhub.md) from BendHub | 270 could be tried. 166 became running code, and 103 of those read back in full | 0.4.0 |
 | 787 generated libraries, on x86-64 Linux | Rattle proved the contracts of all 787 in that run. Not repeated for 0.7.0 | 0.4.0 |

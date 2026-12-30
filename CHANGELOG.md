@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (2026-12-29)
+## 0.7.0 (2026-12-30)
 
 Eleven batches extend the Bend core read-back checker (`--read-back`,
 `b2r verify --require-core`, `b2r receipt --require-core`) so many more
@@ -57,13 +57,28 @@ caches work without re-running `setup`.
 * **Reject `@unsafe` definitions and stray `law` declarations.** Loading,
   translation and read-back now refuse `@unsafe` definitions in any input
   module and `law` declarations outside `--laws`.
+* **Refuse `Array.get_unchecked` and guard Base `@unsafe` definitions.**
+  A Bend-proved policy (`src/policy/base_unsafe.bend`, 26 core laws proved in
+  Bend and AnTT) now refuses Base `@unsafe` `Array.get_unchecked` across
+  loading, lowering, read-back, Wasm, Rust, and `b2r verify` instead of
+  certifying or compiling it as wrapping `Array.get`, while keeping safe
+  `Array.get` accepted across all paths. `Array.fork` and `Array.join` remain
+  accepted only in lawless `--structural` shared-array mode and are refused in
+  non-structural modes, with `--laws`, in `b2r verify`, and in read-back
+  without `Cells`.
+* **Enforce the 1,024-entry `Nat` literal match table bound without stack
+  overflow.** `src/loader.ts` iteratively unwraps `Succ`/`Zero` match chains
+  and `src/specialize.ts` enforces the Bend-proved 1,024-entry table limit,
+  refusing deep `Nat` literal matches (`case 1024n:` and above, including
+  `5000n` and `6000n`) cleanly instead of overflowing the JavaScript call stack
+  in `--structural`.
 
 ### Coverage, read-back survey and trusted lines
 
-* `docs/coverage.md` adds 10 probes (629 to **639** entries): **628**
+* `docs/coverage.md` adds 10 probes (629 to **639** entries): **627**
   translate and match Bend's answers on every generated input, **10** are
-  proof only, **1** (`hole`) is intentionally incomplete and **0** are
-  refused.
+  proof only, **1** (`hole`) is intentionally incomplete and **1**
+  (`Array.get_unchecked`, Base `@unsafe`) is refused.
 * In a paired x86-64 Linux full read-back survey (two cores, 90 s per case,
   `verdict=off`), on the 786 original entries core-confirmed programs rose
   from **656 to 722 (+66)** and total confirmed rose from **731 to 741
@@ -87,9 +102,9 @@ caches work without re-running `setup`.
 ### Limits
 
 * We did not run Rattle for 0.7.0, so no new machine-code proof covers this
-  release. Earlier Rattle proofs belong to 0.4.0 and 0.5.0; `src/ir.ts` and
-  `src/specialize.ts` changed for `App.loop` `Window.close` and
-  `F32.square`.
+  release. Earlier Rattle proofs belong to 0.4.0 and 0.5.0; `src/` changed
+  for `App.loop` `Window.close`, `F32.square`, Base `@unsafe` refusal and the
+  `Nat` literal table bound.
 * We did not test 0.7.0 on phones, macOS, Windows 11 or discrete GPUs.
   WebGPU tests ran in sandboxed headless Chromium on SwiftShader.
 * In a separate standalone `bend --verdict` audit of 16 actual generated
