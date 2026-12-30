@@ -1,3 +1,4 @@
+// not Bend: file system staging and the manifest codec. src/retention/kernel.bend decides what may change.
 import {
   copyFileSync,
   existsSync,
@@ -13,8 +14,9 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { sha256Hex } from "./loader.ts";
+import retention from "./retention/kernel.mjs";
 
 export interface OutputFile {
   readonly relPath: string;
@@ -32,6 +34,7 @@ export interface CommitHooks {
 }
 
 const MANIFEST_PATH = "bend2rattle.manifest.json";
+export const WASM_PATH = "wasm/index.wasm";
 
 // Exact relative paths that bend2rattle 0.1.0 could write (used only when an
 // existing valid 0.1.0 bend2rattle.manifest.json has no generated_files table).
@@ -175,29 +178,45 @@ function readPreviousGenerated(outDir: string): Map<string, string> {
     }
     const prev = new Map<string, string>();
     for (const [rel, digest] of Object.entries(gf as Record<string, unknown>)) {
-      if (isSafeRelPath(rel) && typeof digest === "string") prev.set(rel, digest);
+      // Only collectLegacy010Files may call a file "legacy".
+      if (isSafeRelPath(rel) && typeof digest === "string" && digest !== "legacy") prev.set(rel, digest);
     }
     return prev;
   }
   return collectLegacy010Files(outDir, record);
 }
 
+/** The marker, legacy and same of src/retention/kernel.bend. */
+function facts(recorded: string | undefined, bytes: Uint8Array) {
+  return [recorded === "binary", recorded === "legacy", recorded === sha256Hex(bytes)] as const;
+}
+
 /**
- * Attach a deterministic generated_files map (relPath -> sha256 or "binary") to
- * bend2rattle.manifest.json so later runs know which files bend2rattle wrote
- * and whether the user edited any of them.
+ * The entry for the Wasm binary that --check expects. Another rustc gives other
+ * bytes, so --check takes the digest that the manifest on disk has and compares
+ * every other byte of that manifest. A tree of 0.7.0 or earlier has "binary".
  */
-export function withGeneratedFiles(files: readonly OutputFile[], hasWasmBinary: boolean): OutputFile[] {
+export function recordedWasm(outDir: string): string {
+  const path = join(outDir, MANIFEST_PATH);
+  const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+  return /^ {4}"wasm\/index\.wasm": "([0-9a-f]{64})",?$/m.exec(text)?.[1] ?? "binary";
+}
+
+/**
+ * Attach a generated_files map (relPath -> sha256) to bend2rattle.manifest.json
+ * so later runs know which files bend2rattle wrote and whether the user edited
+ * any of them. `unbuilt` is the entry for a Wasm binary that is not in `files`.
+ */
+export function withGeneratedFiles(files: readonly OutputFile[], unbuilt?: string): OutputFile[] {
   const idx = files.findIndex((f) => f.relPath === MANIFEST_PATH);
-  if (idx < 0) return [...files];
-  const manifestFile = files[idx]!;
-  if (typeof manifestFile.content !== "string") return [...files];
+  const manifestFile = files[idx];
+  if (typeof manifestFile?.content !== "string") return [...files];
   const entries: [string, string][] = [];
   for (const file of files) {
     if (file.relPath === MANIFEST_PATH) continue;
     entries.push([file.relPath, sha256Hex(toBytes(file.content))]);
   }
-  if (hasWasmBinary) entries.push(["wasm/index.wasm", "binary"]);
+  if (unbuilt !== undefined) entries.push([WASM_PATH, unbuilt]);
   entries.sort(([a], [b]) => a.localeCompare(b));
   const parsed = JSON.parse(manifestFile.content) as Record<string, unknown>;
   const updated = `${JSON.stringify({ ...parsed, generated_files: Object.fromEntries(entries) }, null, 2)}\n`;
@@ -225,10 +244,13 @@ export function commitOutputFiles(
   hooks?: CommitHooks,
 ): { kept: KeptFile[] } {
   const prevFiles = readPreviousGenerated(outDir);
-  const absInputs = new Set(inputs.map((p) => resolve(p)));
+  // Two paths to one file can differ, for instance below a linked directory.
+  const realInputs = new Set(inputs.map((p) => realpathSync(p)));
+  const isInput = (target: string) => realInputs.has(realpathSync(target));
   const newPaths = new Set(files.map((f) => f.relPath));
 
   const unowned: string[] = [];
+  const unhashed: string[] = [];
   const modified: string[] = [];
   const inputCollisions: string[] = [];
 
@@ -243,20 +265,13 @@ export function commitOutputFiles(
     if (file.relPath === MANIFEST_PATH) continue; // validated in readPreviousGenerated
     const target = join(outDir, file.relPath);
     const diskBytes = readFileSync(target);
-    const newBytes = toBytes(file.content);
-    if (Buffer.compare(diskBytes, newBytes) === 0) continue;
-    if (absInputs.has(resolve(target))) {
-      inputCollisions.push(file.relPath);
-      continue;
-    }
-    if (!prevFiles.has(file.relPath)) {
-      unowned.push(file.relPath);
-      continue;
-    }
-    const recorded = prevFiles.get(file.relPath)!;
-    if (recorded !== "binary" && recorded !== "legacy" && sha256Hex(diskBytes) !== recorded) {
-      modified.push(file.relPath);
-    }
+    const equal = diskBytes.equals(toBytes(file.content));
+    const recorded = prevFiles.get(file.relPath);
+    const input = isInput(target);
+    if (!retention.refuse_write(equal, recorded !== undefined, input, ...facts(recorded, diskBytes))) continue;
+    // Bend refused. This only picks the message.
+    const why = input ? inputCollisions : recorded === undefined ? unowned : recorded === "binary" ? unhashed : modified;
+    why.push(file.relPath);
   }
 
   if (inputCollisions.length) {
@@ -267,6 +282,11 @@ export function commitOutputFiles(
   if (unowned.length) {
     throw new Error(
       `Refusing to overwrite existing file(s) not written by bend2rattle: ${unowned.join(", ")}. Move or remove them, or choose a separate --out directory.`,
+    );
+  }
+  if (unhashed.length) {
+    throw new Error(
+      `Refusing to overwrite file(s) without a recorded digest: ${unhashed.join(", ")} (bend2rattle 0.7.0 and earlier kept none, so an edit would not show). If you did not edit them, remove them and run again, or choose a separate --out directory.`,
     );
   }
   if (modified.length) {
@@ -292,16 +312,12 @@ export function commitOutputFiles(
       kept.push({ relPath, reason: "resolves outside --out (not removed)" });
       continue;
     }
-    if (absInputs.has(resolve(target))) {
-      kept.push({ relPath, reason: "input file (not removed)" });
+    const input = isInput(target);
+    if (retention.keep_stale(input, ...facts(recorded, readFileSync(target)))) {
+      kept.push({ relPath, reason: input ? "input file (not removed)" : recorded === "binary"
+        ? "no recorded digest; remove it yourself if no longer needed"
+        : "modified since bend2rattle wrote it; remove it yourself if no longer needed" });
       continue;
-    }
-    if (recorded !== "binary" && recorded !== "legacy") {
-      const diskBytes = readFileSync(target);
-      if (sha256Hex(diskBytes) !== recorded) {
-        kept.push({ relPath, reason: "modified since bend2rattle wrote it; remove it yourself if no longer needed" });
-        continue;
-      }
     }
     toRemove.push(relPath);
   }

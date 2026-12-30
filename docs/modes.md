@@ -25,6 +25,12 @@ with the bytes on disk; `--check` writes nothing and does not detect unrelated
 files. Read `out/probe/src/kernel.rt`, `out/probe/specs/Lib.antt` and
 `out/probe/bend2rattle.manifest.json` together.
 
+The same holds for a [WebAssembly module](wasm.md#if-you-change-indexwasm),
+except that `--check` does not compare its bytes. The files that you pass with
+`--kernel`, `--laws`, `--proof` and `--wire` always stay, even if `--out`
+reaches them through a link. [A Bend program](BOOTSTRAP.md#files-that-are-already-under---out)
+with nine proved laws decides which files a build may replace or remove.
+
 For `String.starts_with(s, p)`, either `String` operand can be a parameter
 or a literal. Run `bash scripts/prefix.sh --rust` to check the
 [prefix example](../examples/prefix/kernel.bend) against pinned Bend, including

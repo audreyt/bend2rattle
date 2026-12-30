@@ -209,6 +209,7 @@ weaker statement or an extra assumption is rejected.
 | Test a rule change, a list or a data type, or prove a theorem over several steps | [Verify one rule](docs/verify.md) |
 | Prove laws and your own theorems on a laptop | [Prove laws without Rattle](docs/prove.md) |
 | Call a kernel from Python 3.9+ | [Python](docs/python.md) |
+| Run many rows on several CPU cores, in Python or JavaScript | [CPU pools](docs/cpu.md) |
 | Use the rule in a web page or on a GPU | [WebAssembly and WebGPU](docs/wasm.md) |
 | Work in Lean 4 or Mathlib | [Prove a law in Lean](docs/lean.md) |
 | Check an existing translation against its source | [Read a receipt](docs/receipt.md) |

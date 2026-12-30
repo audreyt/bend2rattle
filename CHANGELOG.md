@@ -35,6 +35,16 @@
 * The generated proofs find laws again that 0.2.0 proved and 0.3.0 to 0.7.0
   did not. For Pocket Polis that is 31 laws in four kernels. They ended as
   `not found`. This could not prove a false law, as AnTT checks each proof.
+* A build no longer overwrites or deletes a `wasm/index.wasm` that you
+  changed. Versions 0.2.0 to 0.7.0 did that without a message. With `--wasm`
+  the build now exits 1 and changes no file; without it the module stays and
+  `b2r` says `KEPT`. A [Bend rule](src/retention/kernel.bend) with nine proved
+  laws decides this. Files that you pass as input are never overwritten either.
+* **If you already have a directory built with `--wasm`:** its manifest has no
+  digest of the module. Build once before you change the program or `rustc`.
+  If that build stops and you did not change the module, delete it and build
+  again. The `--check` of 0.7.0 refuses a directory that 0.8.0 built with
+  `--wasm`, so build and check with the same version.
 
 **Limits.**
 

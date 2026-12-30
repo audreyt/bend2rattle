@@ -41,7 +41,8 @@ recursive call-count derivation (`-calls`).
   [scripts/guards-verify.ts](../scripts/guards-verify.ts), which:
   1. runs `bun scripts/build-guards.ts --check` to re-verify `PROOF.bend` and
      confirm `src/guards/preconditions.mjs` is byte-identical to fresh Bend
-     2.0.41 output;
+     2.0.41 output. It does the same for the
+     [rule for files under `--out`](#files-that-are-already-under---out);
   2. translates `src/guards/preconditions.bend` itself with
      `b2r --structural --read-back` (and `--check`), requiring the Bend
      `core` checker to confirm every function and equation (`reader=0`,
@@ -71,6 +72,32 @@ The theorems cover the Bend model, not the whole translator. You still trust:
 - **Bend 2.0.41 and its JavaScript runtime:** checks `PROOF.bend` and compiles
   `preconditions.bend` to `preconditions.mjs`.
 - **External verifiers and host toolchains:** Rattle, AnTT, Bun, and `rustc`.
+
+### Files that are already under `--out`
+
+A second Bend program in the CLI decides whether a build may replace or remove
+a file that is already there: [src/retention/kernel.bend](../src/retention/kernel.bend).
+[src/out.ts](../src/out.ts) reads the manifest and the disk, asks this rule and
+does what it says.
+
+- **Laws:** [LAWS.bend](../src/retention/LAWS.bend) has nine. Each of the 88
+  inputs falls under exactly one of them. So each of the
+  [nine wrong rules](../src/retention/mutants/mutations.json) breaks a law of
+  its own. Five of them give away a file that should stay. The other four never
+  let go of a file that may change.
+- **Check it:** in about two minutes, this proves the laws in AnTT, refutes the
+  wrong rules and compares all 88 answers in native Bend, Rust and WebAssembly:
+
+  ```sh
+  bun src/cli.ts verify src/retention/kernel.bend --proof antt --require-core \
+    --mutations src/retention/mutants --compare native,wasm,rust
+  ```
+
+- **What you still have to trust:** the facts that `src/out.ts` hands over
+  (does the file have the digest in the manifest, does the build read it, does
+  it write the same bytes) and that it obeys the answer.
+  [Tests](../src/retention.test.ts) run all 30 cases that can occur on a real
+  disk, and show what each wrong rule does there.
 
 The `boot/` sections below remain separate fixed-point demonstrations for a
 small emitter and a line-oriented source compiler that the CLI does not call.

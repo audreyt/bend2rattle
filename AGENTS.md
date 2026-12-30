@@ -52,6 +52,7 @@ bun test ./checker       # the checker
 bun run verify:local     # both test suites, the drivers, bootstrap and generated files; long; NOT bun run check
 bun run verify:wasm      # needs the wasm32-unknown-unknown target
 bun run verify:python    # needs the same target and Python 3.9 or later
+bun run verify:cpu       # needs the same; proves the policy that splits work over cores
 bun run verify:gpu       # needs Chrome
 bun run verify:lean      # needs Lean 4.37.1
 ```

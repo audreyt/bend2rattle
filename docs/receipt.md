@@ -37,7 +37,9 @@ entry point with its original 20-second subprocess limit.
   runs on that fresh emission in a temporary directory. Every expected text
   file, including `bend2rattle.manifest.json` and the `roundtrip/` evidence,
   must match its counterpart under `--out`. The existing manifest does not
-  choose the files or supply trusted hashes. Extra files are not inspected.
+  choose the files or supply trusted hashes. With `--wasm`, its digest of
+  `wasm/index.wasm` is accepted as it is, because another `rustc` makes other
+  bytes. Extra files are not inspected.
 * **Bend read-back.** For transfer, `transfer` and `sum` are core functions
   (two confirmed equations); `transfer_keeps_total` is a core law statement.
   `core` means the Bend core checked the translation. `reader` means the

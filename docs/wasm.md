@@ -25,8 +25,26 @@ lists.sort(list([3, 1, 2])); // {$: "Con", head: 1, tail: {$: "Con", head: 2, ..
 | `kernel.rs`, `lib.rs` | The Rust that `index.wasm` is made of |
 | `gpu.js`, `gpu-host.js`, `kernels.js` | Only if your program has a `!`: [what runs on a GPU](#on-a-gpu) |
 
-Serve the `.js` files and `index.wasm` together. `--check` compares all but `index.wasm`, because
-another version of `rustc` gives other bytes. Set `RUSTC` to use a compiler that is not on your path.
+Serve the `.js` files and `index.wasm` together. Set `RUSTC` to use a compiler that is not on your path.
+
+## If you change `index.wasm`
+
+The manifest has the SHA-256 of the `index.wasm` that the build wrote. So the next build into the
+same directory knows whether it is still that file:
+
+| `index.wasm` | Build with `--wasm` | Build without `--wasm` |
+| --- | --- | --- |
+| is what the build wrote | replaces it | removes it |
+| was changed | refuses, and changes no file | leaves it there, and says `KEPT` |
+| comes from 0.2.0 to 0.7.0, and the manifest says `"binary"` | refuses, unless the bytes are the same | leaves it there, and says `KEPT` |
+
+`"binary"` does not say whether somebody changed the file. If you did not, delete `index.wasm` and
+build again. Then the manifest has the digest. After `KEPT` the manifest no longer lists the file, and
+a build with `--wasm` refuses until you move it.
+
+`--check` does not need Rust. Another version of `rustc` gives other bytes, so `--check` does not look
+at `index.wasm`, and accepts the digest that the manifest has for it. It compares all other files, and
+the rest of the manifest, byte for byte.
 
 ## Avoid moving the state on every call
 

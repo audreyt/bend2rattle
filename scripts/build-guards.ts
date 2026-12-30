@@ -1,6 +1,7 @@
-#!/usr/bin/env bun
-/** Build-time only: prove the guard-derivation pass, then emit or verify its
- * executable JS (`src/guards/preconditions.mjs`).
+// not Bend: runs the pinned Bend compiler on the kernels that ship as JavaScript.
+/** Build-time only: prove the guard-derivation pass and the rule for files under
+ * --out, then emit or verify their executable JS (`src/guards/preconditions.mjs`,
+ * `src/retention/kernel.mjs`).
  * This is offline. It uses the exact Bend sources that `b2r setup`
  * fetched and checked, never the self-updating `bend` launcher.
  */
@@ -10,12 +11,18 @@ import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { defaultLock, importBend, resolveCompilerCache, sha256Hex } from "../src/loader.ts";
 
-export const GUARDS_DIR = resolve(import.meta.dir, "..", "src", "guards");
-export const PASS = "preconditions.bend";
-export const GENERATED = "preconditions.mjs";
-export const INPUTS = ["LAWS.bend", "PROOF.bend", PASS] as const;
+/** A Bend kernel next to its LAWS.bend and PROOF.bend, all in src/NAME. */
+interface Unit {
+  readonly name: string;
+  readonly pass: string;
+  readonly generated: string;
+}
 
-export type GuardsInputName = (typeof INPUTS)[number];
+const GUARDS: Unit = { name: "guards", pass: "preconditions.bend", generated: "preconditions.mjs" };
+export const RETENTION: Unit = { name: "retention", pass: "kernel.bend", generated: "kernel.mjs" };
+export const unitDir = (unit: Unit) => resolve(import.meta.dir, "..", "src", unit.name);
+export const GUARDS_DIR = unitDir(GUARDS);
+export const PASS = GUARDS.pass;
 
 export interface ProofCheckResult {
   readonly defs: number;
@@ -23,28 +30,24 @@ export interface ProofCheckResult {
   readonly hols: number;
 }
 
-/** Freeze the guard pass sources (with optional in-memory overrides for mutation tests),
+/** Freeze the sources of a kernel (with optional in-memory overrides for mutation tests),
  * verify PROOF.bend with zero holes / zero @unsafe / zero foreign imports, and return counts.
  */
 export async function verifyGuardsProof(
-  overrides: Partial<Record<GuardsInputName, Buffer | string>> = {},
-): Promise<{ result: ProofCheckResult; inputs: Record<GuardsInputName, Buffer>; lockVersion: string; lockRevision: string; lockSha256: string; compilerDir: string }> {
+  overrides: Readonly<Record<string, Buffer | string>> = {}, unit = GUARDS,
+): Promise<{ result: ProofCheckResult; inputs: ReadonlyMap<string, Buffer>; lockVersion: string; lockRevision: string; lockSha256: string; compilerDir: string }> {
   const { lock, lockSha256, compilerDir } = resolveCompilerCache(defaultLock);
-  const input = (file: GuardsInputName) => {
-    const override = overrides[file];
-    return override === undefined ? readFileSync(join(GUARDS_DIR, file)) : Buffer.from(override);
-  };
-  const inputs = { "LAWS.bend": input("LAWS.bend"), "PROOF.bend": input("PROOF.bend"), [PASS]: input(PASS) };
+  const inputs = new Map(["LAWS.bend", "PROOF.bend", unit.pass].map((file) =>
+    [file, Buffer.from(overrides[file] ?? readFileSync(join(unitDir(unit), file)))]));
 
-  const scratch = mkdtempSync(join(tmpdir(), "bend2rattle-guards-proof-"));
+  const scratch = mkdtempSync(join(tmpdir(), `bend2rattle-${unit.name}-proof-`));
   try {
-    for (const file of INPUTS) {
-      const bytes = inputs[file];
+    for (const [file, bytes] of inputs) {
       for (const line of bytes.toString().split("\n")) {
         if (!/^\s*import\b/.test(line)) continue;
         if (/^import Base\s*(?:#.*)?$/.test(line)) continue;
         const local = /^import (\.\/\S+\.bend) as [A-Za-z_]\w*\s*(?:#.*)?$/.exec(line);
-        if (!local || !INPUTS.some((input) => resolve(scratch, input) === resolve(scratch, dirname(file), local[1]!))) {
+        if (!local || ![...inputs.keys()].some((input) => resolve(scratch, input) === resolve(scratch, dirname(file), local[1]!))) {
           throw new Error(`Nonlocal or foreign Bend import in ${file}: ${line}`);
         }
       }
@@ -74,7 +77,7 @@ export async function verifyGuardsProof(
       }
     }
     const allowed: Record<string, true> = Object.fromEntries(
-      [...INPUTS.map((file) => join(scratch, file)), join(compilerDir, "bend2/base.bend")]
+      [...[...inputs.keys()].map((file) => join(scratch, file)), join(compilerDir, "bend2/base.bend")]
         .map((file) => [realpathSync(file), true]),
     );
     if (seen.size !== Object.keys(allowed).length || [...seen.keys()].some((file) => !Object.hasOwn(allowed, file))) {
@@ -94,51 +97,67 @@ export async function verifyGuardsProof(
   }
 }
 
-async function generate(write: boolean): Promise<void> {
-  const { result, inputs, lockVersion, lockRevision, lockSha256, compilerDir } = await verifyGuardsProof();
-  const scratch = mkdtempSync(join(tmpdir(), "bend2rattle-guards-emit-"));
+/** The JavaScript that the pinned Bend emits for this text of a kernel. It reads no laws. */
+export async function emitKernel(unit: Unit, text: Buffer | string): Promise<string> {
+  const { compilerDir } = resolveCompilerCache(defaultLock);
+  const scratch = mkdtempSync(join(tmpdir(), `bend2rattle-${unit.name}-emit-`));
   try {
-    writeFileSync(join(scratch, PASS), inputs[PASS]);
+    const file = join(scratch, unit.pass);
+    writeFileSync(file, text);
     const compiler: unknown = await import(pathToFileURL(join(compilerDir, "bend2/main.ts")).href);
     if (!compiler || typeof compiler !== "object" || !("load" in compiler) || typeof compiler.load !== "function") {
       throw new Error("Bend compiler does not export load");
     }
-    const module: unknown = await compiler.load(pathToFileURL(join(scratch, PASS)).href, {}, () => {
-      throw new Error("Bend compiler unexpectedly delegated the guard pass import");
+    const module: unknown = await compiler.load(pathToFileURL(file).href, {}, () => {
+      throw new Error("Bend compiler unexpectedly delegated the kernel import");
     });
     if (!module || typeof module !== "object" || !("source" in module) || typeof module.source !== "string") {
       throw new Error("Bend compiler emitted no module source");
     }
-    const hashes = INPUTS.map((file) => ` * ${file}: ${sha256Hex(inputs[file])}`).join("\n");
-    const license = readFileSync(join(compilerDir, "LICENSE"), "utf8");
-    const generated = `/** GENERATED by scripts/build-guards.ts; do not edit.\n * Bend ${lockVersion} (${lockRevision})\n * Compiler lock: ${lockSha256}\n${hashes}\n * Pass source: src/guards/preconditions.bend; JavaScript runtime emitted by Bend.\n */\n/* Bend compiler runtime license (Apache-2.0):\n${license.replaceAll("*/", "* /")}\n */\n${module.source}`;
-    for (const file of INPUTS) {
-      if (!readFileSync(join(GUARDS_DIR, file)).equals(inputs[file])) {
-        throw new Error(`Bend input changed during generation: ${file}`);
-      }
-    }
-    if (sha256Hex(readFileSync(defaultLock)) !== lockSha256) {
-      throw new Error("Compiler pin changed during generation");
-    }
-    const target = join(GUARDS_DIR, GENERATED);
-    if (write) {
-      const temporary = `${target}.${process.pid}.tmp`;
-      try {
-        writeFileSync(temporary, generated, { mode: 0o644 });
-        renameSync(temporary, target);
-      } finally {
-        rmSync(temporary, { force: true });
-      }
-    } else if (!existsSync(target) || readFileSync(target, "utf8") !== generated) {
-      throw new Error(`${GENERATED} is missing or stale; run bun scripts/build-guards.ts --write`);
-    }
-    console.log(
-      `GUARDS_BUILD bend=${lockVersion} defs=${result.defs} hols=${result.hols} unsafe=0 files=${result.files} status=${write ? "written" : "byte-identical"}`,
-    );
+    return module.source;
   } finally {
     if (!scratch.startsWith(resolve(tmpdir()) + sep)) throw new Error("Unsafe Bend scratch cleanup path");
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** Prove a kernel, then give the text of the module that belongs next to it. */
+export async function renderKernel(unit: Unit): Promise<{ text: string; summary: string }> {
+  const { result, inputs, lockVersion, lockRevision, lockSha256, compilerDir } = await verifyGuardsProof({}, unit);
+  const kernel = inputs.get(unit.pass);
+  if (!kernel) throw new Error(`No source for ${unit.pass}`);
+  const source = await emitKernel(unit, kernel);
+  const hashes = [...inputs].map(([file, bytes]) => ` * ${file}: ${sha256Hex(bytes)}`).join("\n");
+  const license = readFileSync(join(compilerDir, "LICENSE"), "utf8");
+  for (const [file, bytes] of inputs) {
+    if (!readFileSync(join(unitDir(unit), file)).equals(bytes)) {
+      throw new Error(`Bend input changed during generation: ${file}`);
+    }
+  }
+  if (sha256Hex(readFileSync(defaultLock)) !== lockSha256) {
+    throw new Error("Compiler pin changed during generation");
+  }
+  return {
+    text: `/** GENERATED by scripts/build-guards.ts; do not edit.\n * Bend ${lockVersion} (${lockRevision})\n * Compiler lock: ${lockSha256}\n${hashes}\n * Pass source: src/${unit.name}/${unit.pass}; JavaScript runtime emitted by Bend.\n */\n/* Bend compiler runtime license (Apache-2.0):\n${license.replaceAll("*/", "* /")}\n */\n${source}`,
+    summary: `${unit.name.toUpperCase()}_BUILD bend=${lockVersion} defs=${result.defs} hols=${result.hols} unsafe=0 files=${result.files}`,
+  };
+}
+
+async function generate(unit: Unit, write: boolean): Promise<void> {
+  const { text, summary } = await renderKernel(unit);
+  const target = join(unitDir(unit), unit.generated);
+  if (write) {
+    const temporary = `${target}.${process.pid}.tmp`;
+    try {
+      writeFileSync(temporary, text, { mode: 0o644 });
+      renameSync(temporary, target);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  } else if (!existsSync(target) || readFileSync(target, "utf8") !== text) {
+    throw new Error(`${unit.generated} is missing or stale; run bun scripts/build-guards.ts --write`);
+  }
+  console.log(`${summary} status=${write ? "written" : "byte-identical"}`);
 }
 
 async function main(): Promise<void> {
@@ -146,7 +165,7 @@ async function main(): Promise<void> {
   if (args.length !== 1 || !["--write", "--check"].includes(args[0]!)) {
     throw new Error("usage: bun scripts/build-guards.ts --write | --check");
   }
-  await generate(args[0] === "--write");
+  for (const unit of [GUARDS, RETENTION]) await generate(unit, args[0] === "--write");
 }
 
 if (import.meta.main) {

@@ -1,0 +1,77 @@
+{
+  "format": "b2r-mutations-v1",
+  "mutations": [
+    {
+      "name": "trust binary placeholder",
+      "find": "case True{}: True{}",
+      "replace": "case True{}: False{}",
+      "expect": {
+        "law": "marker_keeps_edits"
+      }
+    },
+    {
+      "name": "drop modified outputs",
+      "find": "Bool.not(same)",
+      "replace": "False{}",
+      "expect": {
+        "law": "changed_bytes_stay"
+      }
+    },
+    {
+      "name": "keep all new outputs",
+      "find": "Bool.not(same)",
+      "replace": "True{}",
+      "expect": {
+        "law": "matching_bytes_may_change"
+      }
+    },
+    {
+      "name": "retain known old paths",
+      "find": "case True{}: False{}",
+      "replace": "case True{}: True{}",
+      "expect": {
+        "law": "old_text_still_retires"
+      }
+    },
+    {
+      "name": "remove input files",
+      "find": "Bool.or(input, keep(marker, legacy, same))",
+      "replace": "keep(marker, legacy, same)",
+      "expect": {
+        "law": "inputs_stay"
+      }
+    },
+    {
+      "name": "keep all stale files",
+      "find": "Bool.or(input, keep(marker, legacy, same))",
+      "replace": "True{}",
+      "expect": {
+        "law": "stale_files_follow_the_record"
+      }
+    },
+    {
+      "name": "refuse equal bytes",
+      "find": "Bool.not(equal)",
+      "replace": "True{}",
+      "expect": {
+        "law": "equal_bytes_never_refuse"
+      }
+    },
+    {
+      "name": "take over unrecorded files",
+      "find": "Bool.not(recorded)",
+      "replace": "False{}",
+      "expect": {
+        "law": "unrecorded_files_stay"
+      }
+    },
+    {
+      "name": "ask about edits only before removal",
+      "find": "keep_stale(input, marker, legacy, same)))",
+      "replace": "False{}))",
+      "expect": {
+        "law": "replacing_follows_removing"
+      }
+    }
+  ]
+}

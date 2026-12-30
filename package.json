@@ -48,7 +48,7 @@
     "bench:abi": "bun scripts/bench-abi.ts",
     "bench:cpu": "bun scripts/bench-cpu.ts",
     "verify:cpu": "bash scripts/check-cpu.sh",
-    "verify:wasm": "bun test ./scripts/wasm.test.ts ./scripts/receipt_wasm.test.ts ./scripts/verify_assurance.test.ts ./src/verify_compare.test.ts ./src/python.test.ts ./src/python_f32.test.ts ./src/verify_mutations.test.ts ./checker/policy/base_unsafe.test.ts ./scripts/wasm_scalar.test.ts ./scripts/wasm_batch.test.ts ./scripts/wasm_auto.test.ts ./scripts/cpu.test.ts && bun scripts/bench-abi.ts --rows 64 --warmups 1 --samples 1 && bun scripts/differential.ts --wasm",
+    "verify:wasm": "bun test ./scripts/wasm.test.ts ./scripts/receipt_wasm.test.ts ./scripts/verify_assurance.test.ts ./src/verify_compare.test.ts ./src/python.test.ts ./src/python_f32.test.ts ./src/verify_mutations.test.ts ./checker/policy/base_unsafe.test.ts ./src/retention.test.ts ./scripts/wasm_scalar.test.ts ./scripts/wasm_batch.test.ts ./scripts/wasm_auto.test.ts ./scripts/cpu.test.ts && bun scripts/bench-abi.ts --rows 64 --warmups 1 --samples 1 && bun scripts/differential.ts --wasm",
     "verify:python": "bun test ./scripts/python_differential.test.ts --timeout 45000 && bun scripts/differential.ts --python",
     "verify:gpu": "bun test ./scripts/gpu-host.test.ts ./scripts/gpu.test.ts --timeout 60000 && bun scripts/differential.ts --gpu",
     "verify": "bash scripts/verify.sh"

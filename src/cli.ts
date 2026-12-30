@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// not Bend: b2r command dispatch and output staging.
+// not Bend: b2r's command line. It hands the emitted files to src/out.ts, which asks Bend what may change.
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -7,7 +7,7 @@ import { emitRattleCrate } from "./emit_rattle.ts";
 import { pythonModule, pythonPath } from "./python.ts";
 import { extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
-import { commitOutputFiles, type KeptFile, type OutputFile, withGeneratedFiles } from "./out.ts";
+import { commitOutputFiles, type KeptFile, type OutputFile, recordedWasm, WASM_PATH, withGeneratedFiles } from "./out.ts";
 import { configure, handleInterrupts, interrupted } from "./parallel.ts";
 import { readProcess } from "./read_process.ts";
 import { formatProveResult, parseProveArgs, proveCrate } from "./prove.ts";
@@ -223,13 +223,13 @@ async function translate(args: CliArgs) {
     ...(back?.files ?? []),
     ...(wasm?.files ?? []),
   ];
-  const files = withGeneratedFiles(rawFiles, Boolean(wasm));
   const outDir = resolve(args.out);
+  // --check needs no rustc. A build does, and the manifest records what that rustc made.
+  if (wasm && !args.check) rawFiles.push({ relPath: WASM_PATH, content: await compileWasm(wasm) });
+  const files = withGeneratedFiles(rawFiles, wasm && args.check ? recordedWasm(outDir) : undefined);
   let kept: KeptFile[] = [];
   const comparedFiles = args.check ? compareGeneratedFiles(outDir, files) : undefined;
   if (!args.check) {
-    // Another rustc gives other bytes, so --check leaves these out.
-    if (wasm) files.push({ relPath: "wasm/index.wasm", content: await compileWasm(wasm) });
     const inputs = [args.kernel, args.laws, args.proof, args.wire].filter((p): p is string => Boolean(p));
     ({ kept } = commitOutputFiles(outDir, files, inputs));
   }

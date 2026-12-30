@@ -14,7 +14,7 @@ The translator, the command line and the evidence reports. The path of a program
 - An emitter must not change an answer to make a target easier. `Nat` bounds, `U32` wrapping, NaN and evaluation order have to match Bend; `docs/structural.md` lists where targets may differ.
 - `verify.ts` takes nothing from a crate that the user supplies: no proofs, expected files or checksums. It emits afresh, and checks the inputs again at the end.
 - `reuse.ts` decides when old evidence may stand in for a run. A new input that can change a result (a tool, a flag, a file) belongs in its fingerprint, or a stale receipt passes. `--release` bypasses the cache.
-- `out.ts` owns the output directory: staged writes, the manifest, and files that the user changed, which it keeps. Do not write there directly.
+- `out.ts` owns the output directory: staged writes and the manifest. Do not write there directly. `retention/kernel.bend` decides what a build may replace or remove; after a change there run `bun scripts/build-guards.ts --write`.
 - `wasm-*.js` and `gpu-host.js` are copied into the user's crate and run in a browser. They cannot import from `src/`.
 - `runtime.bend` and `guards/preconditions.bend` are Bend sources of truth. After a change to the second run `bun scripts/build-guards.ts --write`, then `bun scripts/guards-verify.ts`.
 - `src/` may import `checker/`, but not `checker/core/`, `scripts/` or `examples/`, and not a test. The last three are not in the package. Tests are free. `checker/import_boundary.test.ts` checks this.

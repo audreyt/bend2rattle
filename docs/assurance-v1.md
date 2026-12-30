@@ -30,7 +30,7 @@ answer different questions:
 | --- | --- |
 | `version`, `locks` | Producer version and SHA-256 of the Bend and AnTT lockfiles. |
 | `reuse` | Absent on fresh runs. A hit in an explicitly trusted local cache adds `{ "reused": true, "verifiedAt": "<original UTC timestamp>", "key": "<SHA-256>" }`. This is prior evidence, not a fresh proof. Reject this field when a fresh run is required. |
-| `translation` | Kernel label and crate name, the Bend input graph (`bendInputs`), explicit kernel and optional laws identities (`sourceInputs`), and the hashes of generated files that matched a fresh translation (`files`). The latter does not contain `wasm/index.wasm`. |
+| `translation` | Kernel label and crate name, the Bend input graph (`bendInputs`), explicit kernel and optional laws identities (`sourceInputs`), and the hashes of generated files that matched a fresh translation (`files`). The latter does not contain `wasm/index.wasm`. With Wasm, the manifest has the digest of that file, so the hash of `bend2rattle.manifest.json` depends on `rustc` since 0.8.0. |
 | `requireCore`, `readBack`, `omittedGenerics` | Policy, equation counts, function/law attribution (`core` or `reader`), fallback and expansion records, and templates not instantiated. |
 | `sourceProof`, `antt`, `coverage` | Bend source-proof status, standalone AnTT results and trust, and one row per Bend law. A coverage row identifies a generated proof or an explicit client binding; do not add the separate client theorem count to measure law coverage. |
 | `clients`, `clientsManifestSha256` | Listed modules, their file hashes and declaration inventories, plus the hash of the exact `clients.json` bytes. Without `--clients` these are `[]` and `null`. |
