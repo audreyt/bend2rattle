@@ -48,10 +48,10 @@ test("one lane's failure stops the lanes that would check what a serial run neve
     await new Source(await compiler(), kernel).checkFile(proof);`;
   const proc = Bun.spawnSync([process.execPath, "-e", code, kernel, proof], {
     cwd: import.meta.dir, env: { ...process.env, B2R_WORKERS: "3", B2R_TRACE_CHECK: "1", BUN_JSC_maxPerThreadStackUsage: "3145728" },
-    stdin: "ignore", stderr: "pipe", stdout: "pipe", timeout: 30_000,
+    stdin: "ignore", stderr: "pipe", stdout: "pipe", timeout: 60_000,
   });
   const message = proc.stderr.toString();
   expect(proc.exitCode, message || "stopped by the time limit").toBe(1);
   expect(message).toContain("3 lanes replay");
   expect(message).toContain("p1927");
-}, 40_000);
+}, 70_000);

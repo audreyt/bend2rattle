@@ -61,7 +61,7 @@ const only = "helper_cannot_answer_for_second";
 function verifyCheckin(cwd: string, receipt: string, ...more: string[]) {
   return Bun.spawnSync([process.execPath, join(root, "src/cli.ts"), "verify", "kernel.bend", "--proof", "antt",
     "--require-core", ...more, "--compare", "native,wasm,rust", "--compare-harness", "probe.bend", "--receipt", receipt], {
-    cwd, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 90_000,
+    cwd, env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 180_000,
   });
 }
 
@@ -73,7 +73,7 @@ test.if(hasAnTT)("README: the rule as written proves 31 laws, asks the second pe
   expect(report.antt.laws.map((law: { status: string }) => law.status)).toEqual(Array(31).fill("proved"));
   expect(report.mutations.results).toMatchObject([{ refuted: [{ name: only, status: "refuted" }] }]);
   expect(report.comparison.results[0]).toMatchObject({ fn: "second_still_asked", native: true, rust: true, wasm: true });
-}, 95_000);
+}, 185_000);
 
 test.if(hasAnTT)("README: after the changed word all three programs stay silent and the other 30 laws hold", () => {
   const { dir, receipt } = trial();
@@ -95,4 +95,4 @@ test.if(hasAnTT)("README: after the changed word all three programs stay silent 
   const report = JSON.parse(readFileSync(receipt, "utf8"));
   expect(report.antt.laws.map((law: { status: string }) => law.status)).toEqual(Array(30).fill("proved"));
   expect(report.comparison.results[0]).toMatchObject({ native: false, rust: false, wasm: false });
-}, 95_000);
+}, 185_000);

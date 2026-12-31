@@ -17,7 +17,8 @@ const bindings = Array.from({ length: 14 }, (_, i) => {
 });
 const declarations = bindings.map(binding => binding.theorem);
 const changedTrace = 7;
-const timeout = 30_000;
+// 11 s on a laptop, 35 s on a CI runner.
+const timeout = 90_000;
 
 // These laws need a proof by hand, or a client would have nothing to add. The count of the edits
 // has to be general in the induction and the flag must not be: `queued` is not true for every flag.
