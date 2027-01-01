@@ -1,0 +1,8 @@
+[
+  {"fn":"width","args":[101],"expected":7},
+  {"fn":"width","args":[82],"expected":1},
+  {"fn":"width","args":[85],"expected":0},
+  {"fn":"width","args":[241],"expected":0},
+  {"fn":"width","args":[244],"expected":0},
+  {"fn":"width","args":[255],"expected":0}
+]

@@ -1,0 +1,8 @@
+{"format":"b2r-mutations-v1","mutations":[
+  {"name":"enter push data","find":"op, 94n","replace":"op, 95n","expect":{"law":"push_data"}},
+  {"name":"ban memory stores","find":"op, 82n","replace":"op, 81n","expect":{"law":"allow_store_memory"}},
+  {"name":"permit sstore","find":"op, 82n","replace":"op, 85n","expect":{"law":"no_storage"}},
+  {"name":"permit call","find":"op, 243n","replace":"op, 241n","expect":{"law":"no_call"}},
+  {"name":"permit delegatecall","find":"op, 243n","replace":"op, 244n","expect":{"law":"no_delegate"}},
+  {"name":"permit selfdestruct","find":"op, 253n","replace":"op, 255n","expect":{"law":"no_destruction"}}
+]}

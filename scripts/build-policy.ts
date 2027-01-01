@@ -152,6 +152,7 @@ async function main(): Promise<void> {
   await generate(write, "src/policy/targets", "targets.bend", "targets.mjs");
   await generate(write, "src/policy/cpu", "kernel.bend", "policy.mjs");
   await generate(write, "scripts/boundary", "boundary.bend", "boundary.mjs");
+  await generate(write, "src/policy/evm", "opcodes.bend", "opcodes.mjs");
 }
 
 if (import.meta.main) {

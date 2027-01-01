@@ -130,6 +130,13 @@ For many independent rows, use `create_pool()` in Python or `createAutoPool()`
 in JavaScript/Wasm. Both also split selected single calls at an explicit Bend
 parallel binding. See [the CPU pool examples](docs/cpu.md).
 
+## EVM: pure quotes (experimental)
+
+`b2r --structural --evm --kernel kernel.bend --out out` writes creation and
+runtime bytecode to `out/evm/kernel.json`. No Solidity or Yul step. These
+are nonpayable, stateless functions, not a vault. See [raw words, checks and
+the pooled staking example](docs/evm.md).
+
 ## Your own rule
 
 Put the program in `kernel.bend`. A `+` lets a value be used more than once.
