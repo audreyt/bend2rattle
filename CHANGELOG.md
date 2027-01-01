@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1 (2027-01-01)
+
+* Read-back no longer rejects a valid `Bool.pick` just because its condition
+  is `False{}`. A false condition selects the second branch. A guard that
+  returns false for a valid input still fails the check.
+
 ## 0.8.0 (2026-12-31)
 
 * [CPU pools](docs/cpu.md): generate Python column batches and lazy process

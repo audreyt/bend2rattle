@@ -19,6 +19,10 @@ function saysFalse(t: Tree): boolean {
     case "El": return t.arms.some((a) => saysFalse(a.body));
     case "Ap":
     case "ApNl": {
+      // Mirror cond_branch for proof scheduling. Bend independently checks
+      // the resulting list in file_rules_out, including both answers.
+      const prefix = peelPa(t.f);
+      if (prefix.k !== "Ap" && prefix.k !== "ApNl") return false;
       let head: Tree = t;
       while (head.k === "Ap" || head.k === "ApNl" || head.k === "Pa") head = head.k === "Pa" ? head.t : head.f;
       return head.k === "Nm" && head.s === "cond" && (saysFalse(t.f) || saysFalse(t.x));

@@ -50,7 +50,7 @@ your test cases and compare the answers with native Bend.
 You need [Bun](https://bun.sh) 1.4.4 or later.
 
 ```sh
-bun install -g bend2rattle@0.8.0
+bun install -g bend2rattle@0.8.1
 b2r setup
 b2r demo
 ```
@@ -66,7 +66,7 @@ AnTT, the separate program that proves laws. That takes about eight minutes
 the first time.
 
 ```sh
-git clone --branch v0.8.0 https://github.com/audreyt/bend2rattle
+git clone --branch v0.8.1 https://github.com/audreyt/bend2rattle
 cd bend2rattle/examples/checkin
 b2r setup --antt
 rustup target add wasm32-unknown-unknown
@@ -280,7 +280,7 @@ AI agents wrote most of this project, directed by
 is right for every program. That is why [`checker/`](checker) reads each
 translation back without using the translator's code.
 
-With `--require-core` you trust the **3,331-line Bend core**, a table of names
+With `--require-core` you trust the **3,338-line Bend core**, a table of names
 written for each program, 1,326 lines of TypeScript with all that they import
 and Bend's own checker. [The details](docs/roundtrip.md#what-is-trusted-now)
 explain each part, and `bun scripts/trusted-lines.ts` lists the files. For

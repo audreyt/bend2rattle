@@ -1,3 +1,4 @@
+// not Bend: load the compiler, feed generated fixtures to the Bend guard laws and check the read-back result.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -698,6 +699,27 @@ def add(a: Nat, b: Nat) -> Nat:
       const changed = spec.replace(/add_fits a b = .*/, `add_fits a b = ${body}`);
       expect(changed, label).not.toBe(spec);
       await bendSays(kernel, changed, fns, ["add_fits"], false, []);
+    }
+  });
+}, 120_000);
+
+test("a false condition is data, a false guard result still rules out an input", async () => {
+  const source = `def first_time(precise: Bool, ms: Nat, sec: Nat) -> Nat:
+  Bool.pick(Nat, False{}, ms, Nat.add(Nat.mul(sec, 1000n), 999n))
+`;
+  await withCrate(source, async (crate, kernel, spec) => {
+    const vars = ["first_time"], required = ["first_time_fits"];
+    const fits = /^first_time_fits precise ms sec = (.*)$/m.exec(spec)![1]!;
+    expect(fits).toStartWith("(cond (false) (true) ");
+    await bendSays(kernel, spec, vars, required, true, []);
+    const report = await checkSpecCore(engine, kernel, crate);
+    expect(report.errors).toEqual([]);
+    expect(report.fallback).toEqual([]);
+    for (const [test, yes, no] of [["false", "true", "false"], ["true", "false", "true"], ["precise", "true", "false"]]) {
+      const changed = spec.replace(fits, `(cond (${test}) (${yes}) (${no}))`);
+      await bendSays(kernel, changed, vars, required, true, required);
+      writeFileSync(join(crate, "specs/Lib.antt"), changed);
+      expect((await checkSpecCore(engine, kernel, crate)).errors.length).toBeGreaterThan(0);
     }
   });
 }, 120_000);

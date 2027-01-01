@@ -373,6 +373,13 @@ def guards_ok(+sf: SpecFile, functions: List<&2, String>, required: List<&2, Str
   Bool.and(no_dups(guard_owners(guards)), Bool.and(all_str_in(required, guards), all_guards_ok(guards, sf, guards)))
 
 # --- A guard may be false only where the types leave no input ---
+# In (cond test yes no), test is data, never a guard answer. Only the
+# applications after (cond test) introduce a possibly rejecting branch.
+def cond_branch(f: T) -> Bool:
+  match f:
+    case Ap{prefix, _}: String.eq(head(prefix), "cond")
+    case _: False{}
+
 # no_false gives such an answer no value. For each guard that rules_out names, the proof file
 # shows that it still has one for the inputs of the original function.
 
@@ -384,8 +391,8 @@ def no_false(t: T) -> T:
     case Le{v, ty, x, u}: Le{v, ty, x, no_false(u)}
     case El{x, arms}: El{x, no_false(arms)}
     case Ar{c, vs, u, n}: Ar{c, vs, no_false(u), no_false(n)}
-    case Ap{+f, +x}: pick_t(String.eq(head(flat(f)), "cond"), _ => Ap{no_false(f), no_false(x)}, _ => Ap{f, x})
-    case ApNl{+f, +x}: pick_t(String.eq(head(flat(f)), "cond"), _ => ApNl{no_false(f), no_false(x)}, _ => ApNl{f, x})
+    case Ap{+f, +x}: pick_t(cond_branch(flat(f)), _ => Ap{no_false(f), no_false(x)}, _ => Ap{f, x})
+    case ApNl{+f, +x}: pick_t(cond_branch(flat(f)), _ => ApNl{no_false(f), no_false(x)}, _ => ApNl{f, x})
     case u: u
 def no_false_eqs(es: List<&2, Eq>) -> List<&2, Eq>:
   match es:
