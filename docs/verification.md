@@ -341,6 +341,26 @@ different lengths. No row went unchecked. The earlier 21,237-row baseline at 9fd
 modules: 184 passed, three differed on 24 character conversions, and the
 other 419 entry points had no Python module.
 
+**0.9.0 (2027-01-02).** The checks ran on Linux arm64 and, in CI, on x86-64
+Linux. We did not run Rattle, the full read-back survey, Pocket Polis, phones,
+Windows 11 or a real GPU for this release.
+
+* `verify:local` passed with 739 source and example tests, 653 checker tests
+  and 34 tests of `scripts/`. CI has neither Anvil nor eth-rattle and skips the
+  two tests that need them, so only the arm64 run executed EVM bytecode.
+* `verify:wasm` passed 146 tests and compared 25,466 answers from 794 probes.
+  `verify:python` compared 606 of 606 callable functions. In CI, `verify:gpu`
+  passed 67 tests and compared 210 answers, `verify:lean` passed all 36
+  required cases and `verify:cpu` passed. None of them found a difference.
+* The escrow example has 8 proved laws, 8 refused changes and 45 answers that
+  agree in native Bend, WebAssembly and Rust. The opcode policy has 13, 12
+  and 19. On Anvil 1.7.1, 1,500 pseudorandom calls of the escrow contract agree
+  with Bend's JavaScript. [EVM](evm.md#evidence-for-a-contract-with-state) says
+  what else was tried and what was not.
+* Rattle: version 0.8.1 and this one write the same bytes for all 794 generated
+  libraries, so there was nothing new to prove. Rattle doesn't see the EVM
+  output.
+
 **0.8.0 (2026-12-31).** The checks ran on Linux arm64, except for Rattle and
 WebGPU, which ran on x86-64 Linux. We did not test phones, Windows 11 or a
 real GPU for this release.

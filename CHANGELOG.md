@@ -1,16 +1,19 @@
 # Changelog
 
-## Unreleased (PENDING)
+## 0.9.0 (2027-01-02)
+
+EVM bytecode, as an experiment. **Not for real money**: the laws are about the
+Bend rule, nothing proves that the bytecode follows it, and nobody outside has
+audited the translator. The Rattle output has not changed: for all 794 libraries
+in our tests it is byte for byte that of 0.8.1.
 
 * `--structural --evm` writes creation and runtime bytecode for pure `Nat` and
   `Bool` functions, one nonpayable contract for each, with no Solidity or Yul
-  step. Experimental: the laws are about the Bend source, the emitter is not
-  proved and nobody outside has audited it. It has no storage, calls or
-  ownership, so it is not a place for money. See [EVM](docs/evm.md).
+  step. It has no storage, calls or ownership. See [EVM](docs/evm.md).
 * `--evm-state` writes one contract from a function named `step`. It keeps
-  fields between calls and pays only the people named at creation. Also
-  experimental, so the contract refuses every chain but the local test chain
-  31337. The new [escrow example](examples/escrow/kernel.bend) has eight laws.
+  fields between calls and pays only the people named at creation. The
+  contract refuses every chain but the local test chain 31337. The new
+  [escrow example](examples/escrow/kernel.bend) has eight laws.
 * The EVM artifact names the memory that each runtime uses, and emission
   refuses a runtime that touches more. This matters only to somebody who
   inlines a body in a larger program.

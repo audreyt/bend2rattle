@@ -52,7 +52,7 @@ your test cases and compare the answers with native Bend.
 You need [Bun](https://bun.sh) 1.4.4 or later.
 
 ```sh
-bun install -g bend2rattle@0.8.1
+bun install -g bend2rattle@0.9.0
 b2r setup
 b2r demo
 ```
@@ -68,7 +68,7 @@ AnTT, the separate program that proves laws. That takes about eight minutes
 the first time.
 
 ```sh
-git clone --branch v0.8.1 https://github.com/audreyt/bend2rattle
+git clone --branch v0.9.0 https://github.com/audreyt/bend2rattle
 cd bend2rattle/examples/checkin
 b2r setup --antt
 rustup target add wasm32-unknown-unknown
