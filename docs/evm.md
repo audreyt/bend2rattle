@@ -1,11 +1,99 @@
 # Direct EVM emission
 
-`--evm` lowers b2r's structural IR directly to bytecode. **Experimental: no outside
-audit, and no proof of the emitter.** It writes **one pure
-contract per entry**, not a validator, pooled account, token or withdrawal
-address. Do not send assets to these contracts. They cannot send them back.
+`b2r` lowers its structural IR directly to bytecode. **Experimental: no outside
+audit, and no proof of the emitter.** Do not send real assets to any of these
+contracts.
 
-## Reproduce a quote
+| Option | What it writes | Where it runs |
+| --- | --- | --- |
+| `--evm-state` | One contract from your `step` function. It keeps fields between calls, takes money and pays the people named at creation | Only on chain 31337, the local test chain of Anvil and Hardhat |
+| `--evm` | One pure contract for each function. No state, and it refuses money | Any chain |
+
+## A contract with state
+
+The [escrow example](../examples/escrow/kernel.bend) is for two people. A buyer
+locks a payment for a seller (action 1). The buyer may release it (2). The
+seller may return it (3) at any time, and from the deadline on anybody may.
+
+```sh
+d=examples/escrow
+bun src/cli.ts --structural --read-back --require-core --evm-state \
+  --kernel "$d/kernel.bend" --laws "$d/LAWS.bend" --proof "$d/PROOF.bend" --out out/escrow
+```
+
+`--evm-state` needs all of these options. It refuses a kernel whose laws are not
+proved or whose translation does not read back in the core.
+
+### Write your own
+
+Name a function `step` and give its parameters in this order:
+
+```text
+step(PERSON: Bool..., now: Nat, value: Nat, INPUT: Nat..., FIELD: Nat...) -> Step
+Step{ok: Bool, to_PERSON: Nat..., FIELD: Nat...}
+```
+
+| Part | In the escrow | On the chain |
+| --- | --- | --- |
+| People, 1 to 8 | `buyer`, `seller` | True for the person who sent this call |
+| `now`, `value` | | Seconds of the block, and the wei that came with the call |
+| Inputs, 1 to 16 | `action`, `until` | One 32-byte word each, in order, with no function selector |
+| Fields, 1 to 64 | `held`, `deadline` | Kept between calls. They start at 0 |
+
+The names are yours, and the record has to repeat those of the people and the
+fields. A different shape is refused. When `ok` is false the call reverts.
+Otherwise the contract stores the new fields and then pays each `to_PERSON` that
+is not zero.
+
+### Create and call
+
+The `b2r-evm-state-v1` artifact in `out/escrow/evm/kernel.json` lists `people`,
+`inputs`, `storage`, `memory`, `init` and `runtime`. To create the contract, send
+`init` followed by one 32-byte word with the address of each person, in order.
+Creation refuses money, a zero address, the same address twice, and missing or
+extra bytes. Whoever creates the contract gets no rights from it. There is no
+owner, upgrade or way to replace a person.
+
+To lock until time 1,800,000,000, the buyer sends the payment with these two
+words:
+
+```text
+0000000000000000000000000000000000000000000000000000000000000001
+000000000000000000000000000000000000000000000000000000006b49d200
+```
+
+There is no function that reads. Slot 0 is the guard against calls from within a
+payment, then come the people, then the fields. Read them with `eth_getStorageAt`.
+
+### What the emitted code is held to
+
+Before it writes the file, `b2r` reads the bytes again with a policy that is
+[written in Bend](../src/policy/evm/opcodes.bend) and has laws of its own:
+
+- No contract creation, delegated call, destruction or log.
+- Every storage write names its slot in the instruction before it, and that slot
+  is the guard or a field. So no write can change who the people are.
+- Every payment reads its target from the slot of a person just before the call.
+
+### What can still go wrong
+
+- The laws are about `step`. The bytes around it, such as reading the sender,
+  storing and paying, are tested and not proved.
+- `never_stuck` says that the rule always allows the return. It does not say that
+  the buyer can take it. If the buyer is a contract that refuses money, each
+  return reverts and the money stays.
+- A payment passes on all remaining gas. The guard stops the receiver from
+  calling this contract again, but not from calling others.
+- Ether can be forced into any contract without a call. `held` does not count
+  it, and nobody can take it out.
+- Every number has to stay below 2^120. An input, sum or product that does not
+  undoes the call.
+- A block's time is chosen by its proposer, within the rules of the chain.
+
+## A pure function
+
+`--evm` writes contracts that are not a validator, pooled account, token or
+withdrawal address.
 
 From this checkout, after setup, with the pinned compiler:
 
@@ -48,7 +136,7 @@ accounts for rewards in transit, authorizes withdrawals, or calls Ethereum
 system contracts. In particular these bytes cannot change an existing
 validator's withdrawal credentials.
 
-## Limits and refusals
+## Limits and refusals of `--evm`
 
 - `Nat` is restricted to `[0, 2^48)` at input and after every addition and
   multiplication. Even a product later divided down must fit. `Bool` is 0 or
@@ -77,13 +165,46 @@ records were right and the next read failed. Emission refuses a runtime that
 touches a word outside the number it declares. Jump targets are absolute and
 need relocation. b2r has no linker of its own.
 
-## Evidence and trust boundary
+## Evidence for a contract with state
+
+The `never_stuck`, `keeps_money` and six other laws of the escrow are proved by
+AnTT, and by hand in [`PROOF.bend`](../examples/escrow/PROOF.bend). Eight broken
+versions of the rule are each refused by the law that should refuse them. 45
+answers agree in native Bend, WebAssembly and Rust. That run does not touch the
+EVM:
+
+```sh
+bun src/cli.ts verify examples/escrow/kernel.bend --proof antt --require-core \
+  --mutations examples/escrow/mutants --compare native,wasm,rust \
+  --compare-harness examples/escrow/probe.bend --workers 3 --release --receipt out/escrow.json
+```
+
+This one does. It starts [Anvil](https://getfoundry.sh/anvil/overview) (tested
+with 1.7.1) on a loopback port and sends transactions from its test accounts:
+
+```sh
+ANVIL=/path/to/anvil bun test src/evm_state.test.ts
+```
+
+- 1,500 pseudorandom calls by the buyer, the seller and a stranger. Bend's own
+  JavaScript of the same kernel says what should happen. Acceptance, both
+  people's balances, the contract's balance and all slots agree each time.
+- Creation with wrong people, money or length, calls with malformed data, and
+  both on another chain are refused.
+- A person whose contract refuses money: the call is undone with nothing
+  written. A person whose contract calls back during the payment: the inner call
+  fails.
+
+Without `ANVIL` that case is skipped. We did not run it on another EVM, search
+for attacks beyond these, or prove that the bytes equal the rule.
+
+## Evidence for the pure contracts
 
 1. Bend checks the source proof, including `redeem_conserves` in `PROOF.bend`
    for all natural inputs. The AnTT run below independently checks the six
    laws in `LAWS.bend` (one universal seed law and five concrete pricing and
    balance examples), **not** the extra induction in the proof file. A second
-   run checks six concrete opcode laws. Neither run proves the EVM backend.
+   run checks the 13 laws of the opcode policy. Neither run proves the EVM backend.
 
    ```sh
    bun src/cli.ts verify examples/plural-stake/kernel.bend --proof antt \

@@ -4,5 +4,18 @@
   {"fn":"width","args":[85],"expected":0},
   {"fn":"width","args":[241],"expected":0},
   {"fn":"width","args":[244],"expected":0},
-  {"fn":"width","args":[255],"expected":0}
+  {"fn":"width","args":[255],"expected":0},
+  {"fn":"state_width","args":[85],"expected":1},
+  {"fn":"state_width","args":[241],"expected":1},
+  {"fn":"state_width","args":[110],"expected":16},
+  {"fn":"state_width","args":[240],"expected":0},
+  {"fn":"state_width","args":[244],"expected":0},
+  {"fn":"state_width","args":[255],"expected":0},
+  {"fn":"payee","args":[0,2],"expected":false},
+  {"fn":"payee","args":[2,2],"expected":true},
+  {"fn":"payee","args":[3,2],"expected":false},
+  {"fn":"writable","args":[0,2,2],"expected":true},
+  {"fn":"writable","args":[2,2,2],"expected":false},
+  {"fn":"writable","args":[4,2,2],"expected":true},
+  {"fn":"writable","args":[5,2,2],"expected":false}
 ]

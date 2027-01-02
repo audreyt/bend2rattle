@@ -1,8 +1,14 @@
 {"format":"b2r-mutations-v1","mutations":[
-  {"name":"enter push data","find":"op, 94n","replace":"op, 95n","expect":{"law":"push_data"}},
+  {"name":"enter push data","find":"push, Nat.sub(op, 94n)","replace":"push, Nat.sub(op, 95n)","expect":{"law":"push_data"}},
   {"name":"ban memory stores","find":"op, 82n","replace":"op, 81n","expect":{"law":"allow_store_memory"}},
   {"name":"permit sstore","find":"op, 82n","replace":"op, 85n","expect":{"law":"no_storage"}},
   {"name":"permit call","find":"op, 243n","replace":"op, 241n","expect":{"law":"no_call"}},
   {"name":"permit delegatecall","find":"op, 243n","replace":"op, 244n","expect":{"law":"no_delegate"}},
-  {"name":"permit selfdestruct","find":"op, 253n","replace":"op, 255n","expect":{"law":"no_destruction"}}
+  {"name":"permit selfdestruct","find":"op, 253n","replace":"op, 255n","expect":{"law":"no_destruction"}},
+  {"name":"ban sstore with state","find":"op, 85n","replace":"op, 83n","expect":{"law":"state_stores"}},
+  {"name":"permit delegatecall with state","find":"op, 90n","replace":"op, 244n","expect":{"law":"state_no_delegate"}},
+  {"name":"permit create with state","find":"op, 90n), Nat.is_eq(op, 241n)","replace":"op, 240n), Nat.is_eq(op, 241n)","expect":{"law":"state_no_create"}},
+  {"name":"enter wide push data","find":"wide, Nat.sub(op, 94n)","replace":"wide, Nat.sub(op, 95n)","expect":{"law":"state_wide_push"}},
+  {"name":"let a step replace a payee","find":"Nat.is_lt(people, slot)","replace":"Nat.is_le(people, slot)","expect":{"law":"payees_are_fixed"}},
+  {"name":"pay the lock word","find":"Nat.is_gt(slot, 0n)","replace":"Nat.is_ge(slot, 0n)","expect":{"law":"payees_are_fixed"}}
 ]}

@@ -7,10 +7,11 @@ also checks proofs, together with the laws that it must obey.
 
 `b2r` translates both, checks that the translation still says the same, and
 has the laws proved for every input. It also writes the decision as a file
-that your program can load: Python, WebAssembly, WebGPU or Rust. The rest of
-your program stays in the language that it is in.
+that your program can load: Python, WebAssembly, WebGPU or Rust, and, as an
+experiment, EVM bytecode. The rest of your program stays in the language that
+it is in.
 
-[Where it is used](#where-it-is-used) · [Which output to choose](#which-output-to-choose) · [Try it](#try-it) · [What each check tells you](#what-each-check-tells-you) · [Your own rule](#your-own-rule) · [Limits](#limits) · [Release notes](CHANGELOG.md)
+[Where it is used](#where-it-is-used) · [Which output to choose](#which-output-to-choose) · [Try it](#try-it) · [What each check tells you](#what-each-check-tells-you) · [EVM contracts](#evm-contracts-experimental) · [Your own rule](#your-own-rule) · [Limits](#limits) · [Release notes](CHANGELOG.md)
 
 ## Where it is used
 
@@ -36,12 +37,13 @@ from one source, so nobody has to write the rule twice.
 | Rust | The host is a native program | It is also the source of the `.wasm` |
 | [Rattle](docs/BOOTSTRAP.md#rattle-verification) | The machine code itself needs a proof | This is the only output whose compiled program is proved, on x86-64 Linux |
 | [Lean 4](docs/lean.md) | A theorem needs Mathlib | The theorem is about the same definitions |
+| [EVM bytecode](docs/evm.md), experimental | Several people have to rely on the rule and none of them should run it alone | There is no Solidity or Yul step in between. A contract with state works only on a local test chain |
 
 If the JavaScript or native program from Bend already suits you, keep it and
 use `b2r` only to check the rule, as Pocket Polis does.
 
 The laws are proved about the definitions, not about the Python, WebAssembly,
-WebGPU or Rust that runs. For Python, WebAssembly and Rust, `b2r verify` can run
+WebGPU, Rust or EVM bytecode that runs. For Python, WebAssembly and Rust, `b2r verify` can run
 your test cases and compare the answers with native Bend.
 [What each check tells you](#what-each-check-tells-you) has the details.
 
@@ -130,12 +132,51 @@ For many independent rows, use `create_pool()` in Python or `createAutoPool()`
 in JavaScript/Wasm. Both also split selected single calls at an explicit Bend
 parallel binding. See [the CPU pool examples](docs/cpu.md).
 
-## EVM: pure quotes (experimental)
+## EVM contracts (experimental)
 
-`b2r --structural --evm --kernel kernel.bend --out out` writes creation and
-runtime bytecode to `out/evm/kernel.json`. No Solidity or Yul step. These
-are nonpayable, stateless functions, not a vault. See [raw words, checks and
-the pooled staking example](docs/evm.md).
+In [the escrow example](examples/escrow/kernel.bend) a buyer locks a payment
+for a seller. The buyer may release it. The seller may return it at any time,
+and from the deadline on anybody may return it:
+
+<!-- from examples/escrow/kernel.bend -->
+```python
+def may_return(seller: Bool, now: Nat, value: Nat, held: Nat, deadline: Nat) -> Bool:
+  Bool.and(Bool.or(seller, Nat.is_ge(now, deadline)), Bool.and(Nat.is_gt(held, 0n), Nat.is_eq(value, 0n)))
+```
+
+One of its eight laws says that a stranger can then always send all of it back
+to the buyer, so a lost key cannot lock the money in:
+
+<!-- from examples/escrow/LAWS.bend -->
+```python
+law never_stuck:
+  for +late: Nat
+  for +until: Nat
+  for +money: Nat
+  for +deadline: Nat
+  {K.step(False{}, False{}, Nat.add(deadline, late), 0n, 3n, until, 1n+money, deadline) == K.Step{True{}, 1n+money, 0n, 0n, 0n} : K.Step}
+```
+
+This writes the contract to `out/escrow/evm/kernel.json`:
+
+```sh
+d=examples/escrow
+bun src/cli.ts --structural --read-back --require-core --evm-state \
+  --kernel $d/kernel.bend --laws $d/LAWS.bend --proof $d/PROOF.bend --out out/escrow
+```
+
+The contract keeps the last fields of `Step` between calls. It can pay only the
+people who were named when it was created. If the rule says no, or a payment
+fails, the whole call is undone. None of this is special to an escrow: `b2r`
+reads the people, inputs and fields from your own `step` function.
+
+**Do not put real money in it.** The laws are about the Bend rule. Nothing
+proves that the bytecode follows it, and nobody outside has audited the
+translator. The contract therefore refuses to run on any chain but 31337, the
+local test chain of Anvil and Hardhat.
+
+For a rule without state, `b2r --structural --evm` writes one contract for each
+pure function. [EVM](docs/evm.md) explains both, with what was tested.
 
 ## Your own rule
 
@@ -218,6 +259,7 @@ weaker statement or an extra assumption is rejected.
 | Call a kernel from Python 3.9+ | [Python](docs/python.md) |
 | Run many rows on several CPU cores, in Python or JavaScript | [CPU pools](docs/cpu.md) |
 | Use the rule in a web page or on a GPU | [WebAssembly and WebGPU](docs/wasm.md) |
+| Try a rule as a contract on a local test chain | [EVM](docs/evm.md) |
 | Work in Lean 4 or Mathlib | [Prove a law in Lean](docs/lean.md) |
 | Check an existing translation against its source | [Read a receipt](docs/receipt.md) |
 | Read receipts from another program | [The JSON contract](docs/assurance-v1.md) |
@@ -254,6 +296,9 @@ compilers that target Rattle.
   that it can't show to end.
 * **Input and output.** A program in `IO` becomes a list of requests for a
   host to carry out. No proof covers the host.
+* **EVM.** Experimental, and not for real money. In a contract with state a
+  `Nat` stops at 2^120 - 1, in a pure one at 2^48 - 1, and a larger number
+  undoes the call. No recursion, lists, logs or calls to other contracts.
 * **Runtime and speed.** The Wasm and GPU executables are tested, not
   proved. We did not test 0.8.0 on phones. Repeated state updates
   can avoid conversions with `retain`; a single traversal can still be

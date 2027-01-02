@@ -6,35 +6,60 @@ import { Bend2RattleUnsupportedError } from "./unsupported.ts";
 
 export const evmPath = "evm/kernel.json";
 const maxNat = (1n << 48n) - 1n;
+// Amounts in wei do not fit in 48 bits. A product of two of these still fits in a word.
+const maxWei = (1n << 120n) - 1n;
 const limit = 24576; // EIP-170
+// A contract with state refuses to be created or called on any other chain.
+// 31337 is the local test chain of Anvil and Hardhat.
+const testChain = 31337;
 function reject(feature: string): never {
   throw new Bend2RattleUnsupportedError("EVM", feature);
 }
 
 // Walk instructions, not bytes: PUSH data may contain any byte, including 0x5b.
-export function checkRuntime(code: Uint8Array) {
-  if (!code.length || code.length > limit) reject("runtime size outside 1..24576 bytes");
+function* instructions(code: Uint8Array, state: boolean) {
   for (let pc = 0; pc < code.length;) {
-    const width = policy.width(code[pc]!);
+    const op = code[pc]!;
+    const width = state ? policy.state_width(op) : policy.width(op);
     if (!width || pc + width > code.length) reject(`forbidden or truncated instruction at ${pc}`);
+    yield { pc, op, pushed: width > 1 ? code.subarray(pc + 1, pc + width).reduce((n, b) => n * 256 + b, 0) : undefined };
     pc += width;
   }
+}
+
+export function checkRuntime(code: Uint8Array, state = false) {
+  if (!code.length || code.length > limit) reject("runtime size outside 1..24576 bytes");
+  for (const _ of instructions(code, state));
 }
 
 // A contract owns its memory, but somebody may inline a runtime body in a
 // larger one. So name the words it touches, and check the claim on the bytes:
 // every load, store and return takes its offset from the push just before it.
-export function checkMemory(code: Uint8Array, memory: number) {
-  let pushed: number | undefined;
-  for (let pc = 0; pc < code.length;) {
-    const op = code[pc]!;
-    const width = policy.width(op);
-    if (!width || pc + width > code.length) reject(`forbidden or truncated instruction at ${pc}`);
+export function checkMemory(code: Uint8Array, memory: number, state = false) {
+  let offset: number | undefined;
+  for (const { pc, op, pushed } of instructions(code, state)) {
     if (op === 0x51 || op === 0x52 || op === 0xf3) {
-      if (pushed === undefined || pushed + 32 > memory) reject(`memory word at ${pc} outside the declared ${memory} bytes`);
+      if (offset === undefined || offset + 32 > memory) reject(`memory word at ${pc} outside the declared ${memory} bytes`);
     }
-    pushed = op >= 0x60 && op <= 0x65 ? code.subarray(pc + 1, pc + width).reduce((n, b) => n * 256 + b, 0) : undefined;
-    pc += width;
+    offset = pushed;
+  }
+}
+
+// Who gets paid is decided at creation. So every SSTORE names its word just
+// before it, and that word holds no person. Every CALL reads its target from a
+// person's word, just before it: PUSH word, SLOAD, GAS, CALL.
+export function checkStorage(code: Uint8Array, people: number, fields: number) {
+  const seen: { op: number; pushed?: number | undefined }[] = [];
+  for (const { pc, op, pushed } of instructions(code, true)) {
+    if (op === 0x55) {
+      const word = seen.at(-1)?.pushed;
+      if (word === undefined || !policy.writable(word, people, fields)) reject(`storage write at ${pc} outside the lock and the fields`);
+    }
+    if (op === 0xf1) {
+      const [target, read, gas] = seen.slice(-3);
+      if (target?.pushed === undefined || read?.op !== 0x54 || gas?.op !== 0x5a || !policy.payee(target.pushed, people)) reject(`payment at ${pc} to somebody who was not named at creation`);
+    }
+    seen.push({ op, pushed });
   }
 }
 
@@ -59,7 +84,7 @@ class Code {
     if (this.bytes.length > limit) reject("runtime exceeds EIP-170");
   }
   private push(x: number | bigint) {
-    if (x < 0 || x > maxNat) reject("constant outside Nat48");
+    if (x < 0 || x > this.most) reject(`constant above ${this.most}`);
     let hex = x.toString(16);
     if (hex.length % 2) hex = "0" + hex;
     this.op(0x5f + hex.length / 2, ...Buffer.from(hex, "hex"));
@@ -81,14 +106,14 @@ class Code {
       this.op(0x5b);
     };
   }
-  private require() {
+  private orRevert() {
     const ok = this.jump(true);
     this.push(0); this.push(0); this.op(0xfd);
     ok();
   }
-  private bounded(slot: number, max = maxNat) {
+  private bounded(slot: number, max = this.most) {
     this.push(max); this.load(slot); this.op(0x11, 0x15); // !(slot > max)
-    this.require();
+    this.orRevert();
     return slot;
   }
   private branch(cond: number, yes: () => Value, no: () => Value): Value {
@@ -108,8 +133,8 @@ class Code {
     if (op === "Bool.not") { this.load(x); this.op(0x15); return [this.save()]; }
     if (op === "Bool.pick") return this.branch(x, () => args[1]!, () => args[2]!);
     const y = scalar(args[1] ?? []);
-    // Arithmetic takes the top word as the LEFT operand. Inputs are canonical
-    // Nat48, so the largest intermediate product fits in 96 bits before checks.
+    // Arithmetic takes the top word as the LEFT operand. Inputs are at most
+    // 48 or 120 bits, so the largest product fits in a word before the check.
     const binary = (...ops: number[]) => {
       this.load(y); this.load(x); this.op(...ops); return this.save();
     };
@@ -130,11 +155,11 @@ class Code {
         return this.branch(binary(op === "Nat.min" ? 0x10 : 0x11), () => [x], () => [y]);
       // Base's Nat.divmod already handles zero before reaching these primitives.
       case "Nat.div": case "Nat.mod":
-        this.load(y); this.require(); return [binary(op === "Nat.div" ? 0x04 : 0x06)];
+        this.load(y); this.orRevert(); return [binary(op === "Nat.div" ? 0x04 : 0x06)];
       default: return reject(op);
     }
   }
-  constructor(private readonly ir: IrModule) {}
+  constructor(private readonly ir: IrModule, private readonly most = maxNat) {}
   private fields(name: string) {
     const type = this.ir.adtByName.get(name);
     if (!type || type.ctors.length !== 1 || type.handle || type.empty) return reject(`type ${name}`);
@@ -197,8 +222,8 @@ class Code {
     if (fn.recursive) reject(`recursive entry ${fn.shortName}`);
     const inputs = fn.params.map(p => signature(p.type));
     const output = signature(fn.returnType);
-    this.op(0x34, 0x15); this.require(); // nonpayable
-    this.op(0x36); this.push(32 * inputs.length); this.op(0x14); this.require();
+    this.op(0x34, 0x15); this.orRevert(); // nonpayable
+    this.op(0x36); this.push(32 * inputs.length); this.op(0x14); this.orRevert();
     const env = new Map<string, Value>();
     fn.params.forEach((p, i) => {
       this.push(32 * i); this.op(0x35);
@@ -215,12 +240,91 @@ class Code {
     const init = `341561000b5760006000fd5b61${n}61001b60003961${n}6000f3${runtime}`;
     return { name: fn.shortName, inputs, output, memory: this.next, init: `0x${init}`, runtime: `0x${runtime}` };
   }
+  // One call is one step. Bend decides; this carries the answer out or reverts.
+  state(fn: IrDef) {
+    const { people, inputs, fields } = stepShape(fn, fn.returnType.kind === "Adt" ? this.fields(fn.returnType.name).fields : []);
+    const read = (slot: number) => { this.push(slot); this.op(0x54); };
+    const store = (slot: number) => { this.push(slot); this.op(0x55); };
+    const onTestChain = () => { this.op(0x46); this.push(testChain); this.op(0x14); this.orRevert(); };
+    onTestChain();
+    this.op(0x36); this.push(32 * inputs.length); this.op(0x14); this.orRevert();
+    read(0); this.op(0x15); this.orRevert(); // nobody calls back in during a payment
+    this.push(1); store(0);
+    const first = people.length + 2 + inputs.length;
+    const env = new Map<string, Value>();
+    fn.params.forEach((p, i) => {
+      if (i < people.length) { read(i + 1); this.op(0x33, 0x14); }
+      else if (i === people.length) this.op(0x42);
+      else if (i === people.length + 1) this.op(0x34);
+      else if (i < first) { this.push(32 * (i - people.length - 2)); this.op(0x35); }
+      else read(1 + people.length + i - first);
+      env.set(p.rustName, [this.bounded(this.save())]);
+    });
+    const [ok, ...words] = this.expr(fn.body, env);
+    if (ok === undefined || words.length !== people.length + fields.length) reject("step result shape");
+    this.load(ok); this.orRevert();
+    fields.forEach((_, i) => { this.load(words[people.length + i]!); store(1 + people.length + i); });
+    people.forEach((_, i) => {
+      this.load(words[i]!); this.op(0x15);
+      const nothing = this.jump(true);
+      for (let n = 0; n < 4; n++) this.push(0); // no calldata, no answer
+      this.load(words[i]!); read(i + 1); this.op(0x5a, 0xf1); this.orRevert();
+      nothing();
+    });
+    this.push(0); store(0);
+    this.push(0); this.push(0); this.op(0xf3);
+    const code = Buffer.from(this.bytes);
+    const memory = this.next;
+    checkRuntime(code, true);
+    checkMemory(code, memory, true);
+    checkStorage(code, people.length, fields.length);
+    // Creation code. The addresses follow it, one word each: all different, none zero.
+    this.bytes = [];
+    onTestChain(); this.op(0x34, 0x15); this.orRevert();
+    const later = () => { this.op(0x61, 0, 0); return this.bytes.length - 2; };
+    this.op(0x38); const size = later(); this.op(0x14); this.orRevert();
+    this.push(32 * people.length); const names = later(); this.push(0); this.op(0x39);
+    people.forEach((_, i) => {
+      this.load(32 * i); this.orRevert();
+      this.load(32 * i); this.push(160); this.op(0x1c, 0x15); this.orRevert();
+      for (let j = 0; j < i; j++) { this.load(32 * j); this.load(32 * i); this.op(0x14, 0x15); this.orRevert(); }
+      this.load(32 * i); store(i + 1);
+    });
+    this.push(code.length); const body = later(); this.push(0); this.op(0x39);
+    this.push(code.length); this.push(0); this.op(0xf3);
+    const prefix = Buffer.from(this.bytes);
+    prefix.writeUInt16BE(prefix.length, body);
+    prefix.writeUInt16BE(prefix.length + code.length, names);
+    prefix.writeUInt16BE(prefix.length + code.length + 32 * people.length, size);
+    return { name: fn.shortName, chainId: testChain, people, inputs, storage: ["$lock", ...people.map(p => `$${p}`), ...fields], memory,
+      init: `0x${Buffer.concat([prefix, code]).toString("hex")}`, runtime: `0x${code.toString("hex")}` };
+  }
 }
 
-export function evmModule(ir: IrModule, library: ReadonlySet<string>): string {
+// step(people: Bool..., now, value, inputs: Nat..., fields: Nat...) returns a
+// record ok: Bool, to_PERSON: Nat..., fields: Nat... with the same names.
+function stepShape(fn: IrDef, result: readonly { readonly name: string; readonly type: IrType }[]) {
+  const names = (ps: readonly { readonly name: string }[]) => ps.map(p => p.name);
+  const people = names(fn.params.slice(0, fn.params.findIndex(p => p.type.kind !== "Bool")));
+  const fields = names(result.slice(1 + people.length));
+  const inputs = names(fn.params.slice(people.length + 2, fn.params.length - fields.length));
+  const wanted = [...people, "now", "value", ...inputs, ...fields];
+  if (fn.recursive || !people.length || people.length > 8 || !inputs.length || inputs.length > 16 || !fields.length || fields.length > 64
+    || names(fn.params).join() !== wanted.join() || names(result).join() !== ["ok", ...people.map(p => `to_${p}`), ...fields].join()
+    || fn.params.some((p, i) => p.type.kind !== (i < people.length ? "Bool" : "Nat"))
+    || result.some((f, i) => f.type.kind !== (i ? "Nat" : "Bool")))
+    reject("step(PERSON: Bool..., now: Nat, value: Nat, INPUT: Nat..., FIELD: Nat...) has to return a record ok: Bool, to_PERSON: Nat..., FIELD: Nat...");
+  return { people, inputs, fields };
+}
+
+export function evmModule(ir: IrModule, library: ReadonlySet<string>, state = false): string {
   if (!ir.structural || ir.programs?.length || ir.cellStore) reject("requires pure structural IR");
   const entries = ir.defs.filter(d => d.literal === undefined && !library.has(d.fullName));
   if (!entries.length) reject("no runtime definitions");
+  if (state) {
+    const step = entries.find(d => d.shortName === "step") ?? reject("no function named step");
+    return JSON.stringify({ format: "b2r-evm-state-v1", contracts: [new Code(ir, maxWei).state(step)] }, null, 2) + "\n";
+  }
   const contracts = entries.map(fn => new Code(ir).compile(fn));
   return JSON.stringify({ format: "b2r-evm-raw-v1", contracts }, null, 2) + "\n";
 }

@@ -46,7 +46,7 @@ verify checks a fresh private translation, then proves the laws and any named cl
   Defaults: LAWS.bend and cases.json beside the kernel. Run b2r verify --help for details.
 
 receipt compares an existing structural read-back crate with a fresh translation; it writes nothing.
-  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, --wasm, --evm and --python as used.
+  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, --wasm, --evm, --evm-state and --python as used.
   --json                  print one receipt only after all expected text files match byte for byte
   --require-core          refuse any reader function or law; not an AnTT, Rattle or Wasm proof
 
@@ -88,6 +88,7 @@ Translation options:
   --crate-name NAME       lower case, digits and _ (defaults to the --kernel filename)
   --python                also write python/kernel.py for Python 3.9+ (requires --structural)
   --evm                   write evm/kernel.json: pure Nat/Bool bytecode (requires --structural)
+  --evm-state             write one contract that keeps state and pays, for test chain 31337 only
   --wasm                  also write a WebAssembly module for JavaScript; needs rustc
   --check                 write nothing; compare DIR with what would be written
   --version, -h, --help
@@ -108,7 +109,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     lawsSource: args.lawsModule && args.laws ? readFileSync(resolve(args.laws), "utf8") : undefined,
   });
   if (args.python) emitted.files.push({ relPath: pythonPath, content: pythonModule(ir, cpuEntries(bundle, ir)) });
-  if (args.evm) emitted.files.push({ relPath: evmPath, content: evmModule(ir, bundle.libraryNames) });
+  if (args.evm) emitted.files.push({ relPath: evmPath, content: evmModule(ir, bundle.libraryNames, args.evmState) });
   let validation: string | undefined;
   if (args.validateScalars) {
     const digest = bundle.inputHashes[basename(args.kernel)];
@@ -167,6 +168,9 @@ async function translate(args: CliArgs) {
     throw new TypeError("--read-back requires --structural. Add --structural to your command.");
   }
   if (args.python && !args.structural) throw new TypeError("--python requires --structural.");
+  if (args.evmState && !(args.structural && args.readBack && args.requireCore && args.laws && args.proof)) {
+    throw new TypeError("--evm-state requires --structural --read-back --require-core, with --laws and --proof.");
+  }
   if (args.evm && !args.structural) throw new TypeError("--evm requires --structural.");
   if (args.wasm && !args.structural) {
     throw new TypeError("--wasm requires --structural. Add --structural to your command.");

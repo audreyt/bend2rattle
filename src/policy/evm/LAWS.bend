@@ -18,3 +18,28 @@ law no_delegate:
 
 law no_destruction:
   {P.width(255n) == 0n : Nat}
+
+law state_stores:
+  {P.state_width(85n) == 1n : Nat}
+
+law state_pays:
+  {P.state_width(241n) == 1n : Nat}
+
+law state_wide_push:
+  {P.state_width(110n) == 16n : Nat}
+
+law state_no_create:
+  {P.state_width(240n) == 0n : Nat}
+
+law state_no_delegate:
+  {P.state_width(244n) == 0n : Nat}
+
+law state_no_destruction:
+  {P.state_width(255n) == 0n : Nat}
+
+# No instruction that may run can change who gets paid.
+law payees_are_fixed:
+  for +slot: Nat
+  for +people: Nat
+  for +fields: Nat
+  {Bool.and(P.payee(slot, people), P.writable(slot, people, fields)) == False{} : Bool}
