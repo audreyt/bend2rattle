@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+* A type named `Wire`, `Flat`, `Words`, `Shelf` or `Place` keeps its name again.
+  Since 0.3.0 it got a number (`Place2`), so a handwritten `--wire` file that
+  says `kernel::Place` no longer compiled. The WebAssembly glue has types with
+  these names, but outside the kernel module. A constructor named `Flat` is
+  still written `MkFlat`.
+
 ## 0.9.0 (2027-01-02)
 
 EVM bytecode, as an experiment. **Not for real money**: the laws are about the

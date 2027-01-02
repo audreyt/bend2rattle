@@ -48,10 +48,12 @@ const RUST_PRELUDE = [
   "f32", "f64",
   "std", "core", "alloc",
 ];
-const SUPPORT_TYPES = [
-  "Self", "Model", "Infallible", "MaybeNan", "FloatCast",
-  "Wire", "Flat", "Words", "Shelf", "Place",
-];
+// What src/kernel.rt itself imports or writes. The WebAssembly glue has types of
+// its own (Wire, Flat, Words, Shelf, Place), but it stands outside `mod kernel`
+// and always writes `kernel::Place` for a type of the user. Those stay free.
+const SUPPORT_TYPES = ["Self", "Model", "Infallible", "MaybeNan", "FloatCast"];
+// A list that is kept as one vector has this variant next to its own constructors.
+const SUPPORT_CTORS = new Set(["Flat"]);
 const RESERVED_TYPES = new Set([...TYPES, ...RUST_PRELUDE, ...SUPPORT_TYPES, "String"]);
 const ANTT_RESERVED = new Set([...SHARED, ...TYPES, "from", "Result", "Ok", "Err", "Unit"]);
 // Prefixes reserved for names that the translator and its Rust/WGSL/Wasm writers invent.
@@ -247,7 +249,7 @@ export class StructuralNames {
   ctor(type: string, source: string, suffix: string): string {
     const plain = this.ctorBase(source, suffix);
     // Rattle's Model calls the type of the specs Value, next to the constructors.
-    const base = this.specs.taken.has(plain) || plain === "Value" || plain === "String" ? `Mk${plain}` : plain;
+    const base = this.specs.taken.has(plain) || SUPPORT_CTORS.has(plain) || plain === "Value" || plain === "String" ? `Mk${plain}` : plain;
     const name = this.specs.name(`ctor ${type} ${source}`, base, "");
     const local = this.local(source);
     // A prelude escape and a real source constructor can both look like MkFoo.

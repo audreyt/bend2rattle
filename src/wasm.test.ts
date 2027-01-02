@@ -121,7 +121,6 @@ test("renames user types that collide with Rust prelude, primitives, or support 
     "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
     "std", "core", "alloc",
     "Self", "Model", "Infallible", "MaybeNan", "FloatCast",
-    "Wire", "Flat", "Words", "Shelf", "Place",
   ];
   const types = prelude.map((n, i) => `type ${n} is Data:\n  C${i}{x: Nat}\ndef get${i}(p: ${n}) -> Nat:\n  match p:\n    case C${i}{x}: x`).join("\n");
   const { files } = await translate(types);
@@ -129,4 +128,23 @@ test("renames user types that collide with Rust prelude, primitives, or support 
   for (const n of prelude) {
     expect(kernelRs).not.toMatch(new RegExp(`^pub struct ${n} \\{`, "m"));
   }
+});
+
+test("keeps user types named like the glue's own, which stands outside the kernel module", async () => {
+  const names = ["Wire", "Flat", "Words", "Shelf", "Place"];
+  const { files } = await translate(names.map((n, i) =>
+    `type ${n} is Data:\n  Here${i}{}\n  There${i}{x: Nat}\ndef turn${i}(p: ${n}) -> ${n}:\n  p`).join("\n"));
+  const text = (path: string) => files.find((f) => f.relPath === path)!.content;
+  for (const [i, n] of names.entries()) {
+    expect(text("wasm/kernel.rs")).toMatch(new RegExp(`^pub enum ${n} \\{`, "m"));
+    expect(text("wasm/kernel.rs")).toContain(`pub fn turn${i}(p: ${n}) -> ${n}`);
+    expect(text("wasm/lib.rs")).toContain(`impl Wire for kernel::${n} {`);
+  }
+});
+
+test("a constructor named Flat makes room for the variant of a flat list", async () => {
+  const { files } = await translate("type Chain is Data:\n  Stop{}\n  Flat{x: U32, more: Chain}\ndef keep(c: Chain) -> Chain:\n  c");
+  const kernel = files.find((f) => f.relPath === "wasm/kernel.rs")!.content;
+  expect(kernel).toContain("MkFlat(");
+  expect(kernel).not.toMatch(/^    Flat\(u32/m);
 });
