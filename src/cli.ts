@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { emitRattleCrate } from "./emit_rattle.ts";
+import { evmModule, evmPath } from "./evm.ts";
 import { pythonModule, pythonPath } from "./python.ts";
 import { extractIrModule } from "./ir.ts";
 import { loadVerifiedBendBundle, type LoadedBendBundle } from "./loader.ts";
@@ -45,7 +46,7 @@ verify checks a fresh private translation, then proves the laws and any named cl
   Defaults: LAWS.bend and cases.json beside the kernel. Run b2r verify --help for details.
 
 receipt compares an existing structural read-back crate with a fresh translation; it writes nothing.
-  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, --wasm and --python as used.
+  Repeat --crate-name, --wire, --laws, --laws-module, --proof or --allow-unproved-laws, --wasm, --evm, --evm-state and --python as used.
   --json                  print one receipt only after all expected text files match byte for byte
   --require-core          refuse any reader function or law; not an AnTT, Rattle or Wasm proof
 
@@ -86,6 +87,8 @@ Translation options:
   --allow-unproved-laws   accept laws without a proof; Rattle has to find one
   --crate-name NAME       lower case, digits and _ (defaults to the --kernel filename)
   --python                also write python/kernel.py for Python 3.9+ (requires --structural)
+  --evm                   write evm/kernel.json: pure Nat/Bool bytecode (requires --structural)
+  --evm-state             write one contract that keeps state and pays, for test chain 31337 only
   --wasm                  also write a WebAssembly module for JavaScript; needs rustc
   --check                 write nothing; compare DIR with what would be written
   --version, -h, --help
@@ -106,6 +109,7 @@ async function lower(args: CliArgs, bundle: LoadedBendBundle, wireSource?: strin
     lawsSource: args.lawsModule && args.laws ? readFileSync(resolve(args.laws), "utf8") : undefined,
   });
   if (args.python) emitted.files.push({ relPath: pythonPath, content: pythonModule(ir, cpuEntries(bundle, ir)) });
+  if (args.evm) emitted.files.push({ relPath: evmPath, content: evmModule(ir, bundle.libraryNames, args.evmState) });
   let validation: string | undefined;
   if (args.validateScalars) {
     const digest = bundle.inputHashes[basename(args.kernel)];
@@ -141,7 +145,7 @@ async function readBack(files: readonly OutputFile[], args: CliArgs, proved: boo
   const dir = mkdtempSync(join(tmpdir(), "bend2rattle-"));
   try {
     write(files, dir);
-    const rejectUnsafe = Boolean(args.verifySource || (args.readBack && args.laws));
+    const rejectUnsafe = Boolean(args.evm || args.verifySource || (args.readBack && args.laws));
     const report = args.isolateReadBack
       ? await readProcess(dir, args, proved)
       : await roundtrip(await compiler(interrupted), args.kernel, dir, { laws: args.laws, proved, rejectUnsafe });
@@ -164,6 +168,10 @@ async function translate(args: CliArgs) {
     throw new TypeError("--read-back requires --structural. Add --structural to your command.");
   }
   if (args.python && !args.structural) throw new TypeError("--python requires --structural.");
+  if (args.evmState && !(args.structural && args.readBack && args.requireCore && args.laws && args.proof)) {
+    throw new TypeError("--evm-state requires --structural --read-back --require-core, with --laws and --proof.");
+  }
+  if (args.evm && !args.structural) throw new TypeError("--evm requires --structural.");
   if (args.wasm && !args.structural) {
     throw new TypeError("--wasm requires --structural. Add --structural to your command.");
   }
@@ -202,7 +210,7 @@ async function translate(args: CliArgs) {
     proofPath: args.proof,
     allowUnprovedLaws: args.allowUnprovedLaws,
     structural: args.structural,
-    rejectUnsafe: Boolean(args.verifySource || (args.readBack && args.laws)),
+    rejectUnsafe: Boolean(args.evm || args.verifySource || (args.readBack && args.laws)),
   });
   if (args.wire && !existsSync(resolve(args.wire))) {
     throw new Error(`Wire file not found: ${args.wire}. Check the path passed to --wire.`);
@@ -234,7 +242,12 @@ async function translate(args: CliArgs) {
     ({ kept } = commitOutputFiles(outDir, files, inputs));
   }
 
-  const lines = [...(args.python ? [`PYTHON ${pythonPath}`] : []), ...(emitted.validation ? [emitted.validation] : []), ...(back?.lines ?? [])];
+  const lines = [
+    ...(args.evm ? [`EVM ${evmPath} (execution only, not a bytecode proof)`] : []),
+    ...(args.python ? [`PYTHON ${pythonPath}`] : []),
+    ...(emitted.validation ? [emitted.validation] : []),
+    ...(back?.lines ?? []),
+  ];
   const source = { inputHashes: bundle.inputHashes, proofVerified: bundle.proofVerified, lawsProved: bundle.lawsProved };
   const summary = { fileCount: files.length, wasm, kept, ...emitted.counts };
   return { summary, comparedFiles, readBack: back?.report, lines, source };

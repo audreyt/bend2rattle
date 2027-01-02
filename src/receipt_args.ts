@@ -26,9 +26,11 @@ export interface CliArgs {
   readonly verifySource?: boolean;
   readonly wasm?: boolean;
   readonly python?: boolean;
+  readonly evm?: boolean;
+  readonly evmState?: boolean;
 }
 
-const sourceFlags = ["--allow-unproved-laws", "--laws-module", "--require-core", "--wasm", "--python"];
+const sourceFlags = ["--allow-unproved-laws", "--laws-module", "--require-core", "--wasm", "--python", "--evm", "--evm-state"];
 const sourcePaths = ["--kernel", "--laws", "--proof", "--out", "--crate-name", "--wire"];
 const receiptFlags = new Set([...sourceFlags, "--json"]);
 const receiptPaths = new Set(sourcePaths);
@@ -77,6 +79,7 @@ export function parseArgs(argv: string[], command: "translate" | "receipt"): Cli
   if (receipt && map.has("--proof") && flags.has("--allow-unproved-laws")) {
     throw new TypeError("Choose --proof or --allow-unproved-laws, not both.");
   }
+  if (flags.has("--evm") && flags.has("--evm-state")) throw new TypeError("Choose --evm or --evm-state, not both.");
   const kernel = required("--kernel", "FILE.bend");
   return {
     compilerLock: map.get("--compiler-lock") ?? defaultLock,
@@ -99,6 +102,8 @@ export function parseArgs(argv: string[], command: "translate" | "receipt"): Cli
     readBack: receipt || flags.has("--read-back"),
     requireCore: flags.has("--require-core"),
     python: flags.has("--python"),
+    evm: flags.has("--evm") || flags.has("--evm-state"),
+    evmState: flags.has("--evm-state"),
     wasm: flags.has("--wasm"),
     json: flags.has("--json"),
   };

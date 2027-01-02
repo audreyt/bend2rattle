@@ -1,0 +1,10 @@
+{"format":"b2r-mutations-v1","mutations":[
+  {"name":"keep the money that goes back","find":"Step{True{}, pot, 0n, 0n, 0n}","replace":"Step{True{}, 0n, 0n, 0n, 0n}","expect":{"law":"keeps_money"}},
+  {"name":"anybody may return before the deadline","find":"Nat.is_ge(now, deadline)","replace":"True{}","expect":{"law":"stranger_waits"}},
+  {"name":"only the seller may ever return","find":"Bool.or(seller, Nat.is_ge(now, deadline))","replace":"seller","expect":{"law":"never_stuck"}},
+  {"name":"anybody may release","find":"may_release(buyer, value, held)","replace":"may_release(True{}, value, held)","expect":{"law":"seller_cannot_release"}},
+  {"name":"the seller has to wait too","find":"may_return(seller, now, value, held, deadline), Nat","replace":"may_return(False{}, now, value, held, deadline), Nat","expect":{"law":"seller_returns_early"}},
+  {"name":"release to the buyer","find":"Step{True{}, 0n, pot, 0n, 0n}","replace":"Step{True{}, pot, 0n, 0n, 0n}","expect":{"law":"buyer_releases"}},
+  {"name":"lock twice","find":"Nat.is_eq(held, 0n)","replace":"True{}","expect":{"law":"one_at_a_time"}},
+  {"name":"forget the new deadline","find":"Step{True{}, 0n, 0n, pot, until}","replace":"Step{True{}, 0n, 0n, pot, deadline}","expect":{"law":"lock_example"}}
+]}

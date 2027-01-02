@@ -1,0 +1,8 @@
+{"format":"b2r-mutations-v1","mutations":[
+  {"name":"lose seed","find":"bootstrap, deposit, existing","replace":"bootstrap, 0n, existing","expect":{"law":"seed"}},
+  {"name":"gift prior rewards","find":"0n, priced)","replace":"0n, Nat.max(deposit, priced))","expect":{"law":"prior_rewards"}},
+  {"name":"mint into insolvency","find":"0n, priced)","replace":"deposit, priced)","expect":{"law":"insolvent"}},
+  {"name":"ignore supply","find":"Nat.is_le(burn, supply)","replace":"Nat.is_le(supply, burn)","expect":{"law":"overburn"}},
+  {"name":"zero payout","find":"payout, 0n)","replace":"Nat.mul(payout, 0n), 0n)","expect":{"law":"payout"}},
+  {"name":"keep entire pool","find":"Nat.sub(assets, redeem(burn, assets, supply))","replace":"Nat.add(assets, redeem(burn, assets, supply))","expect":{"law":"remainder"}}
+]}
