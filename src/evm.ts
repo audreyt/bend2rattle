@@ -21,6 +21,23 @@ export function checkRuntime(code: Uint8Array) {
   }
 }
 
+// A contract owns its memory, but somebody may inline a runtime body in a
+// larger one. So name the words it touches, and check the claim on the bytes:
+// every load, store and return takes its offset from the push just before it.
+export function checkMemory(code: Uint8Array, memory: number) {
+  let pushed: number | undefined;
+  for (let pc = 0; pc < code.length;) {
+    const op = code[pc]!;
+    const width = policy.width(op);
+    if (!width || pc + width > code.length) reject(`forbidden or truncated instruction at ${pc}`);
+    if (op === 0x51 || op === 0x52 || op === 0xf3) {
+      if (pushed === undefined || pushed + 32 > memory) reject(`memory word at ${pc} outside the declared ${memory} bytes`);
+    }
+    pushed = op >= 0x60 && op <= 0x65 ? code.subarray(pc + 1, pc + width).reduce((n, b) => n * 256 + b, 0) : undefined;
+    pc += width;
+  }
+}
+
 // Each scalar has a fresh memory word. Internal products are a flat sequence
 // of words; after every expression the EVM stack is empty. Only forward jumps.
 type Value = readonly number[];
@@ -191,11 +208,12 @@ class Code {
     this.push(32); this.push(answer); this.op(0xf3);
     const code = Buffer.from(this.bytes);
     checkRuntime(code);
+    checkMemory(code, this.next);
     // Fixed nonpayable init: require(!CALLVALUE); CODECOPY(0,27,n); RETURN(0,n).
     const n = code.length.toString(16).padStart(4, "0");
     const runtime = code.toString("hex");
     const init = `341561000b5760006000fd5b61${n}61001b60003961${n}6000f3${runtime}`;
-    return { name: fn.shortName, inputs, output, init: `0x${init}`, runtime: `0x${runtime}` };
+    return { name: fn.shortName, inputs, output, memory: this.next, init: `0x${init}`, runtime: `0x${runtime}` };
   }
 }
 

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkRuntime, evmPath } from "./evm.ts";
+import { checkMemory, checkRuntime, evmPath } from "./evm.ts";
 import policy from "./policy/evm/opcodes.mjs";
 import cases from "../examples/plural-stake/cases.json";
 
@@ -13,7 +13,7 @@ function run(dir: string, ...args: string[]) {
   return Bun.spawnSync([process.execPath, join(import.meta.dir, "cli.ts"), ...args, "--evm", "--out", dir],
     { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 30_000 });
 }
-interface Contract { name: string; runtime: string; init: string }
+interface Contract { name: string; runtime: string; init: string; memory: number }
 function emit(dir: string, args = stake): Contract[] {
   const result = run(dir, "--structural", ...args);
   if (!result.success) throw new Error(result.stderr.toString());
@@ -42,6 +42,24 @@ test("EVM requires structural IR and refuses an unsupported entry without partia
   expect(run(dir, "--kernel", file).stderr.toString()).toContain("--evm requires --structural");
   expect(run(dir, "--structural", "--kernel", file).stderr.toString()).toMatch(/Bend2Rattle unsupported.*EVM.*F32/);
   expect(existsSync(dir)).toBe(false);
+}, 30000);
+
+test("the artifact names every memory word that a runtime touches", () => {
+  using work = mkdtempDisposableSync(join(tmpdir(), "b2r-evm-"));
+  for (const { runtime, memory } of emit(join(work.path, "crate"))) {
+    const code = Buffer.from(runtime.slice(2), "hex");
+    // Found again here without checkMemory: the highest word stored or loaded.
+    let top = 0;
+    for (let pc = 0; pc < code.length; pc += policy.width(code[pc]!)) {
+      const width = policy.width(code[pc]!);
+      if (width > 1 && [0x51, 0x52].includes(code[pc + width]!)) top = Math.max(top, code.readUIntBE(pc + 1, width - 1) + 32);
+    }
+    expect(memory).toBe(top);
+    checkMemory(code, memory);
+    expect(() => checkMemory(code, memory - 32)).toThrow(/outside the declared/);
+  }
+  // An offset that is not a constant cannot be bounded, so it is refused.
+  expect(() => checkMemory(Uint8Array.of(0x60, 0, 0x60, 0, 0x01, 0x51), 1024)).toThrow(/outside the declared/);
 }, 30000);
 
 test("EVM receipt compares init and runtime bytes, not just a list of entry names", () => {

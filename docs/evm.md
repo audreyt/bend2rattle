@@ -1,6 +1,7 @@
 # Direct EVM emission
 
-`--evm` lowers b2r's structural IR directly to bytecode. It emits **one pure
+`--evm` lowers b2r's structural IR directly to bytecode. **Experimental: no outside
+audit, and no proof of the emitter.** It writes **one pure
 contract per entry**, not a validator, pooled account, token or withdrawal
 address. Do not send assets to these contracts. They cannot send them back.
 
@@ -10,14 +11,16 @@ From this checkout, after setup, with the pinned compiler:
 
 ```sh
 d=examples/plural-stake
-vp exec bun src/cli.ts --structural --read-back --require-core --evm \
+bun src/cli.ts --structural --read-back --require-core --evm \
   --kernel "$d/kernel.bend" --laws "$d/LAWS.bend" --proof "$d/PROOF.bend" --out out/plural
-vp exec bun src/cli.ts receipt --require-core --evm --kernel "$d/kernel.bend" \
+bun src/cli.ts receipt --require-core --evm --kernel "$d/kernel.bend" \
   --laws "$d/LAWS.bend" --proof "$d/PROOF.bend" --out out/plural --json
 ```
 
 The `b2r-evm-raw-v1` artifact in `out/plural/evm/kernel.json` lists `name`,
-`inputs`, `output`, `init` and `runtime`. The latter two fields are `0x` hex.
+`inputs`, `output`, `memory`, `init` and `runtime`. The last two fields are
+`0x` hex. `memory` is the number of bytes, from address 0, that the runtime
+uses for its own words (see below).
 `init` returns `runtime`. Use an isolated EVM, `value = 0`, and **no function
 selector**: each argument occupies exactly one 32-byte big-endian word, in
 order. Expect one such word back. This is not a Solidity ABI dispatcher.
@@ -63,6 +66,17 @@ validator's withdrawal credentials.
   arithmetic or jump correctness. The fixed nonpayable creation prefix uses
   `CODECOPY` and is tested separately.
 
+## If you inline a body
+
+Called as a contract, each runtime has its own memory. A linker that copies
+the body into a larger program does not give it that. The body then writes
+over `[0, memory)`, so keep your own data at or above `memory`, and check
+that again after every change of the kernel: a longer formula uses more words.
+We once placed a cursor at 1024, and a new formula grew past it. The stored
+records were right and the next read failed. Emission refuses a runtime that
+touches a word outside the number it declares. Jump targets are absolute and
+need relocation. b2r has no linker of its own.
+
 ## Evidence and trust boundary
 
 1. Bend checks the source proof, including `redeem_conserves` in `PROOF.bend`
@@ -72,10 +86,10 @@ validator's withdrawal credentials.
    run checks six concrete opcode laws. Neither run proves the EVM backend.
 
    ```sh
-   vp exec bun src/cli.ts verify examples/plural-stake/kernel.bend --proof antt \
+   bun src/cli.ts verify examples/plural-stake/kernel.bend --proof antt \
      --require-core --mutations examples/plural-stake/mutants --compare native,wasm,rust \
      --workers 3 --release --receipt out/stake.json
-   vp exec bun src/cli.ts verify src/policy/evm/opcodes.bend --proof antt \
+   bun src/cli.ts verify src/policy/evm/opcodes.bend --proof antt \
      --require-core --mutations src/policy/evm --compare native,wasm,rust \
      --workers 3 --release --receipt out/opcodes.json
    ```
@@ -92,10 +106,10 @@ validator's withdrawal credentials.
    gas exhaustion and all stateful behavior.
 
    ```sh
-   vp exec bun examples/plural-stake/check-runtime.ts out/plural/evm/kernel.json
+   bun examples/plural-stake/check-runtime.ts out/plural/evm/kernel.json
    ```
 
-3. With a local eth-rattle checkout (tested with v0.3.1), run the integration
+3. With a local eth-rattle client (tested with v0.3.1), run the integration
    test below. It starts a throwaway client with loopback ports and no peers,
    invokes creation via `eth_call`, and calls the same runtimes preloaded in
    the test genesis. No transaction, private key, or public RPC is needed.
@@ -104,5 +118,5 @@ validator's withdrawal credentials.
    ```sh
    ETH_RATTLE_CLIENT=/path/to/eth-rattle/target/release/client \
    ETH_RATTLE_GENESIS=/path/to/eth-rattle/bin/client/tests/genesis.json \
-   vp exec bun test src/evm.test.ts
+   bun test src/evm.test.ts
    ```

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (PENDING)
+
+* `--structural --evm` writes creation and runtime bytecode for pure `Nat` and
+  `Bool` functions, one nonpayable contract for each, with no Solidity or Yul
+  step. Experimental: the laws are about the Bend source, the emitter is not
+  proved and nobody outside has audited it. It has no storage, calls or
+  ownership, so it is not a place for money. See [EVM](docs/evm.md).
+* The EVM artifact names the memory that each runtime uses, and emission
+  refuses a runtime that touches more. This matters only to somebody who
+  inlines a body in a larger program.
+
 ## 0.8.1 (2027-01-01)
 
 * Read-back no longer rejects a valid `Bool.pick` just because its condition
